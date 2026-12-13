@@ -2,13 +2,100 @@
 //! VPK search paths, and cache decoded results. No GPU types, no `wgpu`.
 //!
 //! M2 scope: `materials/<name>.vmt` -> `VmtMaterial`; `$basetexture` ->
-//! `materials/<tex>.vtf` -> decoded `VtfImage`; map bytes. Implemented by the
-//! `assets` agent.
+//! `materials/<tex>.vtf` -> decoded `VtfImage`; map bytes.
+//!
+//! # Mounts and precedence (one place: this module)
+//!
+//! `AssetDb::open(content_root)` takes the HL2 install root (the directory
+//! containing `hl2/`, `platform/`, … — `$env:HL2_DIR`). Mounts are
+//! discovered in this exact ascending-priority order, encoded once in
+//! [`MOUNT_ORDER`]:
+//!
+//! ```text
+//! hl2  <  platform  <  episodic  <  ep2  <  lostcoast
+//! ```
+//!
+//! Only directories that exist under the root become mounts; missing ones
+//! are skipped. Lookup searches mounts in reverse (highest priority
+//! first), so for the same normalized path a later mount's copy wins over
+//! an earlier mount's. In this 20th-anniversary install `episodic/` and
+//! `ep2/` contain only `save/` loose files and mount harmlessly.
+//!
+//! Within one mount the precedence is:
+//!
+//! 1. Loose files under the mount directory win over every VPK in that
+//!    mount for the same normalized path. (Note: shipped
+//!    `hl2/gameinfo.txt`, `docs/FORMATS.md` §8.3, lists VPKs before loose
+//!    folders; this M2 API deliberately inverts that within a mount so a
+//!    loose/custom copy shadows packaged content. See R-16 in
+//!    `docs/RISKS.md`: precedence lives in exactly one place — here.)
+//! 2. Among the mount's `*_dir.vpk` files, later in the ascending VPK
+//!    priority order wins. The order mirrors reverse `gameinfo.txt`
+//!    search order for the shipped HL2 packs (`hl2_misc` lowest …
+//!    `hl2_pak`, `hl2_sound_vo_english`, `hl2_lv` highest), with a
+//!    suffix-based fallback for other packs (`*_textures` > `*_misc`,
+//!    `*_pak` above both). See `vpk_priority`.
+//!
+//! BSP-embedded PAKFILEs (lump 40) are out of scope for this layer; the
+//! caller resolves map-local content. `hl2/custom/*` user mounts from
+//! `gameinfo.txt` are not mounted.
+//!
+//! If none of the known mount directories exist under the root (e.g. the
+//! caller passed a game directory such as `.../hl2` directly), the root
+//! itself is used as the single mount.
+//!
+//! # Path normalization
+//!
+//! All lookups are normalized: lowercased, `\` -> `/`, empty and `.`
+//! segments dropped (which strips leading slashes). Paths with a `..`
+//! segment or no segments normalize to `None` and are treated as absent
+//! (`Ok(None)` for the `Option` APIs, [`AssetError::NotFound`] for
+//! [`AssetDb::read`] / [`AssetDb::map_bytes`]) — never a panic.
+//! `material()`/`texture()` additionally accept names with or without the
+//! `materials/` prefix and the `.vmt`/`.vtf` extension; `map_bytes()`
+//! accepts names with or without the `maps/` prefix and `.bsp`.
+//!
+//! The loose-file index is built by walking each mount at `open()` time,
+//! mapping normalized relative paths to on-disk paths, so lookups are
+//! case-insensitive even on case-sensitive filesystems. Files created
+//! after `open()` are not seen.
+//!
+//! # Caching
+//!
+//! Decoded VMTs, decoded VTFs and converted `TextureData` are cached in
+//! `Mutex<HashMap<_, Option<_>>>` maps keyed by normalized path (the
+//! canonical `materials/<name>.vmt` / `.vtf` path; `TextureData` is keyed
+//! by its normalized texture path, so materials sharing a `$basetexture`
+//! share the entry). Negative results (`None`) are cached too — content
+//! does not change after `open()`. `AssetDb` is `Send + Sync` and may be
+//! shared across threads; cache locks are never held while decoding or
+//! resolving `Patch` includes. Cached values are cloned out on return
+//! (the `Option<VtfImage>`/`TextureData` APIs return owned values), so a
+//! cache hit on a large texture still copies its pixels — an accepted M2
+//! simplification.
+//!
+//! # HDR -> RGBA8 conversion (`texture_data`)
+//!
+//! `texture_data()` resolves material -> `$basetexture` ->
+//! `materials/<tex>.vtf`, decodes mip 0 and converts to RGBA8:
+//!
+//! - `Rgba8` mips are used as-is.
+//! - `Rgba32F` mips (e.g. `RGBA16161616F` half floats decoded by
+//!   `asset-vtf`): each channel is clamped to `[0.0, 1.0]` (NaN -> 0,
+//!   +inf -> 1) and scaled by 255 with rounding (`round(v * 255) as u8`).
+//!   This is a plain clamp — no tonemapping and no gamma conversion yet;
+//!   HDR textures will look clipped until the renderer's tonemapper lands.
 
-use std::path::{Path, PathBuf};
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use asset_vmt::VmtMaterial;
-use asset_vtf::VtfImage;
+use asset_vtf::{MipData, VtfImage};
+use engine_core::scene::TextureData;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -27,30 +114,957 @@ pub enum AssetError {
     Io(#[from] std::io::Error),
 }
 
+/// Mount directories under the content root, in ascending priority order:
+/// a later entry overrides earlier entries for the same normalized path.
+/// Missing directories are skipped; see the crate docs.
+pub const MOUNT_ORDER: [&str; 5] = ["hl2", "platform", "episodic", "ep2", "lostcoast"];
+
+/// One mounted game directory: loose-file index plus every `*_dir.vpk` in
+/// the directory, in ascending VPK priority (see `vpk_priority`).
+#[derive(Debug)]
+struct Mount {
+    /// Normalized relative path -> on-disk path, built at open time.
+    loose: HashMap<String, PathBuf>,
+    /// Ascending priority order (last wins within the mount).
+    vpks: Vec<asset_vpk::VpkArchive>,
+}
+
+impl Mount {
+    fn open(root: PathBuf) -> Result<Self, AssetError> {
+        let loose = index_loose_files(&root);
+        let mut vpk_paths: Vec<PathBuf> = Vec::new();
+        if let Ok(entries) = fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if name.to_ascii_lowercase().ends_with("_dir.vpk")
+                    && entry.file_type().is_ok_and(|t| t.is_file())
+                {
+                    vpk_paths.push(entry.path());
+                }
+            }
+        }
+        // Ascending priority; lookup iterates in reverse.
+        vpk_paths.sort_by_key(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .map(vpk_priority)
+                .unwrap_or((0, String::new()))
+        });
+        let mut vpks = Vec::with_capacity(vpk_paths.len());
+        for path in vpk_paths {
+            vpks.push(asset_vpk::VpkArchive::open(&path)?);
+        }
+        Ok(Mount { loose, vpks })
+    }
+}
+
+/// Walk a mount directory, mapping normalized (`/`-joined, lowercased)
+/// relative paths to on-disk paths. Unreadable directories and symlinks
+/// are skipped (no cycles); the walk never errors.
+fn index_loose_files(root: &Path) -> HashMap<String, PathBuf> {
+    let mut index = HashMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if file_type.is_dir() {
+                stack.push(path);
+            } else if file_type.is_file() {
+                let Ok(relative) = path.strip_prefix(root) else {
+                    continue;
+                };
+                let mut parts: Vec<String> = Vec::new();
+                for component in relative.components() {
+                    if let Component::Normal(os) = component {
+                        parts.push(os.to_string_lossy().to_lowercase());
+                    }
+                }
+                if !parts.is_empty() {
+                    index.insert(parts.join("/"), path);
+                }
+            }
+        }
+    }
+    index
+}
+
+/// Ascending VPK priority within a mount (higher wins; lookup reverses).
+/// Mirrors reverse `gameinfo.txt` search order for shipped HL2 packs;
+/// unknown packs fall back to suffix rules, then name order.
+/// The key is `(rank, stem)` so equal ranks sort deterministically.
+fn vpk_priority(file_name: &str) -> (u32, String) {
+    let lower = file_name.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix("_dir.vpk")
+        .or_else(|| lower.strip_suffix(".vpk"))
+        .unwrap_or(&lower);
+    let rank = match stem {
+        "hl2_misc" => 10,
+        "hl2_sound_misc" => 11,
+        "hl2_textures" => 12,
+        "hl2_pak" => 13,
+        "hl2_sound_vo_english" => 14,
+        "hl2_lv" => 15,
+        "platform_misc" => 16,
+        _ if stem.ends_with("_pak") => 13,
+        _ if stem.ends_with("_textures") => 12,
+        _ if stem.ends_with("_sound_misc") => 11,
+        _ if stem.ends_with("_misc") => 10,
+        _ => 5,
+    };
+    (rank, stem.to_string())
+}
+
+/// Lowercase, `/`-separated normalization: backslashes become slashes,
+/// empty and `.` segments (incl. leading slashes) are dropped. Returns
+/// `None` for paths with a `..` segment or no segments at all.
+fn normalize_path(raw: &str) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for segment in raw.replace('\\', "/").split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return None;
+        }
+        parts.push(segment.to_lowercase());
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+/// Normalize a material/texture/map name to its canonical asset path:
+/// `<prefix><name>.<ext>`, accepting the name with or without the
+/// `prefix` and `.<ext>`, in any case, with `\` or `/` separators.
+/// Returns `None` for empty/`..`-containing names.
+fn normalize_asset_name(name: &str, prefix: &str, ext: &str) -> Option<String> {
+    let lowered = name.trim().replace('\\', "/").to_lowercase();
+    let mut stripped = lowered.as_str();
+    loop {
+        if let Some(rest) = stripped.strip_prefix('/') {
+            stripped = rest;
+        } else if let Some(rest) = stripped.strip_prefix("./") {
+            stripped = rest;
+        } else {
+            break;
+        }
+    }
+    let stripped = stripped.strip_prefix(prefix).unwrap_or(stripped);
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in stripped.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return None;
+        }
+        segments.push(segment);
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    let joined = segments.join("/");
+    let suffix = format!(".{ext}");
+    let stem = joined.strip_suffix(&suffix).unwrap_or(&joined);
+    if stem.is_empty() {
+        return None;
+    }
+    Some(format!("{prefix}{stem}.{ext}"))
+}
+
+/// `foo/bar`, `materials/foo/bar`, `materials\foo\bar.vmt` ->
+/// `materials/foo/bar.vmt`.
+fn material_path(name: &str) -> Option<String> {
+    normalize_asset_name(name, "materials/", "vmt")
+}
+
+/// `foo/bar`, `materials/foo/bar.vtf` -> `materials/foo/bar.vtf`.
+fn texture_asset_path(path: &str) -> Option<String> {
+    normalize_asset_name(path, "materials/", "vtf")
+}
+
+/// `d1_trainstation_01`, `maps/d1_trainstation_01.bsp` ->
+/// `maps/d1_trainstation_01.bsp`.
+fn map_asset_path(map: &str) -> Option<String> {
+    normalize_asset_name(map, "maps/", "bsp")
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// HDR (linear f32) -> RGBA8: clamp each channel to `[0, 1]` and round
+/// `v * 255` (NaN -> 0). No tonemapping/gamma; see crate docs.
+fn linear_rgba32f_to_rgba8(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .map(|&v| {
+            let clamped = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+            (clamped * 255.0).round() as u8
+        })
+        .collect()
+}
+
+/// Mip 0 of a decoded VTF as a [`TextureData`] named `texture_path`.
+fn vtf_to_texture_data(texture_path: &str, image: &VtfImage) -> TextureData {
+    let name = texture_path.to_string();
+    let Some(mip) = image.mips.first() else {
+        return TextureData {
+            name,
+            width: image.width,
+            height: image.height,
+            rgba8: Vec::new(),
+        };
+    };
+    let rgba8 = match &mip.data {
+        MipData::Rgba8(bytes) => bytes.clone(),
+        MipData::Rgba32F(values) => linear_rgba32f_to_rgba8(values),
+    };
+    TextureData {
+        name,
+        width: mip.width,
+        height: mip.height,
+        rgba8,
+    }
+}
+
 /// Mounted content: loose files + VPK packs in Source precedence order.
+/// See the crate docs for the exact mount/VPK ordering rules.
+#[derive(Debug)]
 pub struct AssetDb {
-    _private: (),
+    /// Ascending mount priority (see [`MOUNT_ORDER`]); lookup reverses.
+    mounts: Vec<Mount>,
+    /// Decoded materials by normalized `materials/<name>.vmt` path.
+    material_cache: Mutex<HashMap<String, Option<VmtMaterial>>>,
+    /// Decoded textures by normalized `materials/<name>.vtf` path.
+    texture_cache: Mutex<HashMap<String, Option<VtfImage>>>,
+    /// Converted textures by normalized `materials/<name>.vtf` path.
+    texture_data_cache: Mutex<HashMap<String, Option<TextureData>>>,
 }
 
 impl AssetDb {
     /// `content_root` is e.g. `.../common/Half-Life 2`; the game dir (`hl2`),
-    /// `platform`, `episodic`/`ep2` mounts are discovered from the layout.
-    pub fn open(_content_root: impl AsRef<Path>) -> Result<Self, AssetError> {
-        todo!("implemented by the assets agent")
+    /// `platform`, `episodic`/`ep2`/`lostcoast` mounts are discovered from
+    /// the layout (see [`MOUNT_ORDER`] and the crate docs).
+    ///
+    /// Errors with [`AssetError::NoContent`] when `content_root` is not an
+    /// existing directory. A corrupt `*_dir.vpk` in a mount fails the open
+    /// with [`AssetError::Vpk`].
+    pub fn open(content_root: impl AsRef<Path>) -> Result<Self, AssetError> {
+        let root = content_root.as_ref();
+        if !root.is_dir() {
+            return Err(AssetError::NoContent(root.to_path_buf()));
+        }
+        let mut mount_roots: Vec<PathBuf> = MOUNT_ORDER
+            .iter()
+            .map(|dir| root.join(dir))
+            .filter(|path| path.is_dir())
+            .collect();
+        if mount_roots.is_empty() {
+            // Caller passed a game directory directly (e.g. `.../hl2`).
+            mount_roots.push(root.to_path_buf());
+        }
+        let mut mounts = Vec::with_capacity(mount_roots.len());
+        for mount_root in mount_roots {
+            mounts.push(Mount::open(mount_root)?);
+        }
+        Ok(AssetDb {
+            mounts,
+            material_cache: Mutex::new(HashMap::new()),
+            texture_cache: Mutex::new(HashMap::new()),
+            texture_data_cache: Mutex::new(HashMap::new()),
+        })
     }
 
     /// Read a raw asset by normalized path (e.g. `materials/foo.vmt`).
-    pub fn read(&self, _path: &str) -> Result<Vec<u8>, AssetError> {
-        todo!("implemented by the assets agent")
+    ///
+    /// The query is normalized (case-insensitive, `\` accepted, leading
+    /// `/` ignored). Errors with [`AssetError::NotFound`] when no mount
+    /// contains the path.
+    pub fn read(&self, path: &str) -> Result<Vec<u8>, AssetError> {
+        match self.read_optional(path)? {
+            Some(bytes) => Ok(bytes),
+            None => Err(AssetError::NotFound(path.to_string())),
+        }
+    }
+
+    /// Raw lookup shared by all APIs: normalize, then search mounts from
+    /// highest to lowest priority (loose before VPK within a mount).
+    /// `Ok(None)` when absent everywhere (including invalid/`..` paths);
+    /// IO/VPK errors from a present-but-unreadable asset propagate.
+    fn read_optional(&self, path: &str) -> Result<Option<Vec<u8>>, AssetError> {
+        let Some(normalized) = normalize_path(path) else {
+            return Ok(None);
+        };
+        for mount in self.mounts.iter().rev() {
+            if let Some(disk_path) = mount.loose.get(&normalized) {
+                return Ok(Some(fs::read(disk_path)?));
+            }
+            for vpk in mount.vpks.iter().rev() {
+                if let Some(entry) = vpk.find(&normalized) {
+                    return Ok(Some(vpk.read(entry)?));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Parse `materials/<name>.vmt`; `None` if absent.
-    pub fn material(&self, _name: &str) -> Result<Option<VmtMaterial>, AssetError> {
-        todo!("implemented by the assets agent")
+    ///
+    /// `name` may be `foo/bar`, `materials/foo/bar`, with or without
+    /// `.vmt`, any case, `/` or `\` separators. `Patch` materials are
+    /// resolved through this database (includes are relative to
+    /// `materials/`, per `asset-vmt`).
+    pub fn material(&self, name: &str) -> Result<Option<VmtMaterial>, AssetError> {
+        let Some(path) = material_path(name) else {
+            return Ok(None);
+        };
+        if let Some(cached) = lock(&self.material_cache).get(&path) {
+            return Ok(cached.clone());
+        }
+        let parsed = match self.read_optional(&path)? {
+            None => None,
+            Some(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                // The resolver reads through this db (normalized lookups,
+                // any candidate form asset-vmt offers). Read failures are
+                // treated as "not found" for that candidate.
+                let material = VmtMaterial::parse_with_resolver(&text, |candidate| {
+                    self.read_optional(candidate)
+                        .ok()
+                        .flatten()
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                })?;
+                Some(material)
+            }
+        };
+        lock(&self.material_cache).insert(path, parsed.clone());
+        Ok(parsed)
     }
 
     /// Decode `materials/<path>.vtf`; `None` if absent.
-    pub fn texture(&self, _path: &str) -> Result<Option<VtfImage>, AssetError> {
-        todo!("implemented by the assets agent")
+    ///
+    /// `path` may be `foo/bar`, `materials/foo/bar`, with or without
+    /// `.vtf`, any case, `/` or `\` separators.
+    pub fn texture(&self, path: &str) -> Result<Option<VtfImage>, AssetError> {
+        let Some(normalized) = texture_asset_path(path) else {
+            return Ok(None);
+        };
+        if let Some(cached) = lock(&self.texture_cache).get(&normalized) {
+            return Ok(cached.clone());
+        }
+        let decoded = match self.read_optional(&normalized)? {
+            None => None,
+            Some(bytes) => Some(asset_vtf::decode(&bytes)?),
+        };
+        lock(&self.texture_cache).insert(normalized, decoded.clone());
+        Ok(decoded)
+    }
+
+    /// Resolve a material to its base texture as upload-ready RGBA8:
+    /// material -> `$basetexture` -> VTF mip 0 -> [`TextureData`].
+    /// Returns `Ok(None)` when the material, its `$basetexture`, or the
+    /// texture itself is absent. HDR f32 mips are clamped/rounded to
+    /// 8-bit (no tonemapping yet); see the crate docs.
+    pub fn texture_data(&self, material_name: &str) -> Result<Option<TextureData>, AssetError> {
+        let Some(material) = self.material(material_name)? else {
+            return Ok(None);
+        };
+        let Some(texture_path) = material.texture_path("$basetexture") else {
+            return Ok(None);
+        };
+        if let Some(cached) = lock(&self.texture_data_cache).get(&texture_path) {
+            return Ok(cached.clone());
+        }
+        let converted = self
+            .texture(&texture_path)?
+            .map(|image| vtf_to_texture_data(&texture_path, &image));
+        lock(&self.texture_data_cache).insert(texture_path, converted.clone());
+        Ok(converted)
+    }
+
+    /// Read `maps/<name>.bsp`. `map` may be a bare name
+    /// (`d1_trainstation_01`), with `.bsp`, and/or with the `maps/`
+    /// prefix, in any case. Errors with [`AssetError::NotFound`] when no
+    /// mount contains the map.
+    pub fn map_bytes(&self, map: &str) -> Result<Vec<u8>, AssetError> {
+        let Some(path) = map_asset_path(map) else {
+            return Err(AssetError::NotFound(map.to_string()));
+        };
+        match self.read_optional(&path)? {
+            Some(bytes) => Ok(bytes),
+            None => Err(AssetError::NotFound(path)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Self-cleaning temporary directory (no extra dev-dependency).
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let unique = format!(
+                "engine-assets-test-{name}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::SeqCst)
+            );
+            let path = std::env::temp_dir().join(unique);
+            fs::create_dir_all(&path).expect("create temp dir");
+            TempDir { path }
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.path.join(name)
+        }
+
+        /// Write `bytes` to `<root>/<rel>` (`/`-separated), creating parents.
+        fn write(&self, rel: &str, bytes: &[u8]) -> PathBuf {
+            let path = self
+                .path
+                .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("create parent dirs");
+            }
+            fs::write(&path, bytes).expect("write fixture file");
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn push_cstr(out: &mut Vec<u8>, text: &str) {
+        out.extend_from_slice(text.as_bytes());
+        out.push(0);
+    }
+
+    /// Write a minimal VPK v1 `_dir.vpk` whose entries are preload-only
+    /// (whole payload inline in the tree; no chunk files). Each entry
+    /// gets its own ext/dir group, as in `asset-vpk`'s test builder.
+    fn write_preload_vpk(dir: &Path, file_name: &str, entries: &[(&str, &[u8])]) {
+        let mut tree: Vec<u8> = Vec::new();
+        for &(path, content) in entries {
+            assert!(
+                content.len() <= u16::MAX as usize,
+                "preload-only test entries must fit a u16 length"
+            );
+            let (dir_part, file_part) = match path.rsplit_once('/') {
+                Some((d, f)) => (d, f),
+                None => (" ", path),
+            };
+            let (stem, ext) = file_part
+                .rsplit_once('.')
+                .expect("test VPK paths carry an extension");
+            push_cstr(&mut tree, ext);
+            push_cstr(&mut tree, dir_part);
+            push_cstr(&mut tree, stem);
+            tree.extend_from_slice(&0u32.to_le_bytes()); // crc (unverified)
+            tree.extend_from_slice(&(content.len() as u16).to_le_bytes());
+            tree.extend_from_slice(&asset_vpk::CHUNK_TERMINATOR.to_le_bytes());
+            tree.extend_from_slice(content);
+            push_cstr(&mut tree, ""); // end of filenames
+            push_cstr(&mut tree, ""); // end of directories
+        }
+        push_cstr(&mut tree, ""); // end of extensions
+
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(&asset_vpk::VPK_MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // version 1
+        bytes.extend_from_slice(&(tree.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&tree);
+        fs::write(dir.join(file_name), bytes).expect("write test vpk");
+    }
+
+    fn put_u16(buf: &mut Vec<u8>, offset: usize, value: u16) {
+        if buf.len() < offset + 2 {
+            buf.resize(offset + 2, 0);
+        }
+        buf[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u32(buf: &mut Vec<u8>, offset: usize, value: u32) {
+        if buf.len() < offset + 4 {
+            buf.resize(offset + 4, 0);
+        }
+        buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// Minimal VTF 7.2 file (80-byte header, no low-res image) the
+    /// `asset-vtf` decoder accepts: legacy sequential layout.
+    fn build_vtf(width: u16, height: u16, format_id: u32, image_data: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 80];
+        buf[0..4].copy_from_slice(b"VTF\0");
+        put_u32(&mut buf, 4, 7);
+        put_u32(&mut buf, 8, 2);
+        put_u32(&mut buf, 12, 80); // headerSize
+        put_u16(&mut buf, 16, width);
+        put_u16(&mut buf, 18, height);
+        put_u32(&mut buf, 20, 0); // flags
+        put_u16(&mut buf, 24, 1); // frames
+        put_u32(&mut buf, 48, 1.0f32.to_bits()); // bumpScale
+        put_u32(&mut buf, 52, format_id);
+        buf[56] = 1; // mip count
+        put_u32(&mut buf, 57, u32::MAX); // low-res format = -1
+        put_u16(&mut buf, 63, 1); // depth (shipped offset for >= 7.2)
+        buf.extend_from_slice(image_data);
+        buf
+    }
+
+    /// BGR888 (format 3) VTF from raw BGR triples.
+    fn build_bgr888_vtf(width: u16, height: u16, bgr: &[u8]) -> Vec<u8> {
+        build_vtf(width, height, 3, bgr)
+    }
+
+    #[test]
+    fn normalization_table() {
+        // Generic paths.
+        assert_eq!(
+            normalize_path("Materials\\Foo\\Bar.VMT").as_deref(),
+            Some("materials/foo/bar.vmt")
+        );
+        assert_eq!(
+            normalize_path("/materials//foo/./bar.vmt").as_deref(),
+            Some("materials/foo/bar.vmt")
+        );
+        assert_eq!(normalize_path("../evil"), None);
+        assert_eq!(normalize_path("materials/../../evil"), None);
+        assert_eq!(normalize_path(""), None);
+        assert_eq!(normalize_path("/"), None);
+
+        // Material names: prefix/extension/case/backslash variants.
+        for name in [
+            "brick/brickfloor001a",
+            "materials/brick/brickfloor001a",
+            "materials/brick/brickfloor001a.vmt",
+            "BRICK/BrickFloor001A.VMT",
+            "Materials\\Brick\\BrickFloor001a",
+            "/materials/brick/brickfloor001a.vmt",
+        ] {
+            assert_eq!(
+                material_path(name).as_deref(),
+                Some("materials/brick/brickfloor001a.vmt"),
+                "material name {name:?}"
+            );
+        }
+        assert_eq!(material_path(""), None);
+        assert_eq!(material_path("../outside"), None);
+        assert_eq!(material_path("materials/"), None);
+
+        // Texture names.
+        for path in [
+            "concrete/wall001a",
+            "materials/concrete/wall001a.vtf",
+            "Concrete\\Wall001A",
+        ] {
+            assert_eq!(
+                texture_asset_path(path).as_deref(),
+                Some("materials/concrete/wall001a.vtf"),
+                "texture path {path:?}"
+            );
+        }
+
+        // Map names.
+        for map in [
+            "d1_trainstation_01",
+            "d1_trainstation_01.bsp",
+            "maps/d1_trainstation_01",
+            "MAPS\\D1_Trainstation_01.BSP",
+        ] {
+            assert_eq!(
+                map_asset_path(map).as_deref(),
+                Some("maps/d1_trainstation_01.bsp"),
+                "map name {map:?}"
+            );
+        }
+        assert_eq!(map_asset_path(""), None);
+    }
+
+    #[test]
+    fn db_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<AssetDb>();
+    }
+
+    #[test]
+    fn mount_precedence_later_mount_wins() {
+        // hl2 < platform < ep2: the ep2 loose copy must win.
+        let tmp = TempDir::new("mounts");
+        tmp.write("hl2/materials/shared.txt", b"from-hl2");
+        tmp.write("platform/materials/shared.txt", b"from-platform");
+        tmp.write("ep2/materials/shared.txt", b"from-ep2");
+        let db = AssetDb::open(&tmp.path).expect("open mounts");
+        assert_eq!(
+            db.read("materials/shared.txt").expect("read shared"),
+            b"from-ep2"
+        );
+        // Lookup normalization: case, backslashes, leading slash.
+        assert_eq!(
+            db.read("/Materials\\SHARED.TXT").expect("read normalized"),
+            b"from-ep2"
+        );
+
+        // Without ep2, platform overrides hl2.
+        let tmp2 = TempDir::new("mounts2");
+        tmp2.write("hl2/materials/shared.txt", b"from-hl2");
+        tmp2.write("platform/materials/shared.txt", b"from-platform");
+        let db2 = AssetDb::open(&tmp2.path).expect("open mounts2");
+        assert_eq!(
+            db2.read("materials/shared.txt").expect("read shared2"),
+            b"from-platform",
+            "later mount (platform) overrides hl2"
+        );
+    }
+
+    #[test]
+    fn loose_beats_vpk_within_a_mount() {
+        let tmp = TempDir::new("loosevpk");
+        let hl2 = tmp.join("hl2/materials");
+        fs::create_dir_all(&hl2).expect("create hl2/materials");
+        tmp.write("hl2/materials/duel.txt", b"from-loose");
+        write_preload_vpk(
+            &tmp.join("hl2"),
+            "sample_dir.vpk",
+            &[
+                ("materials/duel.txt", b"from-vpk"),
+                ("materials/vpk_only.txt", b"vpk-only-body"),
+            ],
+        );
+        let db = AssetDb::open(&tmp.path).expect("open loose+vpk");
+        assert_eq!(
+            db.read("materials/duel.txt").expect("read duel"),
+            b"from-loose",
+            "loose file beats VPK within a mount"
+        );
+        assert_eq!(
+            db.read("materials/vpk_only.txt").expect("read vpk only"),
+            b"vpk-only-body",
+            "VPK-only path still resolves"
+        );
+    }
+
+    #[test]
+    fn material_and_texture_data_synthetic() {
+        let tmp = TempDir::new("synthetic");
+        // BGR pixels (B,G,R): red-ish, green-ish, blue-ish, white.
+        let bgr: [u8; 12] = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+        tmp.write("hl2/materials/test/tex.vtf", &build_bgr888_vtf(2, 2, &bgr));
+        tmp.write(
+            "hl2/materials/test/mat.vmt",
+            b"\"LightmappedGeneric\"\n{\n\
+              \"$basetexture\" \"test/tex\"\n\
+              \"$surfaceprop\" \"concrete\"\n\
+             }\n",
+        );
+        tmp.write(
+            "hl2/materials/test/nobase.vmt",
+            b"\"UnlitGeneric\" { \"$surfaceprop\" \"metal\" }\n",
+        );
+        let db = AssetDb::open(&tmp.path).expect("open synthetic");
+
+        // Material accepted in bare and fully-qualified forms.
+        for name in ["test/mat", "materials/test/mat.vmt"] {
+            let material = db
+                .material(name)
+                .expect("material lookup")
+                .unwrap_or_else(|| panic!("material {name:?} resolves"));
+            assert_eq!(material.base_texture(), Some("test/tex"), "{name}");
+        }
+
+        // Texture accepted in bare and fully-qualified forms.
+        for path in ["test/tex", "materials/test/tex.vtf"] {
+            let image = db
+                .texture(path)
+                .expect("texture lookup")
+                .unwrap_or_else(|| panic!("texture {path:?} resolves"));
+            assert_eq!((image.width, image.height), (2, 2), "{path}");
+        }
+
+        // texture_data: mip 0 BGR888 -> RGBA8.
+        let data = db
+            .texture_data("test/mat")
+            .expect("texture_data lookup")
+            .expect("texture_data resolves");
+        assert_eq!(data.name, "materials/test/tex.vtf");
+        assert_eq!((data.width, data.height), (2, 2));
+        assert_eq!(
+            data.rgba8,
+            vec![
+                30, 20, 10, 255, //
+                60, 50, 40, 255, //
+                90, 80, 70, 255, //
+                120, 110, 100, 255,
+            ]
+        );
+
+        // Material without $basetexture -> Ok(None), no panic.
+        assert!(
+            db.texture_data("test/nobase")
+                .expect("nobase lookup")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn hdr_float_mip_clamps_to_rgba8() {
+        let tmp = TempDir::new("hdr");
+        // RGBA16161616F (format 24), 1x1: (2.0, 0.5, -0.5, 1.0) as halves
+        // 0x4000, 0x3800, 0xB800, 0x3C00.
+        let mut image_data: Vec<u8> = Vec::new();
+        for half in [0x4000u16, 0x3800, 0xB800, 0x3C00] {
+            image_data.extend_from_slice(&half.to_le_bytes());
+        }
+        tmp.write(
+            "hl2/materials/hdr/tex.vtf",
+            &build_vtf(1, 1, 24, &image_data),
+        );
+        tmp.write(
+            "hl2/materials/hdr/mat.vmt",
+            b"\"LightmappedGeneric\" { \"$basetexture\" \"hdr/tex\" }\n",
+        );
+        let db = AssetDb::open(&tmp.path).expect("open hdr");
+        let data = db
+            .texture_data("hdr/mat")
+            .expect("texture_data lookup")
+            .expect("texture_data resolves");
+        // Clamp to [0,1], round(v*255): 2.0->255, 0.5->128, -0.5->0, 1.0->255.
+        assert_eq!(data.rgba8, vec![255, 128, 0, 255]);
+    }
+
+    #[test]
+    fn missing_assets_are_none_or_not_found_never_panic() {
+        let tmp = TempDir::new("missing");
+        tmp.write("hl2/materials/present.txt", b"here");
+        let db = AssetDb::open(&tmp.path).expect("open missing-fixture");
+
+        assert!(matches!(
+            db.read("materials/absent.txt"),
+            Err(AssetError::NotFound(_))
+        ));
+        assert!(matches!(
+            db.read("../escape.txt"),
+            Err(AssetError::NotFound(_))
+        ));
+        assert_eq!(db.material("no/such_material").expect("material"), None);
+        assert_eq!(db.material("../../etc/passwd").expect("material"), None);
+        assert!(db.texture("no/such_texture").expect("texture").is_none());
+        assert!(
+            db.texture_data("no/such_material")
+                .expect("texture_data")
+                .is_none()
+        );
+        assert!(matches!(
+            db.map_bytes("no_such_map"),
+            Err(AssetError::NotFound(_))
+        ));
+
+        // Nonexistent content root is a typed error, not a panic.
+        let missing_root = tmp.join("does-not-exist");
+        assert!(matches!(
+            AssetDb::open(&missing_root),
+            Err(AssetError::NoContent(_))
+        ));
+    }
+
+    #[test]
+    fn map_bytes_accepts_bare_and_qualified_names() {
+        let tmp = TempDir::new("maps");
+        // A stand-in payload: map_bytes is a raw read, no BSP validation here.
+        tmp.write("hl2/maps/fake_map.bsp", b"VBSP-fake-payload");
+        let db = AssetDb::open(&tmp.path).expect("open maps");
+        for name in ["fake_map", "fake_map.bsp", "maps/fake_map.bsp"] {
+            assert_eq!(
+                db.map_bytes(name).expect("map lookup"),
+                b"VBSP-fake-payload",
+                "map name {name:?}"
+            );
+        }
+    }
+
+    // ---------- HL2_DIR-gated tests against the real install ----------
+
+    /// Open the real install from `$env:HL2_DIR`; `None` = skip cleanly.
+    fn hl2_db() -> Option<AssetDb> {
+        let root = std::env::var_os("HL2_DIR")?;
+        let root = Path::new(&root);
+        if !root.join("hl2").is_dir() {
+            return None;
+        }
+        Some(AssetDb::open(root).expect("open real HL2 install"))
+    }
+
+    /// Base material name for a BSP TEXDATA name. Cubemap-probe texdata
+    /// entries are synthetic: `maps/<mapname>/<base>_<x>_<y>_<z>` (one per
+    /// cubemap sample position; see `docs/FORMATS.md` §12) and have no
+    /// shipped `.vmt` of their own — strip the `maps/<mapname>/` prefix
+    /// and the `_<x>_<y>_<z>` coordinate suffix to get the base material.
+    fn base_material_name(texdata_name: &str) -> String {
+        let lowered = texdata_name.to_lowercase();
+        let Some(rest) = lowered.strip_prefix("maps/") else {
+            return lowered;
+        };
+        let Some((_, tail)) = rest.split_once('/') else {
+            return lowered;
+        };
+        // Strip a trailing _<i32>_<i32>_<i32> coordinate suffix, if present.
+        let mut base = tail;
+        if let Some((head, z)) = base.rsplit_once('_')
+            && z.parse::<i32>().is_ok()
+            && let Some((head, y)) = head.rsplit_once('_')
+            && y.parse::<i32>().is_ok()
+            && let Some((head, x)) = head.rsplit_once('_')
+            && x.parse::<i32>().is_ok()
+        {
+            base = head;
+        }
+        base.to_string()
+    }
+
+    /// Distinct base material names (lowercased) from a BSP's TEXDATA
+    /// lump, via `asset-bsp` texdata -> string-table resolution.
+    fn trainstation_material_names(db: &AssetDb) -> Vec<String> {
+        let bytes = db
+            .map_bytes("d1_trainstation_01")
+            .expect("trainstation map");
+        let bsp = asset_bsp::BspFile::parse_owned(bytes).expect("parse trainstation BSP");
+        let tex_datas = bsp.tex_datas().expect("texdata lump");
+        let mut names: HashSet<String> = HashSet::new();
+        for index in 0..tex_datas.len() as i32 {
+            if let Ok(name) = bsp.texdata_texture_name(index) {
+                let base = base_material_name(name);
+                if !base.is_empty() {
+                    names.insert(base);
+                }
+            }
+        }
+        let mut sorted: Vec<String> = names.into_iter().collect();
+        sorted.sort_unstable();
+        sorted
+    }
+
+    #[test]
+    fn hl2_real_install_material_texture_and_map() {
+        let Some(db) = hl2_db() else { return };
+
+        let material = db
+            .material("brick/brickfloor001a")
+            .expect("material lookup")
+            .expect("brick/brickfloor001a resolves in the real install");
+        let base_texture = material
+            .base_texture()
+            .expect("brickfloor001a has a $basetexture");
+        println!(
+            "real material brick/brickfloor001a: shader={} $basetexture={base_texture}",
+            material.shader
+        );
+
+        let data = db
+            .texture_data("brick/brickfloor001a")
+            .expect("texture_data lookup")
+            .expect("brickfloor001a texture_data resolves");
+        println!(
+            "real texture_data: {} {}x{} ({} bytes RGBA8)",
+            data.name,
+            data.width,
+            data.height,
+            data.rgba8.len()
+        );
+        assert!(
+            data.width >= 32 && data.height >= 32,
+            "expected >= 32x32 texture, got {}x{}",
+            data.width,
+            data.height
+        );
+        assert_eq!(
+            data.rgba8.len(),
+            data.width as usize * data.height as usize * 4
+        );
+
+        let map = db.map_bytes("d1_trainstation_01").expect("map lookup");
+        println!("real map d1_trainstation_01: {} bytes", map.len());
+        assert!(map.len() > 1_000_000, "trainstation BSP should exceed 1 MB");
+
+        // Qualified spellings resolve to the same assets.
+        assert!(
+            db.material("materials/brick/brickfloor001a.vmt")
+                .expect("qualified material lookup")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn hl2_trainstation_hit_rate_and_timing() {
+        let Some(db) = hl2_db() else { return };
+        let names = trainstation_material_names(&db);
+        assert!(
+            !names.is_empty(),
+            "trainstation BSP lists texdata materials"
+        );
+        println!("trainstation distinct materials: {}", names.len());
+
+        // Deterministic 50-wide stride sample ("random" spread of the
+        // sorted list, reproducible across runs).
+        let sample_count = 50usize.min(names.len());
+        let step = (names.len() / sample_count).max(1);
+        let sample: Vec<&String> = (0..sample_count)
+            .map(|i| &names[(i * step) % names.len()])
+            .collect();
+        let mut hits = 0usize;
+        for name in &sample {
+            if matches!(db.material(name), Ok(Some(_))) {
+                hits += 1;
+            }
+        }
+        let percent = hits * 100 / sample_count;
+        println!("trainstation material hit rate: {hits}/{sample_count} ({percent}%)");
+        assert!(
+            hits * 100 >= sample_count * 80,
+            "expected >= 80% of sampled trainstation materials to resolve, \
+             got {hits}/{sample_count}"
+        );
+
+        // Timing: material + texture resolution for 100 distinct materials.
+        let timing_count = 100usize.min(names.len());
+        let timing_step = (names.len() / timing_count).max(1);
+        let timing_names: Vec<&String> = (0..timing_count)
+            .map(|i| &names[(i * timing_step) % names.len()])
+            .collect();
+        let started = std::time::Instant::now();
+        let mut resolved = 0usize;
+        for name in &timing_names {
+            if db.texture_data(name).is_ok_and(|data| data.is_some()) {
+                resolved += 1;
+            }
+        }
+        let elapsed = started.elapsed();
+        println!(
+            "timing: material+texture_data for {timing_count} distinct materials \
+             in {elapsed:?} ({resolved} with textures; {:.2} ms/material, debug build)",
+            elapsed.as_secs_f64() * 1000.0 / timing_count as f64
+        );
     }
 }
