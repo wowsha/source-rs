@@ -428,6 +428,418 @@ fn sweep_brush(
     }
 }
 
+/// Hull footprint sample offsets: 3×3 grid over the hull's
+/// bottom face (`z = hull_mins.z`). Terrain landing traces cast
+/// one ray per sample; 3×3 (16u spacing for the player hull) is
+/// far finer than shipped displacement grid cells.
+fn footprint_offsets(hull_mins: Vec3, hull_maxs: Vec3) -> [Vec3; 9] {
+    let xs = [hull_mins.x, (hull_mins.x + hull_maxs.x) * 0.5, hull_maxs.x];
+    let ys = [hull_mins.y, (hull_mins.y + hull_maxs.y) * 0.5, hull_maxs.y];
+    let mut offsets = [Vec3::ZERO; 9];
+    for (i, x) in xs.iter().enumerate() {
+        for (j, y) in ys.iter().enumerate() {
+            offsets[i * 3 + j] = Vec3::new(*x, *y, hull_mins.z);
+        }
+    }
+    offsets
+}
+
+fn aabb_overlap(a_mins: Vec3, a_maxs: Vec3, b_mins: Vec3, b_maxs: Vec3) -> bool {
+    a_mins.x <= b_maxs.x
+        && a_maxs.x >= b_mins.x
+        && a_mins.y <= b_maxs.y
+        && a_maxs.y >= b_mins.y
+        && a_mins.z <= b_maxs.z
+        && a_maxs.z >= b_mins.z
+}
+
+/// Möller–Trumbore ray/triangle (two-sided), returning the ray
+/// parameter `t` (origin + t·dir), with a small barycentric
+/// tolerance so shared edges hit from either adjacent triangle.
+fn ray_triangle(origin: Vec3, dir: Vec3, verts: [Vec3; 3]) -> Option<f32> {
+    let edge1 = verts[1] - verts[0];
+    let edge2 = verts[2] - verts[0];
+    let pvec = dir.cross(edge2);
+    let det = edge1.dot(pvec);
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = origin - verts[0];
+    let u = tvec.dot(pvec) * inv_det;
+    if !(-1e-6..=1.0 + 1e-6).contains(&u) {
+        return None;
+    }
+    let qvec = tvec.cross(edge1);
+    let v = dir.dot(qvec) * inv_det;
+    if v < -1e-6 || u + v > 1.0 + 1e-6 {
+        return None;
+    }
+    let t = edge2.dot(qvec) * inv_det;
+    t.is_finite().then_some(t)
+}
+
+/// Signed distance from `p` to the triangle plane plus the
+/// barycentric coordinates of `p` projected onto the plane
+/// (inside iff every component is in `[0, 1]`).
+fn plane_signed_and_barycentric(p: Vec3, tri: &TerrainTri) -> (f32, [f32; 3]) {
+    let signed = tri.normal.dot(p - tri.verts[0]);
+    let proj = p - tri.normal * signed;
+    let (a, b, c) = (tri.verts[0], tri.verts[1], tri.verts[2]);
+    let v0 = b - a;
+    let v1 = c - a;
+    let v2 = proj - a;
+    let d00 = v0.dot(v0);
+    let d01 = v0.dot(v1);
+    let d11 = v1.dot(v1);
+    let d20 = v2.dot(v0);
+    let d21 = v2.dot(v1);
+    let denom = d00 * d11 - d01 * d01;
+    if denom.abs() < 1e-12 {
+        return (signed, [-1.0, -1.0, -1.0]);
+    }
+    let v = (d11 * d20 - d01 * d21) / denom;
+    let w = (d00 * d21 - d01 * d20) / denom;
+    (signed, [1.0 - v - w, v, w])
+}
+
+/// Triangle vs AABB overlap (13-axis SAT; standard tri-box test).
+fn box_triangle_overlap(verts: [Vec3; 3], box_mins: Vec3, box_maxs: Vec3) -> bool {
+    let center = (box_mins + box_maxs) * 0.5;
+    let half = (box_maxs - box_mins) * 0.5;
+    let overlaps_on = |axis: Vec3| -> bool {
+        let radius = half.x * axis.x.abs() + half.y * axis.y.abs() + half.z * axis.z.abs();
+        let c = center.dot(axis);
+        let lo = verts[0]
+            .dot(axis)
+            .min(verts[1].dot(axis))
+            .min(verts[2].dot(axis));
+        let hi = verts[0]
+            .dot(axis)
+            .max(verts[1].dot(axis))
+            .max(verts[2].dot(axis));
+        hi >= c - radius - 1e-4 && lo <= c + radius + 1e-4
+    };
+    for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+        if !overlaps_on(axis) {
+            return false;
+        }
+    }
+    let normal = (verts[1] - verts[0]).cross(verts[2] - verts[0]);
+    if normal.length_squared() > 1e-12 && !overlaps_on(normal) {
+        return false;
+    }
+    let edges = [
+        verts[1] - verts[0],
+        verts[2] - verts[1],
+        verts[0] - verts[2],
+    ];
+    for edge in edges {
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+            let test = edge.cross(axis);
+            if test.length_squared() > 1e-12 && !overlaps_on(test) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Sweep one terrain triangle; returns the earliest
+/// `(fraction, normal)` hit, normal flipped to oppose `delta`.
+///
+/// Two complementary tests (terrain solid = half-space behind
+/// the outward normal):
+/// - **Footprint rays** (the landing case): one Möller–Trumbore
+///   ray per hull-bottom sample along `delta`. Only front-side
+///   entries count (origin not strictly behind the plane,
+///   direction into the solid), so sliding downhill out of a
+///   slope is not blocked at the exit point. This is exact for
+///   the contact a bottom sample makes, and with 3×3 samples
+///   over displacement cells (tens of units across) a hull
+///   cannot fall through between samples undetected — the
+///   plane test below covers the between-sample peak case.
+/// - **Expanded-plane crossing** (side contacts, e.g. a
+///   horizontal sweep into a steep slope whose face is above
+///   the footprint samples): the segment of the hull reference
+///   point crosses the hull-expanded triangle plane; at the
+///   exact crossing instant the hull box is tested against the
+///   triangle (SAT). Conservatism: contact that begins at a
+///   hull edge / triangle edge skew crossing *after* the
+///   reference point has crossed the plane is missed here
+///   (the footprint rays and the solid brush underneath the
+///   displacement cover those in shipped maps), and the
+///   reported fraction backs off `EPS` along the plane
+///   normal like the brush trace.
+fn sweep_terrain_tri(
+    tri: &TerrainTri,
+    hull_mins: Vec3,
+    hull_maxs: Vec3,
+    offsets: &[Vec3; 9],
+    start: Vec3,
+    end: Vec3,
+    delta: Vec3,
+) -> Option<(f32, Vec3)> {
+    let mut best: Option<(f32, Vec3)> = None;
+    let consider = |fraction: f32, normal: Vec3, best: &mut Option<(f32, Vec3)>| {
+        if fraction < 1.0 && best.is_none_or(|(b, _)| fraction < b) {
+            *best = Some((fraction, normal));
+        }
+    };
+
+    // Method A: footprint rays.
+    let dn = delta.dot(tri.normal);
+    if dn < 0.0 {
+        for offset in offsets {
+            let origin = start + *offset;
+            let signed0 = tri.normal.dot(origin - tri.verts[0]);
+            if signed0 < -EPS {
+                continue; // already behind the plane: emergence, not entry
+            }
+            let Some(t) = ray_triangle(origin, delta, tri.verts) else {
+                continue;
+            };
+            if !(-1e-6..=1.0 + 1e-6).contains(&t) {
+                continue;
+            }
+            let t = t.clamp(0.0, 1.0);
+            let fraction = (t - EPS / -dn).clamp(0.0, 1.0);
+            consider(fraction, tri.normal, &mut best);
+        }
+    }
+
+    // Method B: expanded-plane crossing + box/triangle at crossing.
+    if dn < 0.0 {
+        let n = tri.normal;
+        let d = n.dot(tri.verts[0]);
+        let ofs = Vec3::new(
+            if n.x < 0.0 { hull_maxs.x } else { hull_mins.x },
+            if n.y < 0.0 { hull_maxs.y } else { hull_mins.y },
+            if n.z < 0.0 { hull_maxs.z } else { hull_mins.z },
+        );
+        let dist = d - ofs.dot(n);
+        let s1 = start.dot(n) - dist;
+        let s2 = end.dot(n) - dist;
+        if s1 > 0.0 && s2 <= 0.0 && s1 > s2 {
+            let denom = s1 - s2;
+            let f_exact = s1 / denom;
+            let p_exact = start + delta * f_exact;
+            if (0.0..=1.0).contains(&f_exact)
+                && box_triangle_overlap(tri.verts, p_exact + hull_mins, p_exact + hull_maxs)
+            {
+                let fraction = ((s1 - EPS) / denom).clamp(0.0, 1.0);
+                consider(fraction, tri.normal, &mut best);
+            }
+        }
+    }
+
+    best.map(|(fraction, normal)| {
+        let normal = if normal.dot(delta) > 0.0 {
+            -normal
+        } else {
+            normal
+        };
+        (fraction, normal)
+    })
+}
+
+/// True iff every hull-bottom footprint sample at `reference` is
+/// covered by a terrain triangle and strictly below its plane —
+/// the hull is fully below the surface (terrain startsolid).
+/// The first covering triangle decides per sample (overlapping
+/// projected triangles at folds/layered terrain are resolved
+/// conservatively: a sample over a surface it is not below
+/// defeats startsolid).
+fn terrain_fully_below(tris: &[TerrainTri], offsets: &[Vec3; 9], reference: Vec3) -> bool {
+    if tris.is_empty() {
+        return false;
+    }
+    'samples: for offset in offsets {
+        let sample = reference + *offset;
+        for tri in tris {
+            // XY containment only: the surface a sample is below
+            // can be far above the hull box (e.g. tunneled under
+            // a hill), so a 3D box overlap test would miss it.
+            if sample.x < tri.mins.x - 1e-4
+                || sample.x > tri.maxs.x + 1e-4
+                || sample.y < tri.mins.y - 1e-4
+                || sample.y > tri.maxs.y + 1e-4
+            {
+                continue;
+            }
+            let (signed, bary) = plane_signed_and_barycentric(sample, tri);
+            if bary.iter().all(|&b| (-1e-4..=1.0 + 1e-4).contains(&b)) {
+                if signed < -EPS {
+                    continue 'samples;
+                }
+                return false;
+            }
+        }
+        return false; // sample not covered by any terrain triangle
+    }
+    true
+}
+
+/// Face polygon walk (collision-local copy of the geometry walk:
+/// checked, `None` on any malformed reference).
+fn face_polygon(
+    face: &DFace,
+    vertices: &[asset_bsp::DVertex],
+    edges: &[asset_bsp::DEdge],
+    surf_edges: &[i32],
+) -> Option<Vec<[f32; 3]>> {
+    if face.numedges < 0 {
+        return None;
+    }
+    let numedges = face.numedges as usize;
+    let firstedge = usize::try_from(face.firstedge).ok()?;
+    let end = firstedge.checked_add(numedges)?;
+    let range = surf_edges.get(firstedge..end)?;
+    let mut polygon = Vec::with_capacity(numedges);
+    for &surfedge in range {
+        let edge_index = surfedge.checked_abs()? as usize;
+        let edge = edges.get(edge_index)?;
+        let vertex_index = usize::from(if surfedge >= 0 { edge.v[0] } else { edge.v[1] });
+        polygon.push(vertices.get(vertex_index)?.position);
+    }
+    Some(polygon)
+}
+
+/// Build the world-space terrain triangle list from every
+/// rendered displacement face (model 0 plus brush-model
+/// placements, water-analog models excluded — their surface is
+/// water, not walkable terrain), reusing
+/// `geometry::displacement_grid` verbatim so collision matches
+/// the rendered tessellation exactly (grid, corner rotation,
+/// alternating diagonals, REMOVE filtering). Returns the
+/// triangles and the count of displacement faces skipped as
+/// malformed (one bad face never loses the rest of the terrain).
+fn build_terrain_triangles(
+    bsp: &BspFile,
+    models: &[asset_bsp::DModel],
+    entities: &[EntityEntry],
+) -> Result<(Vec<TerrainTri>, usize), WorldError> {
+    let faces = bsp.faces()?;
+    let vertices = bsp.vertices()?;
+    let edges = bsp.edges()?;
+    let surf_edges = bsp.surf_edges()?;
+    let planes = bsp.planes()?;
+    let disp_infos = bsp.disp_infos()?;
+    let disp_verts = bsp.disp_verts()?;
+    let disp_tris = bsp.disp_tris()?;
+    let mut skipped = 0usize;
+    let mut tris: Vec<TerrainTri> = Vec::new();
+    if faces.is_empty() || models.is_empty() {
+        return Ok((tris, skipped));
+    }
+
+    // (face range, spawn transform) jobs, model 0 first — the
+    // same emission set as geometry's rendered displacements.
+    let mut jobs: Vec<(usize, usize, Option<Mat4>)> = Vec::new();
+    let model_range = |model: &asset_bsp::DModel| -> Option<(usize, usize)> {
+        let first = usize::try_from(model.firstface).ok()?;
+        let count = usize::try_from(model.numfaces).ok()?;
+        let end = first.checked_add(count)?;
+        (end <= faces.len()).then_some((first, end))
+    };
+    if let Some((first, end)) = model_range(&models[0]) {
+        jobs.push((first, end, None));
+    }
+    let (placements, _) = crate::geometry::brush_placements(entities, models, faces);
+    for placement in &placements {
+        if placement.is_water {
+            continue;
+        }
+        let Some(model) = models.get(placement.model_index) else {
+            continue;
+        };
+        if let Some((first, end)) = model_range(model) {
+            jobs.push((first, end, Some(placement.transform)));
+        }
+    }
+
+    for (first, end, transform) in jobs {
+        for (face_index, face) in faces.iter().enumerate().skip(first).take(end - first) {
+            if face.dispinfo < 0 {
+                continue;
+            }
+            let Some(polygon) = face_polygon(face, vertices, edges, surf_edges) else {
+                skipped += 1;
+                continue;
+            };
+            let Some(info) = usize::try_from(face.dispinfo)
+                .ok()
+                .and_then(|i| disp_infos.get(i))
+            else {
+                skipped += 1;
+                continue;
+            };
+            let Ok(grid) = crate::geometry::displacement_grid(
+                face_index, info, &polygon, disp_verts, disp_tris,
+            ) else {
+                skipped += 1;
+                continue;
+            };
+            // Outward reference normal from the face plane
+            // (`side` = face on the negative side of the plane).
+            let plane_normal = planes.get(usize::from(face.planenum)).and_then(|p| {
+                let n = Vec3::from_array(p.normal);
+                let len = n.length();
+                (n.is_finite() && len > 1e-6).then(|| {
+                    let n = n / len;
+                    if face.side != 0 { -n } else { n }
+                })
+            });
+            for tri in &grid.indices {
+                let mut verts = [Vec3::ZERO; 3];
+                let mut bad = false;
+                for (slot, &local_index) in verts.iter_mut().zip(tri.iter()) {
+                    let Some(&local) = grid.positions.get(local_index as usize) else {
+                        bad = true;
+                        break;
+                    };
+                    let world = match transform {
+                        Some(mat) => mat.transform_point3(Vec3::from_array(local)),
+                        None => Vec3::from_array(local),
+                    };
+                    if !world.is_finite() {
+                        bad = true;
+                        break;
+                    }
+                    *slot = world;
+                }
+                if bad {
+                    continue;
+                }
+                let winding = (verts[1] - verts[0]).cross(verts[2] - verts[0]);
+                let len = winding.length();
+                if len < 1e-9 {
+                    continue; // degenerate triangle: no surface to land on
+                }
+                let mut normal = winding / len;
+                if let Some(reference) = plane_normal {
+                    if normal.dot(reference) < 0.0 {
+                        normal = -normal;
+                    }
+                }
+                let mut mins = verts[0];
+                let mut maxs = verts[0];
+                for v in &verts[1..] {
+                    mins = mins.min(*v);
+                    maxs = maxs.max(*v);
+                }
+                tris.push(TerrainTri {
+                    verts,
+                    normal,
+                    mins,
+                    maxs,
+                });
+            }
+        }
+    }
+    Ok((tris, skipped))
+}
+
 impl CollisionWorld {
     /// An empty world: every sweep is clear.
     pub fn empty() -> Self {
@@ -435,12 +847,17 @@ impl CollisionWorld {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.brushes.is_empty()
+        self.brushes.is_empty() && self.terrain.is_empty()
     }
 
     /// Number of solid brushes kept for tracing.
     pub fn brush_count(&self) -> usize {
         self.brushes.len()
+    }
+
+    /// Number of displacement terrain triangles kept for tracing.
+    pub fn terrain_triangle_count(&self) -> usize {
+        self.terrain.len()
     }
 
     pub fn stats(&self) -> CollisionStats {
@@ -486,6 +903,58 @@ impl CollisionWorld {
                 }),
             }
         }
+        // Terrain hits after the brush hits, in triangle order,
+        // sentinel-tagged (see TERRAIN_MODEL_INDEX).
+        if !self.terrain.is_empty() {
+            let offsets = footprint_offsets(hull_mins, hull_maxs);
+            let delta = end - start;
+            let terrain_start_solid = terrain_fully_below(&self.terrain, &offsets, start);
+            for (index, tri) in self.terrain.iter().enumerate() {
+                let u32_index = match u32::try_from(index) {
+                    Ok(i) => i,
+                    Err(_) => continue,
+                };
+                // Broadphase: swept-hull AABB, plus (for the
+                // startsolid attribution below) triangles whose
+                // XY extent covers the start footprint — the
+                // surface burying the hull can lie above the box.
+                let footprint_mins = start + hull_mins;
+                let footprint_maxs = start + hull_maxs;
+                let xy_covers_footprint = tri.mins.x <= footprint_maxs.x
+                    && tri.maxs.x >= footprint_mins.x
+                    && tri.mins.y <= footprint_maxs.y
+                    && tri.maxs.y >= footprint_mins.y;
+                if !aabb_overlap(tri.mins, tri.maxs, swept_mins, swept_maxs)
+                    && !(terrain_start_solid && xy_covers_footprint)
+                {
+                    continue;
+                }
+                let mut entry: Option<(f32, Vec3)> =
+                    sweep_terrain_tri(tri, hull_mins, hull_maxs, &offsets, start, end, delta);
+                if entry.is_none() && terrain_start_solid {
+                    // Attribute startsolid only to triangles that
+                    // actually cover a strictly-below sample.
+                    let covers_below = offsets.iter().any(|offset| {
+                        let sample = start + *offset;
+                        let (signed, bary) = plane_signed_and_barycentric(sample, tri);
+                        signed < -EPS && bary.iter().all(|&b| (-1e-4..=1.0 + 1e-4).contains(&b))
+                    });
+                    if covers_below {
+                        entry = Some((0.0, Vec3::ZERO));
+                    }
+                }
+                if let Some((fraction, normal)) = entry {
+                    hits.push(DebugHit {
+                        brush_index: u32_index,
+                        model_index: TERRAIN_MODEL_INDEX,
+                        fraction,
+                        normal,
+                        mins: tri.mins,
+                        maxs: tri.maxs,
+                    });
+                }
+            }
+        }
         hits
     }
 
@@ -512,6 +981,7 @@ impl CollisionWorld {
         if models.is_empty() {
             return Ok(Self {
                 brushes: Vec::new(),
+                terrain: Vec::new(),
                 stats,
             });
         }
@@ -666,8 +1136,14 @@ impl CollisionWorld {
         }
         // Deterministic sweep order (ties keep the earliest brush).
         solid.sort_by_key(|b| b.brush_index);
+        // Displacement terrain triangles (same tessellation as
+        // rendering; see build_terrain_triangles).
+        let (terrain, terrain_faces_skipped) = build_terrain_triangles(bsp, models, &entities)?;
+        stats.terrain_triangles = terrain.len();
+        stats.terrain_faces_skipped = terrain_faces_skipped;
         Ok(Self {
             brushes: solid,
+            terrain,
             stats,
         })
     }
@@ -694,7 +1170,11 @@ impl CollisionWorld {
             planes: brushes.iter().map(|b| b.planes.len()).sum(),
             ..CollisionStats::default()
         };
-        Self { brushes, stats }
+        Self {
+            brushes,
+            terrain: Vec::new(),
+            stats,
+        }
     }
 }
 
@@ -744,6 +1224,34 @@ impl CollisionQuery for CollisionWorld {
                 }
                 BrushOutcome::Hit { fraction, normal } => {
                     if !startsolid && fraction < best_fraction {
+                        best_fraction = fraction;
+                        best_normal = normal;
+                    }
+                }
+            }
+        }
+
+        // Displacement terrain: earliest hit across brushes and
+        // terrain wins. Terrain startsolid only when the hull
+        // footprint is fully below the surface at `start` (and
+        // allsolid when also fully below at `end`).
+        if !self.terrain.is_empty() {
+            let offsets = footprint_offsets(hull_mins, hull_maxs);
+            let delta = end - start;
+            if terrain_fully_below(&self.terrain, &offsets, start) {
+                startsolid = true;
+                allsolid |= terrain_fully_below(&self.terrain, &offsets, end);
+                best_fraction = 0.0;
+                best_normal = Vec3::ZERO;
+            } else if !startsolid {
+                for tri in &self.terrain {
+                    if !aabb_overlap(tri.mins, tri.maxs, swept_mins, swept_maxs) {
+                        continue;
+                    }
+                    if let Some((fraction, normal)) =
+                        sweep_terrain_tri(tri, hull_mins, hull_maxs, &offsets, start, end, delta)
+                        && fraction < best_fraction
+                    {
                         best_fraction = fraction;
                         best_normal = normal;
                     }
@@ -1046,6 +1554,219 @@ mod tests {
         assert_eq!(trace.end, Vec3::new(100.0, 0.0, -100.0));
     }
 
+    // ---------- displacement terrain (synthetic) ----------
+
+    fn terrain_tri(a: Vec3, b: Vec3, c: Vec3) -> TerrainTri {
+        let normal = (b - a).cross(c - a).normalize();
+        TerrainTri {
+            verts: [a, b, c],
+            normal,
+            mins: a.min(b).min(c),
+            maxs: a.max(b).max(c),
+        }
+    }
+
+    fn terrain_world(tris: Vec<TerrainTri>) -> CollisionWorld {
+        let mut world = CollisionWorld::from_test_brushes(vec![]);
+        world.stats.terrain_triangles = tris.len();
+        world.terrain = tris;
+        world
+    }
+
+    /// Gentle ramp: plane `z = (x + 128)/2`, outward normal
+    /// `(-0.4472, 0, 0.8944)`, triangle region `x+y <= 0` in XY.
+    fn gentle_ramp() -> TerrainTri {
+        terrain_tri(
+            Vec3::new(-128.0, -128.0, 0.0),
+            Vec3::new(128.0, -128.0, 128.0),
+            Vec3::new(-128.0, 128.0, 0.0),
+        )
+    }
+
+    const RAMP_NORMAL: [f32; 3] = [-0.447_213_6, 0.0, 0.894_427_2];
+
+    #[test]
+    fn terrain_drop_lands_on_ramp() {
+        let world = terrain_world(vec![gentle_ramp()]);
+        assert_eq!(world.terrain_triangle_count(), 1);
+        // Highest footprint sample inside the triangle is the
+        // east edge (x=+16, y=-16, on the BC edge) where the ramp
+        // is at z=72: drop 200 from feet z=100 lands at ~0.14.
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(0.0, 0.0, 100.0),
+            Vec3::new(0.0, 0.0, -100.0),
+        );
+        assert!(
+            (trace.fraction - 0.14).abs() < 0.002,
+            "fraction {}",
+            trace.fraction
+        );
+        let expected = Vec3::from_array(RAMP_NORMAL);
+        assert!(
+            (trace.normal - expected).length() < 1e-4,
+            "normal {:?}",
+            trace.normal
+        );
+        assert!(
+            (trace.end.z - 72.0).abs() < 0.25,
+            "must land on the ramp at z~=72, end {:?}",
+            trace.end
+        );
+        assert!(!trace.startsolid && !trace.allsolid);
+
+        // Resting exactly on the ramp (east-bottom sample on the
+        // plane) is not startsolid.
+        let resting = world.sweep(
+            feet_hull(),
+            Vec3::new(0.0, -16.0, 72.0),
+            Vec3::new(0.0, -16.0, 72.0),
+        );
+        assert_eq!(resting.fraction, 1.0);
+        assert!(!resting.startsolid);
+
+        // debug_hits identifies the terrain triangle via the sentinel.
+        let hits = world.debug_hits(
+            feet_hull(),
+            Vec3::new(0.0, 0.0, 100.0),
+            Vec3::new(0.0, 0.0, -100.0),
+        );
+        assert!(
+            hits.iter().any(|h| h.model_index == TERRAIN_MODEL_INDEX
+                && h.brush_index == 0
+                && (h.fraction - trace.fraction).abs() < 1e-4),
+            "terrain debug hit missing: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn terrain_slide_along_slope_then_land_again() {
+        let world = terrain_world(vec![gentle_ramp()]);
+        // East-bottom sample resting on the ramp; sliding
+        // horizontally downhill (west) must not block at the
+        // exit point and must not sink.
+        let slide = world.sweep(
+            feet_hull(),
+            Vec3::new(0.0, -16.0, 72.0),
+            Vec3::new(-100.0, -16.0, 72.0),
+        );
+        assert_eq!(
+            slide.fraction, 1.0,
+            "downhill slide must be clear: {slide:?}"
+        );
+        assert!(!slide.startsolid);
+        assert_eq!(slide.end.z, 72.0);
+
+        // From the slid position the hull drops onto the ramp
+        // again: highest sample x=-84 sits over z=22.
+        let land = world.sweep(
+            feet_hull(),
+            Vec3::new(-100.0, -16.0, 72.0),
+            Vec3::new(-100.0, -16.0, -100.0),
+        );
+        assert!(
+            (land.fraction - 50.0 / 172.0).abs() < 0.002,
+            "fraction {}",
+            land.fraction
+        );
+        assert!((land.end.z - 22.0).abs() < 0.25, "end {:?}", land.end);
+        let expected = Vec3::from_array(RAMP_NORMAL);
+        assert!((land.normal - expected).length() < 1e-4);
+    }
+
+    #[test]
+    fn terrain_steep_slope_blocks_horizontal_sweep() {
+        // Steep ramp: plane `z = 2x`, normal (-0.8944, 0, 0.4472).
+        let steep = terrain_tri(
+            Vec3::new(-64.0, -128.0, -128.0),
+            Vec3::new(64.0, -128.0, 128.0),
+            Vec3::new(-64.0, 128.0, -128.0),
+        );
+        let world = terrain_world(vec![steep]);
+        // Hull east-bottom edge (feet.x+16, z=0) meets the slope
+        // face at x=0 -> feet.x=-16, fraction 84/200 = 0.42.
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(-100.0, 0.0, 0.0),
+            Vec3::new(100.0, 0.0, 0.0),
+        );
+        assert!(
+            (trace.fraction - 0.42).abs() < 0.002,
+            "fraction {}",
+            trace.fraction
+        );
+        let expected = Vec3::new(-0.894_427_2, 0.0, 0.447_213_6);
+        assert!(
+            (trace.normal - expected).length() < 1e-4,
+            "normal {:?}",
+            trace.normal
+        );
+        assert!(!trace.startsolid);
+    }
+
+    #[test]
+    fn terrain_fully_below_is_startsolid() {
+        let world = terrain_world(vec![gentle_ramp()]);
+        // Bottom at z=40 is below the ramp everywhere under the
+        // footprint (heights 56..72, all samples inside the
+        // triangle at y=-64): startsolid, and allsolid while
+        // the sweep stays below.
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(0.0, -64.0, 40.0),
+            Vec3::new(0.0, -64.0, 0.0),
+        );
+        assert_eq!(trace.fraction, 0.0);
+        assert!(trace.startsolid, "fully below terrain must be startsolid");
+        assert!(trace.allsolid, "still fully below at end must be allsolid");
+    }
+
+    #[test]
+    fn terrain_beats_underlying_brush_and_vice_versa() {
+        // Flat terrain sheet at z=32 over a brush floor (top z=0).
+        let sheet = terrain_tri(
+            Vec3::new(-128.0, -128.0, 32.0),
+            Vec3::new(128.0, -128.0, 32.0),
+            Vec3::new(-128.0, 128.0, 32.0),
+        );
+        let mut world = CollisionWorld::from_test_brushes(vec![axis_box(
+            Vec3::new(-128.0, -128.0, -16.0),
+            Vec3::new(128.0, 128.0, 0.0),
+            0,
+            0,
+        )]);
+        world.terrain = vec![sheet];
+        world.stats.terrain_triangles = 1;
+
+        // Over the sheet: terrain wins (z=32, fraction 0.34).
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(0.0, -32.0, 100.0),
+            Vec3::new(0.0, -32.0, -100.0),
+        );
+        assert!(
+            (trace.fraction - 0.34).abs() < 0.002,
+            "terrain fraction {}",
+            trace.fraction
+        );
+        assert!((trace.normal - Vec3::Z).length() < 1e-6);
+        assert!((trace.end.z - 32.0).abs() < 0.1, "end {:?}", trace.end);
+
+        // Outside the sheet (x+y>0): the brush floor wins (z=0).
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(64.0, 64.0, 100.0),
+            Vec3::new(64.0, 64.0, -100.0),
+        );
+        assert!(
+            (trace.fraction - 0.5).abs() < 0.002,
+            "brush fraction {}",
+            trace.fraction
+        );
+        assert!((trace.normal - Vec3::Z).length() < 1e-6);
+        assert!(trace.end.z.abs() < 0.1, "end {:?}", trace.end);
+    }
+
     // ---------- synthetic BSP through from_bsp ----------
 
     fn put_at(buf: &mut [u8], at: usize, bytes: &[u8]) {
@@ -1283,6 +2004,15 @@ mod tests {
             "solid brushes {}",
             stats.brushes_solid
         );
+        // Regression (M7): brush-model terrain exists in
+        // trainstation (384 triangles), but it must not change
+        // the spawn brush traces: with terrain cleared, the
+        // down/forward sweeps below match exactly (asserted
+        // after the sweeps).
+        eprintln!(
+            "trainstation terrain triangles: {} (faces skipped {})",
+            stats.terrain_triangles, stats.terrain_faces_skipped
+        );
 
         let entities = bsp.entities().expect("entities");
         let spawn = entities
@@ -1324,6 +2054,18 @@ mod tests {
             "forward sweep (yaw {}): fraction {:.4} normal {:?} end {:?} startsolid {}",
             angles[1], fwd.fraction, fwd.normal, fwd.end, fwd.startsolid
         );
+        // M7 regression: clearing terrain must not change these
+        // spawn traces (terrain triangles are elsewhere).
+        let mut brushes_only = world.clone();
+        brushes_only.terrain = Vec::new();
+        let down_brushes_only = brushes_only.sweep(hull, origin, down_end);
+        let fwd_brushes_only = brushes_only.sweep(hull, origin, fwd_end);
+        assert_eq!(down.fraction, down_brushes_only.fraction);
+        assert_eq!(down.normal, down_brushes_only.normal);
+        assert_eq!(down.end, down_brushes_only.end);
+        assert_eq!(fwd.fraction, fwd_brushes_only.fraction);
+        assert_eq!(fwd.normal, fwd_brushes_only.normal);
+
         assert!(
             (0.0..=1.0).contains(&fwd.fraction),
             "fraction in range: {fwd:?}"
@@ -1347,6 +2089,170 @@ mod tests {
         eprintln!(
             "sweep time: {:?} per sweep over {} solid brushes",
             per_sweep, stats.brushes_solid
+        );
+    }
+
+    /// M7: coast terrain. The player fell through displacement
+    /// terrain to the brush underneath (F2 `pos z=256.03,
+    /// on_ground=true`); terrain triangles must now catch the
+    /// fall at the displaced surface, at spawn and at the
+    /// reported position.
+    #[test]
+    fn hl2_coast_terrain_collision() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        let path = maps.join("d2_coast_01.bsp");
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return;
+        }
+        let bytes = std::fs::read(&path).expect("read coast");
+        let bsp = BspFile::parse(&bytes).expect("parse coast");
+
+        let build_start = std::time::Instant::now();
+        let world = CollisionWorld::from_bytes(&bytes).expect("collision world builds");
+        let build_elapsed = build_start.elapsed();
+        let stats = world.stats();
+        eprintln!(
+            "coast collision: build {:?}, brushes solid {}, terrain triangles {} (faces skipped {}), terrain skipped {}",
+            build_elapsed,
+            stats.brushes_solid,
+            stats.terrain_triangles,
+            stats.terrain_faces_skipped,
+            stats.brushes_skipped
+        );
+        assert!(
+            stats.terrain_triangles > 5000,
+            "coast terrain triangles {}",
+            stats.terrain_triangles
+        );
+        assert_eq!(stats.terrain_triangles, world.terrain_triangle_count());
+
+        let hull = feet_hull();
+        let earliest_terrain = |from: Vec3, to: Vec3| -> Option<f32> {
+            world
+                .debug_hits(hull, from, to)
+                .into_iter()
+                .filter(|h| h.model_index == TERRAIN_MODEL_INDEX)
+                .map(|h| h.fraction)
+                .reduce(f32::min)
+        };
+
+        // Spawn: down 512 must land (see evidence note at the
+        // assertions below) and must pass terrain within the sweep.
+        let entities = bsp.entities().expect("entities");
+        let spawn = entities
+            .iter()
+            .find(|e| e.classname() == Some("info_player_start"))
+            .expect("info_player_start present");
+        let origin = Vec3::from_array(spawn.origin().expect("spawn origin"));
+        let down_end = origin + Vec3::new(0.0, 0.0, -512.0);
+        let down = world.sweep(hull, origin, down_end);
+        let terrain_frac = earliest_terrain(origin, down_end);
+        eprintln!(
+            "coast spawn down: fraction {:.4} normal {:?} end {:?} startsolid {}, earliest terrain {:?}",
+            down.fraction, down.normal, down.end, down.startsolid, terrain_frac
+        );
+        assert!(down.fraction < 1.0, "spawn down sweep must hit: {down:?}");
+        assert!(
+            !down.startsolid,
+            "spawn must not start inside solid: {down:?}"
+        );
+        assert!(
+            down.normal.z > 0.5,
+            "landing normal must face up: {:?}",
+            down.normal
+        );
+        // Evidence note: at the exact spawn point the first
+        // surface is a flat brush platform ~7u below the feet
+        // (down fraction ~0.014, z~896), so the earliest hit
+        // there is correctly the brush, not terrain; a terrain
+        // hit still occurs within the same 512u sweep past the
+        // platform edge (fraction ~0.64). The terrain-landing
+        // proof is the F2 replay below.
+        let terrain_frac = terrain_frac.expect("spawn down sweep must pass terrain");
+        assert!(
+            terrain_frac < 1.0 && terrain_frac > down.fraction,
+            "terrain should be hit below the spawn platform (terrain {terrain_frac}, sweep {})",
+            down.fraction
+        );
+        assert!(
+            down.end.z > origin.z - 512.0,
+            "end z {} must be above the sweep bottom",
+            down.end.z
+        );
+
+        // Reported F2 fall-through position. Evidence: the
+        // displaced surface over this xy is at z~=544 (face 2686,
+        // base plane z=512), far above the old brush landing
+        // z=256.03 — the player had fallen *through* it. So:
+        // (a) a drop from above the surface (z=900) must land on
+        // terrain well before z=256;
+        let above = Vec3::new(-7660.50, -7540.41, 900.0);
+        let below = Vec3::new(-7660.50, -7540.41, -400.0);
+        let trace = world.sweep(hull, above, below);
+        let terrain_frac = earliest_terrain(above, below);
+        eprintln!(
+            "coast F2 fall from above: fraction {:.4} normal {:?} end {:?} startsolid {}, earliest terrain {:?}",
+            trace.fraction, trace.normal, trace.end, trace.startsolid, terrain_frac
+        );
+        assert!(trace.fraction < 1.0, "F2 fall must hit: {trace:?}");
+        assert!(!trace.startsolid, "F2 fall start is in air: {trace:?}");
+        assert!(
+            trace.end.z > 256.03,
+            "must land on terrain above the old brush landing z=256.03, got {}",
+            trace.end.z
+        );
+        assert!(trace.normal.z > 0.5, "terrain normal: {:?}", trace.normal);
+        let terrain_frac = terrain_frac.expect("F2 fall must hit terrain");
+        assert!(
+            (terrain_frac - trace.fraction).abs() < 1e-4,
+            "earliest hit on F2 fall must be terrain (terrain {terrain_frac}, sweep {})",
+            trace.fraction
+        );
+
+        // (b) the prescribed teleport point z=400 is already
+        // ~144u *below* that surface (underground, mid-fall-
+        // through-earth): sweeping down from there must report
+        // terrain startsolid at the start (end z=400 > 256.03),
+        // not fall through to the brush at 256.
+        let start = Vec3::new(-7660.50, -7540.41, 400.0);
+        let end = Vec3::new(-7660.50, -7540.41, -400.0);
+        let trace = world.sweep(hull, start, end);
+        let terrain_frac = earliest_terrain(start, end);
+        eprintln!(
+            "coast F2 replay at z=400: fraction {:.4} normal {:?} end {:?} startsolid {} allsolid {}, earliest terrain {:?}",
+            trace.fraction, trace.normal, trace.end, trace.startsolid, trace.allsolid, terrain_frac
+        );
+        assert!(
+            trace.startsolid && trace.fraction == 0.0,
+            "z=400 start is fully below the terrain surface: {trace:?}"
+        );
+        assert!(
+            trace.end.z > 256.03,
+            "must not reach the old brush landing z=256.03, got {}",
+            trace.end.z
+        );
+        assert_eq!(
+            terrain_frac,
+            Some(0.0),
+            "terrain startsolid must be reported in debug_hits"
+        );
+
+        // Sweep timing over the full terrain list (linear
+        // candidate scan; no allocation in `sweep`).
+        let reps = 20;
+        let sweep_start = std::time::Instant::now();
+        for _ in 0..reps {
+            let _ = world.sweep(hull, origin, down_end);
+            let _ = world.sweep(hull, start, end);
+        }
+        let per_sweep = sweep_start.elapsed() / (2 * reps);
+        eprintln!(
+            "coast sweep time: {:?} per sweep over {} terrain triangles + {} solid brushes",
+            per_sweep, stats.terrain_triangles, stats.brushes_solid
         );
     }
 
