@@ -370,7 +370,13 @@ cargo run -p source-rs -- --content "$env:HL2_DIR" --map maps/d1_trainstation_01
 cargo x golden run --pose displacement_vista
 ```
 
-### M7 — Skybox + fog + water + overlays (full vista)
+### M7 - Skybox + fog + water + overlays (full vista)
+
+**Status: DONE (2026-12-13), 2D sky only.** Sky cube (6 faces, unfogged), fog
+uniform, translucent pass, simple water, overlays. Caveats: **3D skybox deferred**
+(needs leaf-graph partition), sky cube up-face shows a haze/seam band at the top,
+water has no refraction copy (fresnel-ish blend), tonemap/color-correction read but
+not applied, detail sprites still upright-only.
 
 | Field | Content |
 |---|---|
