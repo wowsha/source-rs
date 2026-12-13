@@ -105,6 +105,10 @@ pub struct PlayerController {
     pub pitch: f32,
     /// Previous step's jump button, for Source's no-autojump latch edge.
     prev_jump: bool,
+    /// Consecutive steps spent embedded in solid while airborne; recovery
+    /// waits a couple of frames so momentary contact at takeoff/landing on
+    /// inclusive test worlds is not mistaken for being stuck.
+    stuck_frames: u8,
 }
 
 impl PlayerController {
@@ -118,6 +122,7 @@ impl PlayerController {
             yaw: 0.0,
             pitch: 0.0,
             prev_jump: false,
+            stuck_frames: 0,
         }
     }
 
@@ -161,6 +166,36 @@ impl PlayerController {
 
         // --- CategorizePosition (start) -------------------------------
         let mut on_ground = categorize(world, hull_for(ducked), pos, vel);
+
+        // --- Unstuck (Source CheckStuck equivalent) -------------------
+        // A jump into a tall brush (fence/wall) can leave the hull embedded;
+        // every later sweep then reports startsolid and the player hangs in
+        // mid-air with gravity half-applied. Only run while airborne: a hull
+        // resting on a floor legitimately touches it.
+        if !on_ground {
+            let center = pos + Vec3::Z * if ducked { 18.0 } else { 36.0 };
+            let embedded = world
+                .sweep(engine_core::collision::Hull::POINT, center, center)
+                .startsolid;
+            if embedded {
+                self.stuck_frames = self.stuck_frames.saturating_add(1);
+            } else {
+                self.stuck_frames = 0;
+            }
+            if self.stuck_frames >= 2 {
+                if let Some(freed) = unstick(hull_for(ducked), pos, world) {
+                    pos = freed;
+                    vel = Vec3::ZERO;
+                    self.state.position = pos;
+                    self.state.velocity = vel;
+                    self.state.on_ground = false;
+                    on_ground = false;
+                    self.stuck_frames = 0;
+                }
+            }
+        } else {
+            self.stuck_frames = 0;
+        }
 
         // --- Duck ------------------------------------------------------
         // Instant hull swap with a fixed feet anchor. Source eases the
@@ -330,6 +365,46 @@ impl PlayerController {
             self.pitch = (self.pitch + delta_pitch).clamp(-89.0, 89.0);
         }
     }
+}
+
+/// Source `CheckStuck` equivalent: if the hull is embedded in solid, try
+/// lifting it out first (up to 128 units), then eight lateral directions at
+/// increasing radii. Returns the first free position, if any.
+fn unstick<W: CollisionQuery>(hull: Hull, pos: Vec3, world: &W) -> Option<Vec3> {
+    if !world.sweep(hull, pos, pos).startsolid {
+        return None;
+    }
+    for dz in [1.0f32, 2.0, 4.0, 8.0, 16.0] {
+        let candidate = pos + Vec3::Z * dz;
+        if !world.sweep(hull, candidate, candidate).startsolid {
+            return Some(candidate);
+        }
+    }
+    const DIRS: [(f32, f32); 8] = [
+        (1.0, 0.0),
+        (-1.0, 0.0),
+        (0.0, 1.0),
+        (0.0, -1.0),
+        (0.7071, 0.7071),
+        (-0.7071, 0.7071),
+        (0.7071, -0.7071),
+        (-0.7071, -0.7071),
+    ];
+    for radius in [4.0f32, 8.0, 16.0, 32.0, 64.0] {
+        for (dx, dy) in DIRS {
+            let candidate = pos + Vec3::new(dx, dy, 0.0) * radius;
+            if !world.sweep(hull, candidate, candidate).startsolid {
+                return Some(candidate);
+            }
+        }
+    }
+    for dz in [32.0f32, 64.0, 128.0] {
+        let candidate = pos + Vec3::Z * dz;
+        if !world.sweep(hull, candidate, candidate).startsolid {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn hull_for(ducked: bool) -> Hull {
@@ -1204,5 +1279,37 @@ mod tests {
         c.look(-400.0, -200.0);
         assert!((c.yaw - 150.0).abs() <= 0.01, "yaw {}", c.yaw);
         assert!((c.pitch - (-89.0)).abs() <= 0.01, "pitch {}", c.pitch);
+    }
+
+    /// Regression: jumping into a tall solid (fence/wall) must not leave the
+    /// player permanently embedded. The controller pushes out instead.
+    #[test]
+    fn embedded_player_is_pushed_out() {
+        let floor_min = Vec3::new(-200.0, -200.0, -64.0);
+        let floor_max = Vec3::new(200.0, 200.0, 0.0);
+        let fence_min = Vec3::new(-8.0, -200.0, 0.0);
+        let fence_max = Vec3::new(8.0, 200.0, 96.0);
+        let world = BoxWorld::new(&[(floor_min, floor_max), (fence_min, fence_max)]);
+        let inside = Vec3::new(0.0, 10.0, 12.0);
+        let hull = hull_for(false);
+        assert!(
+            world.sweep(hull, inside, inside).startsolid,
+            "test setup: player must start embedded"
+        );
+        let mut player = PlayerController::new(inside);
+        player.state.on_ground = false;
+        for _ in 0..4 {
+            let _ = player.step(&MoveInput::default(), 1.0 / 120.0, &world);
+        }
+        let after = player.state.position;
+        assert_ne!(after, inside, "controller must move the player");
+        assert!(
+            !world.sweep(hull, after, after).startsolid,
+            "player still embedded after unstuck: {after:?}"
+        );
+        assert!(
+            after.z > inside.z,
+            "unstuck should lift the player out: {after:?}"
+        );
     }
 }

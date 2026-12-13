@@ -1404,6 +1404,8 @@ mod tests {
             Vec3::new(-5008.11, -1039.98, -31.97),
             Vec3::new(-5264.03, -750.66, -31.97),
             Vec3::new(-4880.03, -699.15, -31.97),
+            // Mid-air embed while jumping into the fence/wall (F2 report).
+            Vec3::new(-4868.97, -790.79, -19.22),
         ];
         let dirs = [
             ("+x", Vec3::X),
