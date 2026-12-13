@@ -1,6 +1,12 @@
-//! wgpu renderer for M1: one flat-shaded pipeline, one depth buffer.
+//! wgpu renderer: a flat-shaded pipeline plus (M2) a textured pipeline
+//! sharing one vertex layout and one depth buffer. No frame graph yet —
+//! that arrives in M2/M3 (`docs/RENDERER.md`).
 //!
-//! No frame graph yet — that arrives in M2/M3 (`docs/RENDERER.md`).
+//! Pipeline design (M2): two render pipelines, chosen over one pipeline
+//! with a dummy-texture bind for flat chunks — the flat path keeps its
+//! exact M1 layout (group 0 only), the textured path adds group 1
+//! (texture + sampler, bind group 0 = camera uniform, 1 = texture).
+//! Both share the vertex layout and the vertex shader shape.
 //!
 //! Two entry points are mandatory:
 //! - [`Renderer::new_headless`] + [`Renderer::render_rgba`] for tests (no
@@ -13,7 +19,7 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use engine_core::scene::{Camera, RenderScene};
+use engine_core::scene::{Camera, RenderScene, TextureData};
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 
@@ -43,11 +49,14 @@ const CLEAR_COLOR: wgpu::Color = wgpu::Color {
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
-/// Interleaved M1 vertex: position followed by the chunk colour.
+/// Interleaved vertex shared by both pipelines: position (location 0),
+/// uv (location 1), colour (location 2). Flat chunks carry uv for layout
+/// compatibility only; the flat fragment shader ignores it.
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct Vertex {
     position: [f32; 3],
+    uv: [f32; 2],
     color: [f32; 3],
 }
 
@@ -69,8 +78,11 @@ pub struct Renderer {
     instance: wgpu::Instance,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipeline: wgpu::RenderPipeline,
+    flat_pipeline: wgpu::RenderPipeline,
+    textured_pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
+    texture_bind_group_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
     /// `min(adapter, device)` limit for texture dimensions, so a request is
     /// rejected here with an error instead of a validation panic in wgpu.
     max_texture_dimension_2d: u32,
@@ -117,10 +129,19 @@ fn validate_dimensions(
     Ok((padded_row_u32, total))
 }
 
-fn build_pipeline(
-    device: &wgpu::Device,
-    color_format: wgpu::TextureFormat,
-) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
+/// The two M2 pipelines plus their bind group layouts.
+struct BuiltPipelines {
+    bind_group_layout: wgpu::BindGroupLayout,
+    texture_bind_group_layout: wgpu::BindGroupLayout,
+    flat_pipeline: wgpu::RenderPipeline,
+    textured_pipeline: wgpu::RenderPipeline,
+}
+
+/// Build the flat and textured pipelines. Two pipelines (not one with a
+/// uniform flag / dummy texture): the flat path keeps its M1 group-0-only
+/// layout, the textured path adds group 1 (texture + sampler). Both share
+/// the vertex layout and depth/primitive state below.
+fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> BuiltPipelines {
     let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("engine-render:uniforms-layout"),
         entries: &[wgpu::BindGroupLayoutEntry {
@@ -135,17 +156,79 @@ fn build_pipeline(
         }],
     });
 
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("engine-render:pipeline-layout"),
+    let texture_bind_group_layout =
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("engine-render:texture-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+    let flat_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("engine-render:flat-pipeline-layout"),
         bind_group_layouts: &[Some(&bind_group_layout)],
         immediate_size: 0,
     });
+    let textured_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("engine-render:textured-pipeline-layout"),
+        bind_group_layouts: &[Some(&bind_group_layout), Some(&texture_bind_group_layout)],
+        immediate_size: 0,
+    });
 
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let flat_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("engine-render:flat"),
         source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
     });
+    let textured_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("engine-render:textured"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("textured.wgsl").into()),
+    });
 
+    let flat_pipeline = make_pipeline(
+        device,
+        "engine-render:flat-pipeline",
+        &flat_layout,
+        &flat_shader,
+        color_format,
+    );
+    let textured_pipeline = make_pipeline(
+        device,
+        "engine-render:textured-pipeline",
+        &textured_layout,
+        &textured_shader,
+        color_format,
+    );
+
+    BuiltPipelines {
+        bind_group_layout,
+        texture_bind_group_layout,
+        flat_pipeline,
+        textured_pipeline,
+    }
+}
+
+fn make_pipeline(
+    device: &wgpu::Device,
+    label: &'static str,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    color_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
     let vertex_layout = wgpu::VertexBufferLayout {
         array_stride: size_of::<Vertex>() as wgpu::BufferAddress,
         step_mode: wgpu::VertexStepMode::Vertex,
@@ -156,18 +239,23 @@ fn build_pipeline(
                 shader_location: 0,
             },
             wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x3,
+                format: wgpu::VertexFormat::Float32x2,
                 offset: size_of::<[f32; 3]>() as wgpu::BufferAddress,
                 shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: (size_of::<[f32; 3]>() + size_of::<[f32; 2]>()) as wgpu::BufferAddress,
+                shader_location: 2,
             },
         ],
     };
 
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("engine-render:flat-pipeline"),
-        layout: Some(&pipeline_layout),
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
         vertex: wgpu::VertexState {
-            module: &shader,
+            module: shader,
             entry_point: Some("vs_main"),
             compilation_options: Default::default(),
             buffers: &[Some(vertex_layout)],
@@ -179,9 +267,9 @@ fn build_pipeline(
             // (`docs/FORMATS.md` §3.2, `engine-world` emits the stored
             // surfedge order unflipped).
             front_face: wgpu::FrontFace::Cw,
-            // M1: no culling, so winding in hand-built test chunks cannot
+            // No culling yet, so winding in hand-built test chunks cannot
             // accidentally cull the geometry under test.
-            // TODO(M2): enable `CullMode::Back` once winding is verified
+            // TODO(M3): enable `CullMode::Back` once winding is verified
             // on retail maps; double-sided for now.
             cull_mode: None,
             unclipped_depth: false,
@@ -202,16 +290,34 @@ fn build_pipeline(
             alpha_to_coverage_enabled: false,
         },
         fragment: Some(wgpu::FragmentState {
-            module: &shader,
+            module: shader,
             entry_point: Some("fs_main"),
             compilation_options: Default::default(),
             targets: &[Some(color_format.into())],
         }),
         multiview_mask: None,
         cache: None,
-    });
+    })
+}
 
-    (bind_group_layout, pipeline)
+/// Shared texture sampler: linear min/mag/mipmap, repeat addressing,
+/// anisotropy 4 (wgpu clamps internally; all filters are linear, as
+/// anisotropy > 1 requires).
+fn make_sampler(device: &wgpu::Device) -> wgpu::Sampler {
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("engine-render:texture-sampler"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        address_mode_w: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        lod_min_clamp: 0.0,
+        lod_max_clamp: 32.0,
+        compare: None,
+        anisotropy_clamp: 4,
+        border_color: None,
+    })
 }
 
 fn make_depth_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
@@ -258,13 +364,161 @@ fn make_uniform_bind_group(
     (uniform_buffer, bind_group)
 }
 
-/// Draw every chunk of `scene` into an already-begun render pass whose
-/// pipeline and bind group have been set. Shared by the headless and
-/// windowed paths so both present identical geometry.
+/// One uploaded scene texture. The `Texture` is kept alongside its view
+/// so both outlive the submission that samples it.
+struct UploadedTexture {
+    #[allow(dead_code)]
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+/// Upload every entry of `scene.textures` as an `Rgba8UnormSrgb` texture
+/// (mip 0 only in M2; the sampler's LOD clamps to the single level).
+/// Malformed entries (zero/oversized dimensions, pixel data whose length
+/// is not exactly `width * height * 4`) upload as `None`, and chunks
+/// referencing them fall back to the flat pipeline.
 ///
-/// TODO(M1): buffers are recreated per call (and per chunk). Cache them
-/// keyed by scene/chunk identity once per-frame uploads are profiled.
-fn draw_chunks(pass: &mut wgpu::RenderPass<'_>, device: &wgpu::Device, scene: &RenderScene) {
+/// TODO(M2b): cache uploads across frames keyed by texture identity;
+/// per-call upload here is acceptable for M2 correctness but re-uploads
+/// every texture on every `render` / `render_rgba` call.
+fn upload_textures(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &RenderScene,
+) -> Vec<Option<UploadedTexture>> {
+    scene
+        .textures
+        .iter()
+        .map(|tex| upload_texture(device, queue, tex))
+        .collect()
+}
+
+fn upload_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tex: &TextureData,
+) -> Option<UploadedTexture> {
+    let max_dimension = device.limits().max_texture_dimension_2d;
+    if tex.width == 0 || tex.height == 0 || tex.width > max_dimension || tex.height > max_dimension
+    {
+        return None;
+    }
+    let expected_len = (tex.width as usize)
+        .checked_mul(tex.height as usize)?
+        .checked_mul(4)?;
+    if tex.rgba8.len() != expected_len {
+        return None;
+    }
+
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("engine-render:texture"),
+        size: wgpu::Extent3d {
+            width: tex.width,
+            height: tex.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+
+    // `queue.write_texture` accepts tight rows, but pad to the 256-byte
+    // copy alignment anyway so the layout is valid on every backend/call.
+    let unpadded_row = tex.width as usize * 4;
+    let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+    let padded_row = unpadded_row.div_ceil(alignment) * alignment;
+    let mut padded: Vec<u8> = Vec::new();
+    let data: &[u8] = if padded_row == unpadded_row {
+        &tex.rgba8
+    } else {
+        padded.resize(padded_row * tex.height as usize, 0);
+        for row in 0..tex.height as usize {
+            let src = row * unpadded_row;
+            let dst = row * padded_row;
+            padded[dst..dst + unpadded_row].copy_from_slice(&tex.rgba8[src..src + unpadded_row]);
+        }
+        &padded
+    };
+    let bytes_per_row = u32::try_from(padded_row).ok()?;
+
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(bytes_per_row),
+            rows_per_image: Some(tex.height),
+        },
+        wgpu::Extent3d {
+            width: tex.width,
+            height: tex.height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    Some(UploadedTexture { texture, view })
+}
+
+/// Per-draw texture bind group (group 1: texture view + shared sampler).
+///
+/// TODO(M2b): cache one bind group per texture instead of creating one
+/// per textured chunk draw.
+fn make_texture_bind_group(
+    device: &wgpu::Device,
+    texture_bind_group_layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    uploaded: &UploadedTexture,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("engine-render:texture"),
+        layout: texture_bind_group_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&uploaded.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+/// Draw every chunk of `scene` into an already-begun render pass. Shared
+/// by the headless and windowed paths so both present identical geometry.
+///
+/// A chunk takes the textured pipeline only when its `texture` index is
+/// in range *and* that texture uploaded successfully; otherwise (index
+/// out of range, empty `scene.textures`, malformed texture data) it takes
+/// the flat pipeline with its debug colour. Textured chunks store a white
+/// vertex colour, so the texture shows its true colours; the textured
+/// fragment shader still multiplies by vertex colour.
+///
+/// TODO(M2b): buffers and texture bind groups are recreated per call (and
+/// per chunk). Cache them keyed by scene/chunk/texture identity once
+/// per-frame uploads are profiled.
+#[allow(clippy::too_many_arguments)]
+fn draw_chunks(
+    pass: &mut wgpu::RenderPass<'_>,
+    device: &wgpu::Device,
+    scene: &RenderScene,
+    uniform_bind_group: &wgpu::BindGroup,
+    flat_pipeline: &wgpu::RenderPipeline,
+    textured_pipeline: &wgpu::RenderPipeline,
+    texture_bind_group_layout: &wgpu::BindGroupLayout,
+    uploaded_textures: &[Option<UploadedTexture>],
+    sampler: &wgpu::Sampler,
+) {
     for chunk in &scene.chunks {
         if chunk.positions.is_empty() || chunk.indices.is_empty() {
             continue;
@@ -278,12 +532,29 @@ fn draw_chunks(pass: &mut wgpu::RenderPass<'_>, device: &wgpu::Device, scene: &R
             continue;
         }
 
+        let texture_index = chunk
+            .texture
+            .and_then(|index| usize::try_from(index).ok())
+            .filter(|&index| uploaded_textures.get(index).is_some_and(Option::is_some));
+        let textured = texture_index.is_some();
+        // Textured chunks show true texture colours (white tint); flat
+        // chunks keep their debug colour.
+        let color = if textured {
+            [1.0, 1.0, 1.0]
+        } else {
+            chunk.color
+        };
+
+        // Missing/short uv data must not panic: absent entries become
+        // (0, 0), extra entries are ignored.
         let vertices: Vec<Vertex> = chunk
             .positions
             .iter()
-            .map(|&position| Vertex {
+            .enumerate()
+            .map(|(index, &position)| Vertex {
                 position,
-                color: chunk.color,
+                uv: chunk.uv.get(index).copied().unwrap_or([0.0, 0.0]),
+                color,
             })
             .collect();
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -297,6 +568,18 @@ fn draw_chunks(pass: &mut wgpu::RenderPass<'_>, device: &wgpu::Device, scene: &R
             usage: wgpu::BufferUsages::INDEX,
         });
 
+        pass.set_bind_group(0, uniform_bind_group, &[]);
+        if let Some(index) = texture_index {
+            let uploaded = uploaded_textures[index]
+                .as_ref()
+                .expect("filtered above: textured index has an upload");
+            let texture_bind_group =
+                make_texture_bind_group(device, texture_bind_group_layout, sampler, uploaded);
+            pass.set_pipeline(textured_pipeline);
+            pass.set_bind_group(1, &texture_bind_group, &[]);
+        } else {
+            pass.set_pipeline(flat_pipeline);
+        }
         pass.set_vertex_buffer(0, vertex_buffer.slice(..));
         pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..chunk.indices.len() as u32, 0, 0..1);
@@ -332,14 +615,18 @@ impl Renderer {
         let max_texture_dimension_2d =
             adapter_max_texture_dimension_2d.min(device.limits().max_texture_dimension_2d);
 
-        let (bind_group_layout, pipeline) = build_pipeline(&device, COLOR_FORMAT);
+        let pipelines = build_pipelines(&device, COLOR_FORMAT);
+        let sampler = make_sampler(&device);
 
         Ok(Self {
             instance,
             device,
             queue,
-            pipeline,
-            bind_group_layout,
+            flat_pipeline: pipelines.flat_pipeline,
+            textured_pipeline: pipelines.textured_pipeline,
+            bind_group_layout: pipelines.bind_group_layout,
+            texture_bind_group_layout: pipelines.texture_bind_group_layout,
+            sampler,
             max_texture_dimension_2d,
         })
     }
@@ -381,6 +668,9 @@ impl Renderer {
 
         let (_uniform_buffer, bind_group) =
             make_uniform_bind_group(&self.device, &self.bind_group_layout, camera);
+        // Per-call upload for M2 (see `upload_textures` TODO). Kept alive
+        // until after the submission below.
+        let uploaded_textures = upload_textures(&self.device, &self.queue, scene);
 
         let mut encoder = self
             .device
@@ -413,9 +703,17 @@ impl Renderer {
                 multiview_mask: None,
             });
 
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            draw_chunks(&mut pass, &self.device, scene);
+            draw_chunks(
+                &mut pass,
+                &self.device,
+                scene,
+                &bind_group,
+                &self.flat_pipeline,
+                &self.textured_pipeline,
+                &self.texture_bind_group_layout,
+                &uploaded_textures,
+                &self.sampler,
+            );
         }
 
         let readback_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -502,9 +800,9 @@ impl Renderer {
     }
 }
 
-/// Windowed renderer: presents the same flat-shaded pipeline to a winit
-/// window surface, with no readback. `app` owns the event loop; this type
-/// owns the instance, surface, device and queue.
+/// Windowed renderer: presents the same flat/textured pipelines to a
+/// winit window surface, with no readback. `app` owns the event loop;
+/// this type owns the instance, surface, device and queue.
 pub struct WindowRenderer {
     // Held so the instance (and its backends) outlives the device/surface.
     #[allow(dead_code)]
@@ -512,8 +810,11 @@ pub struct WindowRenderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipeline: wgpu::RenderPipeline,
+    flat_pipeline: wgpu::RenderPipeline,
+    textured_pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
+    texture_bind_group_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
     config: wgpu::SurfaceConfiguration,
     depth_texture: Option<wgpu::Texture>,
 }
@@ -599,7 +900,8 @@ impl WindowRenderer {
 
         surface.configure(&device, &config);
 
-        let (bind_group_layout, pipeline) = build_pipeline(&device, format);
+        let pipelines = build_pipelines(&device, format);
+        let sampler = make_sampler(&device);
         let depth_texture = make_depth_texture(&device, width, height);
 
         Ok(Self {
@@ -607,8 +909,11 @@ impl WindowRenderer {
             surface,
             device,
             queue,
-            pipeline,
-            bind_group_layout,
+            flat_pipeline: pipelines.flat_pipeline,
+            textured_pipeline: pipelines.textured_pipeline,
+            bind_group_layout: pipelines.bind_group_layout,
+            texture_bind_group_layout: pipelines.texture_bind_group_layout,
+            sampler,
             config,
             depth_texture: Some(depth_texture),
         })
@@ -712,6 +1017,9 @@ impl WindowRenderer {
 
         let (_uniform_buffer, bind_group) =
             make_uniform_bind_group(&self.device, &self.bind_group_layout, camera);
+        // Per-call upload for M2 (see `upload_textures` TODO). Kept alive
+        // until after the submission below.
+        let uploaded_textures = upload_textures(&self.device, &self.queue, scene);
 
         let mut encoder = self
             .device
@@ -744,9 +1052,17 @@ impl WindowRenderer {
                 multiview_mask: None,
             });
 
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            draw_chunks(&mut pass, &self.device, scene);
+            draw_chunks(
+                &mut pass,
+                &self.device,
+                scene,
+                &bind_group,
+                &self.flat_pipeline,
+                &self.textured_pipeline,
+                &self.texture_bind_group_layout,
+                &uploaded_textures,
+                &self.sampler,
+            );
         }
 
         let _submission_index = self.queue.submit(std::iter::once(encoder.finish()));
@@ -765,7 +1081,7 @@ impl WindowRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_core::scene::{Camera, MeshChunk, RenderScene};
+    use engine_core::scene::{Camera, MeshChunk, RenderScene, TextureData};
     use glam::Vec3;
 
     const SIZE: u32 = 64;
@@ -811,6 +1127,69 @@ mod tests {
             indices: vec![0, 1, 2],
             color,
             ..Default::default()
+        }
+    }
+
+    /// Axis-aligned quad in the plane `x = distance`, centred on +X.
+    /// Vertex order: 0 = screen bottom-right, 1 = bottom-left,
+    /// 2 = top-left, 3 = top-right for [`camera_looking_plus_x`]
+    /// (world +Y maps to screen-left, +Z to screen-up). UVs assign
+    /// texture row 0 (v = 0/1 texel row) to the top edge and column 0
+    /// (u = 0) to world -Y (screen-right): bottom-right (0,1),
+    /// bottom-left (1,1), top-left (1,0), top-right (0,0).
+    fn quad_at(
+        distance: f32,
+        half: f32,
+        color: [f32; 3],
+        uv: Vec<[f32; 2]>,
+        texture: Option<u32>,
+    ) -> MeshChunk {
+        MeshChunk {
+            positions: vec![
+                [distance, -half, -half],
+                [distance, half, -half],
+                [distance, half, half],
+                [distance, -half, half],
+            ],
+            uv,
+            indices: vec![0, 1, 2, 0, 2, 3],
+            color,
+            texture,
+            ..Default::default()
+        }
+    }
+
+    fn quad_uvs() -> Vec<[f32; 2]> {
+        vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]
+    }
+
+    /// 2x2 texture, rows top-to-bottom as uploaded:
+    /// row 0 = red, green; row 1 = blue, white.
+    fn texture_2x2() -> TextureData {
+        TextureData {
+            name: "test-2x2".to_string(),
+            width: 2,
+            height: 2,
+            rgba8: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, //
+                0, 0, 255, 255, 255, 255, 255, 255,
+            ],
+        }
+    }
+
+    fn assert_dominant(pixel: [u8; 4], channel: usize, label: &str) {
+        for other in 0..3 {
+            if other == channel {
+                assert!(
+                    pixel[other] > 180,
+                    "{label}: dominant channel {channel} should be >180, got {pixel:?}"
+                );
+            } else {
+                assert!(
+                    pixel[other] < 80,
+                    "{label}: channel {other} should be <80, got {pixel:?}"
+                );
+            }
         }
     }
 
@@ -969,6 +1348,200 @@ mod tests {
         assert!(
             centre[2] > 180 && centre[1] < 80,
             "looking down -X should show the blue -X triangle, centre = {centre:?}"
+        );
+    }
+
+    #[test]
+    fn textured_2x2_quad_shows_four_quadrant_colours() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        // Texture rows: [red, green] / [blue, white]. With `quad_at`'s
+        // UVs and the +X camera (world +Y = screen-left, +Z = up):
+        // top-left = green, top-right = red, bottom-left = white,
+        // bottom-right = blue. The chunk colour is deliberately not
+        // white: textured chunks must tint white, not the debug colour.
+        let scene = RenderScene {
+            chunks: vec![quad_at(10.0, 5.0, [0.0, 0.0, 0.0], quad_uvs(), Some(0))],
+            textures: vec![texture_2x2()],
+        };
+        let image = renderer
+            .render_rgba(&scene, &camera_looking_plus_x(), SIZE, SIZE)
+            .expect("render should succeed");
+
+        // Sample at the texel centres, not the image quarters: with a
+        // 2x2 texture and linear filtering only the texel centres
+        // (u/v = 0.25 / 0.75) are pure colours. Half = 5 at distance 10
+        // with a 60-degree fov spans NDC +/-0.866, so the texel centres
+        // land at NDC +/-0.433, i.e. pixels ~18 and ~46 of 64.
+        let quarter_lo = 18;
+        let quarter_hi = 46;
+        assert_dominant(
+            pixel(&image, quarter_lo, quarter_lo),
+            1,
+            "top-left should be green",
+        );
+        let px = pixel(&image, quarter_hi, quarter_lo);
+        assert!(
+            px[0] > 180 && px[1] < 80 && px[2] < 80,
+            "top-right should be (near-)pure red, got {px:?}"
+        );
+        let px = pixel(&image, quarter_lo, quarter_hi);
+        assert!(
+            px[0] > 180 && px[1] > 180 && px[2] > 180,
+            "bottom-left should be white, got {px:?}"
+        );
+        let px = pixel(&image, quarter_hi, quarter_hi);
+        assert!(
+            px[2] > 180 && px[0] < 80 && px[1] < 80,
+            "bottom-right should be blue, got {px:?}"
+        );
+    }
+
+    #[test]
+    fn grey_texture_roundtrips_through_srgb() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        // 50% grey in an `Rgba8UnormSrgb` texture sampled into an sRGB
+        // target must come back ~128, not crushed dark (double gamma)
+        // or washed out.
+        let grey = TextureData {
+            name: "test-grey".to_string(),
+            width: 1,
+            height: 1,
+            rgba8: vec![128, 128, 128, 255],
+        };
+        let scene = RenderScene {
+            chunks: vec![quad_at(10.0, 5.0, [1.0, 0.0, 0.0], quad_uvs(), Some(0))],
+            textures: vec![grey],
+        };
+        let image = renderer
+            .render_rgba(&scene, &camera_looking_plus_x(), SIZE, SIZE)
+            .expect("render should succeed");
+        for &(x, y) in &[
+            (SIZE / 2, SIZE / 2),
+            (SIZE / 4, SIZE / 4),
+            (3 * SIZE / 4, SIZE / 4),
+            (SIZE / 4, 3 * SIZE / 4),
+            (3 * SIZE / 4, 3 * SIZE / 4),
+        ] {
+            let px = pixel(&image, x, y);
+            for (channel, value) in px.iter().enumerate().take(3) {
+                assert!(
+                    (100..=160).contains(value),
+                    "50% grey texel at ({x},{y}) channel {channel} = {value}, want ~128"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_texture_index_falls_back_to_flat_colour() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        // Out-of-range index with no scene textures at all.
+        let mut chunk = triangle_at(10.0, 3.0, [1.0, 0.0, 0.0]);
+        chunk.texture = Some(99);
+        let scene = RenderScene {
+            chunks: vec![chunk],
+            textures: Vec::new(),
+        };
+        let image = renderer
+            .render_rgba(&scene, &camera_looking_plus_x(), SIZE, SIZE)
+            .expect("render should succeed");
+        let centre = center(&image);
+        assert!(
+            centre[0] > 180 && centre[1] < 80 && centre[2] < 80,
+            "out-of-range texture index should fall back to flat red, got {centre:?}"
+        );
+
+        // Out-of-range index with a present (valid) texture list.
+        let mut chunk = triangle_at(10.0, 3.0, [0.0, 1.0, 0.0]);
+        chunk.texture = Some(7);
+        let scene = RenderScene {
+            chunks: vec![chunk],
+            textures: vec![texture_2x2()],
+        };
+        let image = renderer
+            .render_rgba(&scene, &camera_looking_plus_x(), SIZE, SIZE)
+            .expect("render should succeed");
+        let centre = center(&image);
+        assert!(
+            centre[1] > 180 && centre[0] < 80 && centre[2] < 80,
+            "out-of-range texture index (textures present) should be flat green, got {centre:?}"
+        );
+
+        // Malformed texture data (short pixel buffer) also falls back.
+        let mut chunk = triangle_at(10.0, 3.0, [0.0, 0.0, 1.0]);
+        chunk.texture = Some(0);
+        let scene = RenderScene {
+            chunks: vec![chunk],
+            textures: vec![TextureData {
+                name: "test-malformed".to_string(),
+                width: 2,
+                height: 2,
+                rgba8: vec![255, 0, 0],
+            }],
+        };
+        let image = renderer
+            .render_rgba(&scene, &camera_looking_plus_x(), SIZE, SIZE)
+            .expect("render should succeed");
+        let centre = center(&image);
+        assert!(
+            centre[2] > 180 && centre[0] < 80,
+            "malformed texture should fall back to flat blue, got {centre:?}"
+        );
+    }
+
+    #[test]
+    fn uv_length_mismatch_does_not_panic_and_renders() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        // Short uv (2 entries for 4 positions) on a textured quad: a
+        // 1x1 solid-red texture makes the result independent of which
+        // missing entries were zero-filled.
+        let red = TextureData {
+            name: "test-red".to_string(),
+            width: 1,
+            height: 1,
+            rgba8: vec![255, 0, 0, 255],
+        };
+        let scene = RenderScene {
+            chunks: vec![quad_at(
+                10.0,
+                5.0,
+                [0.0, 1.0, 0.0],
+                vec![[0.0, 0.0], [1.0, 0.0]],
+                Some(0),
+            )],
+            textures: vec![red],
+        };
+        let image = renderer
+            .render_rgba(&scene, &camera_looking_plus_x(), SIZE, SIZE)
+            .expect("short uv render should succeed");
+        let centre = center(&image);
+        assert!(
+            centre[0] > 180 && centre[1] < 80,
+            "short-uv textured quad should still render (red), got {centre:?}"
+        );
+
+        // Oversized uv (5 entries for 3 positions) on a flat triangle.
+        let mut chunk = triangle_at(10.0, 3.0, [0.0, 1.0, 0.0]);
+        chunk.uv = vec![[0.0, 0.0]; 5];
+        let scene = RenderScene {
+            chunks: vec![chunk],
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&scene, &camera_looking_plus_x(), SIZE, SIZE)
+            .expect("oversized uv render should succeed");
+        let centre = center(&image);
+        assert!(
+            centre[1] > 180 && centre[0] < 80,
+            "oversized-uv flat triangle should still render (green), got {centre:?}"
         );
     }
 }
