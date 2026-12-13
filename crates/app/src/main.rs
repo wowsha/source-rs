@@ -390,6 +390,17 @@ struct MaterialStats {
     texture_bytes: usize,
     textured_chunks: usize,
     total_chunks: usize,
+    /// Distinct resolved materials with `$alphatest` (alpha cutout on).
+    alpha_tested_materials: usize,
+    /// Chunks whose resolved material is alpha-tested
+    /// (`chunk.alpha_test.is_some()`; the flag is only honoured on the
+    /// textured pipeline, flat fallbacks ignore it).
+    alpha_tested_chunks: usize,
+    /// Distinct resolved `$translucent` materials. Not honoured yet:
+    /// they are drawn opaque for now and only counted/logged.
+    translucent_materials: usize,
+    /// Chunks whose resolved material is translucent (drawn opaque).
+    translucent_chunks: usize,
     no_textures: bool,
     /// Distinct missing material names, in first-seen order.
     missing_names: Vec<String>,
@@ -404,7 +415,9 @@ impl MaterialStats {
     fn log_line(&self, load_trace_elapsed: Duration) -> String {
         let mut line = format!(
             "materials: {} resolved, {} missing ({} synthetic retargeted, {} skipped); \
-             textures: {} ({:.1} MB); textured chunks: {}/{}; load+trace: {:.1}ms",
+             textures: {} ({:.1} MB); textured chunks: {}/{}; \
+             alpha-tested chunks: {} ({} materials); \
+             translucent materials: {} left opaque ({} chunks); load+trace: {:.1}ms",
             self.resolved,
             self.missing,
             self.synthetic_retargeted,
@@ -413,6 +426,10 @@ impl MaterialStats {
             self.texture_mb(),
             self.textured_chunks,
             self.total_chunks,
+            self.alpha_tested_chunks,
+            self.alpha_tested_materials,
+            self.translucent_materials,
+            self.translucent_chunks,
             load_trace_elapsed.as_secs_f64() * 1000.0,
         );
         if self.no_textures {
@@ -467,21 +484,66 @@ fn synthetic_base_material(name: &str) -> Option<&str> {
     Some(base)
 }
 
+/// Default `$alphatestreference` when a `$alphatest` material does not
+/// specify one. `asset_vmt`'s `alpha_test_reference()` returns `None`
+/// in that case (it documents no default of its own); 0.5 is Source's
+/// common default.
+const DEFAULT_ALPHA_TEST_REFERENCE: f32 = 0.5;
+
+/// Alpha-test threshold for a resolved material: `Some(reference)` when
+/// alpha testing is on (explicit reference clamped to `[0, 1]`, or
+/// [`DEFAULT_ALPHA_TEST_REFERENCE`] when absent/non-finite), else `None`.
+fn alpha_test_from_flags(is_alpha_tested: bool, reference: Option<f32>) -> Option<f32> {
+    if !is_alpha_tested {
+        return None;
+    }
+    Some(match reference {
+        Some(value) if value.is_finite() => value.clamp(0.0, 1.0),
+        _ => DEFAULT_ALPHA_TEST_REFERENCE,
+    })
+}
+
+/// Everything one material resolution yields: its base texture plus the
+/// VMT transparency flags the renderer needs. Resolved once per distinct
+/// material name and cached alongside the texture index (see
+/// [`wire_textures_with`]), so VMTs are not parsed twice.
+#[derive(Debug, Default)]
+struct MaterialResolution {
+    texture: Option<TextureData>,
+    /// `Some(r)` = discard texels with `a < r`; `None` = opaque.
+    alpha_test: Option<f32>,
+    /// `$translucent` (or equivalent): counted/logged, drawn opaque for now.
+    translucent: bool,
+}
+
+/// Cached per-material wiring result (texture index `None` = miss).
+#[derive(Debug, Clone, Copy)]
+struct CachedMaterial {
+    texture_index: Option<u32>,
+    alpha_test: Option<f32>,
+    translucent: bool,
+}
+
 /// Wire every chunk's material to a deduped `RenderScene.textures` entry
-/// using `resolve(material_name) -> Option<TextureData>`.
+/// using `resolve(material_name) -> MaterialResolution`.
 ///
 /// - Each distinct (normalized) material name is resolved once, however
-///   many chunks carry it; misses are cached too and counted once.
+///   many chunks carry it; misses are cached too and counted once. The
+///   resolution's alpha-test/translucent flags are cached in the same
+///   per-material entry as the texture index.
 /// - Resolved textures are deduped by texture name into
 ///   `scene.textures`; chunks whose materials share a `$basetexture`
 ///   point at the same index.
-/// - Synthetic cubemap pseudo-materials and chunks without a material
-///   stay `None` (flat debug colour); misses likewise stay `None`.
-/// - Any pre-existing `scene.textures` / chunk indices are cleared first,
-///   so re-wiring is idempotent. UVs are kept exactly as produced.
+/// - Synthetic cubemap pseudo-materials are retargeted to their base
+///   material and resolved (texture + flags) under the base name; ones
+///   without a base, and chunks without a material, stay `None` (flat
+///   debug colour). Misses likewise stay `None`.
+/// - Every chunk's `texture` and `alpha_test` are cleared first, then
+///   set from its material's cached entry, so re-wiring is idempotent
+///   and stale flags never survive. UVs are kept exactly as produced.
 fn wire_textures_with<F>(scene: &mut RenderScene, mut resolve: F) -> MaterialStats
 where
-    F: FnMut(&str) -> Option<TextureData>,
+    F: FnMut(&str) -> MaterialResolution,
 {
     let mut stats = MaterialStats {
         total_chunks: scene.chunks.len(),
@@ -490,10 +552,11 @@ where
     scene.textures.clear();
     for chunk in &mut scene.chunks {
         chunk.texture = None;
+        chunk.alpha_test = None;
     }
 
-    // Distinct material name -> texture index (None = miss, cached).
-    let mut index_by_material: HashMap<String, Option<u32>> = HashMap::new();
+    // Distinct material name -> cached resolution (misses cached too).
+    let mut by_material: HashMap<String, CachedMaterial> = HashMap::new();
     // Texture name -> index into scene.textures.
     let mut index_by_texture_name: HashMap<String, u32> = HashMap::new();
     let mut synthetic_seen: HashSet<String> = HashSet::new();
@@ -523,10 +586,17 @@ where
         };
         let key = normalize_name_key(&material);
 
-        let index = match index_by_material.get(&key) {
+        let cached = match by_material.get(&key) {
             Some(&cached) => cached,
             None => {
-                let resolved = resolve(&material).map(|tex| {
+                let resolution = resolve(&material);
+                if resolution.alpha_test.is_some() {
+                    stats.alpha_tested_materials += 1;
+                }
+                if resolution.translucent {
+                    stats.translucent_materials += 1;
+                }
+                let texture_index = resolution.texture.map(|tex| {
                     // An unnamed texture cannot be shared by name; key it
                     // by the material so at least it dedupes per material.
                     let texture_key = if tex.name.is_empty() {
@@ -545,20 +615,32 @@ where
                         }
                     }
                 });
-                match resolved {
+                match texture_index {
                     Some(_) => stats.resolved += 1,
                     None => {
                         stats.missing += 1;
                         stats.missing_names.push(material.clone());
                     }
                 }
-                index_by_material.insert(key, resolved);
-                resolved
+                let cached = CachedMaterial {
+                    texture_index,
+                    alpha_test: resolution.alpha_test,
+                    translucent: resolution.translucent,
+                };
+                by_material.insert(key, cached);
+                cached
             }
         };
-        chunk.texture = index;
-        if index.is_some() {
+        chunk.texture = cached.texture_index;
+        chunk.alpha_test = cached.alpha_test;
+        if cached.texture_index.is_some() {
             stats.textured_chunks += 1;
+        }
+        if cached.alpha_test.is_some() {
+            stats.alpha_tested_chunks += 1;
+        }
+        if cached.translucent {
+            stats.translucent_chunks += 1;
         }
     }
 
@@ -581,6 +663,7 @@ fn wire_textures(
         scene.textures.clear();
         for chunk in &mut scene.chunks {
             chunk.texture = None;
+            chunk.alpha_test = None;
         }
         return MaterialStats {
             total_chunks: scene.chunks.len(),
@@ -591,10 +674,26 @@ fn wire_textures(
     match db {
         Some(db) => wire_textures_with(scene, |name| {
             // Corrupt/missing assets are misses (flat colour), not fatal:
-            // one bad VMT/VTF must not abort the whole map.
-            db.texture_data(name).ok().flatten()
+            // one bad VMT/VTF must not abort the whole map. `AssetDb`
+            // caches parsed VMTs, so `material()` after `texture_data()`
+            // (which parses the same VMT) does not re-read/re-parse it;
+            // `wire_textures_with` additionally resolves each distinct
+            // material name exactly once, flags included. `$translucent`
+            // materials are only counted here — still drawn opaque.
+            let texture = db.texture_data(name).ok().flatten();
+            let material = db.material(name).ok().flatten();
+            MaterialResolution {
+                texture,
+                alpha_test: material.as_ref().and_then(|material| {
+                    alpha_test_from_flags(
+                        material.is_alpha_tested(),
+                        material.alpha_test_reference(),
+                    )
+                }),
+                translucent: material.as_ref().is_some_and(|m| m.is_translucent()),
+            }
         }),
-        None => wire_textures_with(scene, |_| None),
+        None => wire_textures_with(scene, |_| MaterialResolution::default()),
     }
 }
 
@@ -1305,12 +1404,15 @@ mod tests {
         let calls = std::cell::RefCell::new(std::collections::HashMap::<String, usize>::new());
         let stats = wire_textures_with(&mut scene, |name| {
             *calls.borrow_mut().entry(name.to_string()).or_default() += 1;
-            match name {
-                "brick/brickwall" | "brick/brickwall034d" | "concrete/wall" => {
-                    Some(shared_texture())
-                }
-                "missing/mat" => None,
-                other => panic!("resolver must not be called for {other:?}"),
+            MaterialResolution {
+                texture: match name {
+                    "brick/brickwall" | "brick/brickwall034d" | "concrete/wall" => {
+                        Some(shared_texture())
+                    }
+                    "missing/mat" => None,
+                    other => panic!("resolver must not be called for {other:?}"),
+                },
+                ..Default::default()
             }
         });
 
@@ -1362,12 +1464,106 @@ mod tests {
         assert!(line.contains("textured chunks: 6/9"), "log line: {line}");
     }
 
+    /// Alpha-test flags wire like textures: set from the resolved (base)
+    /// material, cleared everywhere else (including stale values from a
+    /// previous wiring), resolved once per distinct material, and a
+    /// synthetic cubemap name resolving its base shares that entry.
+    /// Translucent materials are counted/left opaque, never alpha-tested
+    /// unless `$alphatest` is also set.
+    #[test]
+    fn wire_textures_sets_alpha_test_from_flags_and_dedupes() {
+        // The flag helper: explicit reference wins, absent/non-finite
+        // falls back to the 0.5 default, unflagged stays opaque.
+        assert_eq!(
+            alpha_test_from_flags(true, None),
+            Some(DEFAULT_ALPHA_TEST_REFERENCE)
+        );
+        assert_eq!(DEFAULT_ALPHA_TEST_REFERENCE, 0.5);
+        assert_eq!(alpha_test_from_flags(true, Some(0.25)), Some(0.25));
+        assert_eq!(alpha_test_from_flags(true, Some(f32::NAN)), Some(0.5));
+        assert_eq!(alpha_test_from_flags(true, Some(2.0)), Some(1.0));
+        assert_eq!(alpha_test_from_flags(false, Some(0.25)), None);
+
+        let mut chunks = vec![
+            fake_chunk(Some("props/gate")),
+            fake_chunk(Some("props/gate")),
+            fake_chunk(Some("maps/d1_trainstation_01/props/gate_1_2_3")),
+            fake_chunk(Some("brick/wall")),
+            fake_chunk(Some("glass/glow")),
+            fake_chunk(Some("missing/mat")),
+            fake_chunk(None),
+        ];
+        // Stale flags must be cleared by wiring (indices 3..: plain,
+        // missing and material-less chunks end up unflagged).
+        for chunk in &mut chunks[3..] {
+            chunk.alpha_test = Some(0.9);
+        }
+        let mut scene = RenderScene {
+            chunks,
+            ..Default::default()
+        };
+        let calls = std::cell::RefCell::new(std::collections::HashMap::<String, usize>::new());
+        let stats = wire_textures_with(&mut scene, |name| {
+            *calls.borrow_mut().entry(name.to_string()).or_default() += 1;
+            match name {
+                "props/gate" => MaterialResolution {
+                    texture: Some(shared_texture()),
+                    alpha_test: alpha_test_from_flags(true, Some(0.25)),
+                    translucent: false,
+                },
+                "brick/wall" => MaterialResolution {
+                    texture: Some(shared_texture()),
+                    ..Default::default()
+                },
+                "glass/glow" => MaterialResolution {
+                    texture: Some(shared_texture()),
+                    translucent: true,
+                    ..Default::default()
+                },
+                "missing/mat" => MaterialResolution::default(),
+                other => panic!("resolver must not be called for {other:?}"),
+            }
+        });
+
+        let alphas: Vec<Option<f32>> = scene.chunks.iter().map(|c| c.alpha_test).collect();
+        assert_eq!(
+            alphas,
+            vec![Some(0.25), Some(0.25), Some(0.25), None, None, None, None]
+        );
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 4, "resolver calls: {calls:?}");
+        assert_eq!(
+            calls.get("props/gate"),
+            Some(&1),
+            "direct + duplicate + synthetic-retargeted chunks share one resolution"
+        );
+        drop(calls);
+        assert_eq!(stats.alpha_tested_materials, 1);
+        assert_eq!(stats.alpha_tested_chunks, 3);
+        assert_eq!(stats.translucent_materials, 1);
+        assert_eq!(stats.translucent_chunks, 1);
+        assert_eq!(stats.resolved, 3);
+        assert_eq!(stats.missing, 1);
+        assert_eq!(stats.textured_chunks, 5);
+        assert_eq!(stats.total_chunks, 7);
+        let line = stats.log_line(Duration::ZERO);
+        assert!(
+            line.contains("alpha-tested chunks: 3 (1 materials)"),
+            "log line: {line}"
+        );
+        assert!(
+            line.contains("translucent materials: 1 left opaque (1 chunks)"),
+            "log line: {line}"
+        );
+    }
+
     /// `--no-textures` forces the M1 flat look: no resolution, no scene
     /// textures, every chunk's `texture` cleared to `None`.
     #[test]
     fn wire_textures_no_textures_leaves_all_none() {
         let mut textured = fake_chunk(Some("brick/brickwall"));
         textured.texture = Some(0);
+        textured.alpha_test = Some(0.5);
         let mut scene = RenderScene {
             chunks: vec![textured, fake_chunk(Some("concrete/wall"))],
             textures: vec![shared_texture()],
@@ -1376,6 +1572,7 @@ mod tests {
         let stats = wire_textures(&mut scene, None, true);
         assert!(scene.textures.is_empty());
         assert!(scene.chunks.iter().all(|c| c.texture.is_none()));
+        assert!(scene.chunks.iter().all(|c| c.alpha_test.is_none()));
         assert_eq!(
             stats,
             MaterialStats {
@@ -1459,6 +1656,36 @@ mod tests {
         assert!(
             material_stats.resolved > 0,
             "expected some resolved materials, got {material_stats:?}"
+        );
+        // Alpha-tested cutout materials (e.g. the perforated station
+        // gate) must actually reach some chunks after VMT wiring.
+        let alpha_tested_chunks = scene
+            .chunks
+            .iter()
+            .filter(|chunk| chunk.alpha_test.is_some())
+            .count();
+        assert_eq!(alpha_tested_chunks, material_stats.alpha_tested_chunks);
+        let mut alpha_materials: Vec<String> = scene
+            .chunks
+            .iter()
+            .filter(|chunk| chunk.alpha_test.is_some())
+            .filter_map(|chunk| chunk.material.clone())
+            .collect();
+        alpha_materials.sort();
+        alpha_materials.dedup();
+        println!(
+            "alpha-tested chunks: {} ({} distinct chunk materials: {})",
+            alpha_tested_chunks,
+            alpha_materials.len(),
+            alpha_materials.join(", ")
+        );
+        assert!(
+            alpha_tested_chunks >= 1,
+            "expected >= 1 alpha-tested chunk in d1_trainstation_01, got 0 \
+             (resolved={}, alpha materials={}, translucent materials={})",
+            material_stats.resolved,
+            material_stats.alpha_tested_materials,
+            material_stats.translucent_materials,
         );
 
         let mut renderer = match Renderer::new_headless() {

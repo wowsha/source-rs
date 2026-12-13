@@ -17,6 +17,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  no-assets:
+    name: no-assets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fail if game content or screenshots are tracked
+        run: |
+          allowed='^crates/testkit/fixtures/'
+          bad=$(git ls-files | grep -Ev "$allowed" | grep -Ei '\.(bsp|vpk|vtf|vmt|mdl|vvd|vtx|phy|vbsp|dem|gma|ppm|png|jpg|jpeg|bmp|tga|dds)$' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::Tracked game content or screenshot files are not allowed:"
+            echo "$bad"
+            exit 1
+          fi
+          echo "no game content or screenshots tracked"
+
   fmt:
     name: fmt
     runs-on: ubuntu-latest

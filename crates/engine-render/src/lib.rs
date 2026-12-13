@@ -160,10 +160,15 @@ const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// Interleaved vertex shared by both pipelines: position (location 0),
-/// uv (location 1), colour (location 2), lightmap uv (location 3) and a
+/// uv (location 1), colour (location 2), lightmap uv (location 3), a
 /// per-chunk 0/1 lightmap-enable flag (location 4, replicated per
-/// vertex). Flat chunks carry uv/lm attributes for layout compatibility
-/// only; the flat fragment shader ignores them.
+/// vertex) and a per-chunk alpha-test threshold (location 5, replicated
+/// per vertex; 0 = disabled). Flat chunks carry the uv/lm/alpha-test
+/// attributes for layout compatibility only; the flat fragment shader
+/// ignores them. A per-vertex attribute (not a uniform + per-draw bind
+/// group) is cheapest here under wgpu 31: vertex buffers are already
+/// rebuilt per chunk draw and the threshold is constant per chunk, so
+/// interpolation is exact and no extra bind group/buffer is needed.
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct Vertex {
@@ -172,6 +177,7 @@ struct Vertex {
     color: [f32; 3],
     lm_uv: [f32; 2],
     lm_enabled: f32,
+    alpha_test: f32,
 }
 
 /// `std140`-style uniform block: a `mat4x4<f32>` plus the lightmap
@@ -406,6 +412,15 @@ fn make_pipeline(
                     + size_of::<[f32; 3]>()
                     + size_of::<[f32; 2]>()) as wgpu::BufferAddress,
                 shader_location: 4,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32,
+                offset: (size_of::<[f32; 3]>()
+                    + size_of::<[f32; 2]>()
+                    + size_of::<[f32; 3]>()
+                    + size_of::<[f32; 2]>()
+                    + size_of::<f32>()) as wgpu::BufferAddress,
+                shader_location: 5,
             },
         ],
     };
@@ -736,8 +751,12 @@ type TextureIdentity = (String, u32, u32, usize);
 /// `(width, height, pixel length)` for one lightmap page.
 type PageIdentity = (u32, u32, usize);
 /// `(texture index, lightmap page index, lm_uv len, positions len,
-/// indices len)` for one chunk.
-type ChunkRouting = (Option<u32>, Option<u32>, usize, usize, usize);
+/// indices len, alpha-test threshold bits)` for one chunk. The threshold
+/// rides in per-vertex data (rebuilt per draw), but including its
+/// sanitized bits keeps the signature honest/conservative: an
+/// alpha-test-only change rebuilds the cached uploads rather than
+/// relying on the per-draw vertex rebuild alone.
+type ChunkRouting = (Option<u32>, Option<u32>, usize, usize, usize, Option<u32>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SceneSignature {
@@ -768,10 +787,31 @@ fn scene_signature(scene: &RenderScene) -> SceneSignature {
                     chunk.lm_uv.len(),
                     chunk.positions.len(),
                     chunk.indices.len(),
+                    chunk.alpha_test.map(|_| alpha_test_value(chunk).to_bits()),
                 )
             })
             .collect(),
     }
+}
+
+/// Per-vertex alpha-test threshold for `chunk`: 0 (disabled) when the
+/// chunk is opaque (`alpha_test = None`) or the value is non-finite;
+/// otherwise the reference clamped to `[0, 1]` (sampled alpha is in
+/// that range). A chunk-level scalar, so no per-vertex data array is
+/// needed and missing/short producer data can never panic here.
+fn alpha_test_value(chunk: &MeshChunk) -> f32 {
+    match chunk.alpha_test {
+        Some(reference) if reference.is_finite() => reference.clamp(0.0, 1.0),
+        _ => 0.0,
+    }
+}
+
+/// CPU mirror of the fragment discard (`textured.wgsl`), for tests:
+/// discard when testing is enabled (threshold > 0) and the texel alpha
+/// is below it.
+#[cfg(test)]
+fn alpha_discarded(alpha: f32, threshold: f32) -> bool {
+    threshold > 0.0 && alpha < threshold
 }
 
 /// The lightmap page a chunk actually samples: `Some(index)` only when
@@ -927,8 +967,11 @@ impl SceneCache {
 /// uploaded, and whose `lm_uv` is non-empty samples that page
 /// (`lm_enabled = 1`); every other chunk samples the dummy white page
 /// with `lm_enabled = 0`, i.e. a white (1, 1, 1) light term. Flat chunks
-/// never sample a lightmap. Vertex/index buffers are still rebuilt per
-/// draw; only textures/pages/bind groups come from the cache.
+/// never sample a lightmap. Alpha test: a textured chunk with
+/// `alpha_test = Some(r)` (r > 0 after sanitizing) discards texels with
+/// `a < r` in the fragment shader; opaque chunks carry 0 = disabled and
+/// flat chunks ignore the attribute. Vertex/index buffers are still
+/// rebuilt per draw; only textures/pages/bind groups come from the cache.
 ///
 /// TODO: cache vertex/index buffers keyed by chunk identity once
 /// per-frame buffer creation is profiled.
@@ -974,6 +1017,9 @@ fn draw_chunks(
             chunk.color
         };
         let lm_enabled = if page_index.is_some() { 1.0 } else { 0.0 };
+        // Per-chunk alpha-test threshold (0 = disabled); flat chunks
+        // carry it in the shared layout but their shader ignores it.
+        let alpha_test = alpha_test_value(chunk);
 
         // Missing/short uv data must not panic: absent entries become
         // (0, 0), extra entries are ignored. Same for lightmap UVs.
@@ -987,6 +1033,7 @@ fn draw_chunks(
                 color,
                 lm_uv: chunk.lm_uv.get(index).copied().unwrap_or([0.0, 0.0]),
                 lm_enabled,
+                alpha_test,
             })
             .collect();
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -2170,6 +2217,119 @@ mod tests {
         let mut mutated = scene.clone();
         mutated.chunks[0].lightmap_page = Some(7);
         assert_ne!(signature, scene_signature(&mutated));
+
+        // Chunk alpha-test change (per-vertex data, kept in the signature).
+        let mut mutated = scene.clone();
+        mutated.chunks[0].alpha_test = Some(0.5);
+        assert_ne!(signature, scene_signature(&mutated));
+    }
+
+    /// CPU mirror of the discard: sanitizing defaults to disabled (0)
+    /// and the comparison matches the fragment shader's `a < reference`.
+    #[test]
+    fn alpha_test_threshold_sanitizes_and_discards_like_the_shader() {
+        // Pure-CPU: runnable even without a GPU.
+        let chunk_with = |alpha_test| MeshChunk {
+            alpha_test,
+            ..Default::default()
+        };
+        assert_eq!(alpha_test_value(&chunk_with(None)), 0.0);
+        assert_eq!(alpha_test_value(&chunk_with(Some(0.5))), 0.5);
+        assert_eq!(alpha_test_value(&chunk_with(Some(0.0))), 0.0);
+        assert_eq!(alpha_test_value(&chunk_with(Some(-1.0))), 0.0);
+        assert_eq!(alpha_test_value(&chunk_with(Some(2.0))), 1.0);
+        assert_eq!(alpha_test_value(&chunk_with(Some(f32::NAN))), 0.0);
+        assert_eq!(alpha_test_value(&chunk_with(Some(f32::INFINITY))), 0.0);
+
+        assert!(alpha_discarded(0.0, 0.5));
+        assert!(alpha_discarded(127.0 / 255.0, 0.5));
+        assert!(!alpha_discarded(0.5, 0.5), "a == reference is kept");
+        assert!(!alpha_discarded(1.0, 0.5));
+        assert!(!alpha_discarded(0.0, 0.0), "threshold 0 disables the test");
+    }
+
+    /// 2x2 alpha-test texture, rows top-to-bottom as uploaded:
+    /// row 0 = opaque red, opaque green; row 1 = transparent magenta,
+    /// transparent yellow. With `quad_at`'s UVs and the +X camera (as in
+    /// the 2x2 quadrant test: screen-left samples texture column 1) the
+    /// quadrants are: top-left green, top-right red (both opaque),
+    /// bottom-left yellow, bottom-right magenta (both alpha 0).
+    fn alpha_texture_2x2() -> TextureData {
+        TextureData {
+            name: "test-alpha-2x2".to_string(),
+            width: 2,
+            height: 2,
+            rgba8: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, //
+                255, 0, 255, 0, 255, 255, 0, 0,
+            ],
+        }
+    }
+
+    #[test]
+    fn alpha_test_discards_transparent_texels_and_none_renders_all() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        // Solid (flat, blue) quad behind, same angular size as the front
+        // quad: discarded front texels must reveal it.
+        let make_scene = |alpha_test: Option<f32>| {
+            let mut front = quad_at(10.0, 5.0, [0.0, 0.0, 0.0], quad_uvs(), Some(0));
+            front.alpha_test = alpha_test;
+            RenderScene {
+                chunks: vec![
+                    quad_at(20.0, 10.0, [0.0, 0.0, 1.0], Vec::new(), None),
+                    front,
+                ],
+                textures: vec![alpha_texture_2x2()],
+                ..Default::default()
+            }
+        };
+        let camera = camera_looking_plus_x();
+        // Texel centres (see textured_2x2 test): lo = left/top, hi = right/bottom.
+        let (lo, hi) = (18, 46);
+
+        let image = renderer
+            .render_rgba(&make_scene(Some(0.5)), &camera, SIZE, SIZE)
+            .expect("alpha-tested render should succeed");
+        assert_dominant(
+            pixel(&image, lo, lo),
+            1,
+            "top-left opaque texel stays green",
+        );
+        let px = pixel(&image, hi, lo);
+        assert!(
+            px[0] > 180 && px[1] < 80 && px[2] < 80,
+            "top-right opaque texel should stay red, got {px:?}"
+        );
+        for &(x, y) in &[(lo, hi), (hi, hi)] {
+            let px = pixel(&image, x, y);
+            assert!(
+                px[2] > 180 && px[0] < 80 && px[1] < 80,
+                "transparent texel at ({x},{y}) should discard and show the blue quad behind, got {px:?}"
+            );
+        }
+
+        // Same scene/chunk without alpha testing: transparent texels
+        // render opaque (yellow bottom-left, magenta bottom-right).
+        let image = renderer
+            .render_rgba(&make_scene(None), &camera, SIZE, SIZE)
+            .expect("unflagged render should succeed");
+        let px = pixel(&image, lo, hi);
+        assert!(
+            px[0] > 180 && px[1] > 180 && px[2] < 80,
+            "bottom-left without alpha test should be yellow, got {px:?}"
+        );
+        let px = pixel(&image, hi, hi);
+        assert!(
+            px[0] > 180 && px[2] > 180 && px[1] < 80,
+            "bottom-right without alpha test should be magenta, got {px:?}"
+        );
+        let px = pixel(&image, lo, lo);
+        assert!(
+            px[1] > 180 && px[0] < 80,
+            "top-left stays green, got {px:?}"
+        );
     }
 
     #[test]

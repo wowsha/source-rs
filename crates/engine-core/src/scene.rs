@@ -76,6 +76,11 @@ pub struct MeshChunk {
     /// Index into `RenderScene::textures`; `None`/out-of-range falls back to
     /// the flat colour.
     pub texture: Option<u32>,
+    /// Alpha-test (cutout) reference in `[0, 1]`: `None` = opaque, draw
+    /// every texel; `Some(reference)` = discard texels with
+    /// `a < reference` before shading (Source `$alphatest` /
+    /// `$alphatestreference`). Ignored by flat chunks.
+    pub alpha_test: Option<f32>,
 }
 
 /// Everything the renderer needs for one frame.

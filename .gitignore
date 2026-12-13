@@ -28,10 +28,15 @@ models/
 sound/
 maps/
 
-# Golden images are regenerated per machine, not committed.
+# Golden images / screenshots are regenerated per machine, not committed.
 goldens/
+*.ppm
 *.png
 *.jpg
+*.jpeg
+*.bmp
+*.tga
+*.dds
 !docs/**/*.png
 
 # OS / editor noise

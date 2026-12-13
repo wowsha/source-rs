@@ -27,6 +27,12 @@
 // page failed to upload, or empty `lm_uv`) carry `lm_enabled = 0` and
 // skip all lightmap maths: `out = A_lin` at full brightness in every
 // mode and at any scale (emissive/unlit surfaces are unaffected).
+//
+// Alpha test (cutout): `alpha_test` is a per-chunk threshold replicated
+// per vertex (0 = disabled). When enabled, texels with `a < alpha_test`
+// are discarded before shading, so perforated materials (e.g. the
+// trainstation gate lattice) show the geometry behind them instead of
+// drawing their transparent texels opaque/black.
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
@@ -47,6 +53,7 @@ struct VertexInput {
     @location(2) color: vec3<f32>,
     @location(3) lm_uv: vec2<f32>,
     @location(4) lm_enabled: f32,
+    @location(5) alpha_test: f32,
 };
 
 struct VertexOutput {
@@ -55,6 +62,7 @@ struct VertexOutput {
     @location(1) uv: vec2<f32>,
     @location(2) lm_uv: vec2<f32>,
     @location(3) lm_enabled: f32,
+    @location(4) alpha_test: f32,
 };
 
 @vertex
@@ -65,12 +73,18 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     output.uv = input.uv;
     output.lm_uv = input.lm_uv;
     output.lm_enabled = input.lm_enabled;
+    output.alpha_test = input.alpha_test;
     return output;
 }
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let texel = textureSample(base_texture, base_sampler, input.uv);
+    // Alpha-test cutout, before any shading: discard preserves whatever
+    // was drawn behind this fragment (and writes no depth).
+    if (input.alpha_test > 0.0 && texel.a < input.alpha_test) {
+        discard;
+    }
     // Linear albedo (hardware-decoded) times the per-vertex tint.
     let albedo = texel.rgb * input.color;
     if input.lm_enabled <= 0.5 {

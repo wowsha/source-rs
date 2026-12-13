@@ -396,6 +396,7 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
                 texture: None,
                 lm_uv: Vec::new(),
                 lightmap_page,
+                alpha_test: None,
             });
         let base = u32::try_from(chunk.positions.len()).map_err(|_| {
             geometry_error(format!(

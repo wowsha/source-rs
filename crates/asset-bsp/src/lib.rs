@@ -24,8 +24,10 @@ pub const LUMP_COUNT: usize = 64;
 /// Size of the BSP header: magic + version + 64 lump entries + map revision.
 pub const HEADER_SIZE: usize = 1036;
 pub const LUMP_ENTITIES: usize = 0;
+pub const LUMP_PLANES: usize = 1;
 pub const LUMP_TEXDATA: usize = 2;
 pub const LUMP_VERTEXES: usize = 3;
+pub const LUMP_NODES: usize = 5;
 pub const LUMP_TEXINFO: usize = 6;
 pub const LUMP_FACES: usize = 7;
 /// LDR face lightmap samples (`ColorRGBExp32` luxels, `docs/FORMATS.md`
@@ -34,6 +36,15 @@ pub const LUMP_LIGHTING: usize = 8;
 pub const LUMP_EDGES: usize = 12;
 pub const LUMP_SURFEDGES: usize = 13;
 pub const LUMP_MODELS: usize = 14;
+/// Lump 9 is OCCLUSION in shipped Source 1 files (not Quake-era
+/// CLIPNODES): there is no clipnode lump, so collision is rebuilt
+/// from brushes (`docs/FORMATS.md` §1.2/§2.8).
+pub const LUMP_OCCLUSION: usize = 9;
+pub const LUMP_LEAVES: usize = 10;
+/// `u16` brush index per leaf brush (`LEAFBRUSHES`, 2 bytes/entry).
+pub const LUMP_LEAFBRUSHES: usize = 17;
+pub const LUMP_BRUSHES: usize = 18;
+pub const LUMP_BRUSHSIDES: usize = 19;
 pub const LUMP_GAME_LUMP: usize = 35;
 /// Concatenated NUL-terminated texture-name strings (`TEXDATA_STRING_DATA`).
 pub const LUMP_TEXDATA_STRING_DATA: usize = 43;
@@ -403,6 +414,98 @@ pub struct TexData {
 /// Alias matching the SDK/`docs/FORMATS.md` struct name.
 pub type DTexData = TexData;
 
+/// `dplane_t` (lump 1, 20 bytes): plane `normal·p = dist`, unit
+/// normal in shipped files. Planes come in opposite pairs
+/// `(p & ~1)`, `(p & ~1) + 1`. `plane_type` is `PLANE_X..PLANE_ANYZ`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct DPlane {
+    pub normal: [f32; 3],
+    pub dist: f32,
+    pub plane_type: i32,
+}
+
+/// `dnode_t` (lump 5, 32 bytes, `docs/FORMATS.md` §2.3): a BSP split
+/// plane plus child indices (`>= 0` node, `< 0` leaf `-(child + 1)`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct DNode {
+    pub planenum: i32,
+    pub children: [i32; 2],
+    pub mins: [i16; 3],
+    pub maxs: [i16; 3],
+    pub firstface: u16,
+    pub numfaces: u16,
+    pub area: i16,
+    pub pad: i16,
+}
+
+/// `dleaf_t` common prefix (lump 10; `docs/FORMATS.md` §2.2).
+///
+/// v1 leaves are 32 bytes (30 used + 2 pad); v0 leaves (BSP v19
+/// maps) are 56 bytes with an inline ambient-light cube after the
+/// prefix in place of the pad. [`BspFile::leaves`] normalises both
+/// versions to this prefix-only record. `area_flags` packs `area`
+/// (low 9 bits, signed) and `flags` (high 7 bits) — see
+/// [`DLeaf::area`] / [`DLeaf::flags`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DLeaf {
+    pub contents: i32,
+    pub cluster: i16,
+    pub area_flags: u16,
+    pub mins: [i16; 3],
+    pub maxs: [i16; 3],
+    pub first_leafface: u16,
+    pub num_leaffaces: u16,
+    pub first_leafbrush: u16,
+    pub num_leafbrushes: u16,
+    pub leaf_water_data_id: i16,
+}
+
+impl DLeaf {
+    /// Signed 9-bit `area` field (`-1` = spans areas / solid leaf 0).
+    pub fn area(&self) -> i16 {
+        let area = (self.area_flags & 0x01ff) as i16;
+        if area >= 0x0100 { area - 0x0200 } else { area }
+    }
+
+    /// 7-bit leaf `flags` field (sky / sky2D bits).
+    pub fn flags(&self) -> i16 {
+        ((self.area_flags >> 9) & 0x007f) as i16
+    }
+}
+
+/// `dbrush_t` (lump 18, 12 bytes): a convex brush volume, the unit
+/// of Source 1 collision (there is no clipnode lump; lump 9 is
+/// OCCLUSION). `firstside..firstside + numsides` indexes
+/// [`BspFile::brush_sides`]; `contents` is a `CONTENTS_*` bitmask.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct DBrush {
+    pub firstside: i32,
+    pub numsides: i32,
+    pub contents: i32,
+}
+
+/// `dbrushside_t` (lump 19, 8 bytes): one bounding plane of a brush.
+/// `planenum` faces out of the brush (the brush interior is the
+/// negative side, `normal·p <= dist`); `bevel != 0` marks a bevel
+/// plane added by VBSP so the brush can be expanded against boxes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct DBrushSide {
+    pub planenum: u16,
+    pub texinfo: i16,
+    pub dispinfo: i16,
+    pub bevel: i16,
+}
+
+impl DBrushSide {
+    pub fn is_bevel(&self) -> bool {
+        self.bevel != 0
+    }
+}
+
 /// `dmodel_t` (lump 14, 48 bytes; layout `docs/FORMATS.md` §2.4).
 /// Model 0 is the worldspawn; its faces are
 /// `firstface..firstface + numfaces` in the `FACES` lump.
@@ -662,6 +765,85 @@ impl<'a> BspFile<'a> {
     /// Brush models (lump 14); model 0 is the worldspawn.
     pub fn models(&self) -> Result<&[DModel], BspError> {
         self.typed_lump_slice(LUMP_MODELS)
+    }
+
+    /// Planes (lump 1, 20-byte `dplane_t` records).
+    pub fn planes(&self) -> Result<&[DPlane], BspError> {
+        self.typed_lump_slice(LUMP_PLANES)
+    }
+
+    /// BSP nodes (lump 5, 32-byte `dnode_t` records).
+    pub fn nodes(&self) -> Result<&[DNode], BspError> {
+        self.typed_lump_slice(LUMP_NODES)
+    }
+
+    /// Leaves (lump 10), normalised to the common [`DLeaf`] prefix.
+    ///
+    /// Keyed off the lump `version` field (not the container
+    /// version): version 1 = 32-byte records (v20 maps), version 0 =
+    /// 56-byte records with an inline ambient cube (v19 maps). Any
+    /// other version, or a length that is not a multiple of the
+    /// version's stride, is a typed error — never a panic. This is
+    /// the one accessor that returns owned records: the two strides
+    /// share only a 30-byte prefix, so no single Pod slice views both.
+    pub fn leaves(&self) -> Result<Vec<DLeaf>, BspError> {
+        let bytes = self.lump_bytes(LUMP_LEAVES)?;
+        let version = self.lumps[LUMP_LEAVES].version;
+        let stride: usize = match version {
+            0 => 56,
+            1 => 32,
+            other => {
+                return Err(BspError::InvalidLumpData {
+                    lump: LUMP_LEAVES,
+                    message: format!("unsupported leaf lump version {other}"),
+                });
+            }
+        };
+        if bytes.len() % stride != 0 {
+            return Err(BspError::InvalidLumpLength {
+                lump: LUMP_LEAVES,
+                length: bytes.len() as u32,
+                record_size: stride,
+            });
+        }
+        let mut leaves = Vec::with_capacity(bytes.len() / stride);
+        for rec in bytes.chunks_exact(stride) {
+            let u16_at = |off: usize| u16::from_le_bytes([rec[off], rec[off + 1]]);
+            let i16_at = |off: usize| i16::from_le_bytes([rec[off], rec[off + 1]]);
+            leaves.push(DLeaf {
+                contents: i32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]),
+                cluster: i16_at(4),
+                area_flags: u16_at(6),
+                mins: [i16_at(8), i16_at(10), i16_at(12)],
+                maxs: [i16_at(14), i16_at(16), i16_at(18)],
+                first_leafface: u16_at(20),
+                num_leaffaces: u16_at(22),
+                first_leafbrush: u16_at(24),
+                num_leafbrushes: u16_at(26),
+                leaf_water_data_id: i16_at(28),
+            });
+        }
+        Ok(leaves)
+    }
+
+    /// Brushes (lump 18, 12-byte `dbrush_t` records) — the Source 1
+    /// collision volumes. Lump 9 is OCCLUSION, not CLIPNODES, in
+    /// shipped files, so there is no clipnode accessor.
+    pub fn brushes(&self) -> Result<&[DBrush], BspError> {
+        self.typed_lump_slice(LUMP_BRUSHES)
+    }
+
+    /// Brush sides (lump 19, 8-byte `dbrushside_t` records).
+    pub fn brush_sides(&self) -> Result<&[DBrushSide], BspError> {
+        self.typed_lump_slice(LUMP_BRUSHSIDES)
+    }
+
+    /// Per-leaf brush indices (lump 17, `u16` per entry): leaf `i`
+    /// lists brushes `first_leafbrush..first_leafbrush +
+    /// num_leafbrushes` here. This is how brushes are assigned to
+    /// the model whose node tree reaches the leaf.
+    pub fn leaf_brushes(&self) -> Result<&[u16], BspError> {
+        self.typed_lump_slice(LUMP_LEAFBRUSHES)
     }
 
     /// Raw entity-lump text (UTF-8-ish ASCII KeyValues).
@@ -2091,6 +2273,217 @@ mod tests {
                 record_size: 56
             })
         ));
+    }
+
+    // ---------- collision lumps (planes/nodes/leaves/brushes) ----------
+
+    fn assemble_versioned_lumps(lumps: &[(usize, u32, Vec<u8>)]) -> Vec<u8> {
+        let total: usize = lumps.iter().map(|(_, _, b)| b.len()).sum();
+        let mut file = vec![0u8; HEADER_SIZE + total];
+        file[0..4].copy_from_slice(b"VBSP");
+        file[4..8].copy_from_slice(&20i32.to_le_bytes());
+        let mut off = HEADER_SIZE;
+        for (idx, version, bytes) in lumps {
+            assert_eq!(off % 4, 0, "lump {idx} offset must stay 4-aligned");
+            let base = 8 + idx * 16;
+            file[base..base + 4].copy_from_slice(&(off as i32).to_le_bytes());
+            file[base + 4..base + 8].copy_from_slice(&(bytes.len() as i32).to_le_bytes());
+            file[base + 8..base + 12].copy_from_slice(&version.to_le_bytes());
+            file[off..off + bytes.len()].copy_from_slice(bytes);
+            off += bytes.len();
+        }
+        file
+    }
+
+    fn plane_record(normal: [f32; 3], dist: f32, plane_type: i32) -> Vec<u8> {
+        let mut rec = Vec::with_capacity(20);
+        for v in normal {
+            put_f32(&mut rec, v);
+        }
+        put_f32(&mut rec, dist);
+        put_i32(&mut rec, plane_type);
+        assert_eq!(rec.len(), 20);
+        rec
+    }
+
+    fn leaf_record(stride: usize) -> Vec<u8> {
+        let mut rec = vec![0u8; stride];
+        let patch = |buf: &mut [u8], at: usize, bytes: &[u8]| {
+            buf[at..at + bytes.len()].copy_from_slice(bytes);
+        };
+        patch(&mut rec, 0, &1i32.to_le_bytes()); // contents = SOLID
+        patch(&mut rec, 4, &(-1i16).to_le_bytes()); // cluster
+        patch(&mut rec, 6, &0xffffu16.to_le_bytes()); // area -1, flags 127 packed
+        patch(&mut rec, 8, &(-8i16).to_le_bytes());
+        patch(&mut rec, 10, &9i16.to_le_bytes());
+        patch(&mut rec, 12, &10i16.to_le_bytes());
+        patch(&mut rec, 14, &11i16.to_le_bytes());
+        patch(&mut rec, 16, &12i16.to_le_bytes());
+        patch(&mut rec, 18, &13i16.to_le_bytes());
+        patch(&mut rec, 20, &3u16.to_le_bytes()); // firstleafface
+        patch(&mut rec, 22, &4u16.to_le_bytes()); // numleaffaces
+        patch(&mut rec, 24, &5u16.to_le_bytes()); // firstleafbrush
+        patch(&mut rec, 26, &6u16.to_le_bytes()); // numleafbrushes
+        patch(&mut rec, 28, &(-1i16).to_le_bytes()); // leafWaterDataID
+        rec
+    }
+
+    fn make_collision_bsp(leaf_stride: usize, leaf_version: u32) -> Vec<u8> {
+        let mut planes = plane_record([1.0, 0.0, 0.0], 10.0, 0);
+        planes.extend_from_slice(&plane_record([0.0, 0.0, -1.0], -2.5, 2));
+        let mut node = vec![0u8; 32];
+        node[0..4].copy_from_slice(&7i32.to_le_bytes()); // planenum
+        node[4..8].copy_from_slice(&(-1i32).to_le_bytes()); // children[0] = leaf 0
+        node[8..12].copy_from_slice(&(-2i32).to_le_bytes()); // children[1] = leaf 1
+        node[12..14].copy_from_slice(&(-16i16).to_le_bytes()); // mins.x
+        node[24..26].copy_from_slice(&2u16.to_le_bytes()); // firstface
+        node[26..28].copy_from_slice(&1u16.to_le_bytes()); // numfaces
+        node[28..30].copy_from_slice(&(-1i16).to_le_bytes()); // area
+        let mut leaves = leaf_record(leaf_stride);
+        leaves.extend_from_slice(&leaf_record(leaf_stride));
+        let mut leafbrush_bytes = Vec::new();
+        for v in [3u16, 4] {
+            leafbrush_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut brush = Vec::new();
+        put_i32(&mut brush, 2); // firstside
+        put_i32(&mut brush, 3); // numsides
+        put_i32(&mut brush, 1); // contents SOLID
+        let mut brushside = |planenum: u16, texinfo: i16, dispinfo: i16, bevel: i16| {
+            let mut rec = Vec::with_capacity(8);
+            rec.extend_from_slice(&planenum.to_le_bytes());
+            rec.extend_from_slice(&texinfo.to_le_bytes());
+            rec.extend_from_slice(&dispinfo.to_le_bytes());
+            rec.extend_from_slice(&bevel.to_le_bytes());
+            rec
+        };
+        let mut brushsides = brushside(9, -1, -1, 1);
+        brushsides.extend_from_slice(&brushside(10, 4, -1, 0));
+        assemble_versioned_lumps(&[
+            (LUMP_PLANES, 0, planes),
+            (LUMP_NODES, 0, node),
+            (LUMP_LEAVES, leaf_version, leaves),
+            (LUMP_LEAFBRUSHES, 0, leafbrush_bytes),
+            (LUMP_BRUSHES, 0, brush),
+            (LUMP_BRUSHSIDES, 0, brushsides),
+        ])
+    }
+
+    #[test]
+    fn collision_record_sizes() {
+        assert_eq!(std::mem::size_of::<DPlane>(), 20);
+        assert_eq!(std::mem::size_of::<DNode>(), 32);
+        assert_eq!(std::mem::size_of::<DBrush>(), 12);
+        assert_eq!(std::mem::size_of::<DBrushSide>(), 8);
+    }
+
+    #[test]
+    fn collision_lumps_round_trip_v1_and_v0_leaves() {
+        for (stride, version) in [(32usize, 1u32), (56, 0)] {
+            let bytes = make_collision_bsp(stride, version);
+            let bsp = BspFile::parse(&bytes).expect("collision bsp");
+            let planes = bsp.planes().expect("planes");
+            assert_eq!(planes.len(), 2);
+            assert_eq!(planes[0].normal, [1.0, 0.0, 0.0]);
+            assert_eq!(planes[0].dist, 10.0);
+            assert_eq!(planes[0].plane_type, 0);
+            assert_eq!(planes[1].normal, [0.0, 0.0, -1.0]);
+            assert_eq!(planes[1].dist, -2.5);
+            assert_eq!(planes[1].plane_type, 2);
+
+            let nodes = bsp.nodes().expect("nodes");
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(nodes[0].planenum, 7);
+            assert_eq!(nodes[0].children, [-1, -2]);
+            assert_eq!(nodes[0].mins, [-16, 0, 0]);
+            assert_eq!(nodes[0].firstface, 2);
+            assert_eq!(nodes[0].numfaces, 1);
+            assert_eq!(nodes[0].area, -1);
+
+            let leaves = bsp.leaves().expect("leaves");
+            assert_eq!(leaves.len(), 2);
+            let leaf = leaves[0];
+            assert_eq!(leaf.contents, 1);
+            assert_eq!(leaf.cluster, -1);
+            assert_eq!(leaf.area(), -1);
+            assert_eq!(leaf.flags(), 127);
+            assert_eq!(leaf.mins, [-8, 9, 10]);
+            assert_eq!(leaf.maxs, [11, 12, 13]);
+            assert_eq!(leaf.first_leafface, 3);
+            assert_eq!(leaf.num_leaffaces, 4);
+            assert_eq!(leaf.first_leafbrush, 5);
+            assert_eq!(leaf.num_leafbrushes, 6);
+            assert_eq!(leaf.leaf_water_data_id, -1);
+
+            assert_eq!(bsp.leaf_brushes().expect("leafbrushes"), &[3, 4]);
+            let brushes = bsp.brushes().expect("brushes");
+            assert_eq!(brushes.len(), 1);
+            assert_eq!(brushes[0].firstside, 2);
+            assert_eq!(brushes[0].numsides, 3);
+            assert_eq!(brushes[0].contents, 1);
+            let sides = bsp.brush_sides().expect("brushsides");
+            assert_eq!(sides.len(), 2);
+            assert_eq!(sides[0].planenum, 9);
+            assert!(sides[0].is_bevel());
+            assert_eq!(sides[0].texinfo, -1);
+            assert_eq!(sides[0].dispinfo, -1);
+            assert_eq!(sides[1].planenum, 10);
+            assert!(!sides[1].is_bevel());
+            assert_eq!(sides[1].texinfo, 4);
+        }
+    }
+
+    #[test]
+    fn collision_lumps_malformed_lengths_are_typed_errors() {
+        // Brushes lump of 13 bytes: not a multiple of the 12-byte record.
+        let mut bytes = vec![0u8; HEADER_SIZE + 13];
+        bytes[0..4].copy_from_slice(b"VBSP");
+        bytes[4..8].copy_from_slice(&20i32.to_le_bytes());
+        let base = 8 + LUMP_BRUSHES * 16;
+        bytes[base..base + 4].copy_from_slice(&(HEADER_SIZE as i32).to_le_bytes());
+        bytes[base + 4..base + 8].copy_from_slice(&13i32.to_le_bytes());
+        let bsp = BspFile::parse(&bytes).expect("parseable container");
+        assert!(matches!(
+            bsp.brushes(),
+            Err(BspError::InvalidLumpLength {
+                lump: LUMP_BRUSHES,
+                length: 13,
+                record_size: 12
+            })
+        ));
+        assert!(bsp.brush_sides().expect("empty sides").is_empty());
+        assert!(bsp.planes().expect("empty planes").is_empty());
+
+        // Leaves with an unknown lump version and a truncated v1 record.
+        let bytes = make_collision_bsp(32, 9);
+        let bsp = BspFile::parse(&bytes).expect("parseable container");
+        assert!(matches!(
+            bsp.leaves(),
+            Err(BspError::InvalidLumpData { lump: LUMP_LEAVES, .. })
+        ));
+        let mut bytes = vec![0u8; HEADER_SIZE + 33];
+        bytes[0..4].copy_from_slice(b"VBSP");
+        bytes[4..8].copy_from_slice(&20i32.to_le_bytes());
+        let base = 8 + LUMP_LEAVES * 16;
+        bytes[base..base + 4].copy_from_slice(&(HEADER_SIZE as i32).to_le_bytes());
+        bytes[base + 4..base + 8].copy_from_slice(&33i32.to_le_bytes());
+        bytes[base + 8..base + 12].copy_from_slice(&1i32.to_le_bytes());
+        let bsp = BspFile::parse(&bytes).expect("parseable container");
+        assert!(matches!(
+            bsp.leaves(),
+            Err(BspError::InvalidLumpLength {
+                lump: LUMP_LEAVES,
+                length: 33,
+                record_size: 32
+            })
+        ));
+
+        // Empty lumps view as empty records.
+        let empty = make_empty_bsp();
+        let bsp = BspFile::parse(&empty).expect("empty bsp");
+        assert!(bsp.leaves().expect("empty leaves").is_empty());
+        assert!(bsp.brushes().expect("empty brushes").is_empty());
+        assert!(bsp.nodes().expect("empty nodes").is_empty());
     }
 
     // ---------- face lightmap fields + lighting lumps ----------
