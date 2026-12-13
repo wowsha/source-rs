@@ -1487,11 +1487,9 @@ struct PropStats {
     distinct_models: usize,
     /// Triangles appended by spawned props.
     triangles: usize,
-    /// Prop chunks whose triangles were added to the collision
-    /// world (empty/degenerate chunks excluded).
-    collision_meshes: usize,
-    /// Prop triangles added to the collision world.
-    collision_triangles: usize,
+    /// Prop instances given an OBB collider in the collision
+    /// world (one per spawned prop with finite model bounds).
+    collision_obbs: usize,
     /// Props carrying nonzero `flags` or fade distances (logged only:
     /// fade/shadow flag handling is not implemented).
     flagged: usize,
@@ -1546,11 +1544,32 @@ fn load_prop_model(db: &AssetDb, model: &str) -> Option<Vec<asset_mdl::ModelMesh
     asset_mdl::load_meshes(&mdl, &vvd, &vtx).ok()
 }
 
+/// Local-space AABB over every vertex of a model's meshes
+/// (finite positions only); `None` when the model has none.
+fn model_local_bounds(meshes: &[asset_mdl::ModelMesh]) -> Option<(Vec3, Vec3)> {
+    let mut mins = Vec3::splat(f32::INFINITY);
+    let mut maxs = Vec3::splat(f32::NEG_INFINITY);
+    let mut seen = false;
+    for mesh in meshes {
+        for position in &mesh.positions {
+            let vertex = Vec3::from_array(*position);
+            if !vertex.is_finite() {
+                continue;
+            }
+            mins = mins.min(vertex);
+            maxs = maxs.max(vertex);
+            seen = true;
+        }
+    }
+    seen.then_some((mins, maxs))
+}
+
 /// Append one `MeshChunk` per mesh per `prps` prop, transformed into
 /// world space (`R(angles) * local + origin`, `R` from
 /// [`engine_world::entity_angle_matrix`]), and — when `collision`
-/// is given — append the same world-space triangles to the
-/// collision world tagged `Prop(prop_index)`. Parsed meshes are cached by
+/// is given — add one OBB collider per prop instance (the model's
+/// cached local AABB transformed by the prop pose) tagged
+/// `Prop(prop_index)`. Parsed meshes are cached by
 /// normalized model path — `load_model` runs at most once per distinct
 /// model (failures cached too) — and cloned per instance. Skin is
 /// ignored for now; `flags`/fade distances are only counted for the
@@ -1570,6 +1589,9 @@ where
 {
     let mut stats = PropStats::default();
     let mut cache: HashMap<String, Option<Vec<asset_mdl::ModelMesh>>> = HashMap::new();
+    // Per-model local AABB for the OBB collider, computed once
+    // from the parsed meshes (aligned with `cache` by model key).
+    let mut bounds_cache: HashMap<String, Option<(Vec3, Vec3)>> = HashMap::new();
     for (prop_index, prop) in prps.props.iter().enumerate() {
         if prop.flags != 0 || prop.fade_min_dist != 0.0 || prop.fade_max_dist != 0.0 {
             stats.flagged += 1;
@@ -1591,6 +1613,8 @@ where
         }
         if !cache.contains_key(&key) {
             let loaded = load_model(model_name);
+            let bounds = loaded.as_deref().and_then(model_local_bounds);
+            bounds_cache.insert(key.clone(), bounds);
             cache.insert(key.clone(), loaded);
         }
         let Some(meshes) = cache.get(&key).and_then(Option::as_ref) else {
@@ -1599,6 +1623,27 @@ where
         };
         let rotation = engine_world::entity_angle_matrix(prop.angles);
         let origin = Vec3::from_array(prop.origin);
+        // One convex OBB collider per prop instance (Source
+        // VPhysics-style), from the model's cached local AABB:
+        // center/half-extents rotated into world space by the
+        // prop pose. Render triangles are not collided (concave
+        // creases in the soup wedged the player).
+        if let Some(world) = collision.as_deref_mut()
+            && let Some(bounds) = bounds_cache.get(&key).copied().flatten()
+        {
+            let (local_mins, local_maxs) = bounds;
+            let local_center = (local_mins + local_maxs) * 0.5;
+            let half_extents = (local_maxs - local_mins) * 0.5;
+            let center = rotation.transform_point3(local_center) + origin;
+            if world.add_collision_obb(
+                center,
+                half_extents,
+                glam::Mat3::from_mat4(rotation),
+                CollisionSource::Prop(u32::try_from(prop_index).unwrap_or(u32::MAX)),
+            ) {
+                stats.collision_obbs += 1;
+            }
+        }
         // Leaf ambient at the baked lighting origin (flag 0x02) or the prop
         // origin. Source lights static props from the leaf's ambient cube.
         let light_origin = if prop.flags & 0x02 != 0 {
@@ -1617,21 +1662,6 @@ where
                 .map(|p| (rotation.transform_point3(Vec3::from_array(*p)) + origin).to_array())
                 .collect();
             stats.triangles += mesh.indices.len() / 3;
-            // Player collision for this prop instance: the chunk's
-            // positions are already world-space. Added per instance
-            // (identical model instances are not deduped — different
-            // transforms); empty/degenerate chunks add zero triangles.
-            if let Some(world) = collision.as_deref_mut() {
-                let added = world.add_collision_mesh(
-                    &positions,
-                    &mesh.indices,
-                    CollisionSource::Prop(u32::try_from(prop_index).unwrap_or(u32::MAX)),
-                );
-                if added > 0 {
-                    stats.collision_meshes += 1;
-                    stats.collision_triangles += added;
-                }
-            }
             scene.chunks.push(MeshChunk {
                 positions,
                 uv: mesh.uv.clone(),
@@ -1784,21 +1814,20 @@ fn load_map(
     // Baked static props (`prps`) go in as their own chunks *before*
     // texture wiring, so their materials resolve like world chunks.
     // Missing model files skip individual props; they never abort the map.
-    // Each spawned chunk's world-space triangles also join the
-    // collision world (tagged with the prop instance index).
+    // Each spawned prop instance also gets one OBB collider in
+    // the collision world (tagged with the prop instance index).
     let world_chunks = scene.chunks.len();
     let props_start = Instant::now();
     let prop_stats = spawn_static_props(&mut scene, Some(&mut collision), &bytes, db.as_ref());
     eprintln!("{}", prop_stats.log_line(props_start.elapsed()));
 
-    // Build the triangle spatial grid once, now that terrain and
-    // every prop mesh are in.
+    // Build the spatial grids once, now that terrain and every
+    // prop OBB are in.
     let grid_start = Instant::now();
     let grid_cells = collision.finalize();
     eprintln!(
-        "collision: +{} prop triangles, {} meshes, grid cells {}, build {:.1}ms",
-        prop_stats.collision_triangles,
-        prop_stats.collision_meshes,
+        "collision: +{} prop OBBs, grid cells {}, build {:.1}ms",
+        prop_stats.collision_obbs,
         grid_cells,
         grid_start.elapsed().as_secs_f64() * 1000.0,
     );
@@ -3757,8 +3786,7 @@ mod tests {
                 missing: 0,
                 distinct_models: 1,
                 triangles: 1,
-                collision_meshes: 0,
-                collision_triangles: 0,
+                collision_obbs: 0,
                 flagged: 0,
             }
         );
@@ -3873,11 +3901,12 @@ mod tests {
         );
     }
 
-    /// With a collision world supplied, each spawned prop chunk's
-    /// world-space triangles join it (tagged by prop index), empty
-    /// chunks contribute none, and the height query sees them.
+    /// With a collision world supplied, each spawned prop instance
+    /// gets ONE OBB collider (the model's local AABB, tagged by
+    /// prop index) regardless of mesh/chunk count, and the height
+    /// query sees its top.
     #[test]
-    fn prop_spawn_adds_collision_triangles_per_chunk() {
+    fn prop_spawn_adds_one_obb_per_instance() {
         let prps = asset_bsp::StaticProps {
             version: 6,
             dict: vec!["models/props_test/tri.mdl".to_string()],
@@ -3898,17 +3927,18 @@ mod tests {
             |_| [0.6, 0.6, 0.6],
         );
         assert_eq!(stats.spawned, 1);
-        assert_eq!(stats.collision_meshes, 1, "only the non-empty chunk counts");
-        assert_eq!(stats.collision_triangles, 1);
-        assert_eq!(world.prop_triangle_count(), 1);
+        assert_eq!(stats.collision_obbs, 1, "one OBB per prop instance");
+        assert_eq!(world.obb_count(), 1);
+        assert_eq!(world.stats().prop_obbs, 1);
+        assert_eq!(world.prop_triangle_count(), 0, "no triangle-soup collision");
         assert!(world.finalize() > 0);
         assert_eq!(world.grid_cell_count(), world.finalize());
-        // fake tri: (1,0,0),(0,1,0),(0,0,1) on plane x+y+z=1, so
-        // z(0.2, 0.2) = 0.6; off the tri there is no surface.
+        // Fake meshes span local [0,1]^3, so the OBB top is z=1
+        // over the unit footprint; off it there is no surface.
         let height = world.terrain_height_at(0.2, 0.2);
         assert!(
-            height.is_some_and(|z| (z - 0.6).abs() < 1e-5),
-            "prop tri height: {height:?}"
+            height.is_some_and(|z| (z - 1.0).abs() < 1e-5),
+            "prop OBB top height: {height:?}"
         );
         assert_eq!(world.terrain_height_at(5.0, 5.0), None);
         let hits = world.debug_hits(
@@ -4056,15 +4086,14 @@ mod tests {
         );
     }
 
-    /// HL2_DIR-gated: `d2_coast_01` static props must collide. The
-    /// F2 position (-5893.76, -2745.81, 513.33) is terrain inside a
-    /// sunken ship hull (prop 50) the player used to walk through:
-    /// at ship-covered points nearby the height is the ship surface
-    /// (not the terrain below), a drop from 200u above lands on a
-    /// prop triangle, and a mid-hull horizontal sweep blocks on the
-    /// ship. A rock prop (28; coast has no crate prps) must also
-    /// block a horizontal sweep through its origin, and grid build
-    /// + 100 sweeps must stay cheap.
+    /// HL2_DIR-gated: `d2_coast_01` static props collide as convex
+    /// OBBs (one per prop instance). The ship (prop 50) is a solid
+    /// volume: its OBB top is the height at F2-covered points and
+    /// a drop from 200u above lands on it. A rock prop (28; coast
+    /// has no crate prps) blocks a horizontal sweep through its
+    /// origin. At the reported wedge F2 (-7447.05,-6684.10,554.95)
+    /// the player must not be stuck: no direction startsolid and
+    /// a 64u move succeeds. Grid build + 100 sweeps stay cheap.
     #[test]
     fn hl2_coast_prop_collision_ship_f2_and_rock() {
         let Some(hl2_dir) = std::env::var_os("HL2_DIR") else {
@@ -4078,90 +4107,61 @@ mod tests {
             .expect("coast loads with prop collision");
         let collision = &loaded.collision;
         println!(
-            "coast prop collision: spawned {} props, +{} prop triangles ({} meshes), \
+            "coast prop collision: spawned {} props, {} prop OBBs, {} prop triangles, \
              {} terrain triangles, grid cells {}",
             loaded.prop_stats.spawned,
+            collision.obb_count(),
             collision.prop_triangle_count(),
-            loaded.prop_stats.collision_meshes,
             collision.terrain_triangle_count(),
             collision.grid_cell_count(),
         );
-        assert!(
-            collision.prop_triangle_count() > 20_000,
-            "coast props must add > 20k collision triangles, got {}",
-            collision.prop_triangle_count()
-        );
+        assert_eq!(collision.obb_count(), loaded.prop_stats.collision_obbs);
         assert_eq!(
             collision.prop_triangle_count(),
-            loaded.prop_stats.collision_triangles
+            0,
+            "props must not be triangle-soup collided"
         );
         assert!(
             collision.grid_cell_count() > 0,
             "spatial grid must be finalized"
         );
-
-        // F2 ship point: terrain-only height vs with-props height.
         let terrain_only = CollisionWorld::from_bytes(&loaded.bytes).expect("terrain-only world");
         let (fx, fy, fz) = (-5893.76f32, -2745.81f32, 513.33f32);
-        let before = terrain_only.terrain_height_at(fx, fy);
-        let after = collision.terrain_height_at(fx, fy);
-        println!(
-            "coast F2 ship point ({fx}, {fy}, {fz}): terrain height {before:?}, with props {after:?}"
-        );
-        let before = before.expect("terrain covers the F2 point");
-        let after = after.expect("prop/terrain surface covers the F2 point");
-        // The exact F2 centre point is inside the ship hull interior:
-        // no prop triangle covers its XY (verified by brute force over
-        // the spawned chunks), so its height is still the terrain the
-        // player stood on. Ship coverage is asserted below at covered
-        // points within the same hull (prop 50).
-        assert!(
-            (after - before).abs() < 0.01,
-            "exact F2 centre has no covering prop triangle: terrain {before}, with props {after}"
-        );
 
-        // Drop from 200u above the exact F2 position: hits a triangle
-        // (the terrain under the hull interior, fraction ~1/3).
-        let start = Vec3::new(fx, fy, fz + 200.0);
-        let end = Vec3::new(fx, fy, fz - 400.0);
-        let trace = collision.sweep(FEET_HULL_STANDING, start, end);
-        let hits = collision.debug_hits(FEET_HULL_STANDING, start, end);
-        let tri_hit = hits
-            .iter()
-            .filter(|h| h.model_index == engine_world::collision::TERRAIN_MODEL_INDEX)
-            .min_by(|a, b| a.fraction.total_cmp(&b.fraction));
-        println!(
-            "coast F2 drop: fraction {:.4} end {:?} normal {:?} startsolid {}; earliest triangle hit {:?}",
-            trace.fraction, trace.end, trace.normal, trace.startsolid, tri_hit
-        );
-        assert!(trace.fraction < 1.0, "drop from above must land: {trace:?}");
-        assert!(!trace.startsolid, "drop starts in air: {trace:?}");
-        assert!(
-            (trace.end.z - before).abs() < 1.0,
-            "exact-centre drop lands on the terrain beneath the hull ({}), got {}",
-            before,
-            trace.end.z
-        );
-
-        // Ship-covered point 64u east of F2 (same hull, prop 50): the
-        // height differs from terrain-only by ~339u, and a drop from
-        // 200u above that surface lands on the prop (via the
-        // heightfield safety net, with a prop triangle hit at the
-        // same fraction within tolerance).
+        // Ship (prop 50) heights: the OBB top is the full-model
+        // AABB top (mast), not the triangle surface (~852.72 at
+        // +64x under the old triangle soup): 1047.7 at +64x and
+        // 1041.3 at the exact F2 centre, both far above terrain.
         let (sx, sy) = (fx + 64.0, fy);
         let ship_before = terrain_only
             .terrain_height_at(sx, sy)
             .expect("terrain covers the ship point");
         let ship_after = collision
             .terrain_height_at(sx, sy)
-            .expect("ship surface covers the ship point");
+            .expect("ship OBB covers the ship point");
+        let f2_after = collision
+            .terrain_height_at(fx, fy)
+            .expect("ship OBB covers the F2 point");
         println!(
-            "coast ship point ({sx}, {sy}): terrain height {ship_before}, with props {ship_after}"
+            "coast ship OBB heights: F2 centre terrain {:?} with OBBs {f2_after};              +64x terrain {ship_before} with OBBs {ship_after}",
+            terrain_only.terrain_height_at(fx, fy)
         );
         assert!(
-            ship_after > ship_before + 100.0,
-            "ship surface {ship_after} must differ from terrain beneath ({ship_before})"
+            ship_after > ship_before + 400.0,
+            "ship OBB top {ship_after} must be far above terrain beneath ({ship_before})"
         );
+        assert!(
+            (ship_after - 1047.7).abs() < 5.0,
+            "pinned ship OBB top at +64x: {ship_after}"
+        );
+        assert!(
+            (f2_after - 1041.3).abs() < 5.0,
+            "pinned ship OBB top at F2 centre: {f2_after}"
+        );
+
+        // Drop from 200u above the ship OBB top at +64x: lands on
+        // the slanted top face (hull corner contact a few units
+        // above the centre top), earliest hit Prop(50).
         let ship_start = Vec3::new(sx, sy, ship_after + 200.0);
         let ship_end = Vec3::new(sx, sy, ship_after - 400.0);
         let ship_trace = collision.sweep(FEET_HULL_STANDING, ship_start, ship_end);
@@ -4171,7 +4171,7 @@ mod tests {
             .filter(|h| matches!(h.source, CollisionSource::Prop(_)))
             .min_by(|a, b| a.fraction.total_cmp(&b.fraction));
         println!(
-            "coast ship drop: fraction {:.4} end {:?} normal {:?} startsolid {}; prop hit {:?}",
+            "coast ship OBB drop: fraction {:.4} end {:?} normal {:?} startsolid {}; prop hit {:?}",
             ship_trace.fraction,
             ship_trace.end,
             ship_trace.normal,
@@ -4183,49 +4183,64 @@ mod tests {
             "ship drop must land from air: {ship_trace:?}"
         );
         assert!(
-            (ship_trace.end.z - ship_after).abs() < 0.5,
-            "ship drop must land on the ship surface ({ship_after}), got {}",
+            (ship_trace.fraction - 0.3207).abs() < 0.005,
+            "pinned ship top-plane fraction: {}",
+            ship_trace.fraction
+        );
+        assert!(
+            ship_trace.end.z > ship_before + 400.0,
+            "must land on the ship volume above the terrain ({ship_before}), got {}",
             ship_trace.end.z
         );
-        let ship_prop_hit = ship_prop_hit.expect("ship drop must hit a prop triangle");
+        let ship_prop_hit = ship_prop_hit.expect("ship drop must hit the ship OBB");
         assert_eq!(ship_prop_hit.source, CollisionSource::Prop(50));
+        assert_eq!(
+            ship_prop_hit.brush_index, 50,
+            "OBB index is the prop index here"
+        );
         assert!(
-            (ship_prop_hit.fraction - ship_trace.fraction).abs() < 0.02,
-            "prop hit {} must bracket the sweep fraction {}",
+            (ship_prop_hit.fraction - ship_trace.fraction).abs() < 1e-4,
+            "earliest hit must be the ship OBB (hit {}, sweep {})",
             ship_prop_hit.fraction,
             ship_trace.fraction
         );
 
-        // From the F2 position at mid-hull height, walking +Y now
-        // blocks on the ship (prop 50) where terrain-only is clear.
+        // The ship is a solid convex volume now: a hull starting
+        // deep inside it (the old F2 interior position) reports
+        // startsolid from Prop(50), in zero and horizontal sweeps.
+        let f2_zero = collision.sweep(
+            FEET_HULL_STANDING,
+            Vec3::new(fx, fy, fz),
+            Vec3::new(fx, fy, fz),
+        );
         let mid_from = Vec3::new(fx, fy, fz + 64.0);
-        let mid_to = mid_from + Vec3::Y * 200.0;
-        let mid_trace = collision.sweep(FEET_HULL_STANDING, mid_from, mid_to);
-        let mid_clear = terrain_only.sweep(FEET_HULL_STANDING, mid_from, mid_to);
-        let mid_hits = collision.debug_hits(FEET_HULL_STANDING, mid_from, mid_to);
-        let mid_prop = mid_hits
-            .iter()
-            .filter(|h| matches!(h.source, CollisionSource::Prop(_)))
-            .min_by(|a, b| a.fraction.total_cmp(&b.fraction));
+        let mid_trace = collision.sweep(FEET_HULL_STANDING, mid_from, mid_from + Vec3::Y * 200.0);
+        let mid_hits =
+            collision.debug_hits(FEET_HULL_STANDING, mid_from, mid_from + Vec3::Y * 200.0);
         println!(
-            "coast F2 mid-hull +Y: fraction {:.4} (terrain-only {:.4}) end {:?}; prop hit {:?}",
-            mid_trace.fraction, mid_clear.fraction, mid_trace.end, mid_prop
-        );
-        assert_eq!(
-            mid_clear.fraction, 1.0,
-            "terrain-only must be clear: {mid_clear:?}"
+            "coast F2 inside ship OBB: zero startsolid {} allsolid {}; mid-hull+Y fraction {:.4} startsolid {}; hits {:?}",
+            f2_zero.startsolid,
+            f2_zero.allsolid,
+            mid_trace.fraction,
+            mid_trace.startsolid,
+            mid_hits
+                .iter()
+                .filter(|h| matches!(h.source, CollisionSource::Prop(_)))
+                .collect::<Vec<_>>()
         );
         assert!(
-            mid_trace.fraction < 1.0 && !mid_trace.startsolid,
-            "ship must block the mid-hull sweep: {mid_trace:?}"
+            f2_zero.startsolid && f2_zero.fraction == 0.0,
+            "F2 centre is inside the solid ship OBB: {f2_zero:?}"
         );
-        let mid_prop = mid_prop.expect("mid-hull sweep must hit a prop triangle");
-        assert_eq!(mid_prop.source, CollisionSource::Prop(50));
         assert!(
-            (mid_prop.fraction - mid_trace.fraction).abs() < 1e-3,
-            "earliest hit must be the ship prop (hit {}, sweep {})",
-            mid_prop.fraction,
-            mid_trace.fraction
+            mid_trace.startsolid && mid_trace.fraction == 0.0,
+            "mid-hull sweep starts inside the ship OBB: {mid_trace:?}"
+        );
+        assert!(
+            mid_hits
+                .iter()
+                .any(|h| h.source == CollisionSource::Prop(50) && h.fraction == 0.0),
+            "mid-hull startsolid must attribute to Prop(50): {mid_hits:?}"
         );
 
         // A known rock prop blocks a horizontal sweep through its
@@ -4259,20 +4274,76 @@ mod tests {
             .filter(|h| matches!(h.source, CollisionSource::Prop(_)))
             .min_by(|a, b| a.fraction.total_cmp(&b.fraction));
         println!(
-            "coast rock blocker: prop 28 ({rock_model}) origin {rock_origin:?}: sweep fraction {:.4} end {:?} startsolid {}; prop hit {:?}",
+            "coast rock OBB blocker: prop 28 ({rock_model}) origin {rock_origin:?}: sweep fraction {:.4} end {:?} startsolid {}; prop hit {:?}",
             rock_sweep.fraction, rock_sweep.end, rock_sweep.startsolid, rock_prop_hit
         );
         assert!(
             rock_sweep.fraction < 1.0 && !rock_sweep.startsolid,
-            "rock prop must block the horizontal sweep at its origin: {rock_sweep:?}"
+            "rock OBB must block the horizontal sweep at its origin: {rock_sweep:?}"
         );
-        let rock_prop_hit = rock_prop_hit.expect("sweep must hit the rock prop");
+        let rock_prop_hit = rock_prop_hit.expect("sweep must hit the rock OBB");
         assert_eq!(rock_prop_hit.source, CollisionSource::Prop(28));
         assert!(
-            (rock_prop_hit.fraction - rock_sweep.fraction).abs() < 1e-3,
-            "earliest hit must be the rock prop (hit {}, sweep {})",
+            (rock_prop_hit.fraction - rock_sweep.fraction).abs() < 1e-4,
+            "earliest hit must be the rock OBB (hit {}, sweep {})",
             rock_prop_hit.fraction,
             rock_sweep.fraction
+        );
+
+        // Reported wedge position (player wedged in the prop
+        // triangle soup at F2): with convex OBB colliders the
+        // player must not be permanently stuck -- no direction
+        // startsolid (feet sit ~2u below prop 77's approximated
+        // OBB top, within surface slop), and a 64u move in the
+        // best direction fully succeeds.
+        let wedge = Vec3::new(-7447.05, -6684.10, 554.95);
+        let wedge_zero = collision.sweep(FEET_HULL_STANDING, wedge, wedge);
+        println!(
+            "coast wedge ({wedge:?}): zero fraction {:.4} startsolid {}; height {:?} (terrain {:?})",
+            wedge_zero.fraction,
+            wedge_zero.startsolid,
+            collision.terrain_height_at(wedge.x, wedge.y),
+            terrain_only.terrain_height_at(wedge.x, wedge.y)
+        );
+        assert!(
+            !wedge_zero.startsolid,
+            "wedge position must not be embedded in an OBB: {wedge_zero:?}"
+        );
+        let diag = std::f32::consts::FRAC_1_SQRT_2;
+        let wedge_dirs: [(&str, Vec3); 8] = [
+            ("+x", Vec3::X),
+            ("-x", Vec3::NEG_X),
+            ("+y", Vec3::Y),
+            ("-y", Vec3::NEG_Y),
+            ("+x+y", Vec3::new(diag, diag, 0.0)),
+            ("+x-y", Vec3::new(diag, -diag, 0.0)),
+            ("-x+y", Vec3::new(-diag, diag, 0.0)),
+            ("-x-y", Vec3::new(-diag, -diag, 0.0)),
+        ];
+        let mut best: Option<(f32, Vec3)> = None;
+        for (name, dir) in wedge_dirs {
+            let trace = collision.sweep(FEET_HULL_STANDING, wedge, wedge + dir * 64.0);
+            println!(
+                "coast wedge {name}: fraction {:.4} end {:?} startsolid {} normal {:?}",
+                trace.fraction, trace.end, trace.startsolid, trace.normal
+            );
+            assert!(
+                !trace.startsolid,
+                "wedge direction {name} must not be startsolid: {trace:?}"
+            );
+            if best.is_none_or(|(fraction, _)| trace.fraction > fraction) {
+                best = Some((trace.fraction, trace.end));
+            }
+        }
+        let (best_fraction, best_end) = best.expect("eight directions swept");
+        assert_eq!(
+            best_fraction, 1.0,
+            "a 64u move in the best wedge direction must fully succeed"
+        );
+        let moved = (best_end - wedge).length();
+        assert!(
+            moved > 63.9,
+            "best wedge move must travel the full 64u, travelled {moved}"
         );
 
         // Performance: grid (re)build and 100 sweeps.
@@ -4283,7 +4354,7 @@ mod tests {
         let sweep_start = Instant::now();
         for i in 0..100 {
             if i % 2 == 0 {
-                let _ = collision.sweep(FEET_HULL_STANDING, start, end);
+                let _ = collision.sweep(FEET_HULL_STANDING, ship_start, ship_end);
             } else {
                 let _ = collision.sweep(FEET_HULL_STANDING, rock_from, rock_to);
             }

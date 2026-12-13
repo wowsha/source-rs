@@ -57,18 +57,20 @@
 //! and their conservatism. Terrain triangles are world-space
 //! (brush-model placements applied), with per-triangle AABBs.
 //!
-//! Static-prop meshes (world-space triangles appended via
-//! [`CollisionWorld::add_collision_mesh`]) trace through the same
-//! triangle path, tagged [`CollisionSource::Prop`]. Triangle
-//! broadphase is a uniform XY spatial grid ([`GRID_CELL_SIZE`]
-//! units): each triangle is indexed into every cell its XY AABB
-//! overlaps, the grid is built by [`CollisionWorld::finalize`]
-//! (once, after terrain construction and after all prop meshes
-//! are added; `from_bsp` finalizes internally), and queries only
-//! visit cells overlapped by the swept hull / query point —
-//! ~117k terrain+prop triangles would otherwise make every
-//! sweep a linear scan. Unfinalized worlds (synthetic tests)
-//! fall back to the linear scan. Brush broadphase remains a
+//! Static props collide as one oriented bounding box (OBB) per
+//! instance ([`CollisionWorld::add_collision_obb`], from the
+//! model's local AABB transformed by the prop pose), tagged
+//! [`CollisionSource::Prop`] — convex solids like Source's
+//! VPhysics prop collision, not the concave render triangle
+//! soup (whose interior creases wedged the player). `add_collision_mesh`
+//! remains for synthetic callers. Triangle and OBB broadphase is
+//! a uniform XY spatial grid ([`GRID_CELL_SIZE`] units): each
+//! entry is indexed into every cell its XY AABB overlaps, the
+//! grids are built by [`CollisionWorld::finalize`] (once, after
+//! terrain construction and after all props are added; `from_bsp`
+//! finalizes internally), and queries only visit cells overlapped
+//! by the swept hull / query point. Unfinalized worlds (synthetic
+//! tests) fall back to linear scans. Brush broadphase remains a
 //! linear scan over solid-brush AABBs. Malformed
 //! brushes (bad side/plane ranges, degenerate normals) are
 //! skipped and counted in [`CollisionStats::brushes_skipped`];
@@ -128,6 +130,8 @@ pub struct CollisionStats {
     /// `add_collision_mesh` calls (prop-sourced) that added at
     /// least one triangle.
     pub prop_meshes: usize,
+    /// Prop-sourced OBB colliders added via `add_collision_obb`.
+    pub prop_obbs: usize,
 }
 
 /// Returns a reason when a brush entity must not contribute player collision.
@@ -199,8 +203,9 @@ pub enum CollisionSource {
     /// Displacement terrain triangle from the BSP.
     #[default]
     Terrain,
-    /// Static-prop triangle; the payload is the prop instance index
-    /// in the map's `prps` list (as passed to `add_collision_mesh`).
+    /// Static-prop collider (OBB, or a triangle from
+    /// `add_collision_mesh`); the payload is the prop instance
+    /// index in the map's `prps` list.
     Prop(u32),
     /// Analytic brush hit (no triangle involved).
     Brush,
@@ -220,12 +225,62 @@ struct CollisionTri {
     source: CollisionSource,
 }
 
+/// One oriented bounding box collider (a static prop instance):
+/// local box `[-half, half]` mapped to world by
+/// `world = rotation * local + center`, with `rotation`
+/// orthonormal. `planes` are the six world-space face planes
+/// (outward normals, `n·x <= dist` inside) so the exact brush
+/// clipping sweep applies unchanged; `mins`/`maxs` are the world
+/// AABB for broadphase. Convexity means no interior creases.
+#[derive(Debug, Clone, PartialEq)]
+struct ObbCollider {
+    center: Vec3,
+    half: Vec3,
+    rotation: Mat3,
+    /// `rotation.transpose()` (the inverse, rotation orthonormal).
+    inv_rotation: Mat3,
+    planes: Vec<BrushPlane>,
+    mins: Vec3,
+    maxs: Vec3,
+    source: CollisionSource,
+}
+
+impl ObbCollider {
+    /// Highest world Z of the box along the vertical line `(x, y)`
+    /// (the top of the box there), by intersecting that line with
+    /// the box in local space: as world Z varies the local point
+    /// moves along `inv_rotation * +Z`, and each local axis gives
+    /// a linear Z interval from `|q_i| <= half_i`.
+    fn top_at(&self, x: f32, y: f32) -> Option<f32> {
+        let origin_local =
+            self.inv_rotation * Vec3::new(x - self.center.x, y - self.center.y, -self.center.z);
+        let dir_local = self.inv_rotation * Vec3::Z;
+        let origin = [origin_local.x, origin_local.y, origin_local.z];
+        let dir = [dir_local.x, dir_local.y, dir_local.z];
+        let half = [self.half.x, self.half.y, self.half.z];
+        let (mut lo, mut hi) = (f32::NEG_INFINITY, f32::INFINITY);
+        for i in 0..3 {
+            if dir[i].abs() < 1e-12 {
+                if origin[i].abs() > half[i] {
+                    return None;
+                }
+                continue;
+            }
+            let z1 = (-half[i] - origin[i]) / dir[i];
+            let z2 = (half[i] - origin[i]) / dir[i];
+            lo = lo.max(z1.min(z2));
+            hi = hi.min(z1.max(z2));
+        }
+        (hi.is_finite() && lo <= hi).then_some(hi)
+    }
+}
+
 /// One brush that a diagnostic sweep touched (used by tests/tools to map an
-/// invisible blocker back to its owning entity). For triangle hits
-/// `model_index == TERRAIN_MODEL_INDEX` and `brush_index` is the
-/// triangle index (see [`TERRAIN_MODEL_INDEX`]); `source` is
-/// [`CollisionSource::Terrain`] or `Prop(index)` there and
-/// [`CollisionSource::Brush`] for brush hits.
+/// invisible blocker back to its owning entity). For triangle and
+/// OBB hits `model_index == TERRAIN_MODEL_INDEX` and `brush_index`
+/// is the triangle index (terrain) or OBB index (prop) (see
+/// [`TERRAIN_MODEL_INDEX`]); `source` is [`CollisionSource::Terrain`]
+/// or `Prop(index)` there and [`CollisionSource::Brush`] for brush hits.
 #[derive(Debug, Clone, Copy)]
 pub struct DebugHit {
     pub brush_index: u32,
@@ -269,7 +324,11 @@ impl TriangleGrid {
     }
 
     fn insert(&mut self, index: u32, tri: &CollisionTri) {
-        let ((x0, y0), (x1, y1)) = grid_cell_range(tri.mins, tri.maxs);
+        self.insert_box(index, tri.mins, tri.maxs);
+    }
+
+    fn insert_box(&mut self, index: u32, mins: Vec3, maxs: Vec3) {
+        let ((x0, y0), (x1, y1)) = grid_cell_range(mins, maxs);
         // Triangle AABBs come from finite vertex checks upstream,
         // so cell counts stay sane; saturating i64 math keeps the
         // loop overflow-free even on absurd coordinates.
@@ -334,6 +393,11 @@ pub struct CollisionWorld {
     /// Spatial grid over `triangles`; `None` until `finalize`
     /// (queries then fall back to a linear scan).
     grid: Option<TriangleGrid>,
+    /// Static-prop OBB colliders (one per prop instance).
+    obbs: Vec<ObbCollider>,
+    /// Spatial grid over `obbs` by world AABB; `None` until
+    /// `finalize` (queries then fall back to a linear scan).
+    obb_grid: Option<TriangleGrid>,
     stats: CollisionStats,
 }
 
@@ -464,18 +528,38 @@ fn player_solid(contents: i32) -> bool {
     contents & MASK_PLAYERSOLID_BRUSHONLY != 0
 }
 
+/// How deeply (Hammer units, minimum over face planes of the
+/// hull-expanded start margin) a hull must penetrate an OBB
+/// before it counts as startsolid inside it. OBBs approximate
+/// irregular prop surfaces: a hull resting on the real surface
+/// can sit a few units below the box's top face (empty AABB
+/// corners), which must read as standing on the surface — the
+/// height clamp then snaps it to the top — not as embedded.
+/// Deeper penetration (teleport/spawn inside the volume) is
+/// startsolid as usual. Brushes ignore this margin.
+const OBB_STARTSOLID_SLOP: f32 = 4.0;
+
 /// Outcome of sweeping one brush.
 enum BrushOutcome {
     None,
-    Hit { fraction: f32, normal: Vec3 },
-    StartSolid { allsolid: bool },
+    Hit {
+        fraction: f32,
+        normal: Vec3,
+    },
+    StartSolid {
+        allsolid: bool,
+        /// Minimum hull-expanded plane margin at `start`
+        /// (penetration depth when startsolid; >0 inside).
+        margin: f32,
+    },
 }
 
-/// SDK `DM_ClipBoxToBrush` against one convex brush, with the
-/// tolerance band treated as "touching, not inside" so a hull
-/// resting on a floor and sliding along it is not startsolid.
-fn sweep_brush(
-    brush: &SolidBrush,
+/// SDK `DM_ClipBoxToBrush` against one convex polyhedron given
+/// by its planes (brush or OBB faces), with the tolerance band
+/// treated as "touching, not inside" so a hull resting on a floor
+/// and sliding along it is not startsolid.
+fn sweep_planes(
+    planes: &[BrushPlane],
     hull_mins: Vec3,
     hull_maxs: Vec3,
     point_hull: bool,
@@ -488,8 +572,9 @@ fn sweep_brush(
     let mut clip_found = false;
     let mut startout = false;
     let mut getout = false;
+    let mut min_margin = f32::INFINITY;
 
-    for plane in &brush.planes {
+    for plane in planes {
         if point_hull && plane.bevel {
             continue;
         }
@@ -511,6 +596,7 @@ fn sweep_brush(
             // wall at fraction 0.
             return BrushOutcome::None;
         }
+        min_margin = min_margin.min(-d1);
         if d1 > -EPS {
             startout = true;
         }
@@ -546,7 +632,10 @@ fn sweep_brush(
     }
 
     if !startout {
-        return BrushOutcome::StartSolid { allsolid: !getout };
+        return BrushOutcome::StartSolid {
+            allsolid: !getout,
+            margin: min_margin,
+        };
     }
     if clip_found && enterfrac < leavefrac && enterfrac < 1.0 {
         BrushOutcome::Hit {
@@ -990,7 +1079,7 @@ impl CollisionWorld {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.brushes.is_empty() && self.triangles.is_empty()
+        self.brushes.is_empty() && self.triangles.is_empty() && self.obbs.is_empty()
     }
 
     /// Number of solid brushes kept for tracing.
@@ -1021,10 +1110,17 @@ impl CollisionWorld {
         self.triangles.len()
     }
 
-    /// Number of XY grid cells in the finalized spatial grid
-    /// (0 when unfinalized).
+    /// Number of OBB colliders stored (one per prop instance).
+    pub fn obb_count(&self) -> usize {
+        self.obbs.len()
+    }
+
+    /// Number of XY grid cells in the finalized spatial grids
+    /// (triangle + OBB; 0 when unfinalized).
     pub fn grid_cell_count(&self) -> usize {
-        self.grid.as_ref().map_or(0, |grid| grid.cells.len())
+        let tris = self.grid.as_ref().map_or(0, |grid| grid.cells.len());
+        let obbs = self.obb_grid.as_ref().map_or(0, |grid| grid.cells.len());
+        tris + obbs
     }
 
     /// Append a world-space triangle mesh (e.g. one static-prop
@@ -1100,13 +1196,105 @@ impl CollisionWorld {
         added
     }
 
-    /// (Re)build the triangle XY spatial grid over every triangle
+    /// Add one oriented bounding box collider: the local box
+    /// `[-half_extents, half_extents]` mapped to world by
+    /// `rotation * local + center`. `rotation` must be orthonormal
+    /// (e.g. from `entity_angle_matrix`); its transpose is used as
+    /// the inverse. Returns false (adding nothing) on non-finite
+    /// input, negative half extents, or a degenerate axis.
+    /// Sweeps test the box's six world face planes with the brush
+    /// clipper (the world-space image of a local-space slab test,
+    /// exact for box hulls); `terrain_height_at` intersects the
+    /// vertical line in local space. When the OBB grid is live it
+    /// is extended incrementally by the box's world AABB.
+    pub fn add_collision_obb(
+        &mut self,
+        center: Vec3,
+        half_extents: Vec3,
+        rotation: Mat3,
+        source: CollisionSource,
+    ) -> bool {
+        if !center.is_finite() || !half_extents.is_finite() || !rotation.is_finite() {
+            return false;
+        }
+        // Negative half extents are malformed.
+        if half_extents.x < 0.0 || half_extents.y < 0.0 || half_extents.z < 0.0 {
+            return false;
+        }
+        let mut planes = Vec::with_capacity(6);
+        for (axis, half) in [
+            (Vec3::X, half_extents.x),
+            (Vec3::Y, half_extents.y),
+            (Vec3::Z, half_extents.z),
+        ] {
+            let normal = rotation * axis;
+            if !normal.is_finite() || normal.length_squared() < 1e-12 {
+                return false;
+            }
+            let dist = normal.dot(center);
+            planes.push(BrushPlane {
+                normal,
+                dist: dist + half,
+                bevel: false,
+            });
+            planes.push(BrushPlane {
+                normal: -normal,
+                dist: -dist + half,
+                bevel: false,
+            });
+        }
+        let mut mins = Vec3::splat(f32::INFINITY);
+        let mut maxs = Vec3::splat(f32::NEG_INFINITY);
+        for sx in [-1.0f32, 1.0] {
+            for sy in [-1.0f32, 1.0] {
+                for sz in [-1.0f32, 1.0] {
+                    let corner = center
+                        + rotation
+                            * Vec3::new(
+                                sx * half_extents.x,
+                                sy * half_extents.y,
+                                sz * half_extents.z,
+                            );
+                    mins = mins.min(corner);
+                    maxs = maxs.max(corner);
+                }
+            }
+        }
+        if !mins.is_finite() || !maxs.is_finite() {
+            return false;
+        }
+        let index = self.obbs.len() as u32;
+        self.obbs.push(ObbCollider {
+            center,
+            half: half_extents,
+            rotation,
+            inv_rotation: rotation.transpose(),
+            planes,
+            mins,
+            maxs,
+            source,
+        });
+        if let Some(grid) = &mut self.obb_grid {
+            grid.insert_box(index, mins, maxs);
+        }
+        if matches!(source, CollisionSource::Prop(_)) {
+            self.stats.prop_obbs += 1;
+        }
+        true
+    }
+
+    /// (Re)build the XY spatial grids over every triangle and OBB
     /// currently stored and return the occupied cell count.
-    /// `from_bsp` calls this internally; callers appending prop
-    /// meshes should call it once afterwards so queries inspect
-    /// only cells overlapped by the swept hull / query point.
+    /// `from_bsp` calls this internally; callers appending props
+    /// should call it once afterwards so queries inspect only
+    /// cells overlapped by the swept hull / query point.
     pub fn finalize(&mut self) -> usize {
         self.grid = Some(TriangleGrid::build(&self.triangles));
+        let mut obb_grid = TriangleGrid::default();
+        for (index, obb) in self.obbs.iter().enumerate() {
+            obb_grid.insert_box(index as u32, obb.mins, obb.maxs);
+        }
+        self.obb_grid = Some(obb_grid);
         self.grid_cell_count()
     }
 
@@ -1120,15 +1308,26 @@ impl CollisionWorld {
         }
     }
 
+    /// OBB indices to test for a query box: grid candidates when
+    /// finalized, otherwise every OBB (linear fallback).
+    fn obb_candidates(&self, mins: Vec3, maxs: Vec3) -> Vec<u32> {
+        match &self.obb_grid {
+            Some(grid) => grid.candidates(mins, maxs),
+            None => (0..self.obbs.len() as u32).collect(),
+        }
+    }
+
     /// Highest walkable surface height at `(x, y)` across *all*
-    /// collision triangles (displacement terrain and static
-    /// props — standing on a ship deck or crate top counts):
+    /// collision geometry (displacement terrain triangles and
+    /// prop OBBs — standing on a ship deck or crate top counts):
     /// every triangle whose XY bounding box contains the point
     /// contributes its barycentric height (XY-projected
     /// barycentrics, so vertical-ish triangles with a near-zero XY
-    /// determinant are skipped), and the maximum wins — layered
-    /// or folded surfaces report their top. `None` when no
-    /// triangle covers the point (or the point is non-finite).
+    /// determinant are skipped), every OBB whose XY footprint
+    /// contains the point contributes its top (vertical line
+    /// intersected with the box in local space), and the maximum
+    /// wins. `None` when nothing covers the point (or the point
+    /// is non-finite).
     pub fn terrain_height_at(&self, x: f32, y: f32) -> Option<f32> {
         if !x.is_finite() || !y.is_finite() {
             return None;
@@ -1170,6 +1369,26 @@ impl CollisionWorld {
                 }
             }
         }
+        // Prop OBB tops at this XY (point-cell candidates when
+        // finalized, every OBB otherwise).
+        let owned_obbs: Vec<u32>;
+        let obb_indices: &[u32] = match &self.obb_grid {
+            Some(grid) => grid.at(x, y),
+            None => {
+                owned_obbs = (0..self.obbs.len() as u32).collect();
+                &owned_obbs
+            }
+        };
+        for &index in obb_indices {
+            let Some(obb) = self.obbs.get(index as usize) else {
+                continue;
+            };
+            if let Some(z) = obb.top_at(x, y)
+                && z.is_finite()
+            {
+                best = Some(best.map_or(z, |current| current.max(z)));
+            }
+        }
         best
     }
 
@@ -1196,7 +1415,7 @@ impl CollisionWorld {
             {
                 continue;
             }
-            match sweep_brush(brush, hull_mins, hull_maxs, point_hull, start, end) {
+            match sweep_planes(&brush.planes, hull_mins, hull_maxs, point_hull, start, end) {
                 BrushOutcome::None => {}
                 BrushOutcome::StartSolid { .. } => hits.push(DebugHit {
                     brush_index: brush.brush_index,
@@ -1276,6 +1495,43 @@ impl CollisionWorld {
                 }
             }
         }
+        // OBB hits after the brush and triangle hits, in OBB
+        // order, sentinel-tagged like triangles (source carries
+        // the prop index; `brush_index` is the OBB index).
+        if !self.obbs.is_empty() {
+            for index in self.obb_candidates(swept_mins, swept_maxs) {
+                let Some(obb) = self.obbs.get(index as usize) else {
+                    continue;
+                };
+                if !aabb_overlap(obb.mins, obb.maxs, swept_mins, swept_maxs) {
+                    continue;
+                }
+                match sweep_planes(&obb.planes, hull_mins, hull_maxs, point_hull, start, end) {
+                    BrushOutcome::None => {}
+                    // Shallow OBB penetration is surface slop, not
+                    // embedded (matches `sweep`).
+                    BrushOutcome::StartSolid { margin, .. } if margin <= OBB_STARTSOLID_SLOP => {}
+                    BrushOutcome::StartSolid { .. } => hits.push(DebugHit {
+                        brush_index: index,
+                        model_index: TERRAIN_MODEL_INDEX,
+                        fraction: 0.0,
+                        normal: Vec3::ZERO,
+                        mins: obb.mins,
+                        maxs: obb.maxs,
+                        source: obb.source,
+                    }),
+                    BrushOutcome::Hit { fraction, normal } => hits.push(DebugHit {
+                        brush_index: index,
+                        model_index: TERRAIN_MODEL_INDEX,
+                        fraction,
+                        normal,
+                        mins: obb.mins,
+                        maxs: obb.maxs,
+                        source: obb.source,
+                    }),
+                }
+            }
+        }
         hits
     }
 
@@ -1304,6 +1560,8 @@ impl CollisionWorld {
                 brushes: Vec::new(),
                 triangles: Vec::new(),
                 grid: None,
+                obbs: Vec::new(),
+                obb_grid: None,
                 stats,
             });
         }
@@ -1467,6 +1725,8 @@ impl CollisionWorld {
             brushes: solid,
             triangles: terrain,
             grid: None,
+            obbs: Vec::new(),
+            obb_grid: None,
             stats,
         };
         // Build the spatial grid once, here, so BSP worlds are
@@ -1502,6 +1762,8 @@ impl CollisionWorld {
             brushes,
             triangles: Vec::new(),
             grid: None,
+            obbs: Vec::new(),
+            obb_grid: None,
             stats,
         }
     }
@@ -1545,10 +1807,11 @@ impl CollisionQuery for CollisionWorld {
             {
                 continue;
             }
-            match sweep_brush(brush, hull_mins, hull_maxs, point_hull, start, end) {
+            match sweep_planes(&brush.planes, hull_mins, hull_maxs, point_hull, start, end) {
                 BrushOutcome::None => {}
                 BrushOutcome::StartSolid {
                     allsolid: brush_allsolid,
+                    ..
                 } => {
                     startsolid = true;
                     allsolid |= brush_allsolid;
@@ -1594,6 +1857,43 @@ impl CollisionQuery for CollisionWorld {
                     {
                         best_fraction = fraction;
                         best_normal = normal;
+                    }
+                }
+            }
+        }
+
+        // Prop OBBs: convex solids swept with the brush clipper
+        // against their six world planes (merged like brushes, so
+        // a hull starting inside a prop box is startsolid).
+        if !self.obbs.is_empty() {
+            for index in self.obb_candidates(swept_mins, swept_maxs) {
+                let Some(obb) = self.obbs.get(index as usize) else {
+                    continue;
+                };
+                if !aabb_overlap(obb.mins, obb.maxs, swept_mins, swept_maxs) {
+                    continue;
+                }
+                match sweep_planes(&obb.planes, hull_mins, hull_maxs, point_hull, start, end) {
+                    BrushOutcome::None => {}
+                    // Shallow penetration (<= slop on the nearest
+                    // face, e.g. resting a few units below the
+                    // approximated top face) is standing on the
+                    // surface, not embedded: ignore this OBB.
+                    BrushOutcome::StartSolid { margin, .. } if margin <= OBB_STARTSOLID_SLOP => {}
+                    BrushOutcome::StartSolid {
+                        allsolid: obb_allsolid,
+                        ..
+                    } => {
+                        startsolid = true;
+                        allsolid |= obb_allsolid;
+                        best_fraction = 0.0;
+                        best_normal = Vec3::ZERO;
+                    }
+                    BrushOutcome::Hit { fraction, normal } => {
+                        if !startsolid && fraction < best_fraction {
+                            best_fraction = fraction;
+                            best_normal = normal;
+                        }
                     }
                 }
             }
@@ -2259,6 +2559,192 @@ mod tests {
             trace.fraction, 1.0,
             "beside the box must be clear: {trace:?}"
         );
+    }
+
+    // ---------- prop OBBs (synthetic) ----------
+
+    #[test]
+    fn prop_obb_lands_blocks_and_reports_startsolid() {
+        let mut world = CollisionWorld::empty();
+        // Malformed OBBs are rejected.
+        assert!(!world.add_collision_obb(
+            Vec3::ZERO,
+            Vec3::new(-1.0, 1.0, 1.0),
+            Mat3::IDENTITY,
+            CollisionSource::Prop(7)
+        ));
+        assert!(!world.add_collision_obb(
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::ONE,
+            Mat3::IDENTITY,
+            CollisionSource::Prop(7)
+        ));
+        assert_eq!(world.obb_count(), 0);
+
+        // Axis-aligned box: x/y ±32, z 0..50 (same box as the
+        // triangle-mesh test above, now one convex collider).
+        assert!(world.add_collision_obb(
+            Vec3::new(0.0, 0.0, 25.0),
+            Vec3::new(32.0, 32.0, 25.0),
+            Mat3::IDENTITY,
+            CollisionSource::Prop(7)
+        ));
+        assert_eq!(world.obb_count(), 1);
+        assert_eq!(world.stats().prop_obbs, 1);
+        assert!(world.finalize() > 0, "OBB grid cells");
+
+        let height = world.terrain_height_at(0.0, 0.0);
+        assert!(
+            height.is_some_and(|z| (z - 50.0).abs() < 1e-4),
+            "OBB top height: {height:?}"
+        );
+        assert_eq!(world.terrain_height_at(100.0, 100.0), None);
+        assert_eq!(
+            <CollisionWorld as CollisionQuery>::terrain_height(&world, 0.0, 0.0),
+            height
+        );
+
+        // Down sweep lands on the top face.
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(0.0, 0.0, 150.0),
+            Vec3::new(0.0, 0.0, -50.0),
+        );
+        assert!(
+            (trace.fraction - 0.5).abs() < 0.002,
+            "down fraction {}",
+            trace.fraction
+        );
+        assert!(
+            (trace.normal - Vec3::Z).length() < 1e-6,
+            "{:?}",
+            trace.normal
+        );
+        assert!((trace.end.z - 50.0).abs() < 0.1, "end {:?}", trace.end);
+        assert!(!trace.startsolid, "{trace:?}");
+
+        // Horizontal sweep blocks on the west face.
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(-100.0, 0.0, 25.0),
+            Vec3::new(100.0, 0.0, 25.0),
+        );
+        assert!(
+            (trace.fraction - 52.0 / 200.0).abs() < 0.002,
+            "side fraction {}",
+            trace.fraction
+        );
+        assert!(
+            (trace.normal + Vec3::X).length() < 1e-6,
+            "{:?}",
+            trace.normal
+        );
+        assert!(!trace.startsolid);
+
+        // debug_hits tag the OBB hit (sentinel model, OBB index 0).
+        let hits = world.debug_hits(
+            feet_hull(),
+            Vec3::new(0.0, 0.0, 150.0),
+            Vec3::new(0.0, 0.0, -50.0),
+        );
+        assert!(
+            hits.iter().any(|h| h.model_index == TERRAIN_MODEL_INDEX
+                && h.brush_index == 0
+                && h.source == CollisionSource::Prop(7)),
+            "OBB debug hit missing: {hits:?}"
+        );
+
+        // Inside the box: startsolid (allsolid when trapped).
+        let inside = world.sweep(
+            feet_hull(),
+            Vec3::new(0.0, 0.0, 25.0),
+            Vec3::new(0.0, 0.0, 25.0),
+        );
+        assert_eq!(inside.fraction, 0.0);
+        assert!(
+            inside.startsolid && inside.allsolid,
+            "inside OBB: {inside:?}"
+        );
+        let exiting = world.sweep(
+            feet_hull(),
+            Vec3::new(0.0, 0.0, 25.0),
+            Vec3::new(300.0, 0.0, 25.0),
+        );
+        assert!(
+            exiting.startsolid && !exiting.allsolid,
+            "exiting: {exiting:?}"
+        );
+
+        // Shallow penetration (feet 3u below the top face, as when
+        // standing on a real surface a few units below the
+        // approximated OBB top) is surface slop, not embedded:
+        // not startsolid, and walking out of the box succeeds.
+        let shallow = Vec3::new(0.0, 0.0, 47.0);
+        let resting = world.sweep(feet_hull(), shallow, shallow);
+        assert!(!resting.startsolid, "shallow OBB penetration: {resting:?}");
+        let out = world.sweep(feet_hull(), shallow, shallow + Vec3::X * 200.0);
+        assert_eq!(
+            out.fraction, 1.0,
+            "walk out of shallow penetration: {out:?}"
+        );
+    }
+
+    #[test]
+    fn prop_obb_rotated_45_blocks_at_expected_plane() {
+        let mut world = CollisionWorld::empty();
+        let rotation = Mat3::from_rotation_z(std::f32::consts::FRAC_PI_4);
+        assert!(world.add_collision_obb(
+            Vec3::new(0.0, 0.0, 25.0),
+            Vec3::new(32.0, 32.0, 25.0),
+            rotation,
+            CollisionSource::Prop(3)
+        ));
+        world.finalize();
+
+        // Top stays the horizontal plane z=50 under yaw rotation.
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(0.0, 0.0, 150.0),
+            Vec3::new(0.0, 0.0, -50.0),
+        );
+        assert!(
+            (trace.fraction - 0.5).abs() < 0.002 && (trace.end.z - 50.0).abs() < 0.1,
+            "rotated top landing: {trace:?}"
+        );
+        assert!(
+            (trace.normal - Vec3::Z).length() < 1e-6,
+            "{:?}",
+            trace.normal
+        );
+
+        // Height query follows the rotated footprint (diamond with
+        // vertices at ±45.25): (40,0) is inside, (32,32) and
+        // (50,0) are outside.
+        assert_eq!(world.terrain_height_at(0.0, 0.0), Some(50.0));
+        assert_eq!(world.terrain_height_at(40.0, 0.0), Some(50.0));
+        assert_eq!(world.terrain_height_at(50.0, 0.0), None);
+        assert_eq!(world.terrain_height_at(32.0, 32.0), None);
+
+        // +X sweep meets a 45° face: expanded-plane crossing at
+        // fraction ~0.3067 (hull corner vs the (-cos45,-sin45)
+        // face), normal on that face's normal.
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(-200.0, 0.0, 25.0),
+            Vec3::new(200.0, 0.0, 25.0),
+        );
+        assert!(
+            (trace.fraction - 0.3067).abs() < 0.002,
+            "rotated face fraction {}",
+            trace.fraction
+        );
+        let diag = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            (trace.normal.x + diag).abs() < 1e-4 && (trace.normal.y.abs() - diag).abs() < 1e-4,
+            "rotated face normal {:?}",
+            trace.normal
+        );
+        assert!(!trace.startsolid, "{trace:?}");
     }
 
     // ---------- synthetic BSP through from_bsp ----------
