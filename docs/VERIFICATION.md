@@ -17,10 +17,10 @@ Authorities: shipped bytes > Source SDK 2013 > VDC wiki > noclip.website.
 |---|---|---|
 | Game build | Half-Life 2 (20th Anniversary), Source 1 | install tree at `D:\SteamLibrary\steamapps\common\Half-Life 2` |
 | Content roots | `hl2`, `hl2_complete`, `episodic`, `ep2`, `lostcoast`, `hl2mp`, `platform` | directory listing |
-| Maps | loose `hl2\maps\*.bsp`, not VPK-packed | directory listing |
+| Maps | loose `hl2\maps\*.bsp`, not VPK-packed — 79 files: 76 × BSP v20, 2 × BSP v19 (`intro.bsp`, `credits.bsp`), 1 × 0 bytes | directory listing + header scan |
 | Largest map | `d3_citadel_02.bsp` ≈ 86,920,996 B | directory listing |
 | Broken map | `d2_coast_02.bsp` is **0 bytes** | directory listing — must fail gracefully |
-| Archives | VPK v1, multi-chunk (`hl2_textures_000..011.vpk`, `hl2_misc_*`, `hl2_sound_*`) | directory listing |
+| Archives | **VPK v2** (verified: all `*_dir.vpk` headers report version 2), multi-chunk (`hl2_textures_000..011.vpk`, `hl2_misc_*`, `hl2_sound_*`); v1 layout also supported by the reader | binary header + tree-size arithmetic |
 | SDK tools present | `bin\vbspinfo.exe`, `vpk.exe`, `bsppack.exe`, `studiomdl.exe`, `vtex*.dll` | directory listing |
 
 ## V2. BSP container
@@ -29,7 +29,7 @@ Verified on `hl2\maps\d1_trainstation_01.bsp`:
 
 | Fact | Value |
 |---|---|
-| Magic / version | `VBSP` / **20** |
+| Magic / version | `VBSP` / **20** in 76 maps, **19** in `intro.bsp`/`credits.bsp` (same container, older lumps) |
 | Lump directory | 64 entries × 16 B (offset i32, length i32, version i32, 4 B unused) |
 | `LUMP_GAME_LUMP` index | **35** (off 23,150,976; len 84,666; ver 0) |
 
@@ -97,6 +97,15 @@ detailPropCount × 52-byte records
 ```
 
 So this map's ground clutter is **1010 sprite detail props** and zero model details.
+
+### V3.3 Sub-lump placement and detail lighting
+
+| Fact | Value | Evidence |
+|---|---|---|
+| Sub-lump payload location | **Inside** lump 35's declared range, contiguous after the directory header; last sub-lump ends exactly at `lumpStart + lumpLen` | `d1_trainstation_01`: 68 + 52,756 + 4 + 4 + 31,834 = 84,666 = lump length |
+| `fileofs` base | Absolute from file start | first entry 23,151,044 = 23,150,976 + 68 |
+| `tlpd`/`hlpd` | Not always stubs: `u32 count` + `count × 5-byte` records (`ColorRGBExp32` + `u8 style`, SDK `DetailPropLightstylesLump_t`) | `d1_canals_03.bsp` `tlpd` len 24 = 4 + 4×5; empty (len 4) in 21/22 maps |
+| Presence | `tlpd` non-empty in 57/78 maps, `hlpd` in 56/78 | all-map census |
 
 ## V4. Player movement constants (SDK 2013)
 

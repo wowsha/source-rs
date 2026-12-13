@@ -24,7 +24,7 @@ Valve's DLLs or toolchain.
 | # | Decision | Value | Locked |
 |---|----------|-------|--------|
 | D1 | v1 scope | Map viewer / free exploration. No gameplay sim. | 2026-12-13 |
-| D2 | Content target | Half-Life 2 (20th Anniversary build), Source 1, BSP v20/21, VPK v1 | 2026-12-13 |
+| D2 | Content target | Half-Life 2 (20th Anniversary build), Source 1, BSP v19/20/21, VPK **v2** (v1 also supported) | 2026-12-13 |
 | D3 | Later content | HL2 episodes, EP2, Lost Coast, Portal, CS:S — *after* all of HL2 works | 2026-12-13 |
 | D4 | Fidelity | Visual + feel parity; clean internals; not bit-exact, not demo-compatible | 2026-12-13 |
 | D5 | Platforms | Windows, Linux, macOS desktop (native). No web/wasm in v1. | 2026-12-13 |
@@ -48,7 +48,7 @@ The user's own install:
 ```
 D:\SteamLibrary\steamapps\common\Half-Life 2
 ├─ hl2\maps\*.bsp            loose BSP v20/21 (largest: d3_citadel_02.bsp ≈ 86 MB)
-├─ hl2\*.vpk                 textures / sounds / misc (VPK v1, multi-chunk)
+├─ hl2\*.vpk                 textures / sounds / misc (VPK v2, multi-chunk)
 ├─ hl2_complete\             combined 20th-anniversary app (later)
 ├─ platform\platform_misc_*.vpk
 ├─ episodic\, ep2\, lostcoast\, hl2mp\
@@ -65,7 +65,7 @@ content, and no test fixture is a real map file. Tests that need real content ar
 ## 3. In scope for v1
 
 - BSP v20/21: lumps, entities, brush faces, displacements, lightmaps, PVS, cubemap indices.
-- VPK v1: `_dir.vpk` tree, multi-chunk archives, preload bytes.
+- VPK v2 (`_dir.vpk` tree, multi-chunk archives, preload bytes); v1 layout also parsed.
 - VTF 7.x: DXT1/3/5, BGR888/BGRA8888, paletted, HDR variants; mip chains; cubemaps.
 - VMT: KeyValues, shader-name dispatch, the parameter subset that defines the look.
 - MDL/VVD/VTX: enough to draw `prop_static` meshes at their spawn transform.
@@ -185,7 +185,7 @@ Most relevant files (paths under `src/SourceEngine/`):
 | File | Why it matters to us |
 |------|----------------------|
 | `BSPFile.ts` (~89 KB) | Lump parsing, face/displacement/vis reconstruction, lightmap layout |
-| `VPK.ts` | VPK v1 tree + multi-chunk archive resolution |
+| `VPK.ts` | VPK v1/v2 tree + multi-chunk archive resolution |
 | `VTF.ts` | VTF header, formats, cubemaps, mip handling |
 | `VMT.ts` | KeyValues + shader-parameter extraction |
 | `Studio.ts` (~105 KB) | MDL/VVD/VTX mesh extraction, bones, LODs |

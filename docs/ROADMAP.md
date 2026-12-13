@@ -118,7 +118,7 @@ Prior art: `https://github.com/magcius/noclip.website` (MIT, Copyright 2018 Jasp
 
 | Milestone | noclip file (`src/SourceEngine/…`) | Cross-check when blocked on |
 |---|---|---|
-| M0 | `VPK.ts` | VPK v1 directory layout, path normalization, mount precedence (R-16). |
+| M0 | `VPK.ts` | VPK v1/v2 directory layout (shipped HL2 packs are v2), path normalization, mount precedence (R-16). |
 | M0–M1 | `BSPFile.ts` | Lump table decoding, version handling (spike S1). |
 | M1 | `BSPFile.ts` | Face/leaf/texinfo interpretation for first meshing; what counts as a renderable surface. |
 | M2 | `VTF.ts`, `VMT.ts` | DXT/HDR decode order, VMT shader/slot semantics (spike S2). |

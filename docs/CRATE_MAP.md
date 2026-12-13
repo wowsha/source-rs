@@ -70,10 +70,10 @@ Key public types are listed per crate; detailed semantics live in the sibling do
 
 | Crate | Responsibility | Key public types | Depends on | Used by | Spec |
 |---|---|---|---|---|---|
-| `engine-core` | Math wrapper over `glam`, units, time, IDs, shared error kinds | `Vec3`/`Mat4` aliases, `WorldPos` (Hammer units), `HashId<T>`, `EntityId`, `ClusterId`, `LeafId`; `Instant`/`Duration` wrappers; `CoreError` | `glam`, `thiserror` | (almost) every crate | `WORLD.md`, `PLAYER.md` |
-| `asset-kv` | KeyValues parser shared by VMT, BSP entity lump, and config files | `KvDocument`, `KvValue` (`Str`/`Int`/`Float`/`Bool`/`List`/`Object`), `kv::parse(&str) -> Result<_, KvError>` | `engine-core` (errors/ids only, or none) | `asset-vmt`, `asset-bsp`, `engine-cvars`, `xtask` | `FORMATS.md` |
-| `asset-vpk` | Read-only VPK v1 (and v2 if trivially compatible) archives; path normalization; precedence across mounted packs | `VpkArchive`, `VpkMount` (ordered pack list), `VpkEntry`, `open_mount(&[PathBuf])` | `engine-core`, `memmap2` (optional behind feature), `std::fs` | `engine-assets`, `xtask`, `testkit` | `FORMATS.md` |
-| `asset-bsp` | Parse BSP v20/v21: header, lump directory, lumps into typed tables | `BspFile`, `BspHeader`, `LumpKind`, `BspLump<T>`; typed lump structs (`BModel`, `CurveNode`, `Node`, `Leaf`, `Face`, `TexInfo`, `DispInfo`, `Entity` via `asset-kv`) | `engine-core`, `asset-kv`, `bytemuck` (checked casts) | `engine-world`, `xtask`, `testkit` | `FORMATS.md`, `WORLD.md` |
+| `engine-core` | Thin foundation: units, id newtypes, shared error kinds (M0). Math aliases over `glam` land in M1. | `FaceId`/`LeafId`/`ClusterId`/`EntityId`/`ModelId`, `units::{METERS_PER_UNIT,to_meters,to_units}`, `CoreError` | `thiserror` | (almost) every crate | `WORLD.md`, `PLAYER.md` |
+| `asset-kv` | KeyValues parser shared by VMT, BSP entity lump, and config files | `KvDocument`, `KvObject`, `KvValue::{Str,Object}` (scalars keep exact text; `Int`/`Float` exist for construction), `kv::parse(&str)`, `get_str/get_f32/get_i64/get_object` | `engine-core` (errors/ids only, or none) | `asset-vmt`, `asset-bsp`, `engine-cvars`, `xtask` | `FORMATS.md` §10 |
+| `asset-vpk` | Read-only VPK v1/v2 archives (shipped HL2 packs are v2); path normalization; precedence across mounted packs | `VpkArchive`, `VpkMount` (ordered pack list), `VpkEntry`, `open_mount(&[PathBuf])` | `engine-core`, `memmap2` (optional behind feature), `std::fs` | `engine-assets`, `xtask`, `testkit` | `FORMATS.md` |
+| `asset-bsp` | Parse BSP v19/v20/v21: header, lump directory, lumps into typed tables, game lump (`prps`/`prpd` + modern aliases) | `BspFile`, `BspHeader`, `LumpKind`, `BspLump<T>`; typed lump structs (`BModel`, `CurveNode`, `Node`, `Leaf`, `Face`, `TexInfo`, `DispInfo`, `StaticProps`, `DetailProps`, `Entity` via `asset-kv`) | `engine-core`, `asset-kv`, `bytemuck` (checked casts) | `engine-world`, `xtask`, `testkit` | `FORMATS.md`, `WORLD.md` |
 | `asset-vtf` | Decode VTF textures: DXT1/3/5, uncompressed, HDR paths as encountered | `VtfImage`, `VtfFrame` (decoded RGBA8 or linear HDR as `Vec<f32>`), `VtfError`, `decode(&[u8])` | `engine-core`, `bytemuck`; `image` **dev-only** for fixture export | `engine-assets`, `engine-render` (via assets), `xtask` | `FORMATS.md`, `RENDERER.md` |
 | `asset-vmt` | Parse VMT materials on top of KeyValues | `VmtMaterial`, `VmtShaderKind` (LightmappedGeneric, UnlitGeneric, …), `SurfaceProp` enum, texture slot map (base, bump, lightmap-relevant flags) | `asset-kv`, `engine-core` | `engine-assets`, `engine-world`, `xtask` | `FORMATS.md` |
 | `asset-mdl` | Parse MDL headers/models for static props: meshes, materials, eye/bone stubs needed for static placement | `MdlModel`, `MdlMesh`, `MdlSkin`, `parse_header(bytes)`, `load_meshes(...)` | `engine-core`, `bytemuck` | `engine-world` (props), `xtask` | `FORMATS.md`, `WORLD.md` |
@@ -93,7 +93,7 @@ Key public types are listed per crate; detailed semantics live in the sibling do
 
 | Crate | Note |
 |---|---|
-| `engine-core` | Deliberately thin. If a type needs I/O, GPU, or parsing, it does not belong here. `glam` types are re-exported under project names so call sites read in Hammer units, not raw floats. |
+| `engine-core` | Deliberately thin. If a type needs I/O, GPU, or parsing, it does not belong here. `glam` re-exports and Hammer-unit math types arrive in M1; until then only units/ids/errors live here. |
 | `asset-kv` | The single KeyValues parser. VMT and BSP entities must not grow private ad-hoc parsers; quirks (comments, conditional tokens) are handled once, here. |
 | `asset-vpk` | Owns VPK path semantics: case-insensitivity, `/` normalization, and mount precedence (later packs override earlier, matching Source lookup order). Consumers never see raw pack offsets. |
 | `asset-bsp` | Pure byte→struct decoding. No chunking, no PVS, no material resolution — that is `engine-world`'s job (`WORLD.md`). |
@@ -166,7 +166,7 @@ All versions are planning estimates to be pinned at M0 with `cargo add` against 
 | `wgpu` | 26.x `[UNVERIFIED]` | U | `engine-render`, `app` | Fast-moving API; expect breaking changes per minor. Pin exactly, upgrade deliberately behind facade (`Renderer`). See `docs/RISKS.md` R-02. |
 | `naga` / `naga_oil` | matches `wgpu` release train `[UNVERIFIED]` | U | `engine-render` (optional) | Only if shader composition/includes are needed; plain WGSL avoids the dependency. Decide at M2 (`RENDERER.md`). |
 | `winit` | 0.31.x `[UNVERIFIED]` | U (pre-1.0) | `engine-input`, `app` | Event-loop API churn is known; isolate behind `engine-input`. |
-| `glam` | 0.30.x `[UNVERIFIED]` | S | `engine-core` | Stable, ubiquitous. Wrap in `engine-core` to insulate call sites. |
+| `glam` | 0.30.x `[UNVERIFIED]` | S | `engine-core` (M1+) | Stable, ubiquitous. Wrap in `engine-core` to insulate call sites. Not a dependency yet: M0 is parsing only. |
 | `bytemuck` | 1.2x `[UNVERIFIED]` | S | `asset-bsp`, `asset-mdl`, `engine-render` | Checked byte casts; `try_cast` paths only on untrusted file data (§7). |
 | `memmap2` | 0.9.x `[UNVERIFIED]` | S | `asset-vpk`, `asset-bsp` (optional feature) | mmap of user files: handle 0-byte/truncated files explicitly (R-13). Feature-gated so tests can use `Vec<u8>` fixtures. |
 | `zip` | 4.x `[UNVERIFIED]` | S-ish | — (none in Phase 1) | Listed only for future BSP-zip/packaging needs; **do not add** until a consumer exists. BSP/VPK are not ZIPs. |
@@ -225,7 +225,7 @@ Workspace default: `#![forbid(unsafe_code)]` in every crate manifest/lib root, w
 | Area | Fixtures | Asserts |
 |---|---|---|
 | `asset-kv` | Inline strings: nested objects, comments, quoted/unquoted values, malformed inputs | Parse trees equal expected; malformed → `Err`, never panic (proptest/fuzz seed corpus). |
-| `asset-vpk` | `testkit` builds a minimal VPK v1 in memory/tempdir (header, directorytree, fake `.vtf` payload) | Lookup, normalized paths, override precedence across two mounted packs. |
+| `asset-vpk` | `testkit` builds minimal VPK v1 + v2 archives in memory/tempdir (header, directory tree, fake `.vtf` payload) | Lookup, normalized paths, override precedence across two mounted packs. |
 | `asset-bsp` | `testkit::fixtures::minimal_bsp()` — valid header + lump directory with tiny face/leaf/texinfo tables; mutated variants (bad version, truncated lump, 0-byte file) | Typed tables decode; every mutation → typed `Err`. |
 | `asset-vtf` | Tiny hand-built VTFs (uncompressed 2×2; DXT1 4×4) with known texels | Decoded pixels exact; HDR-flagged fixture decodes to linear floats (per `FORMATS.md`). |
 | `asset-vmt` | Sample VMT strings (LightmappedGeneric with `$basetexture`) | Shader kind + slots extracted; unknown keys preserved/ignored per `FORMATS.md`. |
@@ -287,7 +287,7 @@ Headless GPU note: hosted runners lack reliable GPUs/drivers for `wgpu`; golden 
 | 2 | `rust-toolchain.toml` | Pin stable channel + `rustfmt`/`clippy` components. |
 | 3 | `.cargo/config.toml` | `x` alias for xtask (`cargo x <task>`). |
 | 4 | `.gitignore` | Target dir, local content references, golden diff outputs; explicitly ignores any copied game files and the read-only `ref/` reference checkouts (§3.3). Repo-root `NOTICE` (§3.3) is created with the first adapted file, not before. |
-| 5 | `crates/engine-core/Cargo.toml` + `src/lib.rs` | Foundation crate: glam aliases, IDs, units; `#![forbid(unsafe_code)]`. |
+| 5 | `crates/engine-core/Cargo.toml` + `src/lib.rs` | Foundation crate: IDs, units, error (glam math arrives M1); `#![forbid(unsafe_code)]`. |
 | 6 | `crates/asset-kv/src/lib.rs` | KeyValues parser stub with tests — needed by both VMT and BSP entities; smallest useful first decoder. |
 | 7 | `crates/asset-vpk/src/lib.rs` | VPK reader over `&[u8]`/`Vec<u8>` first (mmap feature later); in-memory fixture tests. |
 | 8 | `crates/asset-bsp/src/lib.rs` | Header + lump directory parser; `xtask bsp-info` reads a real map against it (M0 demo). |
