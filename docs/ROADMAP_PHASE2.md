@@ -80,7 +80,10 @@ Effort is sequential plan units (reality compresses with parallel agents; see Ph
 - **Exit:** shoot a physics prop and a placeholder NPC; health/ammo HUD.
 
 ### P4 — NPC core + first classes (20)
-- Navigation mesh generation from BSP (or `nav` file parsing if shipped).
+- **Navigation: parse the shipped `.ain` node graphs** (`maps/graphs/<map>.ain`, 78 files in
+  `hl2_pak_dir.vpk`, every campaign map) and run A* over `CAI_Network`-style nodes/links.
+  HL2's NPCs do **not** use `CNavMesh`/`.nav` — no `.nav` files ship and no HL2 NPC
+  references navmesh. This removes the "generate navmesh from BSP" risk entirely.
 - Senses (see/hear), schedules/tasks/conditions, enemy memory, squads, speech hooks.
 - Classes: `npc_zombie`, `npc_combine_s` (basic), `npc_headcrab`, `npc_antlion`.
 - **Exit:** zombies chase and attack; combine shoot from cover points (simplified).
@@ -134,7 +137,7 @@ Effort is sequential plan units (reality compresses with parallel agents; see Ph
 
 1. **MDL sequence playback** — can we animate one prop end-to-end? (1 day)
 2. **Rapier integration** — static world + one dynamic crate, player collides (1 day)
-3. **Navigation mesh** — parse `nav` files shipped in BSP (if present) vs generate (1 day)
+3. **`.ain` navigation** — parse one shipped graph and path between two nodes (1 day)
 4. **Entity I/O harness** — spawn a `logic_relay`/door and drive it from a test (1 day)
 
 ## 8. Decision needed from the human
