@@ -1569,6 +1569,15 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
             || fallback_material_name(texinfo_index),
             |r| r.material.clone(),
         );
+        // Sky shell faces are not world geometry (see the brush-entity loop):
+        // Source hides SURF_SKY / tools/toolsskybox faces; drawing them with
+        // normal UV sampling tiles a sky texture across the whole sky.
+        if material.eq_ignore_ascii_case("tools/toolsskybox")
+            || resolved.is_some_and(|r| r.flags & 0x4 != 0)
+        {
+            stats.skipped += 1;
+            continue;
+        }
         // UVs parallel to the emitted positions (chunk invariant:
         // uv.len() == positions.len(), debug-asserted below). Flat
         // faces use the polygon positions; displacement grids use
@@ -3786,6 +3795,16 @@ mod tests {
                 || fallback_material_name(texinfo_index),
                 |r| r.material.clone(),
             );
+            // The sealed sky shell is not world geometry: Source hides faces
+            // whose texinfo is SURF_SKY (0x4) or whose material is the skybox
+            // tool. Drawing them produces a flat sky-textured slab across the
+            // real sky.
+            let is_sky_face = resolved.is_some_and(|r| {
+                r.flags & 0x4 != 0 || r.material.eq_ignore_ascii_case("tools/toolsskybox")
+            });
+            if is_sky_face {
+                continue;
+            }
             // Production packs only here: lightofs>=0, resolved texinfo.
             let rect_opt = if face.lightofs() >= 0 && resolved.is_some() {
                 lightmap::pack_face(&mut sim, face, lighting)

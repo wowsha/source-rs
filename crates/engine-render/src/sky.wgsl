@@ -67,28 +67,28 @@ fn sample_sky(dir: vec3<f32>) -> vec3<f32> {
         if (dir.x >= 0.0) {
             // rt (+x): right -y, up +z.
             let uv = vec2<f32>(0.5 - 0.5 * dir.y / a.x, 0.5 - 0.5 * dir.z / a.x);
-            return textureSample(rt_texture, sky_sampler, uv).rgb;
+            return textureSampleLevel(rt_texture, sky_sampler, uv, 0.0).rgb;
         }
         // lf (-x): right +y, up +z.
         let uv = vec2<f32>(0.5 + 0.5 * dir.y / a.x, 0.5 - 0.5 * dir.z / a.x);
-        return textureSample(lf_texture, sky_sampler, uv).rgb;
+        return textureSampleLevel(lf_texture, sky_sampler, uv, 0.0).rgb;
     } else if (a.y >= a.z) {
         if (dir.y >= 0.0) {
             // bk (+y): right +x, up +z.
             let uv = vec2<f32>(0.5 + 0.5 * dir.x / a.y, 0.5 - 0.5 * dir.z / a.y);
-            return textureSample(bk_texture, sky_sampler, uv).rgb;
+            return textureSampleLevel(bk_texture, sky_sampler, uv, 0.0).rgb;
         }
         // ft (-y): right -x, up +z.
         let uv = vec2<f32>(0.5 - 0.5 * dir.x / a.y, 0.5 - 0.5 * dir.z / a.y);
-        return textureSample(ft_texture, sky_sampler, uv).rgb;
+        return textureSampleLevel(ft_texture, sky_sampler, uv, 0.0).rgb;
     } else if (dir.z >= 0.0) {
         // up (+z): right -x, up +y.
         let uv = vec2<f32>(0.5 - 0.5 * dir.x / a.z, 0.5 - 0.5 * dir.y / a.z);
-        return textureSample(up_texture, sky_sampler, uv).rgb;
+        return textureSampleLevel(up_texture, sky_sampler, uv, 0.0).rgb;
     } else {
         // dn (-z): right +x, up +y.
         let uv = vec2<f32>(0.5 + 0.5 * dir.x / a.z, 0.5 - 0.5 * dir.y / a.z);
-        return textureSample(dn_texture, sky_sampler, uv).rgb;
+        return textureSampleLevel(dn_texture, sky_sampler, uv, 0.0).rgb;
     }
 }
 
