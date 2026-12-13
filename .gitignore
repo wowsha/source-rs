@@ -1,0 +1,42 @@
+# Build output
+target/
+**/*.rs.bk
+
+# Reference checkouts (MIT noclip, Valve SDK) — read-only, never vendored, never built.
+ref/
+
+# Never commit Valve-owned content. The viewer reads it from HL2_DIR / --content.
+# Exceptions for synthetic text fixtures go here explicitly, e.g. `!testkit/fixtures/*.vmt`.
+*.bsp
+*.vpk
+*.vtf
+*.vmt
+*.mdl
+*.vvd
+*.vtx
+*.phy
+*.vbsp
+*.dem
+*.gma
+*.lmp
+*.res
+*.nav
+*.ain
+shaders/
+materials/
+models/
+sound/
+maps/
+
+# Golden images are regenerated per machine, not committed.
+goldens/
+*.png
+*.jpg
+!docs/**/*.png
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/

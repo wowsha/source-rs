@@ -1,0 +1,148 @@
+# Verification log
+
+**Status:** draft v0.1
+**Owner:** orchestrator (planning session)
+**Last updated:** 2026-12-13
+**Purpose:** Facts that were checked against shipped bytes or reference source during
+planning, with the evidence and a reproduction command. Docs cite this file instead of
+re-arguing. Anything not listed here is a claim with a confidence marker in its own doc.
+
+Authorities: shipped bytes > Source SDK 2013 > VDC wiki > noclip.website.
+
+---
+
+## V1. Content install layout
+
+| Fact | Value | Evidence |
+|---|---|---|
+| Game build | Half-Life 2 (20th Anniversary), Source 1 | install tree at `D:\SteamLibrary\steamapps\common\Half-Life 2` |
+| Content roots | `hl2`, `hl2_complete`, `episodic`, `ep2`, `lostcoast`, `hl2mp`, `platform` | directory listing |
+| Maps | loose `hl2\maps\*.bsp`, not VPK-packed | directory listing |
+| Largest map | `d3_citadel_02.bsp` ≈ 86,920,996 B | directory listing |
+| Broken map | `d2_coast_02.bsp` is **0 bytes** | directory listing — must fail gracefully |
+| Archives | VPK v1, multi-chunk (`hl2_textures_000..011.vpk`, `hl2_misc_*`, `hl2_sound_*`) | directory listing |
+| SDK tools present | `bin\vbspinfo.exe`, `vpk.exe`, `bsppack.exe`, `studiomdl.exe`, `vtex*.dll` | directory listing |
+
+## V2. BSP container
+
+Verified on `hl2\maps\d1_trainstation_01.bsp`:
+
+| Fact | Value |
+|---|---|
+| Magic / version | `VBSP` / **20** |
+| Lump directory | 64 entries × 16 B (offset i32, length i32, version i32, 4 B unused) |
+| `LUMP_GAME_LUMP` index | **35** (off 23,150,976; len 84,666; ver 0) |
+
+Reproduce:
+
+```powershell
+$p="D:\SteamLibrary\steamapps\common\Half-Life 2\hl2\maps\d1_trainstation_01.bsp"
+$fs=[IO.File]::OpenRead($p); $br=[IO.BinaryReader]::new($fs)
+[Text.Encoding]::ASCII.GetString($br.ReadBytes(4)); $br.ReadInt32()   # VBSP, 20
+# then 64 × (i32 off, i32 len, i32 ver, i32 pad)
+```
+
+## V3. Game lump IDs are legacy in HL2 (important)
+
+HL2 maps ship **`prps`/`prpd`**, not the `sprp`/`dprp` named in SDK 2013
+`gamebspfile.h`. Same payloads, older 4CCs.
+
+| 4CC | Version | Meaning | Modern name |
+|---|---|---|---|
+| `prps` | 6 | static props | `sprp` |
+| `prpd` | 4 | detail props + detail sprites | `dprp` |
+| `tlpd` | 0 | detail-prop lighting, LDR | `dplt` |
+| `hlpd` | 0 | detail-prop lighting, HDR | `dplh` |
+
+Observed on `d1_trainstation_01.bsp`:
+
+```
+prpd v4  off=23151044 len=52756
+tlpd v0  off=23203800 len=4      (count 0)
+hlpd v0  off=23203804 len=4      (count 0)
+prps v6  off=23203808 len=31834
+```
+
+### V3.1 `prps` v6 layout — proven by exact arithmetic
+
+```
+u32 dictEntries                       = 86
+dictEntries × 128-byte name strings    fixed-width, null-padded (NOT a packed blob)
+u32 leafCount                          = 807
+leafCount × u16
+u32 propCount                          = 300
+propCount × 64-byte records            (StaticPropLumpV6_t)
+
+4 + 86*128 + 4 + 807*2 + 4 + 300*64 = 31834   ← exactly the lump length
+```
+
+Name table begins at +4 and repeats every 128 B (`models/props_trainstation/Ceiling_Truss001a.mdl`,
+`...prison_lamp001b.mdl`, `...BenchOutdoor01a.mdl`, …). A packed string-blob parse
+misreads this lump — the 128-byte stride is mandatory.
+
+Decoded `prop[0]`: origin `(-4208.07, -2331.99, 590.0)`, angles `(0, 90, 0)`, propType 0,
+firstLeaf 0, leafCount 2, solid 6, flags 16, skin 0 — sane for a ceiling truss.
+
+### V3.2 `prpd` v4 layout — proven by exact arithmetic
+
+```
+u32 modelDictCount                     = 0
+modelDict × 32 B
+u32 spriteDictCount                    = 7
+spriteDict × 32 B
+u32 detailPropCount                    = 1010
+detailPropCount × 52-byte records
+
+4 + 4 + 7*32 + 4 + 1010*52 = 52756    ← exactly the lump length
+```
+
+So this map's ground clutter is **1010 sprite detail props** and zero model details.
+
+## V4. Player movement constants (SDK 2013)
+
+| Fact | Value | Evidence |
+|---|---|---|
+| Jump impulse, HL2 | **160.0 u/s**, `// approx. 21 units` | `src/game/shared/gamemovement.cpp:2433-2435` (`#if defined(HL2_DLL) || defined(HL2_CLIENT_DLL)`, `Assert(GetCurrentGravity() == 600.0f)`) |
+| Jump impulse, non-HL2 | 268.3281572999747 u/s (800 g / 45 u) | same file, `:2437-2438` |
+| Jump height macro | `GAMEMOVEMENT_JUMP_HEIGHT 21.0f` u | `src/game/shared/gamemovement.h:24` |
+| Single-player jump boost | 50% of forward speed (10% while sprinting or ducked), `maxClients == 1` | `gamemovement.cpp:2466-2477` |
+| Walk / normal / sprint | `hl2_walkspeed 150`, `hl2_normspeed 190`, `hl2_sprintspeed 320` | `src/game/server/hl2/hl2_player.cpp:86-88` |
+
+Implication: HL2's jump is a ~21 u hop, not 54 u. Reach onto taller ledges comes from the
+crouch hull shrink and the forward boost, not from jump height. `PLAYER.md` is correct;
+this entry exists because the number is counter-intuitive.
+
+Pending in-game confirmation on the 20th-anniversary build (`cl_showpos` z-max on a jump):
+log it here when measured.
+
+## V5. The 2D sky is never fogged
+
+| Fact | Value | Evidence |
+|---|---|---|
+| `Sky` shader disables fog | `SET_FLAGS( MATERIAL_VAR_NOFOG )` | `src/materialsystem/stdshaders/sky_dx9.cpp:33` |
+| Pixel shader returns no fog | `PIXEL_FOG_TYPE_NONE`, comment *"This is never fogged."* | `stdshaders/sky_ps2x.fxc:25-26` |
+| HDR sky variant | same `NOFOG` flag | `stdshaders/sky_hdr_dx9.cpp:44` |
+| 3D skybox | ordinary geometry; fogged with the `sky_camera`'s fog state | `WORLD.md` §8.2 |
+
+Consequence: horizon haze is authored into sky textures; the map's fog colour is tuned to
+meet the sky, not blended into it. Any "sky-fog factor" is a divergence, not parity.
+
+## V6. Reference checkouts (pinned)
+
+| Ref | SHA | License | Local path |
+|---|---|---|---|
+| noclip.website | `2cebac2a5d1d7c44535397a14f51e764ca823767` | MIT | `ref/noclip` |
+| source-sdk-2013 | `80092f45d567dd680e798f1f9245e719f5fe2155` | SDK license, spec-only | `ref/source-sdk-2013` |
+
+Both gitignored, never vendored or built. See `NOTICE`.
+
+---
+
+## Pending checks
+
+| # | Check | Why it matters | How |
+|---|---|---|---|
+| P1 | Do `ep2`/`episodic`/`lostcoast`/`portal` maps use `prps`/`prpd` or `sprp`/`dprp`? | v1.1 content support | run the V3 dump per content root |
+| P2 | 20th-anniversary jump apex vs SDK 2013 (160 / 21 u) | feel parity | `sv_cheats 1; cl_showpos 1`, record z-max |
+| P3 | Is the 400-prop cap / `prps` v6 universal on HL2 maps? | parser branching | census across `hl2\maps` (FORMATS.md §6A reports 78 maps) |
+| P4 | Lightmap HDR path actually used by 20th-anniversary `mat_hdr_level` default | M3 colour pipeline | dump `LIGHTING_HDR` presence + in-game `mat_hdr_level` |

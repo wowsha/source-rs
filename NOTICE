@@ -1,0 +1,50 @@
+NOTICE
+======
+
+HL2 Viewer — a Source 1 (Half-Life 2) map viewer reimplementation in Rust + wgpu.
+
+Project code is licensed MIT. See LICENSE (to be added at repo bootstrap).
+
+This repository contains NO Valve game content. All maps, textures, materials,
+models and sounds are read at runtime from a user-owned Half-Life 2 installation,
+located via the HL2_DIR environment variable or the --content flag. Nothing under
+that path is ever copied into this repository or uploaded to CI.
+
+
+Third-party references
+----------------------
+
+1. noclip.website
+   URL:      https://github.com/magcius/noclip.website
+   Author:   Copyright (c) 2018 Jasper St. Pierre
+   License:  MIT
+   Pinned:   2cebac2a5d1d7c44535397a14f51e764ca823767
+   Local:    ref/noclip (gitignored, not vendored, not built)
+   Use:      Semantic reference for Source 1 format parsing and shader behaviour
+             (src/SourceEngine/BSPFile.ts, VPK.ts, VTF.ts, VMT.ts, Studio.ts,
+             EntitySystem.ts, StaticDetailObject.ts, UberShader.ts, Materials/*).
+             Its LICENSE NOTE states that reverse-engineered portions are released
+             under the same MIT license.
+   Rule:     Adapt with a per-file provenance comment in the same commit:
+             `// Derived from noclip.website src/SourceEngine/X.ts (MIT) — <what>.`
+             Prefer reimplementation from observed behaviour; no whole-file copies.
+
+2. Source SDK 2013
+   URL:      https://github.com/ValveSoftware/source-sdk-2013
+   Author:   Valve Corporation
+   License:  Source SDK license (not redistributable; see upstream LICENSE)
+   Pinned:   80092f45d567dd680e798f1f9245e719f5fe2155
+   Local:    ref/source-sdk-2013 (gitignored, not vendored, not built)
+   Use:      Specification only — stdshader HLSL and game movement code are read to
+             derive constants and math, then reimplemented in original Rust/WGSL.
+   Rule:     No SDK file, HLSL block, or verbatim identifier set enters this repo.
+
+3. Valve Developer Community wiki
+   URL:      https://developer.valvesoftware.com
+   Use:      First-line reference for formats and cvars; not an authority when the
+             shipped build disagrees.
+
+
+Authority order for disputed facts
+----------------------------------
+shipped game bytes  >  Source SDK 2013  >  Valve Developer wiki  >  noclip.website

@@ -1,0 +1,12 @@
+# Normalize line endings so Windows/Linux/macOS diffs stay clean.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary-ish assets that must never be committed anyway (see .gitignore).
+*.bsp binary
+*.vpk binary
+*.vtf binary
+*.mdl binary
+*.png binary
