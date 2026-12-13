@@ -1887,6 +1887,7 @@ dependencies = [
  "clap",
  "engine-assets",
  "engine-core",
+ "engine-player",
  "engine-render",
  "engine-world",
  "glam",

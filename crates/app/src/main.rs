@@ -1,15 +1,22 @@
-//! `source-rs` viewer binary (M2b: real material textures).
+//! `source-rs` viewer binary (M4b: walk mode over real textures).
 //!
-//! Two modes share one map loader and one camera constructor:
-//! - windowed (default): winit free-fly viewer over a wgpu surface
-//!   (`engine_render::WindowRenderer`);
+//! Modes share one map loader and one set of spawn constructors:
+//! - windowed (default): winit walk viewer over a wgpu surface
+//!   (`engine_render::WindowRenderer`), simulating `engine_player` at a
+//!   fixed 120 Hz against the `engine_world` brush collision world;
+//! - `--fly`: the M1 free-fly camera (no collision); in a window, F3
+//!   toggles walk <-> fly at runtime without restarting or resetting pose;
 //! - `--screenshot <out.ppm>`: headless render through
-//!   `engine_render::Renderer::render_rgba`, written as a binary PPM.
+//!   `engine_render::Renderer::render_rgba`, written as a binary PPM,
+//!   using the same player spawn/eye as walk mode (or the fly camera
+//!   with `--fly`).
 //!
 //! Conventions (`docs/WORLD.md` §1, `docs/PLAYER.md` §4-§6): Hammer units,
-//! Z-up, +X forward/east, +Y left/north. Source entity/CLI angles are
-//! `pitch yaw` with positive pitch looking *down*; the fly camera stores
-//! pitch positive-up internally and converts once at that boundary.
+//! Z-up, +X forward/east, +Y left/north. `info_player_start` origins and
+//! `PlayerController` positions are *feet* origins. Source entity/CLI
+//! angles are `pitch yaw` with positive pitch looking *down*; the fly
+//! camera stores pitch positive-up internally and converts once at that
+//! boundary, while `PlayerController` keeps the Source convention.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -20,8 +27,11 @@ use anyhow::{Context, bail};
 use asset_bsp::BspFile;
 use clap::Parser;
 use engine_assets::AssetDb;
+use engine_core::collision::{CollisionQuery, Hull};
 use engine_core::scene::{Camera, RenderScene, TextureData};
+use engine_player::{MoveInput, PlayerController};
 use engine_render::{Renderer, WindowRenderer};
+use engine_world::CollisionWorld;
 use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -39,9 +49,24 @@ const MOUSE_DEG_PER_COUNT: f32 = 3.0 * 0.022;
 const PITCH_LIMIT_DEG: f32 = 89.0;
 /// Standing eye height above the feet origin (spawn origin), Hammer units.
 const EYE_HEIGHT: f32 = 64.0;
+/// Fixed walk-simulation step (`docs/PLAYER.md` §7: 120 Hz).
+const STEP_DT: f32 = 1.0 / 120.0;
+/// Maximum frame time fed into the fixed-step accumulator per render
+/// frame (a stall clamps instead of teleporting / spiralling).
+const MAX_ACCUMULATED_DT: f32 = 0.1;
+/// Upward nudge applied when a spawn starts inside solid geometry.
+const SPAWN_NUDGE_HEIGHT: f32 = 16.0;
+/// How many [`SPAWN_NUDGE_HEIGHT`] nudges spawn resolution may try.
+const MAX_SPAWN_NUDGES: u32 = 8;
+/// Source feet-origin standing hull ((-16,-16,0)..(16,16,72)), for
+/// `startsolid` probes against `CollisionWorld`.
+const FEET_HULL_STANDING: Hull = Hull {
+    mins: Vec3::new(-16.0, -16.0, 0.0),
+    maxs: Vec3::new(16.0, 16.0, 72.0),
+};
 
 #[derive(Debug, Parser)]
-#[command(about = "Source 1 / HL2 map viewer (M2b)", version)]
+#[command(about = "Source 1 / HL2 map viewer (M4b walk + fly)", version)]
 struct Args {
     /// HL2 install root (contains `hl2/`, `episodic/`, `ep2/`).
     /// Falls back to the `HL2_DIR` environment variable.
@@ -69,8 +94,16 @@ struct Args {
     fov: f32,
 
     /// Fixed camera eye position `x,y,z` (Hammer units), for reproducible shots.
+    /// In walk mode it seeds the player spawn: the feet origin is `eye - 64`
+    /// so the resulting eye matches this position exactly in screenshots.
     #[arg(long, value_name = "X,Y,Z", value_parser = parse_vec3_arg)]
     position: Option<[f32; 3]>,
+
+    /// Start in free-fly (no collision, WASD + Space/Ctrl, Shift fast)
+    /// instead of the default walk mode. In the window, F3 toggles
+    /// between walk and free-fly at runtime without restarting.
+    #[arg(long)]
+    fly: bool,
 
     /// Fixed camera angles `pitch,yaw` in degrees (Source convention:
     /// positive pitch looks down; yaw 0 = +X, yaw 90 = +Y).
@@ -270,11 +303,17 @@ impl FlyCamera {
 
 /// First `info_player_start` in the BSP entity lump, if any.
 struct SpawnPose {
-    /// Eye position: entity origin (feet) + 64 units.
-    eye: Vec3,
+    /// Feet origin: the entity origin itself (no offset; `docs/PLAYER.md` §1).
+    feet: Vec3,
     /// Source angles [pitch, yaw, roll]; pitch positive-down.
     pitch_source_deg: f32,
     yaw_deg: f32,
+}
+
+impl SpawnPose {
+    fn eye(&self) -> Vec3 {
+        self.feet + Vec3::Z * EYE_HEIGHT
+    }
 }
 
 fn find_spawn(data: &[u8]) -> Option<SpawnPose> {
@@ -286,13 +325,13 @@ fn find_spawn(data: &[u8]) -> Option<SpawnPose> {
     let origin = start.origin()?;
     let angles = start.angles().unwrap_or([0.0, 0.0, 0.0]);
     Some(SpawnPose {
-        eye: Vec3::from(origin) + Vec3::Z * EYE_HEIGHT,
+        feet: Vec3::from(origin),
         pitch_source_deg: angles[0],
         yaw_deg: angles[1],
     })
 }
 
-fn bbox_center(scene: &RenderScene) -> Option<Vec3> {
+fn bbox_bounds(scene: &RenderScene) -> Option<(Vec3, Vec3)> {
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::NEG_INFINITY;
     let mut seen = false;
@@ -304,7 +343,18 @@ fn bbox_center(scene: &RenderScene) -> Option<Vec3> {
             seen = true;
         }
     }
-    seen.then(|| (min + max) * 0.5)
+    seen.then_some((min, max))
+}
+
+fn bbox_center(scene: &RenderScene) -> Option<Vec3> {
+    bbox_bounds(scene).map(|(min, max)| (min + max) * 0.5)
+}
+
+/// Fallback feet origin when a map has no `info_player_start`: the
+/// world bbox centre in x/y, resting on the bbox floor (`min.z`) in z.
+fn bbox_floor_centre(scene: &RenderScene) -> Option<Vec3> {
+    bbox_bounds(scene)
+        .map(|(min, max)| Vec3::new((min.x + max.x) * 0.5, (min.y + max.y) * 0.5, min.z))
 }
 
 /// Initial camera shared by screenshot and windowed modes:
@@ -324,7 +374,7 @@ fn initial_fly_camera(
     let eye = match position {
         Some(p) => Vec3::from(p),
         None => match &spawn {
-            Some(spawn) => spawn.eye,
+            Some(spawn) => spawn.eye(),
             None => bbox_center(scene)
                 .map(|centre| centre + Vec3::Z * EYE_HEIGHT)
                 .unwrap_or(Vec3::ZERO),
@@ -338,6 +388,288 @@ fn initial_fly_camera(
         },
     };
     FlyCamera::new_source(eye, pitch_source_deg, yaw_deg, fov_y_deg, aspect)
+}
+
+// ---------------------------------------------------------------------------
+// Walk mode: spawn resolution, player camera, mode toggle, fixed stepping
+// ---------------------------------------------------------------------------
+
+/// Which camera drives the view. F3 toggles at runtime (see
+/// [`toggle_camera_mode`]); `--fly` only picks the starting mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CameraMode {
+    Walk,
+    Fly,
+}
+
+impl CameraMode {
+    fn label(self) -> &'static str {
+        match self {
+            CameraMode::Walk => "walk",
+            CameraMode::Fly => "fly",
+        }
+    }
+}
+
+fn initial_camera_mode(fly_flag: bool) -> CameraMode {
+    if fly_flag {
+        CameraMode::Fly
+    } else {
+        CameraMode::Walk
+    }
+}
+
+/// Where a resolved player spawn came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpawnSource {
+    /// `--position` (an eye position; feet = eye - 64 standing).
+    ExplicitPosition,
+    /// First `info_player_start` entity origin (feet).
+    InfoPlayerStart,
+    /// No spawn entity: bbox centre in x/y on the bbox floor in z.
+    BboxFloorCentre,
+}
+
+impl SpawnSource {
+    fn label(self) -> &'static str {
+        match self {
+            SpawnSource::ExplicitPosition => "explicit --position",
+            SpawnSource::InfoPlayerStart => "info_player_start",
+            SpawnSource::BboxFloorCentre => "bbox centre (fallback)",
+        }
+    }
+}
+
+/// A fully resolved walk spawn: feet origin plus Source angles.
+#[derive(Debug, Clone, Copy)]
+struct PlayerSpawn {
+    feet: Vec3,
+    /// Source pitch (positive looks down), degrees.
+    pitch_source_deg: f32,
+    yaw_deg: f32,
+    source: SpawnSource,
+    /// Upward 16u nudges applied to escape `startsolid` geometry.
+    nudges: u32,
+}
+
+/// Resolve the walk spawn shared by the windowed and screenshot paths:
+///
+/// - feet: `--position` eye minus 64 units if given, else the first
+///   `info_player_start` origin, else the bbox floor centre;
+/// - angles: `--angles` if given, else the spawn entity's, else 0/0;
+/// - if `collision` says the standing hull at the feet is `startsolid`,
+///   nudge up 16 units and retry (up to [`MAX_SPAWN_NUDGES`] times),
+///   logging every nudge.
+fn resolve_player_spawn(
+    scene: &RenderScene,
+    data: &[u8],
+    collision: Option<&CollisionWorld>,
+    position: Option<[f32; 3]>,
+    angles: Option<[f32; 2]>,
+) -> PlayerSpawn {
+    let entity_spawn = find_spawn(data);
+    let (mut feet, source) = match position {
+        Some(p) => (
+            Vec3::from(p) - Vec3::Z * EYE_HEIGHT,
+            SpawnSource::ExplicitPosition,
+        ),
+        None => match &entity_spawn {
+            Some(spawn) => (spawn.feet, SpawnSource::InfoPlayerStart),
+            None => (
+                bbox_floor_centre(scene).unwrap_or(Vec3::ZERO),
+                SpawnSource::BboxFloorCentre,
+            ),
+        },
+    };
+    let (pitch_source_deg, yaw_deg) = match angles {
+        Some([pitch, yaw]) => (pitch, yaw),
+        None => match &entity_spawn {
+            Some(spawn) => (spawn.pitch_source_deg, spawn.yaw_deg),
+            None => (0.0, 0.0),
+        },
+    };
+
+    let mut nudges = 0u32;
+    if let Some(world) = collision {
+        while nudges < MAX_SPAWN_NUDGES {
+            let trace = world.sweep(FEET_HULL_STANDING, feet, feet);
+            if !trace.startsolid {
+                break;
+            }
+            nudges += 1;
+            eprintln!(
+                "warning: player spawn at {feet:?} is startsolid; nudging up {SPAWN_NUDGE_HEIGHT:.0}u (attempt {nudges}/{MAX_SPAWN_NUDGES})"
+            );
+            feet += Vec3::Z * SPAWN_NUDGE_HEIGHT;
+        }
+        if world.sweep(FEET_HULL_STANDING, feet, feet).startsolid {
+            eprintln!(
+                "warning: player spawn at {feet:?} is still startsolid after {nudges} nudges"
+            );
+        }
+    }
+
+    PlayerSpawn {
+        feet,
+        pitch_source_deg,
+        yaw_deg,
+        source,
+        nudges,
+    }
+}
+
+fn player_spawn_log_line(mode: CameraMode, spawn: &PlayerSpawn) -> String {
+    let eye = spawn.feet + Vec3::Z * EYE_HEIGHT;
+    format!(
+        "player spawn: mode {} source {} feet ({:.1}, {:.1}, {:.1}) eye ({:.1}, {:.1}, {:.1}) pitch {:.1} yaw {:.1} nudges {}",
+        mode.label(),
+        spawn.source.label(),
+        spawn.feet.x,
+        spawn.feet.y,
+        spawn.feet.z,
+        eye.x,
+        eye.y,
+        eye.z,
+        spawn.pitch_source_deg,
+        spawn.yaw_deg,
+        spawn.nudges,
+    )
+}
+
+/// Build the controller for a resolved spawn (feet origin, Source angles).
+fn player_from_spawn(spawn: &PlayerSpawn) -> PlayerController {
+    let mut player = PlayerController::new(spawn.feet);
+    player.yaw = if spawn.yaw_deg.is_finite() {
+        spawn.yaw_deg
+    } else {
+        0.0
+    };
+    player.pitch = if spawn.pitch_source_deg.is_finite() {
+        spawn
+            .pitch_source_deg
+            .clamp(-PITCH_LIMIT_DEG, PITCH_LIMIT_DEG)
+    } else {
+        0.0
+    };
+    player
+}
+
+/// Walk-mode camera: eye from [`PlayerState::eye_position`], forward from
+/// yaw/pitch with the Source pitch-down convention (positive pitch looks
+/// down, hence `-sin(pitch)` on z), up +Z, same FOV/znear/zfar as fly.
+fn player_camera(player: &PlayerController, fov_y_deg: f32, aspect: f32) -> Camera {
+    let yaw = player.yaw.to_radians();
+    let pitch = player.pitch.to_radians();
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    Camera {
+        eye: player.state.eye_position(),
+        forward: Vec3::new(cp * cy, cp * sy, -sp),
+        up: Vec3::Z,
+        fov_y_deg,
+        aspect: aspect.max(0.0001),
+        znear: 1.0,
+        zfar: 30000.0,
+    }
+}
+
+/// Pointer the fly camera at the player's current eye/angles (walk -> fly).
+fn sync_fly_from_player(fly: &mut FlyCamera, player: &PlayerController) {
+    fly.eye = player.state.eye_position();
+    fly.yaw_deg = player.yaw;
+    fly.pitch_deg = clamp_pitch(-player.pitch);
+}
+
+/// Put the player at the fly camera's eye/angles (fly -> walk). The eye
+/// is preserved exactly: feet = eye - eye_height(ducked), so
+/// `eye_position()` reproduces the fly eye and a ducked toggle round
+/// trip also preserves the feet. Velocity resets (fly has none); the
+/// duck flag carries over so the next walk steps unduck naturally.
+fn sync_player_from_fly(player: &mut PlayerController, fly: &FlyCamera) {
+    let eye_offset = engine_player::constants::eye_height(player.state.ducked);
+    player.state.position = fly.eye - Vec3::Z * eye_offset;
+    player.state.velocity = Vec3::ZERO;
+    player.yaw = fly.yaw_deg;
+    player.pitch = clamp_pitch(-fly.pitch_deg);
+}
+
+/// Flip walk <-> fly, syncing the receiving camera from the giving one.
+/// Position (the eye) and view angles carry over; nothing respawns.
+fn toggle_camera_mode(
+    mode: &mut CameraMode,
+    fly: &mut FlyCamera,
+    player: &mut PlayerController,
+) -> CameraMode {
+    *mode = match *mode {
+        CameraMode::Walk => CameraMode::Fly,
+        CameraMode::Fly => CameraMode::Walk,
+    };
+    match *mode {
+        CameraMode::Fly => sync_fly_from_player(fly, player),
+        CameraMode::Walk => sync_player_from_fly(player, fly),
+    }
+    *mode
+}
+
+/// Held-key set -> one sampled `MoveInput` for a whole render frame
+/// (applied unchanged to every fixed substep that frame, `PLAYER.md` §7).
+/// Jump is edge-triggered inside `PlayerController` (its `prev_jump`
+/// latch gives Source's no-autojump behaviour), so holding Space across
+/// a landing does not re-jump.
+fn walk_input(held: &HashSet<KeyCode>) -> MoveInput {
+    let mut input = MoveInput::default();
+    if held.contains(&KeyCode::KeyW) {
+        input.forward += 1.0;
+    }
+    if held.contains(&KeyCode::KeyS) {
+        input.forward -= 1.0;
+    }
+    if held.contains(&KeyCode::KeyD) {
+        input.side += 1.0;
+    }
+    if held.contains(&KeyCode::KeyA) {
+        input.side -= 1.0;
+    }
+    input.jump = held.contains(&KeyCode::Space);
+    input.crouch = held.contains(&KeyCode::ControlLeft) || held.contains(&KeyCode::ControlRight);
+    input.sprint = held.contains(&KeyCode::ShiftLeft) || held.contains(&KeyCode::ShiftRight);
+    input.walk = held.contains(&KeyCode::AltLeft) || held.contains(&KeyCode::AltRight);
+    input
+}
+
+/// Fixed-step accumulator (`PLAYER.md` §7): render-frame dt (clamped to
+/// [`MAX_ACCUMULATED_DT`]) is banked and drained in whole `1/120` steps;
+/// the remainder carries over. Rendering always shows the latest state.
+#[derive(Debug, Default, Clone, Copy)]
+struct FixedStepper {
+    accumulator: f32,
+}
+
+impl FixedStepper {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn reset(&mut self) {
+        self.accumulator = 0.0;
+    }
+
+    /// Bank `frame_dt` (clamped to 0.1s, accumulator also capped at
+    /// 0.1s so a long stall cannot spiral) and return how many whole
+    /// fixed steps are now due.
+    fn consume(&mut self, frame_dt: f32) -> u32 {
+        if !frame_dt.is_finite() || frame_dt <= 0.0 {
+            return 0;
+        }
+        let dt = frame_dt.min(MAX_ACCUMULATED_DT);
+        self.accumulator = (self.accumulator + dt).min(MAX_ACCUMULATED_DT);
+        let steps = ((self.accumulator / STEP_DT) + 1e-6) as u32;
+        self.accumulator -= steps as f32 * STEP_DT;
+        if self.accumulator < 0.0 {
+            self.accumulator = 0.0;
+        }
+        steps
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -705,6 +1037,7 @@ struct LoadedMap {
     path: PathBuf,
     bytes: Vec<u8>,
     scene: RenderScene,
+    collision: CollisionWorld,
     material_stats: MaterialStats,
 }
 
@@ -747,6 +1080,34 @@ fn load_map(
         );
     }
 
+    // Collision world from the same bytes (analytic brush sweeps; a
+    // malformed brush lump degrades to an empty world with a warning
+    // rather than failing a map that rendered fine).
+    let collision_start = Instant::now();
+    let collision = match CollisionWorld::from_bytes(&bytes) {
+        Ok(world) => {
+            let cstats = world.stats();
+            eprintln!(
+                "collision: {} solid brushes ({} total, {} assigned, {} skipped, {} planes, {} models) in {:.1}ms",
+                world.brush_count(),
+                cstats.brushes_total,
+                cstats.brushes_assigned,
+                cstats.brushes_skipped,
+                cstats.planes,
+                cstats.models,
+                collision_start.elapsed().as_secs_f64() * 1000.0,
+            );
+            world
+        }
+        Err(e) => {
+            eprintln!(
+                "warning: failed to build collision world from {} ({e}); walk mode will not collide",
+                path.display()
+            );
+            CollisionWorld::empty()
+        }
+    };
+
     // Open the content database once and resolve each distinct material
     // at most once (AssetDb caches too, but we also dedupe the calls and
     // the resulting textures by name in `wire_textures`).
@@ -784,6 +1145,7 @@ fn load_map(
         path: path.to_path_buf(),
         bytes,
         scene,
+        collision,
         material_stats,
     })
 }
@@ -798,15 +1160,31 @@ fn run_screenshot(args: &Args, loaded: &LoadedMap, triangles: usize) -> anyhow::
         .as_ref()
         .expect("caller checked screenshot is set");
     let aspect = args.width as f32 / args.height as f32;
-    let fly = initial_fly_camera(
-        &loaded.scene,
-        &loaded.bytes,
-        args.position,
-        args.angles,
-        args.fov,
-        aspect,
-    );
-    let camera = fly.to_camera();
+    // Same spawn/eye as the windowed path for the chosen mode, so a
+    // screenshot is comparable with what walk (or --fly) shows live.
+    let mode = initial_camera_mode(args.fly);
+    let camera = match mode {
+        CameraMode::Fly => initial_fly_camera(
+            &loaded.scene,
+            &loaded.bytes,
+            args.position,
+            args.angles,
+            args.fov,
+            aspect,
+        )
+        .to_camera(),
+        CameraMode::Walk => {
+            let spawn = resolve_player_spawn(
+                &loaded.scene,
+                &loaded.bytes,
+                Some(&loaded.collision),
+                args.position,
+                args.angles,
+            );
+            eprintln!("{}", player_spawn_log_line(mode, &spawn));
+            player_camera(&player_from_spawn(&spawn), args.fov, aspect)
+        }
+    };
 
     let mut renderer = Renderer::new_headless()
         .map_err(|e| anyhow::anyhow!("headless renderer creation failed: {e}"))?;
@@ -818,13 +1196,17 @@ fn run_screenshot(args: &Args, loaded: &LoadedMap, triangles: usize) -> anyhow::
     std::fs::write(out, &ppm)
         .with_context(|| format!("failed to write screenshot {}", out.display()))?;
     println!(
-        "screenshot: {} {}x{} {} tris ({} textured chunks, {} textures)",
+        "screenshot: {} {}x{} {} tris ({} textured chunks, {} textures) mode: {} eye: ({:.1}, {:.1}, {:.1})",
         out.display(),
         args.width,
         args.height,
         triangles,
         loaded.material_stats.textured_chunks,
-        loaded.material_stats.textures
+        loaded.material_stats.textures,
+        mode.label(),
+        camera.eye.x,
+        camera.eye.y,
+        camera.eye.z,
     );
     Ok(())
 }
@@ -838,12 +1220,21 @@ struct App {
     width: u32,
     height: u32,
     scene: RenderScene,
+    collision: CollisionWorld,
+    mode: CameraMode,
     fly: FlyCamera,
+    player: PlayerController,
+    fov_y_deg: f32,
+    aspect: f32,
+    stepper: FixedStepper,
     window: Option<Arc<Window>>,
     renderer: Option<WindowRenderer>,
     held: HashSet<KeyCode>,
     cursor_grabbed: bool,
     last_frame: Instant,
+    /// Most recent measured render-frame dt (seconds), for the walk
+    /// accumulator and diagnostics.
+    last_frame_dt: f32,
     fatal: Option<String>,
 }
 
@@ -871,36 +1262,82 @@ impl App {
         self.set_grab(grabbed);
     }
 
-    /// Move from the held-key set with a real elapsed `dt` (clamped so a
-    /// stall or debugger pause does not teleport the camera).
+    /// F3: flip walk <-> fly in place (pose/angles carry over via the
+    /// sync helpers); also drops banked sim time and held keys so the
+    /// switch itself cannot lurch.
+    fn toggle_camera_mode(&mut self) {
+        let mode = toggle_camera_mode(&mut self.mode, &mut self.fly, &mut self.player);
+        self.stepper.reset();
+        self.held.clear();
+        eprintln!(
+            "camera mode: {} (F3 toggles walk/fly) eye: ({:.1}, {:.1}, {:.1})",
+            mode.label(),
+            self.current_camera().eye.x,
+            self.current_camera().eye.y,
+            self.current_camera().eye.z,
+        );
+    }
+
+    fn current_camera(&self) -> Camera {
+        match self.mode {
+            CameraMode::Fly => {
+                let mut fly = self.fly;
+                fly.aspect = self.aspect;
+                fly.to_camera()
+            }
+            CameraMode::Walk => player_camera(&self.player, self.fov_y_deg, self.aspect),
+        }
+    }
+
+    /// Advance the active mode by one render frame's measured `dt`.
+    ///
+    /// Fly: held-key move with `dt` clamped to 0.1s (stall-safe).
+    /// Walk: sample `MoveInput` once, bank `dt` (clamped to 0.1s) in
+    /// the fixed-step accumulator, and run whole 1/120s steps of
+    /// `PlayerController::step` against the collision world; the
+    /// render then shows the latest stepped state.
     fn update_movement(&mut self, dt_secs: f32) {
-        let dt = dt_secs.clamp(0.0, 0.1);
-        let mut forward = 0.0;
-        let mut right = 0.0;
-        let mut up = 0.0;
-        if self.held.contains(&KeyCode::KeyW) {
-            forward += 1.0;
+        self.last_frame_dt = dt_secs;
+        match self.mode {
+            CameraMode::Fly => {
+                let dt = dt_secs.clamp(0.0, MAX_ACCUMULATED_DT);
+                let mut forward = 0.0;
+                let mut right = 0.0;
+                let mut up = 0.0;
+                if self.held.contains(&KeyCode::KeyW) {
+                    forward += 1.0;
+                }
+                if self.held.contains(&KeyCode::KeyS) {
+                    forward -= 1.0;
+                }
+                if self.held.contains(&KeyCode::KeyD) {
+                    right += 1.0;
+                }
+                if self.held.contains(&KeyCode::KeyA) {
+                    right -= 1.0;
+                }
+                // `yaw_right_2d` points to screen-right, so D/A map directly.
+                if self.held.contains(&KeyCode::Space) {
+                    up += 1.0;
+                }
+                if self.held.contains(&KeyCode::ControlLeft)
+                    || self.held.contains(&KeyCode::ControlRight)
+                {
+                    up -= 1.0;
+                }
+                let shift = self.held.contains(&KeyCode::ShiftLeft)
+                    || self.held.contains(&KeyCode::ShiftRight);
+                let speed = FLY_SPEED_UNITS_PER_SEC * if shift { 3.0 } else { 1.0 };
+                self.fly.move_by(forward, right, up, speed, dt);
+            }
+            CameraMode::Walk => {
+                let input = walk_input(&self.held);
+                let steps = self.stepper.consume(dt_secs);
+                for _ in 0..steps {
+                    self.player.step(&input, STEP_DT, &self.collision);
+                }
+            }
         }
-        if self.held.contains(&KeyCode::KeyS) {
-            forward -= 1.0;
-        }
-        if self.held.contains(&KeyCode::KeyD) {
-            right += 1.0;
-        }
-        if self.held.contains(&KeyCode::KeyA) {
-            right -= 1.0;
-        }
-        // `yaw_right_2d` points to screen-right, so D/A map directly.
-        if self.held.contains(&KeyCode::Space) {
-            up += 1.0;
-        }
-        if self.held.contains(&KeyCode::ControlLeft) || self.held.contains(&KeyCode::ControlRight) {
-            up -= 1.0;
-        }
-        let shift =
-            self.held.contains(&KeyCode::ShiftLeft) || self.held.contains(&KeyCode::ShiftRight);
-        let speed = FLY_SPEED_UNITS_PER_SEC * if shift { 3.0 } else { 1.0 };
-        self.fly.move_by(forward, right, up, speed, dt);
     }
 }
 
@@ -924,7 +1361,8 @@ impl ApplicationHandler for App {
             Ok(renderer) => {
                 let (w, h) = renderer.size();
                 if h > 0 {
-                    self.fly.aspect = w as f32 / h as f32;
+                    self.aspect = w as f32 / h as f32;
+                    self.fly.aspect = self.aspect;
                 }
                 self.renderer = Some(renderer);
                 self.window = Some(window);
@@ -949,13 +1387,17 @@ impl ApplicationHandler for App {
     ) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Focused(false) => self.held.clear(),
+            WindowEvent::Focused(false) => {
+                self.held.clear();
+                self.stepper.reset();
+            }
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.resize(size.width, size.height);
                 }
                 if size.height > 0 {
-                    self.fly.aspect = size.width as f32 / size.height as f32;
+                    self.aspect = size.width as f32 / size.height as f32;
+                    self.fly.aspect = self.aspect;
                 }
             }
             WindowEvent::KeyboardInput { event: key, .. } => {
@@ -974,6 +1416,11 @@ impl ApplicationHandler for App {
                                 }
                                 KeyCode::F1 => {
                                     self.toggle_grab();
+                                    return;
+                                }
+                                // F3 toggles walk <-> fly without restarting.
+                                KeyCode::F3 => {
+                                    self.toggle_camera_mode();
                                     return;
                                 }
                                 _ => {}
@@ -1001,14 +1448,17 @@ impl ApplicationHandler for App {
                 self.last_frame = now;
                 self.update_movement(dt);
 
+                if let Some(renderer) = &self.renderer {
+                    let (w, h) = renderer.size();
+                    if h > 0 {
+                        self.aspect = w as f32 / h as f32;
+                        self.fly.aspect = self.aspect;
+                    }
+                }
+                let camera = self.current_camera();
                 let Some(renderer) = &mut self.renderer else {
                     return;
                 };
-                let (w, h) = renderer.size();
-                if h > 0 {
-                    self.fly.aspect = w as f32 / h as f32;
-                }
-                let camera = self.fly.to_camera();
                 match renderer.render(&self.scene, &camera) {
                     Ok(()) => {}
                     Err(e) => {
@@ -1033,7 +1483,18 @@ impl ApplicationHandler for App {
     ) {
         if self.cursor_grabbed {
             if let DeviceEvent::MouseMotion { delta } = event {
-                self.fly.apply_mouse(delta.0, delta.1);
+                match self.mode {
+                    CameraMode::Fly => self.fly.apply_mouse(delta.0, delta.1),
+                    // Source sensitivity (FLY/MOUSE_DEG_PER_COUNT shared):
+                    // yaw decreases turning right; pitch is Source
+                    // pitch-down positive, so mouse-down (dy > 0) looks
+                    // down. `PlayerController::look` clamps/wraps.
+                    CameraMode::Walk => {
+                        let delta_yaw = -(delta.0 as f32) * MOUSE_DEG_PER_COUNT;
+                        let delta_pitch = delta.1 as f32 * MOUSE_DEG_PER_COUNT;
+                        self.player.look(delta_yaw, delta_pitch);
+                    }
+                }
             }
         }
     }
@@ -1041,13 +1502,41 @@ impl ApplicationHandler for App {
 
 fn run_windowed(args: &Args, loaded: LoadedMap) -> anyhow::Result<()> {
     let aspect = args.width as f32 / args.height as f32;
-    let fly = initial_fly_camera(
+    let mode = initial_camera_mode(args.fly);
+    let mut fly = initial_fly_camera(
         &loaded.scene,
         &loaded.bytes,
         args.position,
         args.angles,
         args.fov,
         aspect,
+    );
+    // Seed the inactive camera from the active one so an F3 toggle
+    // preserves the eye: walk starts at the resolved player spawn,
+    // fly starts at the fly camera (player derived from its eye).
+    let player = match mode {
+        CameraMode::Walk => {
+            let spawn = resolve_player_spawn(
+                &loaded.scene,
+                &loaded.bytes,
+                Some(&loaded.collision),
+                args.position,
+                args.angles,
+            );
+            eprintln!("{}", player_spawn_log_line(mode, &spawn));
+            let player = player_from_spawn(&spawn);
+            sync_fly_from_player(&mut fly, &player);
+            player
+        }
+        CameraMode::Fly => {
+            let mut player = PlayerController::new(fly.eye - Vec3::Z * EYE_HEIGHT);
+            sync_player_from_fly(&mut player, &fly);
+            player
+        }
+    };
+    eprintln!(
+        "camera mode: {} (F3 toggles walk/fly); controls: WASD move, Space jump/up, Ctrl crouch/down, Shift sprint/fast, Alt walk (walk mode), mouse look, F1 grab, Esc release grab",
+        mode.label()
     );
     let title = format!(
         "source-rs viewer - {}",
@@ -1062,12 +1551,19 @@ fn run_windowed(args: &Args, loaded: LoadedMap) -> anyhow::Result<()> {
         width: args.width,
         height: args.height,
         scene: loaded.scene,
+        collision: loaded.collision,
+        mode,
         fly,
+        player,
+        fov_y_deg: args.fov,
+        aspect,
+        stepper: FixedStepper::new(),
         window: None,
         renderer: None,
         held: HashSet::new(),
         cursor_grabbed: false,
         last_frame: Instant::now(),
+        last_frame_dt: 0.0,
         fatal: None,
     };
 
@@ -1608,6 +2104,334 @@ mod tests {
         assert_eq!(stats.textures, 0);
         assert_eq!(stats.textured_chunks, 0);
         assert!(scene.chunks.iter().all(|c| c.texture.is_none()));
+    }
+
+    #[test]
+    fn mode_toggle_preserves_eye_position_and_angles() {
+        let mut player = PlayerController::new(Vec3::new(100.0, 200.0, 300.0));
+        player.yaw = 30.0;
+        player.pitch = 10.0; // Source pitch-down positive
+        let mut fly = FlyCamera::new(Vec3::ZERO, 0.0, 0.0, 90.0, 1.0);
+        let mut mode = CameraMode::Walk;
+
+        assert_eq!(
+            toggle_camera_mode(&mut mode, &mut fly, &mut player),
+            CameraMode::Fly
+        );
+        // Eye (= feet + 64), yaw and angles carry over; pitch flips sign
+        // into the fly camera's pitch-up convention.
+        assert_eq!(fly.eye, Vec3::new(100.0, 200.0, 364.0));
+        assert!(approx(fly.yaw_deg, 30.0), "yaw {}", fly.yaw_deg);
+        assert!(approx(fly.pitch_deg, -10.0), "pitch {}", fly.pitch_deg);
+
+        // Fly somewhere, then toggle back: eye and angles still carry.
+        fly.eye = Vec3::new(-50.0, 25.0, 500.0);
+        fly.yaw_deg = -45.0;
+        fly.pitch_deg = 15.0; // pitch-up positive in fly convention
+        assert_eq!(
+            toggle_camera_mode(&mut mode, &mut fly, &mut player),
+            CameraMode::Walk
+        );
+        assert_eq!(player.state.position, Vec3::new(-50.0, 25.0, 436.0));
+        assert!(approx(player.yaw, -45.0), "yaw {}", player.yaw);
+        assert!(
+            approx(player.pitch, -15.0),
+            "pitch {} (fly pitch-up 15 -> Source pitch-down -15)",
+            player.pitch
+        );
+        assert_eq!(
+            player.state.eye_position(),
+            Vec3::new(-50.0, 25.0, 500.0),
+            "toggle must not reset/offset the eye"
+        );
+
+        // Ducked round trip: eye is feet+28 in fly, and toggling back
+        // must restore the same feet (not sink 36u to a standing offset).
+        player.state.position = Vec3::new(10.0, 20.0, 30.0);
+        player.state.ducked = true;
+        assert_eq!(
+            toggle_camera_mode(&mut mode, &mut fly, &mut player),
+            CameraMode::Fly
+        );
+        assert_eq!(fly.eye, Vec3::new(10.0, 20.0, 58.0));
+        assert_eq!(
+            toggle_camera_mode(&mut mode, &mut fly, &mut player),
+            CameraMode::Walk
+        );
+        assert_eq!(player.state.position, Vec3::new(10.0, 20.0, 30.0));
+        assert!(player.state.ducked, "duck flag carries over the toggle");
+    }
+
+    #[test]
+    fn spawn_fallback_picks_bbox_centre_on_floor_when_no_player_start() {
+        let mut chunk = fake_chunk(None);
+        chunk.positions = vec![[0.0, 0.0, -10.0], [100.0, 200.0, 50.0]];
+        let scene = RenderScene {
+            chunks: vec![chunk],
+            ..Default::default()
+        };
+        // No valid BSP bytes -> no info_player_start -> fallback.
+        let spawn = resolve_player_spawn(&scene, &[], None, None, None);
+        assert_eq!(spawn.source, SpawnSource::BboxFloorCentre);
+        assert_eq!(spawn.feet, Vec3::new(50.0, 100.0, -10.0));
+        assert_eq!(spawn.nudges, 0);
+        assert!(approx(spawn.yaw_deg, 0.0) && approx(spawn.pitch_source_deg, 0.0));
+
+        // Explicit --position is an eye position: feet = eye - 64, so
+        // screenshots land at exactly the requested eye.
+        let explicit = resolve_player_spawn(
+            &scene,
+            &[],
+            None,
+            Some([10.0, 20.0, 164.0]),
+            Some([5.0, 90.0]),
+        );
+        assert_eq!(explicit.source, SpawnSource::ExplicitPosition);
+        assert_eq!(explicit.feet, Vec3::new(10.0, 20.0, 100.0));
+        assert!(approx(explicit.pitch_source_deg, 5.0) && approx(explicit.yaw_deg, 90.0));
+    }
+
+    #[test]
+    fn fixed_stepper_clamps_to_0_1s_and_drains_whole_steps() {
+        let mut stepper = FixedStepper::new();
+        assert_eq!(stepper.consume(0.0), 0);
+        assert_eq!(stepper.consume(f32::NAN), 0);
+        assert_eq!(
+            stepper.consume(1.0),
+            12,
+            "1s stall clamps to 0.1s = 12 steps"
+        );
+        assert_eq!(stepper.consume(STEP_DT), 1);
+        assert_eq!(stepper.consume(STEP_DT * 0.5), 0);
+        assert_eq!(stepper.consume(STEP_DT * 0.5), 1, "remainder carries over");
+    }
+
+    #[test]
+    fn walk_input_maps_keyboard_to_move_input() {
+        let held: HashSet<KeyCode> = HashSet::from([
+            KeyCode::KeyW,
+            KeyCode::Space,
+            KeyCode::ControlLeft,
+            KeyCode::ShiftLeft,
+        ]);
+        let input = walk_input(&held);
+        assert!(approx(input.forward, 1.0) && approx(input.side, 0.0));
+        assert!(input.jump && input.crouch && input.sprint && !input.walk);
+
+        let held: HashSet<KeyCode> = HashSet::from([KeyCode::KeyA, KeyCode::AltRight]);
+        let input = walk_input(&held);
+        assert!(approx(input.forward, 0.0) && approx(input.side, -1.0));
+        assert!(input.walk && !input.jump && !input.crouch && !input.sprint);
+    }
+
+    /// HL2_DIR-gated fixture for the walk tests: real map bytes ->
+    /// collision world -> resolved spawn. `None` = skip (no HL2_DIR
+    /// or map unresolvable). Uses an empty scene for spawn fallback
+    /// purposes only; trainstation HAS an `info_player_start`.
+    fn load_trainstation_walk_fixture() -> Option<(Vec<u8>, CollisionWorld, PlayerSpawn)> {
+        let Some(hl2_dir) = std::env::var_os("HL2_DIR") else {
+            println!("SKIP: HL2_DIR unset");
+            return None;
+        };
+        let content = PathBuf::from(hl2_dir);
+        let path = match resolve_map(Some(&content), "d1_trainstation_01") {
+            Ok(path) => path,
+            Err(e) => {
+                println!("SKIP: {e}");
+                return None;
+            }
+        };
+        let bytes = std::fs::read(&path).expect("read trainstation");
+        let build_start = Instant::now();
+        let collision = CollisionWorld::from_bytes(&bytes).expect("collision world builds");
+        println!(
+            "collision fixture: {} solid brushes in {:?}; stats {:?}",
+            collision.brush_count(),
+            build_start.elapsed(),
+            collision.stats()
+        );
+        let spawn = resolve_player_spawn(
+            &RenderScene::default(),
+            &bytes,
+            Some(&collision),
+            None,
+            None,
+        );
+        println!("{}", player_spawn_log_line(CameraMode::Walk, &spawn));
+        Some((bytes, collision, spawn))
+    }
+
+    fn horizontal_distance(a: Vec3, b: Vec3) -> f32 {
+        let dx = a.x - b.x;
+        let dy = a.y - b.y;
+        (dx * dx + dy * dy).sqrt()
+    }
+
+    /// HL2_DIR-gated: 240 fixed steps (2s) of full forward input from
+    /// the real spawn must move > 100u horizontally, stay above the
+    /// floor (min z over the walk >= -40), not be startsolid after
+    /// nudging, and be bit-deterministic across two runs.
+    #[test]
+    fn hl2_trainstation_walk_240_steps_is_deterministic() {
+        let Some((_bytes, collision, spawn)) = load_trainstation_walk_fixture() else {
+            return;
+        };
+        assert_eq!(spawn.source, SpawnSource::InfoPlayerStart);
+        assert!(
+            !collision
+                .sweep(FEET_HULL_STANDING, spawn.feet, spawn.feet)
+                .startsolid,
+            "spawn must not be startsolid after nudging (nudges={})",
+            spawn.nudges
+        );
+
+        let run_walk = || {
+            let mut player = player_from_spawn(&spawn);
+            let start = player.state.position;
+            let mut min_z = start.z;
+            for _ in 0..240 {
+                player.step(
+                    &MoveInput {
+                        forward: 1.0,
+                        ..Default::default()
+                    },
+                    STEP_DT,
+                    &collision,
+                );
+                min_z = min_z.min(player.state.position.z);
+            }
+            (player, start, min_z)
+        };
+        let (a, start_a, min_z_a) = run_walk();
+        let (b, _start_b, min_z_b) = run_walk();
+
+        let moved = horizontal_distance(a.state.position, start_a);
+        let speed2d = horizontal_distance(a.state.velocity, Vec3::ZERO);
+        println!(
+            "walk 240 steps: start {:?} end {:?} moved {:.1}u end_z {:.2} min_z {:.2} speed2d {:.1} on_ground {}",
+            start_a,
+            a.state.position,
+            moved,
+            a.state.position.z,
+            min_z_a,
+            speed2d,
+            a.state.on_ground
+        );
+        assert!(moved > 100.0, "forward 2s must move > 100u, moved {moved}");
+        assert!(
+            min_z_a >= -40.0,
+            "walk must stay above the floor (min z {min_z_a} < -40); end {:?}",
+            a.state.position
+        );
+        assert!(
+            a.state.position.z >= -40.0,
+            "end z {} must be >= -40",
+            a.state.position.z
+        );
+        assert_eq!(min_z_a.to_bits(), min_z_b.to_bits());
+        for (x, y) in [
+            (a.state.position.x, b.state.position.x),
+            (a.state.position.y, b.state.position.y),
+            (a.state.position.z, b.state.position.z),
+            (a.state.velocity.x, b.state.velocity.x),
+            (a.state.velocity.y, b.state.velocity.y),
+            (a.state.velocity.z, b.state.velocity.z),
+        ] {
+            assert_eq!(x.to_bits(), y.to_bits(), "deterministic end state expected");
+        }
+    }
+
+    /// HL2_DIR-gated: stand 60 steps, tap jump once (held for exactly
+    /// one step), apex must be settled-z + 21u +/- 1.
+    #[test]
+    fn hl2_trainstation_jump_apex_is_about_21_units() {
+        let Some((_bytes, collision, spawn)) = load_trainstation_walk_fixture() else {
+            return;
+        };
+        let mut player = player_from_spawn(&spawn);
+        for _ in 0..60 {
+            player.step(&MoveInput::default(), STEP_DT, &collision);
+        }
+        let settled_z = player.state.position.z;
+        println!(
+            "jump test: spawn {:?} settled {:?} on_ground {}",
+            spawn.feet, player.state.position, player.state.on_ground
+        );
+        assert!(player.state.on_ground, "must be standing before jump");
+
+        let mut apex = settled_z;
+        for i in 0..120 {
+            player.step(
+                &MoveInput {
+                    jump: i == 0,
+                    ..Default::default()
+                },
+                STEP_DT,
+                &collision,
+            );
+            apex = apex.max(player.state.position.z);
+        }
+        let rise = apex - settled_z;
+        println!(
+            "jump apex: settled_z {settled_z:.2} apex {apex:.2} rise {rise:.2} final {:?} on_ground {}",
+            player.state.position, player.state.on_ground
+        );
+        assert!(
+            (rise - 21.0).abs() <= 1.0,
+            "standing jump rise {rise} (expect 21 +/- 1)"
+        );
+        assert!(player.state.on_ground, "must have landed again");
+    }
+
+    /// HL2_DIR-gated: the walk screenshot path (same spawn/eye as the
+    /// window) renders a non-uniform 640x360 PPM and logs walk mode.
+    #[test]
+    fn hl2_trainstation_walk_screenshot_is_non_uniform_and_logs_walk_mode() {
+        let Some((bytes, _collision, spawn)) = load_trainstation_walk_fixture() else {
+            return;
+        };
+        let mode = initial_camera_mode(false);
+        assert_eq!(mode, CameraMode::Walk);
+        let line = player_spawn_log_line(mode, &spawn);
+        println!("{line}");
+        assert!(line.contains("mode walk"), "log line: {line}");
+        assert!(line.contains("info_player_start"), "log line: {line}");
+
+        let (scene, _stats) =
+            engine_world::build_scene_with_stats(&bytes).expect("trainstation builds");
+        let mut renderer = match Renderer::new_headless() {
+            Ok(renderer) => renderer,
+            Err(RenderError::NoAdapter) => {
+                println!("SKIP: no GPU adapter available");
+                return;
+            }
+            Err(e) => panic!("headless renderer creation failed: {e}"),
+        };
+        let (width, height) = (640u32, 360u32);
+        let aspect = width as f32 / height as f32;
+        let player = player_from_spawn(&spawn);
+        let camera = player_camera(&player, 90.0, aspect);
+        assert_eq!(camera.eye, player.state.eye_position());
+        println!(
+            "walk screenshot camera: mode {} eye {:?} forward {:?}",
+            mode.label(),
+            camera.eye,
+            camera.forward
+        );
+        let image = renderer
+            .render_rgba(&scene, &camera, width, height)
+            .expect("headless walk render succeeds");
+        let first = &image[0..4];
+        assert!(
+            image.chunks_exact(4).any(|px| px != first),
+            "640x360 walk render must not be a single flat colour"
+        );
+        let ppm = ppm_bytes(&image, width, height).expect("ppm encode");
+        assert!(ppm.starts_with(b"P6\n640 360\n255\n"), "ppm header");
+        assert_eq!(
+            ppm.len(),
+            "P6\n640 360\n255\n".len() + (width * height * 3) as usize
+        );
     }
 
     /// HL2_DIR-gated integration: real map -> scene -> wired textures ->
