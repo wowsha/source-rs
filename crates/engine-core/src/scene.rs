@@ -48,6 +48,14 @@ pub struct TextureData {
     pub rgba8: Vec<u8>,
 }
 
+/// One lightmap atlas page, linear (not sRGB), tightly packed RGBA8.
+#[derive(Debug, Clone, Default)]
+pub struct LightmapPage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba8: Vec<u8>,
+}
+
 /// One draw unit: positions + indices + a flat colour. Normals and
 /// materials arrive in later milestones (M2/M3).
 #[derive(Debug, Clone, Default)]
@@ -56,6 +64,11 @@ pub struct MeshChunk {
     /// Texture-coordinate set 0 (base texture), one per position. Empty until
     /// M2 fills it; renderers must tolerate the empty case.
     pub uv: Vec<[f32; 2]>,
+    /// Lightmap UVs in atlas-page space, one per position (M3). Empty means
+    /// "use the unlit/white fallback".
+    pub lm_uv: Vec<[f32; 2]>,
+    /// Index into `RenderScene::lightmap_pages`.
+    pub lightmap_page: Option<u32>,
     pub indices: Vec<u32>,
     pub color: [f32; 3],
     /// Resolved material name (VMT path without extension), `None` until M2.
@@ -70,6 +83,7 @@ pub struct MeshChunk {
 pub struct RenderScene {
     pub chunks: Vec<MeshChunk>,
     pub textures: Vec<TextureData>,
+    pub lightmap_pages: Vec<LightmapPage>,
 }
 
 impl RenderScene {
