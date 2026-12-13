@@ -138,6 +138,6 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // Sky gain: shipped LDR sky VTFs are authored darker than the retail
     // look (reference captures measure sky ~230 vs our ~176 at exposure 1);
     // 1.25 restores the horizon/ground contrast without touching surfaces.
-    let gain = 1.25;
+    let gain = 1.35;
     return vec4<f32>(sample_sky(dir) * gain * uniforms.exposure, 1.0);
 }

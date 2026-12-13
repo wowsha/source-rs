@@ -77,7 +77,7 @@ pub enum RenderError {
 /// main tuning lever (its candidate starting point there is a raw
 /// multiplier of 1.0 with gamma decoding). Golden-image tuning can move
 /// it at runtime via `set_lightmap_scale` without recompiling shaders.
-pub const DEFAULT_LIGHTMAP_SCALE: f32 = 1.5;
+pub const DEFAULT_LIGHTMAP_SCALE: f32 = 1.2;
 
 /// Colour-curve mode for lightmapped diffuse shading (`lighting_mode`
 /// uniform; see `textured.wgsl` for the shader-side formulae).
@@ -4605,7 +4605,7 @@ mod tests {
             DEFAULT_LIGHTMAP_SCALE,
             "fresh renderer must default to the overbright scale"
         );
-        assert_eq!(DEFAULT_LIGHTMAP_SCALE, 1.5);
+        assert_eq!(DEFAULT_LIGHTMAP_SCALE, 1.2);
         // Release the GPU guard before the closure below creates fresh
         // renderers; the guard is not reentrant.
         drop(renderer);

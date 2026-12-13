@@ -1598,12 +1598,28 @@ fn model_local_bounds(meshes: &[asset_mdl::ModelMesh]) -> Option<(Vec3, Vec3)> {
 /// per-vertex `vertex_light` from the world-transformed MDL
 /// normals. With no ambient cube, `tint` is the flat fallback and
 /// `vertex_light` stays empty.
+/// Spawn props with leaf-ambient lighting only (no direct sun), for tests
+/// and callers that do not have an `env_sun`.
 fn spawn_static_props_with<F, T>(
+    scene: &mut RenderScene,
+    collision: Option<&mut CollisionWorld>,
+    prps: &asset_bsp::StaticProps,
+    load_model: F,
+    lighting: T,
+) -> PropStats
+where
+    F: FnMut(&str) -> Option<Vec<asset_mdl::ModelMesh>>,
+    T: Fn(&asset_bsp::StaticProp) -> ([f32; 3], Option<engine_world::lighting::AmbientCube>),
+{
+    spawn_static_props_with_sun(scene, collision, prps, load_model, lighting, None)
+}
+fn spawn_static_props_with_sun<F, T>(
     scene: &mut RenderScene,
     mut collision: Option<&mut CollisionWorld>,
     prps: &asset_bsp::StaticProps,
     mut load_model: F,
     lighting: T,
+    sun: Option<([f32; 3], [f32; 3])>,
 ) -> PropStats
 where
     F: FnMut(&str) -> Option<Vec<asset_mdl::ModelMesh>>,
@@ -1672,7 +1688,20 @@ where
         // cube: flat `tint` is the cube average, and each vertex
         // gets the cube sampled along its world-space normal.
         let (prop_color, ambient) = lighting(prop);
-        let chunk_tint = Some(ambient.map(|cube| cube.average()).unwrap_or(prop_color));
+        let chunk_tint = {
+            let mut tint = ambient.map(|cube| cube.average()).unwrap_or(prop_color);
+            // Direct sun is not in the leaf ambient cube. Source's baked
+            // static-prop vertex lighting includes it; without it props in
+            // sunlight read nearly black against sunlit sand.
+            if let Some((dir, color)) = sun {
+                let d = Vec3::from_array(dir).normalize_or_zero();
+                let w = 0.5 * d.z.max(0.0) + 0.25;
+                tint[0] += color[0] * w;
+                tint[1] += color[1] * w;
+                tint[2] += color[2] * w;
+            }
+            Some(tint)
+        };
         let rotation3 = glam::Mat3::from_mat4(rotation);
         for mesh in meshes {
             let positions: Vec<[f32; 3]> = mesh
@@ -1696,7 +1725,16 @@ where
                         let world_normal = rotation3
                             .mul_vec3(Vec3::from_array(local_normal))
                             .to_array();
-                        cube.directional(world_normal)
+                        let mut lit = cube.directional(world_normal);
+                        if let Some((dir, color)) = sun {
+                            let n = Vec3::from_array(world_normal).normalize_or_zero();
+                            let sun_dir = Vec3::from_array(dir).normalize_or_zero();
+                            let ndl = n.dot(sun_dir).max(0.0);
+                            lit[0] += color[0] * ndl;
+                            lit[1] += color[1] * ndl;
+                            lit[2] += color[2] * ndl;
+                        }
+                        lit
                     })
                     .collect(),
                 None => Vec::new(),
@@ -1754,7 +1792,7 @@ fn spawn_static_props(
             return PropStats::default();
         }
     };
-    spawn_static_props_with(
+    spawn_static_props_with_sun(
         scene,
         collision,
         &prps,
@@ -1772,6 +1810,7 @@ fn spawn_static_props(
                 ambient,
             )
         },
+        scene.sun.map(|s| (s.direction, s.color)),
     )
 }
 
