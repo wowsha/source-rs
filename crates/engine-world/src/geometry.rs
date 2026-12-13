@@ -326,6 +326,8 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
             color: color_for_material(&material),
             material: Some(material),
             texture: None,
+            lm_uv: Vec::new(),
+            lightmap_page: None,
         });
         let base = u32::try_from(chunk.positions.len()).map_err(|_| {
             geometry_error(format!(
