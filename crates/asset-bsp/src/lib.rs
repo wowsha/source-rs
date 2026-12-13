@@ -58,6 +58,28 @@ pub const LUMP_FACES_HDR: usize = 58;
 /// `docs/FORMATS.md` §1.2). Leaf ambient light cubes (lumps
 /// 51/52/55/56) are deliberately not exposed yet — later milestone.
 pub const LUMP_LIGHTING_HDR: usize = 53;
+/// Displacement infos (`ddispinfo_t`, 176 bytes; `docs/FORMATS.md` §2.9).
+pub const LUMP_DISPINFO: usize = 26;
+/// Per-sample displacement lightmap alpha bytes (lump 32). Empty in all
+/// surveyed shipped HL2 maps; `ddispinfo_t.m_iLightmapAlphaStart` is 0
+/// there (SDK `disp_vbsp.cpp`: "not used anymore").
+pub const LUMP_DISP_LIGHTMAP_ALPHAS: usize = 32;
+/// Displacement verts (`CDispVert`, 20 bytes: vector + dist + alpha).
+pub const LUMP_DISP_VERTS: usize = 33;
+/// Variable per-sample displacement lightmap sample positions (lump 34;
+/// SDK `bspfile.h` comment). Raw bytes only — exact disp lightmap
+/// sampling needs this lump (M7/M8); v1 uses the grid-fraction
+/// approximation documented in `engine-world`.
+pub const LUMP_DISP_LIGHTMAP_SAMPLE_POSITIONS: usize = 34;
+/// Displacement triangle tags (`CDispTri`, `u16` per triangle, lump 48).
+pub const LUMP_DISP_TRIS: usize = 48;
+/// Lump 50. In shipped HL2 / SDK 2013 this is `LUMP_WATEROVERLAYS`
+/// (`dwateroverlay_t`), **not** a displacement-multiblend lump: it is
+/// empty in every surveyed HL2 map. [`BspFile::disp_multiblend`]
+/// exposes these raw bytes under the name the M6 brief used, and
+/// [`BspFile::water_overlays`] is the SDK-accurate alias for the same
+/// lump. No multiblend record layout is defined for BSP v19/v20 HL2.
+pub const LUMP_WATEROVERLAYS: usize = 50;
 
 /// Game-lump sub-lump ids, legacy (HL2) and modern spellings.
 pub const GAME_LUMP_STATIC_PROPS_LEGACY: [u8; 4] = *b"prps";
@@ -520,6 +542,282 @@ pub struct DModel {
     pub numfaces: i32,
 }
 
+/// Displacement edge-neighbour index order in
+/// [`DDispInfo::edge_neighbors`] (`docs/FORMATS.md` §2.9, SDK
+/// `NEIGHBOREDGE_*`): LEFT=0, TOP=1, RIGHT=2, BOTTOM=3.
+pub const DISP_EDGE_LEFT: usize = 0;
+pub const DISP_EDGE_TOP: usize = 1;
+pub const DISP_EDGE_RIGHT: usize = 2;
+pub const DISP_EDGE_BOTTOM: usize = 3;
+/// Displacement corner-neighbour index order in
+/// [`DDispInfo::corner_neighbors`] (SDK `CORNER_*`): LL=0, UL=1, UR=2,
+/// LR=3. These index *neighbour displacements* at a grid corner; the
+/// four geometric corner vertex indices of a displacement are not
+/// stored in `ddispinfo_t` at all — they come from the parent face's
+/// surfedge walk (see [`disp_start_corner`]).
+pub const DISP_CORNER_LL: usize = 0;
+pub const DISP_CORNER_UL: usize = 1;
+pub const DISP_CORNER_UR: usize = 2;
+pub const DISP_CORNER_LR: usize = 3;
+
+/// One `CDispSubNeighbor` (6 bytes in the file): a neighbour
+/// displacement filling (part of) one edge of this displacement.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct CDispSubNeighbor {
+    /// Index into the DISPINFO lump, or `0xFFFF` for none.
+    pub neighbor: u16,
+    /// CCW rotation of the neighbour wrt this displacement.
+    pub orientation: u8,
+    /// Where the neighbour fits on this side (`NeighborSpan`).
+    pub span: u8,
+    /// Where this displacement fits on the neighbour.
+    pub neighbor_span: u8,
+    pub pad: u8,
+}
+
+impl CDispSubNeighbor {
+    pub fn is_valid(&self) -> bool {
+        self.neighbor != 0xFFFF
+    }
+}
+
+/// `CDispNeighbor` (12 bytes): the two sub-neighbours of one edge.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct CDispNeighbor {
+    pub sub_neighbors: [CDispSubNeighbor; 2],
+}
+
+impl CDispNeighbor {
+    pub fn is_valid(&self) -> bool {
+        self.sub_neighbors.iter().any(|s| s.is_valid())
+    }
+}
+
+/// `CDispCornerNeighbors` (10 bytes): displacements touching one
+/// corner. Only the first `count` entries of `neighbors` are valid.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct CDispCornerNeighbors {
+    pub neighbors: [u16; 4],
+    pub count: u8,
+    pub pad: u8,
+}
+
+impl CDispCornerNeighbors {
+    /// Valid neighbour indices (at most [`Self::count`], clamped to
+    /// the stored array length for malformed counts).
+    pub fn valid_neighbors(&self) -> &[u16] {
+        let n = (self.count as usize).min(self.neighbors.len());
+        &self.neighbors[..n]
+    }
+}
+
+/// `ddispinfo_t` (lump 26, 176 bytes; `docs/FORMATS.md` §2.9, SDK
+/// `bspfile.h`). Field offsets are the aligned shipped layout:
+/// `m_iLightmapAlphaStart` @40 and `m_iLightmapSamplePositionStart`
+/// @44 (noclip reads them packed at 38/42 — the shipped bytes show
+/// aligned ints with a garbage pad at 38–39; trust the aligned
+/// layout).
+///
+/// There are no "corner vertex indices", "elevation", "subdiv" or
+/// "multiblend offset" fields in the HL2 v19/v20 record (those names
+/// belong to later branches / other tools): the grid side is derived
+/// from `power`, the four corner positions come from the parent
+/// face's surfedge walk rotated to [`DDispInfo::start_position`]
+/// (see [`disp_start_corner`]), and the lightmap-alpha *count* is
+/// derived from the parent face's lightmap sample count (see
+/// [`DDispInfo::lightmap_alpha_range`]).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct DDispInfo {
+    /// World position of one grid corner (the grid's (0,0)).
+    pub start_position: [f32; 3],
+    /// Index of this displacement's first vert in lump 33.
+    pub disp_vert_start: i32,
+    /// Index of this displacement's first tag in lump 48.
+    pub disp_tri_start: i32,
+    /// Grid power: side has `2^power` quads (`2^power + 1` verts per
+    /// side). Shipped HL2 values are 2, 3, 4 (one p4 in the corpus).
+    pub power: i32,
+    /// Stored minimum tessellation; `0x80000000` in every surveyed
+    /// HL2 displacement — ignore.
+    pub min_tess: i32,
+    pub smoothing_angle: f32,
+    pub contents: i32,
+    /// Index of the parent `dface_t` (`m_iMapFace` @36).
+    pub map_face: u16,
+    pub pad: u16,
+    /// Index into lump 32 (`m_iLightmapAlphaStart` @40); 0 in
+    /// surveyed HL2 maps (lump empty, "not used anymore" per SDK).
+    pub lightmap_alpha_start: i32,
+    /// Index into lump 34 (`m_iLightmapSamplePositionStart` @44).
+    pub lightmap_sample_position_start: i32,
+    /// Edge neighbours, indexed by `DISP_EDGE_*`.
+    pub edge_neighbors: [CDispNeighbor; 4],
+    /// Corner neighbours, indexed by `DISP_CORNER_*`.
+    pub corner_neighbors: [CDispCornerNeighbors; 4],
+    /// Allowed-verts bitmask, 320 bits padded (289 real bits for a
+    /// p4 grid): bit `i` = grid vertex `i` may be active at runtime
+    /// tessellation. Static rendering ignores it (`docs/FORMATS.md`
+    /// §4.3); exposed via [`DDispInfo::allows_vert`].
+    pub allowed_verts: [u32; 10],
+    // Deliberately no trailing fields: no elevation / subdiv /
+    // multiblend-offset fields exist in the 176-byte HL2 record.
+}
+
+impl DDispInfo {
+    /// The stored power (`power` field; alias matching the M6 brief's
+    /// "disp_power" wording).
+    pub fn disp_power(&self) -> i32 {
+        self.power
+    }
+
+    /// True when `power` is one of the shipped values 2, 3, 4.
+    pub fn is_valid_power(&self) -> bool {
+        matches!(self.power, 2..=4)
+    }
+
+    /// Quads per grid side (`1 << power`), checked.
+    pub fn subdivisions(&self) -> Option<usize> {
+        if self.is_valid_power() {
+            Some(1usize << (self.power as u32))
+        } else {
+            None
+        }
+    }
+
+    /// Vertices per grid side (`2^power + 1`: 5, 9 or 17), checked.
+    pub fn side_length(&self) -> Option<usize> {
+        self.subdivisions().map(|s| s + 1)
+    }
+
+    /// Grid vertex count (`side_length^2`: 25, 81 or 289), checked.
+    pub fn vert_count(&self) -> Option<usize> {
+        self.side_length().map(|s| s * s)
+    }
+
+    /// Grid triangle count (`2 * subdivisions^2`: 32, 128 or 512),
+    /// checked. Matches the lump-48 tag count per displacement.
+    pub fn tri_count(&self) -> Option<usize> {
+        self.subdivisions().map(|s| 2 * s * s)
+    }
+
+    /// Whether grid vertex `index` (row-major, `< vert_count()`) is
+    /// allowed by the `allowed_verts` bitmask. Out-of-range indexes
+    /// (or an invalid power) report `false`.
+    pub fn allows_vert(&self, index: usize) -> bool {
+        let Some(count) = self.vert_count() else {
+            return false;
+        };
+        if index >= count {
+            return false;
+        }
+        (self.allowed_verts[index / 32] >> (index % 32)) & 1 != 0
+    }
+
+    /// Byte range into lump 32 for this displacement's lightmap
+    /// alphas, given its parent face. The count is the face's luxel
+    /// sample count (`(size[0]+1) * (size[1]+1)` with the stored
+    /// count-minus-one size semantics), per the SDK comment on
+    /// `m_iLightmapAlphaStart`. `None` when the start is negative,
+    /// the face size is malformed, or the multiplication overflows.
+    /// (Lump 32 is empty in shipped HL2, so this is for completeness.)
+    pub fn lightmap_alpha_range(&self, face: &DFace) -> Option<std::ops::Range<usize>> {
+        let start = usize::try_from(self.lightmap_alpha_start).ok()?;
+        let [w, h] = face.lightmap_sample_count()?;
+        let count = (w as usize).checked_mul(h as usize)?;
+        let end = start.checked_add(count)?;
+        Some(start..end)
+    }
+}
+
+/// Index (into the face-walk corner ring) of the corner nearest
+/// `start_position` — the grid's (0,0) corner per `docs/FORMATS.md`
+/// §4.2 / noclip's walk. Ties resolve to the first corner. The
+/// rotated ring is `corners[start..] ++ corners[..start]`; grid rows
+/// then go `rotated[0] -> rotated[1]` (left edge) and
+/// `rotated[3] -> rotated[2]` (right edge). Distances are squared
+/// (monotone, no sqrt needed).
+pub fn disp_start_corner(corners: &[[f32; 3]; 4], start_position: [f32; 3]) -> usize {
+    let dist2 = |c: &[f32; 3]| -> f32 {
+        (c[0] - start_position[0]).powi(2)
+            + (c[1] - start_position[1]).powi(2)
+            + (c[2] - start_position[2]).powi(2)
+    };
+    let mut best = 0usize;
+    let mut best_dist = dist2(&corners[0]);
+    for (i, corner) in corners.iter().enumerate().skip(1) {
+        let d = dist2(corner);
+        if d < best_dist {
+            best = i;
+            best_dist = d;
+        }
+    }
+    best
+}
+
+/// `CDispVert` (lump 33, 20 bytes; SDK `bspfile.h`): displacement
+/// vector field + distance + per-vertex alpha. Final grid position
+/// is `base + vector * dist`. `alpha` is an `f32` in shipped files
+/// (not `u8` flags/alphas as the M6 brief guessed — noclip reads
+/// five floats per vert); its scale in shipped data is not clean
+/// 0..1 / 0..255, and `MeshChunk` has no per-vertex alpha/blend
+/// field yet, so v1 parsing keeps it raw and unused (M7/M8).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct CDispVert {
+    /// Displacement direction field (unit-ish, not the surface normal).
+    pub vector: [f32; 3],
+    pub dist: f32,
+    pub alpha: f32,
+}
+
+impl CDispVert {
+    /// Displaced position for a bilinear base point:
+    /// `base + vector * dist` (plain f32 math; callers validate
+    /// finiteness of the result if they need to).
+    pub fn displaced_position(&self, base: [f32; 3]) -> [f32; 3] {
+        [
+            base[0] + self.vector[0] * self.dist,
+            base[1] + self.vector[1] * self.dist,
+            base[2] + self.vector[2] * self.dist,
+        ]
+    }
+}
+
+/// `CDispTri` tag bits (SDK `DISPTRI_TAG_*` / `DISPTRI_FLAG_*`).
+pub const DISPTRI_TAG_SURFACE: u16 = 1 << 0;
+pub const DISPTRI_TAG_WALKABLE: u16 = 1 << 1;
+pub const DISPTRI_TAG_BUILDABLE: u16 = 1 << 2;
+pub const DISPTRI_FLAG_SURFPROP1: u16 = 1 << 3;
+pub const DISPTRI_FLAG_SURFPROP2: u16 = 1 << 4;
+/// The engine's static mesh builder keeps surface triangles except
+/// REMOVE-tagged ones (`docs/FORMATS.md` §4.1).
+pub const DISPTRI_TAG_REMOVE: u16 = 1 << 5;
+
+/// `CDispTri` (lump 48, 2 bytes): per-triangle tags in grid tri-walk
+/// order (two tags per quad). Tags only — the triangle indices /
+/// diagonal are *not* stored here; they are regenerated from the
+/// grid (SDK `CCoreDispInfo::GenerateCollisionSurface` alternating
+/// diagonal, see `engine-world`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct CDispTri {
+    pub tags: u16,
+}
+
+impl CDispTri {
+    pub fn has_tag(&self, tag: u16) -> bool {
+        self.tags & tag != 0
+    }
+
+    pub fn is_remove(&self) -> bool {
+        self.has_tag(DISPTRI_TAG_REMOVE)
+    }
+}
+
 #[derive(Debug)]
 pub struct BspFile<'a> {
     pub version: i32,
@@ -734,6 +1032,162 @@ impl<'a> BspFile<'a> {
     /// files duplicate it as `FACES_HDR` (lump 58) at equal length.
     pub fn faces(&self) -> Result<&[DFace], BspError> {
         self.typed_lump_slice(LUMP_FACES)
+    }
+
+    /// Displacement infos (lump 26, 176-byte `ddispinfo_t` records).
+    /// Empty when the map has no displacements (e.g. citadel maps).
+    pub fn disp_infos(&self) -> Result<&[DDispInfo], BspError> {
+        self.typed_lump_slice(LUMP_DISPINFO)
+    }
+
+    /// Displacement verts (lump 33, 20-byte `CDispVert` records),
+    /// row-major per displacement starting at
+    /// [`DDispInfo::disp_vert_start`].
+    pub fn disp_verts(&self) -> Result<&[CDispVert], BspError> {
+        self.typed_lump_slice(LUMP_DISP_VERTS)
+    }
+
+    /// Displacement triangle tags (lump 48, 2-byte `CDispTri`
+    /// records), in grid tri-walk order starting at
+    /// [`DDispInfo::disp_tri_start`]. Empty in maps without the lump;
+    /// callers then emit all grid triangles.
+    pub fn disp_tris(&self) -> Result<&[CDispTri], BspError> {
+        self.typed_lump_slice(LUMP_DISP_TRIS)
+    }
+
+    /// Displacement lightmap alphas (lump 32, one byte per lightmap
+    /// sample). Empty in all surveyed shipped HL2 maps.
+    pub fn disp_lightmap_alphas(&self) -> Result<&[u8], BspError> {
+        self.lump_bytes(LUMP_DISP_LIGHTMAP_ALPHAS)
+    }
+
+    /// Displacement lightmap sample positions (lump 34), raw bytes.
+    /// Variable per-sample records keyed by
+    /// [`DDispInfo::lightmap_sample_position_start`]; not decoded
+    /// here (exact disp lightmap sampling is M7/M8 work).
+    pub fn disp_lightmap_sample_positions(&self) -> Result<&[u8], BspError> {
+        self.lump_bytes(LUMP_DISP_LIGHTMAP_SAMPLE_POSITIONS)
+    }
+
+    /// Lump 50 raw bytes under the M6 brief's "disp_multiblend" name.
+    /// In shipped HL2 / SDK 2013 lump 50 is `LUMP_WATEROVERLAYS`
+    /// (empty in every surveyed map) and no displacement-multiblend
+    /// record layout exists for BSP v19/v20, so this returns the
+    /// checked raw lump only — see [`BspFile::water_overlays`], the
+    /// SDK-accurate name for the same bytes.
+    pub fn disp_multiblend(&self) -> Result<&[u8], BspError> {
+        self.lump_bytes(LUMP_WATEROVERLAYS)
+    }
+
+    /// Water overlays (lump 50, SDK name for the same lump as
+    /// [`BspFile::disp_multiblend`]); raw bytes, empty in shipped HL2.
+    pub fn water_overlays(&self) -> Result<&[u8], BspError> {
+        self.lump_bytes(LUMP_WATEROVERLAYS)
+    }
+
+    /// Checked sub-slice helper for displacement ranges: `start` +
+    /// `count` must lie inside a lump of `total` entries.
+    fn disp_range(
+        lump: usize,
+        what: &str,
+        start: i32,
+        count: usize,
+        total: usize,
+    ) -> Result<std::ops::Range<usize>, BspError> {
+        let invalid = |message: String| BspError::InvalidLumpData { lump, message };
+        let start = usize::try_from(start)
+            .map_err(|_| invalid(format!("{what} start {start} is negative")))?;
+        let end = start
+            .checked_add(count)
+            .ok_or_else(|| invalid(format!("{what} range {start}..+{count} overflows")))?;
+        if end > total {
+            return Err(invalid(format!(
+                "{what} range {start}..{end} exceeds {total} entries in lump {lump}"
+            )));
+        }
+        Ok(start..end)
+    }
+
+    /// This displacement's verts (lump 33 slice at
+    /// [`DDispInfo::disp_vert_start`], `vert_count` long). Typed
+    /// error on invalid power or an out-of-range start — never a
+    /// panic.
+    pub fn disp_verts_for(&self, info: &DDispInfo) -> Result<&[CDispVert], BspError> {
+        let verts = self.disp_verts()?;
+        let count = info.vert_count().ok_or_else(|| BspError::InvalidLumpData {
+            lump: LUMP_DISPINFO,
+            message: format!("invalid displacement power {}", info.power),
+        })?;
+        let range = Self::disp_range(
+            LUMP_DISP_VERTS,
+            "disp verts",
+            info.disp_vert_start,
+            count,
+            verts.len(),
+        )?;
+        Ok(&verts[range])
+    }
+
+    /// This displacement's triangle tags (lump 48 slice at
+    /// [`DDispInfo::disp_tri_start`], `tri_count` long). When lump 48
+    /// is empty the result is an empty slice (caller falls back to
+    /// emitting every grid triangle); when it is non-empty the range
+    /// must fit or this is a typed error.
+    pub fn disp_tris_for(&self, info: &DDispInfo) -> Result<&[CDispTri], BspError> {
+        let tris = self.disp_tris()?;
+        if tris.is_empty() {
+            return Ok(&[]);
+        }
+        let count = info.tri_count().ok_or_else(|| BspError::InvalidLumpData {
+            lump: LUMP_DISPINFO,
+            message: format!("invalid displacement power {}", info.power),
+        })?;
+        let range = Self::disp_range(
+            LUMP_DISP_TRIS,
+            "disp tris",
+            info.disp_tri_start,
+            count,
+            tris.len(),
+        )?;
+        Ok(&tris[range])
+    }
+
+    /// This displacement's lightmap alphas (lump 32 slice at
+    /// [`DDispInfo::lightmap_alpha_start`], parent-face sample count
+    /// long; see [`DDispInfo::lightmap_alpha_range`]). Empty lump 32
+    /// yields an empty slice; a non-empty lump with a bad range (or
+    /// a malformed face size) is a typed error.
+    pub fn disp_lightmap_alphas_for(
+        &self,
+        info: &DDispInfo,
+        face: &DFace,
+    ) -> Result<&[u8], BspError> {
+        let alphas = self.disp_lightmap_alphas()?;
+        if alphas.is_empty() {
+            return Ok(&[]);
+        }
+        let range = info
+            .lightmap_alpha_range(face)
+            .ok_or_else(|| BspError::InvalidLumpData {
+                lump: LUMP_DISPINFO,
+                message: format!(
+                    "invalid lightmap alpha start/size (start {}, face size {:?})",
+                    info.lightmap_alpha_start,
+                    face.lightmap_size()
+                ),
+            })?;
+        if range.end > alphas.len() {
+            return Err(BspError::InvalidLumpData {
+                lump: LUMP_DISP_LIGHTMAP_ALPHAS,
+                message: format!(
+                    "disp lightmap alphas range {}..{} exceeds {} bytes",
+                    range.start,
+                    range.end,
+                    alphas.len()
+                ),
+            });
+        }
+        Ok(&alphas[range])
     }
 
     /// Raw LDR lighting lump (lump 8): `ColorRGBExp32` luxels
@@ -2576,6 +3030,303 @@ mod tests {
         assert!(bsp.lighting_hdr().expect("hdr empty").is_empty());
     }
 
+    // ---------- displacements (lumps 26/32/33/48/50) ----------
+
+    fn dispinfo_record(power: i32, vert_start: i32, tri_start: i32) -> Vec<u8> {
+        let mut rec = vec![0u8; 176];
+        let patch = |buf: &mut [u8], at: usize, bytes: &[u8]| {
+            buf[at..at + bytes.len()].copy_from_slice(bytes);
+        };
+        patch(&mut rec, 0, &1.0f32.to_le_bytes());
+        patch(&mut rec, 4, &2.0f32.to_le_bytes());
+        patch(&mut rec, 8, &3.0f32.to_le_bytes()); // start_position
+        patch(&mut rec, 12, &vert_start.to_le_bytes());
+        patch(&mut rec, 16, &tri_start.to_le_bytes());
+        patch(&mut rec, 20, &power.to_le_bytes());
+        patch(&mut rec, 24, &i32::MIN.to_le_bytes()); // minTess 0x80000000
+        patch(&mut rec, 28, &30.0f32.to_le_bytes()); // smoothingAngle
+        patch(&mut rec, 32, &1i32.to_le_bytes()); // contents
+        patch(&mut rec, 36, &123u16.to_le_bytes()); // mapFace
+        patch(&mut rec, 38, &0x0d36u16.to_le_bytes()); // garbage pad @38
+        patch(&mut rec, 40, &5i32.to_le_bytes()); // lightmapAlphaStart
+        patch(&mut rec, 44, &9i32.to_le_bytes()); // lightmapSamplePositionStart
+        // All edge sub-neighbours start as none (0xFFFF); edge 0
+        // sub0 is then set to neighbour 7 below.
+        for off in [48usize, 54, 60, 66, 72, 78, 84, 90] {
+            patch(&mut rec, off, &0xFFFFu16.to_le_bytes());
+        }
+        // Edge neighbor 0 @48: sub0 (7, orient1, span2, nspan3), sub1 none.
+        patch(&mut rec, 48, &7u16.to_le_bytes());
+        rec[50] = 1;
+        rec[51] = 2;
+        rec[52] = 3;
+        patch(&mut rec, 54, &0xFFFFu16.to_le_bytes());
+        // Corner neighbor 0 @96: [10, 11, none, none], count 2.
+        patch(&mut rec, 96, &10u16.to_le_bytes());
+        patch(&mut rec, 98, &11u16.to_le_bytes());
+        patch(&mut rec, 100, &0xFFFFu16.to_le_bytes());
+        patch(&mut rec, 102, &0xFFFFu16.to_le_bytes());
+        rec[104] = 2;
+        // AllowedVerts @136: bits 0 and 2 set in word 0.
+        patch(&mut rec, 136, &0b101u32.to_le_bytes());
+        rec
+    }
+
+    fn make_disp_bsp(power: i32, vert_start: i32, tri_start: i32) -> Vec<u8> {
+        let dispinfo = dispinfo_record(power, vert_start, tri_start);
+        // 25 verts (p2 grid): vert i = vector (0,0,1), dist i, alpha 0.5i.
+        let mut verts = Vec::new();
+        for i in 0..25 {
+            put_vec3(&mut verts, [0.0, 0.0, 1.0]);
+            put_f32(&mut verts, i as f32);
+            put_f32(&mut verts, 0.5 * i as f32);
+        }
+        assert_eq!(verts.len(), 25 * 20);
+        // 32 tri tags (p2): first is REMOVE, rest walkable|buildable.
+        let mut tris = Vec::new();
+        put_u16(&mut tris, DISPTRI_TAG_REMOVE);
+        for _ in 1..32 {
+            put_u16(&mut tris, 6);
+        }
+        let alphas: Vec<u8> = (0..12).collect();
+        let lump50: Vec<u8> = vec![9, 9, 9, 9];
+        assemble_versioned_lumps(&[
+            (LUMP_DISPINFO, 0, dispinfo),
+            (LUMP_DISP_VERTS, 0, verts),
+            (LUMP_DISP_TRIS, 0, tris),
+            (LUMP_DISP_LIGHTMAP_ALPHAS, 0, alphas),
+            (LUMP_WATEROVERLAYS, 0, lump50),
+        ])
+    }
+
+    #[test]
+    fn disp_record_sizes_and_round_trip() {
+        assert_eq!(std::mem::size_of::<DDispInfo>(), 176);
+        assert_eq!(std::mem::size_of::<CDispVert>(), 20);
+        assert_eq!(std::mem::size_of::<CDispTri>(), 2);
+        assert_eq!(std::mem::size_of::<CDispNeighbor>(), 12);
+        assert_eq!(std::mem::size_of::<CDispCornerNeighbors>(), 10);
+        assert_eq!(std::mem::size_of::<CDispSubNeighbor>(), 6);
+
+        let bytes = make_disp_bsp(2, 0, 0);
+        let bsp = BspFile::parse(&bytes).expect("disp bsp");
+        let infos = bsp.disp_infos().expect("disp_infos");
+        assert_eq!(infos.len(), 1);
+        let info = infos[0];
+        assert_eq!(info.start_position, [1.0, 2.0, 3.0]);
+        assert_eq!(info.disp_vert_start, 0);
+        assert_eq!(info.disp_tri_start, 0);
+        assert_eq!(info.power, 2);
+        assert_eq!(info.disp_power(), 2);
+        assert!(info.is_valid_power());
+        assert_eq!(info.min_tess, i32::MIN);
+        assert_eq!(info.smoothing_angle, 30.0);
+        assert_eq!(info.contents, 1);
+        assert_eq!(info.map_face, 123);
+        assert_eq!(info.lightmap_alpha_start, 5);
+        assert_eq!(info.lightmap_sample_position_start, 9);
+        assert_eq!(info.subdivisions(), Some(4));
+        assert_eq!(info.side_length(), Some(5));
+        assert_eq!(info.vert_count(), Some(25));
+        assert_eq!(info.tri_count(), Some(32));
+        assert!(info.allows_vert(0));
+        assert!(!info.allows_vert(1));
+        assert!(info.allows_vert(2));
+        assert!(!info.allows_vert(25), "past the p2 grid");
+        let e0 = info.edge_neighbors[DISP_EDGE_LEFT];
+        assert!(e0.is_valid());
+        assert_eq!(e0.sub_neighbors[0].neighbor, 7);
+        assert_eq!(e0.sub_neighbors[0].orientation, 1);
+        assert_eq!(e0.sub_neighbors[0].span, 2);
+        assert_eq!(e0.sub_neighbors[0].neighbor_span, 3);
+        assert!(!e0.sub_neighbors[1].is_valid());
+        assert!(!info.edge_neighbors[DISP_EDGE_TOP].is_valid());
+        assert_eq!(
+            info.corner_neighbors[DISP_CORNER_LL].valid_neighbors(),
+            &[10u16, 11][..]
+        );
+
+        let verts = bsp.disp_verts_for(&info).expect("verts for");
+        assert_eq!(verts.len(), 25);
+        assert_eq!(verts[3].vector, [0.0, 0.0, 1.0]);
+        assert_eq!(verts[3].dist, 3.0);
+        assert_eq!(verts[3].alpha, 1.5);
+        assert_eq!(
+            verts[3].displaced_position([10.0, 20.0, 30.0]),
+            [10.0, 20.0, 33.0]
+        );
+
+        let tris = bsp.disp_tris_for(&info).expect("tris for");
+        assert_eq!(tris.len(), 32);
+        assert!(tris[0].is_remove());
+        assert!(tris[1].has_tag(DISPTRI_TAG_WALKABLE));
+        assert!(!tris[1].is_remove());
+
+        // Lightmap alphas: face size [1,1] -> 4 samples from start 5.
+        let face = bare_face([0, 255, 255, 255], 0, [1, 1]);
+        assert_eq!(info.lightmap_alpha_range(&face), Some(5..9));
+        assert_eq!(
+            bsp.disp_lightmap_alphas_for(&info, &face)
+                .expect("alphas for"),
+            &[5u8, 6, 7, 8][..]
+        );
+        assert_eq!(bsp.disp_multiblend().expect("lump50"), &[9u8, 9, 9, 9][..]);
+        assert_eq!(
+            bsp.water_overlays().expect("lump50 alias"),
+            &[9u8, 9, 9, 9][..]
+        );
+        assert_eq!(bsp.disp_lightmap_alphas().expect("alphas").len(), 12);
+    }
+
+    #[test]
+    fn disp_bad_power_and_ranges_are_typed_errors() {
+        for power in [0, 1, 5, -1] {
+            let bytes = make_disp_bsp(power, 0, 0);
+            let bsp = BspFile::parse(&bytes).expect("parseable");
+            let info = bsp.disp_infos().expect("infos")[0];
+            assert!(!info.is_valid_power(), "power {power}");
+            assert_eq!(info.side_length(), None);
+            assert!(matches!(
+                bsp.disp_verts_for(&info),
+                Err(BspError::InvalidLumpData {
+                    lump: LUMP_DISPINFO,
+                    ..
+                })
+            ));
+        }
+        // Vert start past the 25-vert lump.
+        let bytes = make_disp_bsp(2, 20, 0);
+        let bsp = BspFile::parse(&bytes).expect("parseable");
+        let info = bsp.disp_infos().expect("infos")[0];
+        assert!(matches!(
+            bsp.disp_verts_for(&info),
+            Err(BspError::InvalidLumpData {
+                lump: LUMP_DISP_VERTS,
+                ..
+            })
+        ));
+        // Tri start past the 32-tag lump (non-empty lump 48).
+        let bytes = make_disp_bsp(2, 0, 30);
+        let bsp = BspFile::parse(&bytes).expect("parseable");
+        let info = bsp.disp_infos().expect("infos")[0];
+        assert!(matches!(
+            bsp.disp_tris_for(&info),
+            Err(BspError::InvalidLumpData {
+                lump: LUMP_DISP_TRIS,
+                ..
+            })
+        ));
+        // Negative starts.
+        let bytes = make_disp_bsp(2, -1, 0);
+        let bsp = BspFile::parse(&bytes).expect("parseable");
+        let info = bsp.disp_infos().expect("infos")[0];
+        assert!(bsp.disp_verts_for(&info).is_err());
+
+        // Empty lumps view as empty; tris/alphas fall back to empty
+        // slices, while verts_for with an invalid power errors.
+        let empty = make_empty_bsp();
+        let bsp = BspFile::parse(&empty).expect("empty bsp");
+        assert!(bsp.disp_infos().expect("infos").is_empty());
+        assert!(bsp.disp_verts().expect("verts").is_empty());
+        assert!(bsp.disp_tris().expect("tris").is_empty());
+        assert!(bsp.disp_lightmap_alphas().expect("alphas").is_empty());
+        assert!(bsp.disp_multiblend().expect("lump50").is_empty());
+        let zero_info = bsp.disp_infos().expect("infos");
+        assert!(zero_info.is_empty());
+        let bare = DDispInfo {
+            start_position: [0.0; 3],
+            disp_vert_start: 0,
+            disp_tri_start: 0,
+            power: 2,
+            min_tess: 0,
+            smoothing_angle: 0.0,
+            contents: 0,
+            map_face: 0,
+            pad: 0,
+            lightmap_alpha_start: 0,
+            lightmap_sample_position_start: 0,
+            edge_neighbors: [CDispNeighbor {
+                sub_neighbors: [CDispSubNeighbor {
+                    neighbor: 0xFFFF,
+                    orientation: 0,
+                    span: 0,
+                    neighbor_span: 0,
+                    pad: 0,
+                }; 2],
+            }; 4],
+            corner_neighbors: [CDispCornerNeighbors {
+                neighbors: [0xFFFF; 4],
+                count: 0,
+                pad: 0,
+            }; 4],
+            allowed_verts: [0; 10],
+        };
+        assert_eq!(bsp.disp_tris_for(&bare).expect("empty tris"), &[][..]);
+        assert!(bsp.disp_verts_for(&bare).is_err(), "0 verts in lump");
+    }
+
+    #[test]
+    fn disp_malformed_lump_lengths_are_typed_errors() {
+        // Single-lump files with a non-multiple length (builder
+        // asserts 4-alignment, so build these by hand).
+        let make_single = |lump: usize, payload: Vec<u8>| -> Vec<u8> {
+            let mut file = vec![0u8; HEADER_SIZE + payload.len()];
+            file[0..4].copy_from_slice(b"VBSP");
+            file[4..8].copy_from_slice(&20i32.to_le_bytes());
+            let base = 8 + lump * 16;
+            file[base..base + 4].copy_from_slice(&(HEADER_SIZE as i32).to_le_bytes());
+            file[base + 4..base + 8].copy_from_slice(&(payload.len() as i32).to_le_bytes());
+            file[HEADER_SIZE..].copy_from_slice(&payload);
+            file
+        };
+        let bytes = make_single(LUMP_DISPINFO, vec![0u8; 175]);
+        let bsp = BspFile::parse(&bytes).expect("parseable container");
+        assert!(matches!(
+            bsp.disp_infos(),
+            Err(BspError::InvalidLumpLength {
+                lump: LUMP_DISPINFO,
+                record_size: 176,
+                ..
+            })
+        ));
+        let bytes = make_single(LUMP_DISP_VERTS, vec![0u8; 19]);
+        let bsp = BspFile::parse(&bytes).expect("parseable container");
+        assert!(matches!(
+            bsp.disp_verts(),
+            Err(BspError::InvalidLumpLength {
+                lump: LUMP_DISP_VERTS,
+                record_size: 20,
+                ..
+            })
+        ));
+        let bytes = make_single(LUMP_DISP_TRIS, vec![0u8; 3]);
+        let bsp = BspFile::parse(&bytes).expect("parseable container");
+        assert!(matches!(
+            bsp.disp_tris(),
+            Err(BspError::InvalidLumpLength {
+                lump: LUMP_DISP_TRIS,
+                record_size: 2,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn disp_start_corner_rotation() {
+        let corners = [
+            [0.0, 0.0, 0.0],
+            [128.0, 0.0, 0.0],
+            [128.0, 128.0, 0.0],
+            [0.0, 128.0, 0.0],
+        ];
+        assert_eq!(disp_start_corner(&corners, [0.0, 0.0, 0.0]), 0);
+        assert_eq!(disp_start_corner(&corners, [128.0, 0.0, 0.0]), 1);
+        assert_eq!(disp_start_corner(&corners, [128.0, 128.0, 0.0]), 2);
+        assert_eq!(disp_start_corner(&corners, [0.0, 128.0, 0.0]), 3);
+        // Nearest wins over exact equality elsewhere in the ring.
+        assert_eq!(disp_start_corner(&corners, [127.0, 1.0, 0.0]), 1);
+    }
+
     // ---------- texdata / texture names ----------
 
     /// BSP with 2 texdata records, 1 texinfo (flags 2048, texdata 1),
@@ -2902,6 +3653,79 @@ mod tests {
         assert_eq!(ti1.texture_t(), [0.0, -4.0, 0.0, 0.0]);
         assert_eq!(ti1.surface_flags(), 2048);
         assert_eq!(ti1.texdata, 1);
+    }
+
+    #[test]
+    fn hl2_coast_displacements() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        let mut found = None;
+        for name in ["d2_coast_01.bsp", "d2_coast_03.bsp"] {
+            let path = maps.join(name);
+            if path.exists() {
+                let bytes = std::fs::read(&path).expect("read coast map");
+                if !bytes.is_empty() {
+                    found = Some((name, bytes));
+                    break;
+                }
+            }
+        }
+        let Some((name, bytes)) = found else {
+            eprintln!("skipping: no coast map found");
+            return;
+        };
+        let bsp = BspFile::parse(&bytes).expect("parse coast map");
+        let infos = bsp.disp_infos().expect("disp infos");
+        let verts = bsp.disp_verts().expect("disp verts");
+        let tris = bsp.disp_tris().expect("disp tris");
+        eprintln!(
+            "{name}: dispinfos={} dispverts={} disptris={} lm_alphas={} lump50={}",
+            infos.len(),
+            verts.len(),
+            tris.len(),
+            bsp.disp_lightmap_alphas().expect("lm alphas").len(),
+            bsp.disp_multiblend().expect("lump50").len()
+        );
+        assert!(!infos.is_empty(), "{name}: expected displacements");
+        let mut expected_verts = 0usize;
+        let mut expected_tris = 0usize;
+        for info in infos {
+            assert!(info.is_valid_power(), "power {}", info.power);
+            expected_verts += info.vert_count().expect("vert count");
+            expected_tris += info.tri_count().expect("tri count");
+            // Checked range accessors agree for every shipped disp.
+            assert_eq!(
+                bsp.disp_verts_for(info).expect("verts for").len(),
+                info.vert_count().expect("vert count")
+            );
+            if !tris.is_empty() {
+                assert_eq!(
+                    bsp.disp_tris_for(info).expect("tris for").len(),
+                    info.tri_count().expect("tri count")
+                );
+            }
+        }
+        assert_eq!(expected_verts, verts.len(), "{name} vert total");
+        assert_eq!(expected_tris, tris.len(), "{name} tri total");
+        if name == "d2_coast_01.bsp" {
+            // Verified census (docs/FORMATS.md §4.1): 171x p2 + 40x p3.
+            assert_eq!(infos.len(), 211);
+            assert_eq!(verts.len(), 7515);
+            assert_eq!(tris.len(), 10592);
+        }
+        // Lump 32/50 are empty in shipped HL2 coast maps.
+        assert!(bsp.disp_lightmap_alphas().expect("lm alphas").is_empty());
+        assert!(bsp.disp_multiblend().expect("lump50").is_empty());
+        // Parent faces: coast disp faces all point back at themselves.
+        let faces = bsp.faces().expect("faces");
+        for (index, face) in faces.iter().enumerate() {
+            if face.dispinfo >= 0 {
+                let info = &infos[face.dispinfo as usize];
+                assert_eq!(usize::from(info.map_face), index);
+            }
+        }
     }
 
     #[test]

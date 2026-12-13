@@ -58,9 +58,50 @@
 //! `axis·origin`). `MeshChunk` carries no normal buffer, so there
 //! are no normals to rotate. See `WorldStats` for the brush counts.
 //!
-//! M2 scope notes: displacement faces (`dispinfo >= 0`) are still
-//! emitted as their flat base polygon — displacement grids replace
-//! them in a later milestone (`docs/WORLD.md` §3.3). A face whose
+//! M6 scope notes — displacements (`docs/WORLD.md` §3.3,
+//! `docs/FORMATS.md` §4): a face with `dispinfo >= 0` is *not*
+//! emitted as its flat base polygon; it is replaced by the
+//! tessellated `2^power + 1` grid (power 2/3/4 → 5/9/17 verts per
+//! side), bilinearly interpolated from the face's four corners
+//! rotated so the corner nearest `dispinfo.start_position` is grid
+//! (0,0), then displaced by `CDispVert.vector * dist` per grid
+//! vertex. Texture UVs use the same texinfo formula as flat faces
+//! but evaluated at the *pre-displacement* base point (noclip's
+//! walk; displaced points share the same in-plane axes for planar
+//! faces, and a normal-direction offset must not slide UVs).
+//! Lightmap UVs reuse the face's packed rect with per-grid-vertex
+//! fractions (`tx * stored_size + 0.5` — see
+//! `lightmap::disp_face_lm_uvs`), *not* texinfo projection of the
+//! displaced positions and *not* lump-34 sample positions; lump-32
+//! lightmap alphas are blend weights only and never affect
+//! placement (and `MeshChunk` has no per-vertex blend field yet).
+//! Triangle diagonal: lump 48 (`CDispTri`) stores tags only, no
+//! indices/diagonal, so when it is present it is used to skip
+//! REMOVE-tagged triangles in tri-walk order, and the diagonal is
+//! regenerated per SDK `GenerateCollisionSurface` (alternating
+//! TL-to-BR / BL-to-TR by grid vertex index parity). Invalid power
+//! (outside 2..=4), out-of-range dispinfo/vert/tri indexes, a
+//! non-quad displacement face, or non-finite displaced positions
+//! abort with [`WorldError::Geometry`]. Displacements still stay in
+//! the same `(material, lightmap_page)` chunks as flat faces.
+//!
+//! M6 scope notes — detail sprites (`docs/FORMATS.md` §6A.3): each
+//! `prpd` sprite record becomes one upright quad in its own chunk
+//! (material = worldspawn `detailmaterial`, default
+//! `detail/detailsprites`; `alpha_test = Some(0.5)`;
+//! `lightmap_page = None`; UVs = the sprite-dict atlas rect). The
+//! quad is **yaw-free** in v1: width along world +X, height along
+//! world +Z from the record origin (the sprite's planted base),
+//! scaled by the record `scale`. Source's true orientation is
+//! camera-facing (SCREEN_ALIGNED_VERTICAL) — a per-frame billboard
+//! the static scene cannot express; M7/M8 must expand sprites
+//! camera-facing in the renderer (or re-emit with camera yaw).
+//! Records with non-finite origin/scale or a bad sprite index are
+//! skipped and counted; model-type records (`type == 0`) are
+//! skipped and counted in `detail_model_skipped` (MDL loading is
+//! outside this crate's geometry builder), as are shape types 2/3.
+//!
+//! A face whose
 //! texinfo/texdata/name chain does not resolve (out-of-range index,
 //! empty lumps, bad name) still emits geometry under a synthetic
 //! fallback material name `texinfo/<index>` with zero UVs counted in
@@ -69,7 +110,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use asset_bsp::{BspFile, DFace, DModel, EntityEntry};
+use asset_bsp::{BspFile, CDispTri, CDispVert, DDispInfo, DFace, DModel, DetailProps, EntityEntry};
 use engine_core::scene::{MeshChunk, RenderScene};
 use glam::{Mat4, Vec3};
 
@@ -81,8 +122,21 @@ use crate::transform::entity_transform;
 ///
 /// `faces` is the number of faces considered across model 0 and all
 /// emitted brush models (model-0 faces = `faces - brush_faces`);
-/// `triangles` is the number of triangles emitted in total
-/// (model-0 triangles = `triangles - brush_triangles`);
+/// `triangles` is the number of triangles emitted in total across
+/// the whole scene (flat faces + displacement grids + detail
+/// sprite quads; model-0 face triangles =
+/// `triangles - brush_triangles - detail_triangles`);
+/// `displacement_faces` / `displacement_triangles` count the
+/// displacement faces replaced by grids and the triangles those
+/// grids emitted (a subset of `faces` / `triangles`, after
+/// REMOVE-tag filtering);
+/// `detail_sprites` / `detail_triangles` count emitted `prpd`
+/// sprite quads and their triangles (also a subset of
+/// `triangles`); `detail_model_skipped` counts `prpd` model-type
+/// records skipped for lack of MDL loading in this builder, and
+/// `detail_skipped` counts every `prpd` record not emitted
+/// (model/shape types, bad sprite index, non-finite or
+/// non-positive-scale records, degenerate sprite dims);
 /// `materials` is the number of **distinct** material names emitted
 /// (chunks may outnumber it: chunks split by lightmap page, see
 /// module docs); `uv_missing` is the number of emitted vertices
@@ -122,6 +176,12 @@ pub struct WorldStats {
     pub brush_faces: usize,
     pub brush_triangles: usize,
     pub brush_skipped: usize,
+    pub displacement_faces: usize,
+    pub displacement_triangles: usize,
+    pub detail_sprites: usize,
+    pub detail_triangles: usize,
+    pub detail_model_skipped: usize,
+    pub detail_skipped: usize,
 }
 
 /// Deterministic flat colour for a material name, each channel in
@@ -349,6 +409,315 @@ fn brush_placements(
     (placements, skipped)
 }
 
+/// One tessellated displacement grid (all in model-local space,
+/// like flat polygon positions before any brush transform):
+/// displaced positions, their pre-displacement base points (for
+/// texinfo UVs), grid fractions `(tx, ty)` per vertex (for lightmap
+/// UVs), and local triangle indices (grid space, before the chunk
+/// base offset; REMOVE-tagged triangles already filtered out).
+struct DispGrid {
+    positions: Vec<[f32; 3]>,
+    base_positions: Vec<[f32; 3]>,
+    fractions: Vec<[f32; 2]>,
+    indices: Vec<[u32; 3]>,
+}
+
+/// Build the displacement grid replacing one quad face.
+///
+/// Corners are the face-walk polygon (must be exactly 4), rotated
+/// so the corner nearest `info.start_position` is first
+/// (`asset_bsp::disp_start_corner`); rows then interpolate
+/// `corners[0] -> corners[1]` (left edge) and `corners[3] ->
+/// corners[2]` (right edge), columns interpolate between the rows
+/// — noclip's walk (`docs/FORMATS.md` §4.2). Grid vertex `(x, y)`
+/// uses `disp_verts[disp_vert_start + y * side + x]`, displaced by
+/// `vector * dist`.
+///
+/// Triangles: lump 48 carries tags only, so when `disp_tris` is
+/// non-empty it is range-checked (against `info.disp_tri_start` /
+/// `tri_count`) and used to drop REMOVE-tagged triangles in
+/// tri-walk order; the diagonal itself is regenerated per SDK
+/// `CCoreDispInfo::GenerateCollisionSurface`: quad grid-vertex
+/// index `ndx = y * side + x` odd → TL-to-BR
+/// `(a, a+side, a+1)`, `(a+1, a+side, a+side+1)`; even → BL-to-TR
+/// `(a, a+side, a+side+1)`, `(a, a+side+1, a+1)`. Both diagonals
+/// keep the flat face's winding orientation.
+///
+/// Every malformed input (invalid power, out-of-range
+/// dispinfo/vert/tri indexes are checked by the caller for the
+/// dispinfo index itself, non-quad face, non-finite displacement
+/// data or result) is a typed [`WorldError::Geometry`] naming the
+/// face — never a panic, never a silently flat face.
+fn displacement_grid(
+    face_index: usize,
+    info: &DDispInfo,
+    corners: &[[f32; 3]],
+    disp_verts: &[CDispVert],
+    disp_tris: &[CDispTri],
+) -> Result<DispGrid, WorldError> {
+    let err = |msg: String| geometry_error(format!("face {face_index}: {msg}"));
+    let Some(subdiv) = info.subdivisions() else {
+        return Err(err(format!(
+            "displacement power {} invalid (expected 2..=4)",
+            info.power
+        )));
+    };
+    let side = subdiv + 1;
+    let vert_count = side * side;
+    let tri_count = 2 * subdiv * subdiv;
+    if corners.len() != 4 {
+        return Err(err(format!(
+            "displacement face has {} corners, expected 4",
+            corners.len()
+        )));
+    }
+    let vert_start = usize::try_from(info.disp_vert_start).map_err(|_| {
+        err(format!(
+            "disp vert start {} is negative",
+            info.disp_vert_start
+        ))
+    })?;
+    let vert_end = vert_start.checked_add(vert_count).ok_or_else(|| {
+        err(format!(
+            "disp vert range {vert_start}..+{vert_count} overflows"
+        ))
+    })?;
+    if vert_end > disp_verts.len() {
+        return Err(err(format!(
+            "disp verts {vert_start}..{vert_end} exceed {} disp verts",
+            disp_verts.len()
+        )));
+    }
+    // Lump 48 present? Then its per-disp range must fit exactly.
+    let tags: Option<&[CDispTri]> = if disp_tris.is_empty() {
+        None
+    } else {
+        let tri_start = usize::try_from(info.disp_tri_start).map_err(|_| {
+            err(format!(
+                "disp tri start {} is negative",
+                info.disp_tri_start
+            ))
+        })?;
+        let tri_end = tri_start.checked_add(tri_count).ok_or_else(|| {
+            err(format!(
+                "disp tri range {tri_start}..+{tri_count} overflows"
+            ))
+        })?;
+        if tri_end > disp_tris.len() {
+            return Err(err(format!(
+                "disp tris {tri_start}..{tri_end} exceed {} disp tris",
+                disp_tris.len()
+            )));
+        }
+        Some(&disp_tris[tri_start..tri_end])
+    };
+
+    let mut corners4 = [corners[0], corners[1], corners[2], corners[3]];
+    let start = asset_bsp::disp_start_corner(&corners4, info.start_position);
+    if start != 0 {
+        corners4.rotate_left(start);
+    }
+
+    let mut positions = Vec::with_capacity(vert_count);
+    let mut base_positions = Vec::with_capacity(vert_count);
+    let mut fractions = Vec::with_capacity(vert_count);
+    for y in 0..side {
+        let ty = y as f32 / subdiv as f32;
+        let left = lerp3(corners4[0], corners4[1], ty);
+        let right = lerp3(corners4[3], corners4[2], ty);
+        for x in 0..side {
+            let tx = x as f32 / subdiv as f32;
+            let base = lerp3(left, right, tx);
+            let dv = &disp_verts[vert_start + y * side + x];
+            if !dv.vector.iter().all(|c| c.is_finite()) || !dv.dist.is_finite() {
+                return Err(err(format!(
+                    "disp vert {} has non-finite vector/dist",
+                    vert_start + y * side + x
+                )));
+            }
+            let pos = dv.displaced_position(base);
+            if !pos.iter().all(|c| c.is_finite()) {
+                return Err(err(format!(
+                    "disp vert {} displaced position {pos:?} is non-finite",
+                    vert_start + y * side + x
+                )));
+            }
+            positions.push(pos);
+            base_positions.push(base);
+            fractions.push([tx, ty]);
+        }
+    }
+
+    let mut indices = Vec::with_capacity(tri_count);
+    for y in 0..subdiv {
+        for x in 0..subdiv {
+            let a = (y * side + x) as u32;
+            let w = side as u32;
+            let quad_tris: [[u32; 3]; 2] = if ((y * side + x) % 2) == 1 {
+                // TL-to-BR (SDK odd ndx).
+                [[a, a + w, a + 1], [a + 1, a + w, a + w + 1]]
+            } else {
+                // BL-to-TR (SDK even ndx; also noclip's uniform choice).
+                [[a, a + w, a + w + 1], [a, a + w + 1, a + 1]]
+            };
+            let quad_index = y * subdiv + x;
+            for (k, tri) in quad_tris.iter().enumerate() {
+                if let Some(tags) = tags {
+                    if tags[quad_index * 2 + k].is_remove() {
+                        continue;
+                    }
+                }
+                indices.push(*tri);
+            }
+        }
+    }
+    Ok(DispGrid {
+        positions,
+        base_positions,
+        fractions,
+        indices,
+    })
+}
+
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+/// Worldspawn `detailmaterial` (normalized like every other
+/// material name), defaulting to `detail/detailsprites` when the
+/// worldspawn entity or the key is missing/empty. The first
+/// worldspawn entity wins (shipped maps have exactly one, first).
+fn detail_material_for(entities: &[EntityEntry]) -> String {
+    for entity in entities {
+        let is_worldspawn = entity
+            .classname()
+            .is_some_and(|c| c.trim().eq_ignore_ascii_case("worldspawn"));
+        if !is_worldspawn {
+            continue;
+        }
+        if let Some(raw) = entity.get_str("detailmaterial") {
+            let normalized = normalize_material_name(raw);
+            if !normalized.is_empty() {
+                return normalized;
+            }
+        }
+        break;
+    }
+    "detail/detailsprites".to_string()
+}
+
+/// Emit `prpd` sprite records as one upright yaw-free quad chunk
+/// (see module docs for the v1 billboard convention), updating the
+/// `detail_*` counters in `stats` (including `triangles`, which
+/// grows by the emitted sprite triangles). Returns `None` when no
+/// sprite was emitted (no chunk is created for an all-model or
+/// empty `prpd`).
+///
+/// Quad per sprite, record origin = planted base centre:
+/// `BL=(ox-hw, oy, oz)`, `BR=(ox+hw, oy, oz)`,
+/// `TR=(ox+hw, oy, oz+h)`, `TL=(ox-hw, oy, oz+h)` with
+/// `hw = |sprite.half_width| * scale`, `h = |sprite.height| *
+/// scale` (shipped dict entries store `bottom - top` negative in
+/// the TL/LR field order, hence the magnitude), triangles
+/// `(BL,BR,TR)`, `(BL,TR,TL)`, UVs `(u0,v1)`, `(u1,v1)`,
+/// `(u1,v0)`, `(u0,v0)` — top verts take `v0`, matching noclip's
+/// sprite texcoords. Per-record `angles` are ignored in this
+/// yaw-free convention (documented; camera-facing expansion is
+/// M7/M8). Model records (`type == 0`) cannot be emitted here —
+/// they need MDL loading outside this builder — and are counted in
+/// `detail_model_skipped`; shape records (2/3) and records with a
+/// bad sprite index or non-finite/non-positive placement are
+/// counted in `detail_skipped` (model records count in both).
+fn emit_detail_sprites(
+    detail_props: &DetailProps,
+    material: &str,
+    stats: &mut WorldStats,
+) -> Result<Option<MeshChunk>, WorldError> {
+    let mut chunk = MeshChunk {
+        positions: Vec::new(),
+        uv: Vec::new(),
+        indices: Vec::new(),
+        color: color_for_material(material),
+        material: Some(material.to_string()),
+        texture: None,
+        lm_uv: Vec::new(),
+        lightmap_page: None,
+        alpha_test: Some(0.5),
+    };
+    let mut sprites = 0usize;
+    for prop in &detail_props.props {
+        if prop.detail_type == 0 {
+            stats.detail_model_skipped += 1;
+            stats.detail_skipped += 1;
+            continue;
+        }
+        if prop.detail_type != 1 {
+            stats.detail_skipped += 1;
+            continue;
+        }
+        let Some(sprite) = detail_props.sprites.get(prop.dict_index as usize) else {
+            stats.detail_skipped += 1;
+            continue;
+        };
+        let scale = prop.scale;
+        let half_width = sprite.half_width().abs();
+        let height = sprite.height().abs();
+        let sprite_finite = [sprite.tlx, sprite.tly, sprite.lrx, sprite.lry]
+            .iter()
+            .all(|c| c.is_finite())
+            && sprite.texcoord().iter().all(|c| c.is_finite());
+        if !prop.origin.iter().all(|c| c.is_finite())
+            || !scale.is_finite()
+            || scale <= 0.0
+            || !sprite_finite
+            || half_width <= 0.0
+            || height <= 0.0
+        {
+            stats.detail_skipped += 1;
+            continue;
+        }
+        let hw = half_width * scale;
+        let h = height * scale;
+        let [ox, oy, oz] = prop.origin;
+        let quad = [
+            [ox - hw, oy, oz],
+            [ox + hw, oy, oz],
+            [ox + hw, oy, oz + h],
+            [ox - hw, oy, oz + h],
+        ];
+        if !quad.iter().all(|p| p.iter().all(|c| c.is_finite())) {
+            stats.detail_skipped += 1;
+            continue;
+        }
+        let [u0, v0, u1, v1] = sprite.texcoord();
+        let base = u32::try_from(chunk.positions.len()).map_err(|_| {
+            geometry_error("detail sprite chunk exceeds u32 vertex indices".to_string())
+        })?;
+        chunk.positions.extend_from_slice(&quad);
+        chunk
+            .uv
+            .extend_from_slice(&[[u0, v1], [u1, v1], [u1, v0], [u0, v0]]);
+        chunk
+            .indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        sprites += 1;
+    }
+    stats.detail_sprites += sprites;
+    stats.detail_triangles += sprites * 2;
+    stats.triangles += sprites * 2;
+    if sprites == 0 {
+        Ok(None)
+    } else {
+        debug_assert_eq!(chunk.uv.len(), chunk.positions.len());
+        debug_assert!(chunk.lm_uv.is_empty() && chunk.lightmap_page.is_none());
+        Ok(Some(chunk))
+    }
+}
+
 /// Build a flat-shaded scene from BSP bytes.
 ///
 /// `data` is the whole `.bsp` file. Returns chunks grouped by material
@@ -370,6 +739,11 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
     let models = bsp.models()?;
     let tex_infos = bsp.tex_infos()?;
     let tex_datas = bsp.tex_datas()?;
+    // Displacement lumps (26/33/48): empty slices on maps without
+    // displacements; malformed lengths are typed BspErrors here.
+    let disp_infos = bsp.disp_infos()?;
+    let disp_verts = bsp.disp_verts()?;
+    let disp_tris = bsp.disp_tris()?;
     // Resolve every texinfo through texdata -> name once, up front.
     // Unresolvable chains fall back per-texinfo (see module docs)
     // rather than failing here.
@@ -512,6 +886,23 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
             polygon.push(vertex.position);
         }
 
+        // Displacement faces replace the flat polygon with a grid
+        // (never both — the base face must not z-fight underneath).
+        let disp_grid: Option<DispGrid> = if face.dispinfo >= 0 {
+            let disp_index = face.dispinfo as usize;
+            let info = disp_infos.get(disp_index).ok_or_else(|| {
+                geometry_error(format!(
+                    "face {face_index} dispinfo {disp_index} out of range ({} disp infos)",
+                    disp_infos.len()
+                ))
+            })?;
+            Some(displacement_grid(
+                face_index, info, &polygon, disp_verts, disp_tris,
+            )?)
+        } else {
+            None
+        };
+
         let texinfo_index = i32::from(face.texinfo);
         let resolved = usize::try_from(texinfo_index)
             .ok()
@@ -520,10 +911,17 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
             || fallback_material_name(texinfo_index),
             |r| r.material.clone(),
         );
-        // UVs parallel to the polygon positions (chunk invariant:
-        // uv.len() == positions.len(), debug-asserted below).
-        let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(polygon.len());
-        for &position in &polygon {
+        // UVs parallel to the emitted positions (chunk invariant:
+        // uv.len() == positions.len(), debug-asserted below). Flat
+        // faces use the polygon positions; displacement grids use
+        // the pre-displacement base points (same texinfo formula,
+        // module docs).
+        let uv_source: &[[f32; 3]] = match &disp_grid {
+            Some(grid) => &grid.base_positions,
+            None => &polygon,
+        };
+        let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(uv_source.len());
+        for &position in uv_source {
             match resolved {
                 Some(r) => {
                     let (uv, missing) = vertex_uv(position, r);
@@ -548,14 +946,22 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
         if face.lightofs() >= 0 {
             let packed = match resolved {
                 Some(r) => lightmap::pack_face(&mut atlas, face, lighting).map(|rect| {
-                    let uvs = lightmap::face_lm_uvs(
-                        &polygon,
-                        r.lightmap_s,
-                        r.lightmap_t,
-                        face,
-                        rect,
-                        atlas.page_size(),
-                    );
+                    // Displacement grids map their (tx, ty) fractions
+                    // over the same packed rect (module docs); flat
+                    // faces project through the texinfo lm axes.
+                    let uvs = match &disp_grid {
+                        Some(grid) => {
+                            lightmap::disp_face_lm_uvs(&grid.fractions, rect, atlas.page_size())
+                        }
+                        None => lightmap::face_lm_uvs(
+                            &polygon,
+                            r.lightmap_s,
+                            r.lightmap_t,
+                            face,
+                            rect,
+                            atlas.page_size(),
+                        ),
+                    };
                     (rect, uvs)
                 }),
                 None => None,
@@ -593,10 +999,16 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
         // placed by the entity spawn transform. UVs/lm_uvs above were
         // computed from the local polygon on purpose — texinfo axes
         // are stored in that same local space (module docs).
+        // Displacement grids are model-local too (corners + local
+        // disp offsets), so the same transform applies.
+        let emit_positions: &[[f32; 3]] = match &disp_grid {
+            Some(grid) => &grid.positions,
+            None => &polygon,
+        };
         match transform {
-            None => chunk.positions.extend_from_slice(&polygon),
+            None => chunk.positions.extend_from_slice(emit_positions),
             Some(mat) => chunk.positions.extend(
-                polygon
+                emit_positions
                     .iter()
                     .map(|p| mat.transform_point3(Vec3::from_array(*p)).to_array()),
             ),
@@ -612,15 +1024,34 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
             chunk.lightmap_page.is_none() || chunk.lm_uv.len() == chunk.positions.len(),
             "MeshChunk.lm_uv must stay parallel to positions when lit"
         );
-        for i in 1..polygon.len() - 1 {
-            chunk
-                .indices
-                .extend_from_slice(&[base, base + i as u32, base + (i + 1) as u32]);
-        }
+        let emitted_tris = match &disp_grid {
+            Some(grid) => {
+                for tri in &grid.indices {
+                    chunk
+                        .indices
+                        .extend_from_slice(&[base + tri[0], base + tri[1], base + tri[2]]);
+                }
+                grid.indices.len()
+            }
+            None => {
+                for i in 1..polygon.len() - 1 {
+                    chunk.indices.extend_from_slice(&[
+                        base,
+                        base + i as u32,
+                        base + (i + 1) as u32,
+                    ]);
+                }
+                polygon.len() - 2
+            }
+        };
         debug_assert_eq!(chunk.uv.len(), chunk.positions.len());
-        stats.triangles += polygon.len() - 2;
+        stats.triangles += emitted_tris;
+        if disp_grid.is_some() {
+            stats.displacement_faces += 1;
+            stats.displacement_triangles += emitted_tris;
+        }
         if is_brush {
-            stats.brush_triangles += polygon.len() - 2;
+            stats.brush_triangles += emitted_tris;
         }
     }
 
@@ -632,15 +1063,38 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
             "MeshChunk lm_uv/page invariant violated"
         );
     }
-    stats.materials = chunks
-        .keys()
-        .map(|(name, _)| name.as_str())
+    // Detail sprites (prpd): one extra chunk after all faces, in
+    // its own chunk so its `alpha_test` can never merge with a flat
+    // face chunk sharing the material name. A missing game lump
+    // yields no chunk; a malformed one is a typed Bsp error.
+    let mut sprite_chunk: Option<MeshChunk> = None;
+    if let Some(detail_props) = bsp.detail_props()? {
+        let material = detail_material_for(&entities);
+        sprite_chunk = emit_detail_sprites(&detail_props, &material, &mut stats)?;
+    }
+
+    let mut chunk_vec: Vec<MeshChunk> = chunks.into_values().collect();
+    if let Some(chunk) = sprite_chunk.take() {
+        debug_assert_eq!(chunk.uv.len(), chunk.positions.len());
+        chunk_vec.push(chunk);
+    }
+    // Re-establish the documented (material, page) chunk order with
+    // the sprite chunk included (stable sort keeps face-chunk order
+    // within equal keys).
+    chunk_vec.sort_by(|a, b| {
+        a.material
+            .cmp(&b.material)
+            .then_with(|| a.lightmap_page.cmp(&b.lightmap_page))
+    });
+    stats.materials = chunk_vec
+        .iter()
+        .filter_map(|c| c.material.as_deref())
         .collect::<std::collections::BTreeSet<_>>()
         .len();
     let pages = atlas.into_pages();
     stats.lightmap_pages = pages.len();
     let scene = RenderScene {
-        chunks: chunks.into_values().collect(),
+        chunks: chunk_vec,
         lightmap_pages: pages,
         ..Default::default()
     };
@@ -693,6 +1147,24 @@ mod tests {
         put_at(&mut rec, 32, &mins[1].to_le_bytes());
         put_at(&mut rec, 36, &size[0].to_le_bytes());
         put_at(&mut rec, 40, &size[1].to_le_bytes());
+        rec
+    }
+
+    /// Face record for a displacement face (dispinfo >= 0) with
+    /// explicit lightmap fields (offsets as in `face_record_lit`).
+    #[allow(clippy::too_many_arguments)]
+    fn face_record_disp(
+        firstedge: i32,
+        numedges: i16,
+        texinfo: i16,
+        dispinfo: i16,
+        styles: [u8; 4],
+        lightofs: i32,
+        mins: [i32; 2],
+        size: [i32; 2],
+    ) -> Vec<u8> {
+        let mut rec = face_record_lit(firstedge, numedges, texinfo, styles, lightofs, mins, size);
+        put_at(&mut rec, 12, &dispinfo.to_le_bytes());
         rec
     }
 
@@ -957,7 +1429,13 @@ mod tests {
                 brush_models: 0,
                 brush_faces: 0,
                 brush_triangles: 0,
-                brush_skipped: 0
+                brush_skipped: 0,
+                displacement_faces: 0,
+                displacement_triangles: 0,
+                detail_sprites: 0,
+                detail_triangles: 0,
+                detail_model_skipped: 0,
+                detail_skipped: 0
             }
         );
         assert_eq!(scene.chunks.len(), 1);
@@ -1183,7 +1661,13 @@ mod tests {
                 brush_models: 0,
                 brush_faces: 0,
                 brush_triangles: 0,
-                brush_skipped: 0
+                brush_skipped: 0,
+                displacement_faces: 0,
+                displacement_triangles: 0,
+                detail_sprites: 0,
+                detail_triangles: 0,
+                detail_model_skipped: 0,
+                detail_skipped: 0
             }
         );
         assert_eq!(scene.chunks.len(), 1);
@@ -1617,6 +2101,453 @@ mod tests {
         }
     }
 
+    // ---------- displacements + detail sprites (M6 synthetic) ----------
+
+    /// 176-byte ddispinfo record with the given power/starts/startPos.
+    fn dispinfo_record(
+        power: i32,
+        vert_start: i32,
+        tri_start: i32,
+        start_position: [f32; 3],
+    ) -> Vec<u8> {
+        let mut rec = vec![0u8; 176];
+        for (i, c) in start_position.iter().enumerate() {
+            put_at(&mut rec, i * 4, &c.to_le_bytes());
+        }
+        put_at(&mut rec, 12, &vert_start.to_le_bytes());
+        put_at(&mut rec, 16, &tri_start.to_le_bytes());
+        put_at(&mut rec, 20, &power.to_le_bytes());
+        rec
+    }
+
+    /// `n` disp verts: vector (0,0,1), dist = index (so grid z is
+    /// known exactly), alpha 0.
+    fn disp_verts_bytes(n: usize) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(n * 20);
+        for i in 0..n {
+            for c in [0.0f32, 0.0, 1.0] {
+                bytes.extend_from_slice(&c.to_le_bytes());
+            }
+            bytes.extend_from_slice(&(i as f32).to_le_bytes());
+            bytes.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn disp_tri_tags_bytes(tags: &[u16]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(tags.len() * 2);
+        for t in tags {
+            bytes.extend_from_slice(&t.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// One-quad BSP whose sole face is displacement `face_dispinfo`
+    /// (unlit), with one dispinfo record and `n_verts` disp verts /
+    /// optional lump-48 tags as extra lumps.
+    #[allow(clippy::too_many_arguments)]
+    fn disp_bsp(
+        power: i32,
+        face_dispinfo: i16,
+        vert_start: i32,
+        tri_start: i32,
+        start_position: [f32; 3],
+        tags: Option<Vec<u16>>,
+    ) -> Vec<u8> {
+        let (vertices, edges, surfedges) = quad_parts();
+        let mut extra: Vec<(usize, Vec<u8>)> = vec![
+            (
+                asset_bsp::LUMP_DISPINFO,
+                dispinfo_record(power, vert_start, tri_start, start_position),
+            ),
+            (asset_bsp::LUMP_DISP_VERTS, disp_verts_bytes(25)),
+        ];
+        if let Some(tags) = tags {
+            extra.push((asset_bsp::LUMP_DISP_TRIS, disp_tri_tags_bytes(&tags)));
+        }
+        make_bsp_lit(
+            &vertices,
+            &edges,
+            &surfedges,
+            &[face_record_disp(
+                0,
+                4,
+                0,
+                face_dispinfo,
+                [0, 255, 255, 255],
+                -1,
+                [0, 0],
+                [0, 0],
+            )],
+            &[(0, 1)],
+            &[texinfo_record(
+                [0.25, 0.0, 0.0, 0.0],
+                [0.0, 0.25, 0.0, 0.0],
+                0,
+                0,
+            )],
+            &[texdata_record(0, 64, 128)],
+            &["DEV/DEFAULT"],
+            &extra,
+        )
+    }
+
+    #[test]
+    fn synthetic_power2_displacement_exact_grid_and_indices() {
+        // Quad corners (surfedge order): c0(0,0) c1(128,0) c2(128,128)
+        // c3(0,128). startPosition = c2, so the rotated ring is
+        // [c2, c3, c0, c1]: grid row 0 runs c2->c3 (y=128, x 128->0),
+        // last row runs c1->c0 (y=0). Disp vert i lifts z by i.
+        let bytes = disp_bsp(2, 0, 0, 0, [128.0, 128.0, 0.0], None);
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("disp quad builds");
+        assert_eq!(stats.faces, 1);
+        assert_eq!(stats.displacement_faces, 1);
+        assert_eq!(stats.displacement_triangles, 32);
+        assert_eq!(stats.triangles, 32, "flat base face must not be emitted");
+        assert_eq!(stats.materials, 1);
+        assert_eq!(scene.chunks.len(), 1);
+        let chunk = &scene.chunks[0];
+        assert_eq!(chunk.positions.len(), 25, "5x5 grid, no flat quad appended");
+        // Independent expected grid.
+        let rotated = [
+            [128.0, 128.0, 0.0],
+            [0.0, 128.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [128.0, 0.0, 0.0],
+        ];
+        let mut expected = Vec::new();
+        for y in 0..5 {
+            let ty = y as f32 / 4.0;
+            let left = lerp3(rotated[0], rotated[1], ty);
+            let right = lerp3(rotated[3], rotated[2], ty);
+            for x in 0..5 {
+                let base = lerp3(left, right, x as f32 / 4.0);
+                expected.push([base[0], base[1], (y * 5 + x) as f32]);
+            }
+        }
+        assert_eq!(chunk.positions, expected);
+        // Spot-check corners exactly: grid (0,0)=c2+(z0), (4,4)=c0+z24.
+        assert_eq!(chunk.positions[0], [128.0, 128.0, 0.0]);
+        assert_eq!(chunk.positions[24], [0.0, 0.0, 24.0]);
+        // SDK alternating diagonal: quad0 ndx0 even BLtoTR
+        // (0,5,6)(0,6,1); quad1 ndx1 odd TLtoBR (1,6,2)(2,6,7);
+        // quad(0,1) ndx5 odd (5,10,6)(6,10,11).
+        assert_eq!(chunk.indices.len(), 96);
+        assert_eq!(&chunk.indices[0..6], &[0, 5, 6, 0, 6, 1][..]);
+        assert_eq!(&chunk.indices[6..12], &[1, 6, 2, 2, 6, 7][..]);
+        assert_eq!(&chunk.indices[24..30], &[5, 10, 6, 6, 10, 11][..]);
+        // UVs from pre-displacement base points (texinfo 0.25 scale,
+        // texdata 64x128): first vert base c2 -> (32/64, 32/128);
+        // last vert base c0 -> (0,0) despite z=24 displacement.
+        assert_eq!(chunk.uv.len(), 25);
+        assert_eq!(chunk.uv[0], [0.5, 0.25]);
+        assert_eq!(chunk.uv[24], [0.0, 0.0]);
+        assert_eq!(stats.uv_missing, 0);
+        assert_eq!(chunk.lightmap_page, None);
+        assert!(chunk.lm_uv.is_empty());
+    }
+
+    #[test]
+    fn synthetic_displacement_remove_tag_skips_one_triangle() {
+        // Lump 48 present: tag 0 = REMOVE (32) drops the first
+        // triangle only; the other 31 tris keep walk order.
+        let mut tags = vec![0u16; 32];
+        tags[0] = asset_bsp::DISPTRI_TAG_REMOVE;
+        let bytes = disp_bsp(2, 0, 0, 0, [0.0, 0.0, 0.0], Some(tags));
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("builds");
+        assert_eq!(stats.displacement_triangles, 31);
+        assert_eq!(stats.triangles, 31);
+        let chunk = &scene.chunks[0];
+        assert_eq!(chunk.indices.len(), 93);
+        assert_eq!(&chunk.indices[0..3], &[0, 6, 1][..], "first kept tri");
+    }
+
+    #[test]
+    fn synthetic_displacement_malformed_is_typed_error_not_panic() {
+        // power 0 and 5 are outside the shipped 2..=4 range.
+        for power in [0, 5] {
+            let bytes = disp_bsp(power, 0, 0, 0, [0.0, 0.0, 0.0], None);
+            match build_scene(&bytes) {
+                Err(WorldError::Geometry(msg)) => {
+                    assert!(msg.contains(&format!("power {power}")), "{msg}");
+                }
+                other => panic!("power {power}: expected Geometry error, got {other:?}"),
+            }
+        }
+        // Face references dispinfo 5; only dispinfo 0 exists.
+        let bytes = disp_bsp(2, 5, 0, 0, [0.0, 0.0, 0.0], None);
+        match build_scene(&bytes) {
+            Err(WorldError::Geometry(msg)) => {
+                assert!(msg.contains("dispinfo 5 out of range"), "{msg}");
+            }
+            other => panic!("expected Geometry error, got {other:?}"),
+        }
+        // Disp vert start 20 + 25 verts runs past the 25-vert lump.
+        let bytes = disp_bsp(2, 0, 20, 0, [0.0, 0.0, 0.0], None);
+        match build_scene(&bytes) {
+            Err(WorldError::Geometry(msg)) => {
+                assert!(msg.contains("disp verts 20..45"), "{msg}");
+            }
+            other => panic!("expected Geometry error, got {other:?}"),
+        }
+        // Negative vert start.
+        let bytes = disp_bsp(2, 0, -1, 0, [0.0, 0.0, 0.0], None);
+        assert!(matches!(build_scene(&bytes), Err(WorldError::Geometry(_))));
+        // Tri start 30 + 32 tags runs past a present 32-tag lump 48.
+        let bytes = disp_bsp(2, 0, 0, 30, [0.0, 0.0, 0.0], Some(vec![0u16; 32]));
+        match build_scene(&bytes) {
+            Err(WorldError::Geometry(msg)) => {
+                assert!(msg.contains("disp tris 30..62"), "{msg}");
+            }
+            other => panic!("expected Geometry error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn synthetic_lit_displacement_lm_uv_uses_grid_fractions() {
+        // Lit p2 disp: stored LM size [4,4] (5x5 luxels). Grid
+        // fractions map tx*4+0.5 / ty*4+0.5 into the packed rect at
+        // the origin; texinfo lm axes (identity here) must not move
+        // the result (offsets/mins differ from the flat formula).
+        let (vertices, edges, surfedges) = quad_parts();
+        let lighting = vec![128u8; 5 * 5 * 4];
+        let bytes = make_bsp_lit(
+            &vertices,
+            &edges,
+            &surfedges,
+            &[face_record_disp(
+                0,
+                4,
+                0,
+                0,
+                [0, 255, 255, 255],
+                0,
+                [7, 9],
+                [4, 4],
+            )],
+            &[(0, 1)],
+            &[texinfo_record_lm(
+                [0.25, 0.0, 0.0, 0.0],
+                [0.0, 0.25, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                0,
+                0,
+            )],
+            &[texdata_record(0, 64, 128)],
+            &["DEV/DEFAULT"],
+            &[
+                (asset_bsp::LUMP_LIGHTING, lighting),
+                (
+                    asset_bsp::LUMP_DISPINFO,
+                    dispinfo_record(2, 0, 0, [0.0, 0.0, 0.0]),
+                ),
+                (asset_bsp::LUMP_DISP_VERTS, disp_verts_bytes(25)),
+            ],
+        );
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("lit disp builds");
+        assert_eq!(stats.luxels, 25);
+        assert_eq!(stats.lm_missing, 0);
+        assert_eq!(scene.chunks.len(), 1);
+        let chunk = &scene.chunks[0];
+        assert_eq!(chunk.lightmap_page, Some(0));
+        assert_eq!(chunk.lm_uv.len(), 25);
+        let p = 1024.0f32;
+        assert_eq!(chunk.lm_uv[0], [0.5 / p, 0.5 / p], "grid (0,0)");
+        // Grid (x=2,y=1) -> index 7, fractions (0.5, 0.25).
+        assert_eq!(chunk.lm_uv[7], [2.5 / p, 1.5 / p]);
+        assert_eq!(chunk.lm_uv[24], [4.5 / p, 4.5 / p], "grid (4,4)");
+    }
+
+    /// 52-byte prpd record (offsets per docs/FORMATS.md §6A.3).
+    fn detail_prop_record(
+        origin: [f32; 3],
+        dict_index: u16,
+        detail_type: u8,
+        scale: f32,
+    ) -> Vec<u8> {
+        let mut rec = Vec::with_capacity(52);
+        for c in origin {
+            rec.extend_from_slice(&c.to_le_bytes());
+        }
+        for c in [0.0f32; 3] {
+            rec.extend_from_slice(&c.to_le_bytes()); // angles (ignored)
+        }
+        rec.extend_from_slice(&dict_index.to_le_bytes());
+        rec.extend_from_slice(&1u16.to_le_bytes()); // leaf
+        rec.extend_from_slice(&[255, 255, 255, 0]); // lighting
+        rec.extend_from_slice(&0i32.to_le_bytes()); // lightStyles
+        rec.extend_from_slice(&[0u8; 5]); // styleCount/sway/shapeAngle/shapeSize/orientation
+        rec.extend_from_slice(&[0u8; 3]); // pad
+        rec.push(detail_type);
+        rec.extend_from_slice(&[0u8; 3]); // pad
+        rec.extend_from_slice(&scale.to_le_bytes());
+        assert_eq!(rec.len(), 52);
+        rec
+    }
+
+    /// BSP with one flat quad face plus a `prpd` game lump holding
+    /// two sprite-dict entries and three records (2 sprites at
+    /// scales 2 and 1, 1 model-type). Worldspawn detailmaterial is
+    /// mixed-case to exercise normalization.
+    fn detail_sprite_bsp() -> Vec<u8> {
+        let (vertices, edges, surfedges) = quad_parts();
+        let entities = entities_bytes(
+            "{\n\"classname\" \"worldspawn\"\n\"detailmaterial\" \"Detail/DetailSprites\"\n}\n",
+        );
+        // prpd payload: 0 models, 2 sprites, 3 records.
+        let mut prpd = Vec::new();
+        prpd.extend_from_slice(&0u32.to_le_bytes());
+        prpd.extend_from_slice(&2u32.to_le_bytes());
+        for v in [-8.0f32, 16.0, 8.0, 0.0, 0.0, 0.0, 0.5, 0.5] {
+            prpd.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [-4.0f32, 8.0, 4.0, 0.0, 0.5, 0.5, 1.0, 1.0] {
+            prpd.extend_from_slice(&v.to_le_bytes());
+        }
+        prpd.extend_from_slice(&3u32.to_le_bytes());
+        prpd.extend_from_slice(&detail_prop_record([10.0, 20.0, 30.0], 0, 1, 2.0));
+        prpd.extend_from_slice(&detail_prop_record([100.0, 0.0, 0.0], 1, 1, 1.0));
+        prpd.extend_from_slice(&detail_prop_record([0.0, 0.0, 0.0], 0, 0, 1.0));
+        // Vertex/edge/... blobs (same shapes as make_bsp_core).
+        let mut vertex_bytes = Vec::new();
+        for v in &vertices {
+            for c in v {
+                vertex_bytes.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let mut edge_bytes = Vec::new();
+        for e in &edges {
+            for idx in e {
+                edge_bytes.extend_from_slice(&idx.to_le_bytes());
+            }
+        }
+        let mut surfedge_bytes = Vec::new();
+        for s in &surfedges {
+            surfedge_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let texinfo_bytes = texinfo_record([0.25, 0.0, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0], 0, 0);
+        let texdata_bytes = texdata_record(0, 64, 128);
+        let face_bytes = face_record(0, 4, 0);
+        let model_bytes = model_record(0, 1);
+        let (string_data, string_table) = string_lumps(&["DEV/DEFAULT"]);
+
+        // Assemble in a fixed lump order; the game-lump entry's
+        // fileofs is absolute, computed from the prefix lengths.
+        let mut lumps: Vec<(usize, Vec<u8>)> = vec![
+            (asset_bsp::LUMP_ENTITIES, entities),
+            (asset_bsp::LUMP_VERTEXES, vertex_bytes),
+            (asset_bsp::LUMP_TEXINFO, texinfo_bytes),
+            (asset_bsp::LUMP_TEXDATA, texdata_bytes),
+            (asset_bsp::LUMP_FACES, face_bytes),
+            (asset_bsp::LUMP_EDGES, edge_bytes),
+            (asset_bsp::LUMP_SURFEDGES, surfedge_bytes),
+            (asset_bsp::LUMP_MODELS, model_bytes),
+        ];
+        let game_offset = HEADER_SIZE + lumps.iter().map(|(_, b)| b.len()).sum::<usize>();
+        let prpd_offset = game_offset + 4 + 16;
+        let mut game_bytes = Vec::new();
+        game_bytes.extend_from_slice(&1i32.to_le_bytes());
+        game_bytes.extend_from_slice(b"prpd");
+        game_bytes.extend_from_slice(&0u16.to_le_bytes());
+        game_bytes.extend_from_slice(&4u16.to_le_bytes());
+        game_bytes.extend_from_slice(&(prpd_offset as i32).to_le_bytes());
+        game_bytes.extend_from_slice(&(prpd.len() as i32).to_le_bytes());
+        game_bytes.extend_from_slice(&prpd);
+        lumps.push((asset_bsp::LUMP_GAME_LUMP, game_bytes));
+        lumps.push((asset_bsp::LUMP_TEXDATA_STRING_TABLE, string_table));
+        lumps.push((asset_bsp::LUMP_TEXDATA_STRING_DATA, string_data));
+
+        let total: usize = lumps.iter().map(|(_, b)| b.len()).sum();
+        let mut file = vec![0u8; HEADER_SIZE + total];
+        file[0..4].copy_from_slice(b"VBSP");
+        file[4..8].copy_from_slice(&20i32.to_le_bytes());
+        let mut off = HEADER_SIZE;
+        for (idx, bytes) in &lumps {
+            assert_eq!(off % 4, 0, "lump {idx} offset must stay 4-aligned");
+            let base = 8 + idx * 16;
+            put_at(&mut file, base, &(off as i32).to_le_bytes());
+            put_at(&mut file, base + 4, &(bytes.len() as i32).to_le_bytes());
+            put_at(&mut file, off, bytes);
+            off += bytes.len();
+        }
+        file
+    }
+
+    #[test]
+    fn synthetic_two_detail_sprites_exact_quads_uvs_and_skip_count() {
+        let bytes = detail_sprite_bsp();
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("sprite bsp builds");
+        assert_eq!(stats.detail_sprites, 2);
+        assert_eq!(stats.detail_triangles, 4);
+        assert_eq!(stats.detail_model_skipped, 1, "one type-0 record");
+        assert_eq!(stats.detail_skipped, 1);
+        assert_eq!(stats.triangles, 2 + 4, "flat quad + 2 sprite quads");
+        assert_eq!(stats.materials, 2);
+        assert_eq!(scene.chunks.len(), 2);
+        let chunk = scene
+            .chunks
+            .iter()
+            .find(|c| c.material.as_deref() == Some("detail/detailsprites"))
+            .expect("detail sprite chunk");
+        assert_eq!(chunk.alpha_test, Some(0.5));
+        assert_eq!(chunk.lightmap_page, None);
+        assert!(chunk.lm_uv.is_empty());
+        assert_eq!(chunk.positions.len(), 8);
+        assert_eq!(chunk.indices.len(), 12);
+        // Sprite 0: hw=8, h=16, scale 2 at (10,20,30), yaw-free XZ quad.
+        // Sprite 1: hw=4, h=8, scale 1 at (100,0,0).
+        assert_eq!(
+            chunk.positions,
+            vec![
+                [-6.0, 20.0, 30.0],
+                [26.0, 20.0, 30.0],
+                [26.0, 20.0, 62.0],
+                [-6.0, 20.0, 62.0],
+                [96.0, 0.0, 0.0],
+                [104.0, 0.0, 0.0],
+                [104.0, 0.0, 8.0],
+                [96.0, 0.0, 8.0],
+            ]
+        );
+        assert_eq!(
+            chunk.uv,
+            vec![
+                [0.0, 0.5],
+                [0.5, 0.5],
+                [0.5, 0.0],
+                [0.0, 0.0],
+                [0.5, 1.0],
+                [1.0, 1.0],
+                [1.0, 0.5],
+                [0.5, 0.5],
+            ]
+        );
+        assert_eq!(chunk.indices, vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
+        // The flat face chunk is unaffected.
+        let flat = scene
+            .chunks
+            .iter()
+            .find(|c| c.material.as_deref() == Some("dev/default"))
+            .expect("flat chunk");
+        assert_eq!(flat.positions.len(), 4);
+        assert_eq!(flat.alpha_test, None);
+    }
+
+    #[test]
+    fn detail_material_defaults_without_worldspawn_key() {
+        assert_eq!(detail_material_for(&[]), "detail/detailsprites");
+        let entities = vec![EntityEntry {
+            fields: asset_kv::KvObject {
+                entries: vec![(
+                    "classname".to_string(),
+                    asset_kv::KvValue::Str("info_player_start".to_string()),
+                )],
+            },
+        }];
+        assert_eq!(detail_material_for(&entities), "detail/detailsprites");
+    }
+
     // ---------- direct-vs-atlas lightmap audit (HL2-gated) ----------
 
     /// For every lit model-0 face of d1_trainstation_01: compare
@@ -1659,6 +2590,7 @@ mod tests {
             lighting_ldr
         };
         let model0 = bsp.models().expect("models")[0];
+        let disp_infos = bsp.disp_infos().expect("disp infos");
         let first_face = model0.firstface as usize;
         let num_faces = model0.numfaces as usize;
 
@@ -1749,18 +2681,40 @@ mod tests {
                 .unwrap_or_else(|| {
                     panic!("face {face_index}: no chunk for ({material}, {page_key:?})")
                 });
+            // M6: displacement faces emit a full grid, not the flat
+            // polygon (trainstation faces 6973-6975, power 3 -> 81
+            // verts). Cursor advances by the emitted count; packing
+            // integrity (a) below still covers them, while the
+            // texinfo-projection vertex audit (b) is flat-only
+            // (disp lm_uvs come from grid fractions, by design).
+            let is_disp = face.dispinfo >= 0;
+            let emitted_len = if is_disp {
+                disp_infos[face.dispinfo as usize]
+                    .vert_count()
+                    .expect("valid disp power")
+            } else {
+                polygon.len()
+            };
             let cursor = cursors.entry((material.clone(), page_key)).or_insert(0);
-            assert_eq!(
-                &chunk.positions[*cursor..*cursor + polygon.len()],
-                polygon.as_slice(),
-                "face {face_index} ({material}): chunk positions mismatch"
-            );
+            if is_disp {
+                let slice = &chunk.positions[*cursor..*cursor + emitted_len];
+                assert_eq!(slice.len(), emitted_len);
+                for pos in slice {
+                    assert!(pos.iter().all(|c| c.is_finite()), "disp grid finite");
+                }
+            } else {
+                assert_eq!(
+                    &chunk.positions[*cursor..*cursor + polygon.len()],
+                    polygon.as_slice(),
+                    "face {face_index} ({material}): chunk positions mismatch"
+                );
+            }
             let scene_lm: &[[f32; 2]] = if page_key.is_some() {
-                &chunk.lm_uv[*cursor..*cursor + polygon.len()]
+                &chunk.lm_uv[*cursor..*cursor + emitted_len]
             } else {
                 &[]
             };
-            *cursor += polygon.len();
+            *cursor += emitted_len;
 
             let Some(rect) = rect_opt else { continue };
             let r = resolved.expect("resolved checked above");
@@ -1799,7 +2753,10 @@ mod tests {
             let mut face_max_nearest = 0u8;
             let mut face_max_bilinear = 0f64;
             let mut clamped_verts = 0usize;
-            for (pos, uv) in polygon.iter().zip(scene_lm.iter()) {
+            // Flat faces only: disp grids use grid-fraction lm_uvs,
+            // not texinfo projection (see cursor note above).
+            let sample_positions: &[[f32; 3]] = if is_disp { &[] } else { &polygon };
+            for (pos, uv) in sample_positions.iter().zip(scene_lm.iter()) {
                 let cont = |vec: [f32; 4], min: i32| {
                     pos[0] * vec[0] + pos[1] * vec[1] + pos[2] * vec[2] + vec[3] - min as f32 + 0.5
                 };
@@ -2224,8 +3181,13 @@ mod tests {
     /// M5 brush entities on the reference map: brush models add
     /// triangles on top of an unchanged model-0 prefix. Regression
     /// baseline (pre-M5 production run): model 0 = 6976 faces /
-    /// 19541 triangles. Prints the 10 largest brush entities by
-    /// triangle count with classnames (report fodder).
+    /// 19541 flat-fan triangles. M6 note: trainstation *does* have
+    /// displacements (3x power-3 model-0 faces 6973-6975, contra
+    /// the M6 brief's "no displacements" premise), so production
+    /// model-0 triangles = fan - 3*2 flat + 3*128 grid = 19919,
+    /// plus 2020 detail-sprite triangles in the scene total.
+    /// Prints the 10 largest brush entities by triangle count with
+    /// classnames (report fodder).
     #[test]
     fn hl2_trainstation_brush_entities() {
         let Some(maps) = hl2_maps_dir() else {
@@ -2264,11 +3226,31 @@ mod tests {
             6_976,
             "model-0 regression: faces"
         );
+        // M6: model-0 production triangles replace the 3 flat disp
+        // quads (2 tris each) with power-3 grids (128 tris each);
+        // detail sprites are scene triangles outside both counts.
+        let disp_infos = bsp.disp_infos().expect("disp infos");
+        let (m0_disp_faces, m0_disp_grid_tris) = faces[m0_first..m0_first + m0_count]
+            .iter()
+            .filter(|f| f.dispinfo >= 0)
+            .fold((0usize, 0usize), |(n, tris), f| {
+                let info = &disp_infos[f.dispinfo as usize];
+                let tags = bsp.disp_tris_for(info).expect("disp tris");
+                let removes = tags.iter().filter(|t| t.is_remove()).count();
+                (n + 1, tris + info.tri_count().expect("tri count") - removes)
+            });
+        assert_eq!(m0_disp_faces, 3, "trainstation model-0 displacements");
+        assert_eq!(m0_disp_grid_tris, 384);
         assert_eq!(
-            stats.triangles - stats.brush_triangles,
-            19_541,
-            "model-0 regression: triangles"
+            stats.triangles - stats.brush_triangles - stats.detail_triangles,
+            m0_tris - 3 * 2 + m0_disp_grid_tris,
+            "model-0 regression: triangles (fan - flat disp + grid)"
         );
+        assert_eq!(stats.displacement_faces, 3);
+        assert_eq!(stats.displacement_triangles, 384);
+        assert_eq!(stats.detail_sprites, 1010);
+        assert_eq!(stats.detail_triangles, 2020);
+        assert_eq!(stats.detail_model_skipped, 0);
         assert!(stats.brush_models > 0, "no brush models processed");
         assert!(stats.brush_triangles > 0, "no brush triangles emitted");
         assert_eq!(scene.triangle_count(), stats.triangles);
@@ -2331,7 +3313,7 @@ mod tests {
             stats.brush_triangles,
             rows.len(),
             mapped_tris,
-            stats.triangles - stats.brush_triangles,
+            stats.triangles - stats.brush_triangles - stats.detail_triangles,
             stats.triangles
         );
         for (rank, (tris, index, classname)) in rows.iter().take(10).enumerate() {
@@ -2354,6 +3336,172 @@ mod tests {
             stats.brush_triangles, mapped_tris,
             "production brush triangles vs independent fan count"
         );
+    }
+
+    /// M6 coast displacements: the grid replaces every disp face
+    /// (211 on d2_coast_01), REMOVE tags filtered, all finite,
+    /// indices in range, build time printed.
+    #[test]
+    fn hl2_coast_displacements() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        let mut found = None;
+        for name in ["d2_coast_01.bsp", "d2_coast_03.bsp"] {
+            let path = maps.join(name);
+            if path.exists() {
+                let bytes = std::fs::read(&path).expect("read coast map");
+                if !bytes.is_empty() {
+                    found = Some((name, bytes));
+                    break;
+                }
+            }
+        }
+        let Some((name, bytes)) = found else {
+            eprintln!("skipping: no coast map found");
+            return;
+        };
+        let start = std::time::Instant::now();
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("coast builds");
+        let elapsed = start.elapsed();
+        let bsp = BspFile::parse(&bytes).expect("parse coast");
+        let infos = bsp.disp_infos().expect("disp infos");
+        // Independent expected grid triangles: tri_count per disp
+        // minus REMOVE-tagged tris in its lump-48 slice.
+        let mut expected_tris = 0usize;
+        for info in infos {
+            let tags = bsp.disp_tris_for(info).expect("disp tris");
+            let removes = tags.iter().filter(|t| t.is_remove()).count();
+            expected_tris += info.tri_count().expect("tri count") - removes;
+        }
+        eprintln!(
+            "{name}: disp_faces={} disp_tris={} expected_tris={} total_tris={} \
+             detail_sprites={} build={}ms",
+            stats.displacement_faces,
+            stats.displacement_triangles,
+            expected_tris,
+            stats.triangles,
+            stats.detail_sprites,
+            elapsed.as_millis()
+        );
+        assert!(!infos.is_empty(), "{name}: expected displacements");
+        // All shipped coast displacement faces are model-0 faces
+        // (verified census), so production counts cover all infos.
+        assert_eq!(stats.displacement_faces, infos.len(), "{name}");
+        assert_eq!(stats.displacement_triangles, expected_tris, "{name}");
+        assert!(stats.displacement_triangles > 0, "{name}");
+        if name == "d2_coast_01.bsp" {
+            assert_eq!(infos.len(), 211);
+            assert_eq!(stats.displacement_triangles, 10_592);
+        }
+        assert_eq!(scene.triangle_count(), stats.triangles, "{name}");
+        for chunk in &scene.chunks {
+            assert_eq!(
+                chunk.uv.len(),
+                chunk.positions.len(),
+                "{name} {:?}",
+                chunk.material
+            );
+            for pos in &chunk.positions {
+                assert!(
+                    pos.iter().all(|c| c.is_finite()),
+                    "{name}: non-finite position {pos:?} in {:?}",
+                    chunk.material
+                );
+            }
+            let max_index = chunk.indices.iter().max().copied().unwrap_or(0);
+            assert!(
+                chunk.indices.is_empty() || (max_index as usize) < chunk.positions.len(),
+                "{name}: index {max_index} out of range in {:?}",
+                chunk.material
+            );
+            match chunk.lightmap_page {
+                Some(page_index) => {
+                    assert!(
+                        (page_index as usize) < scene.lightmap_pages.len(),
+                        "{name}: page out of range"
+                    );
+                    assert_eq!(chunk.lm_uv.len(), chunk.positions.len(), "{name}");
+                }
+                None => assert!(chunk.lm_uv.is_empty(), "{name}: unlit lm_uv"),
+            }
+        }
+    }
+
+    /// M6 trainstation detail sprites: 1010 sprite records -> one
+    /// alpha-tested chunk (4040 verts / 2020 tris), material from
+    /// worldspawn `detailmaterial`, zero model records.
+    #[test]
+    fn hl2_trainstation_detail_sprites() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        let path = maps.join("d1_trainstation_01.bsp");
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return;
+        }
+        let bytes = std::fs::read(&path).expect("read trainstation");
+        let start = std::time::Instant::now();
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("trainstation builds");
+        let elapsed = start.elapsed();
+        let bsp = BspFile::parse(&bytes).expect("parse trainstation");
+        let dp = bsp
+            .detail_props()
+            .expect("detail props")
+            .expect("prpd present");
+        assert_eq!(dp.props.len(), 1010);
+        assert_eq!(
+            dp.props.iter().filter(|p| p.detail_type == 1).count(),
+            1010,
+            "all trainstation detail records are sprites"
+        );
+        assert_eq!(dp.props.iter().filter(|p| p.detail_type == 0).count(), 0);
+        eprintln!(
+            "trainstation details: sprites={} tris={} model_skipped={} skipped={} \
+             build={}ms",
+            stats.detail_sprites,
+            stats.detail_triangles,
+            stats.detail_model_skipped,
+            stats.detail_skipped,
+            elapsed.as_millis()
+        );
+        assert_eq!(stats.detail_sprites, 1010);
+        assert_eq!(stats.detail_triangles, 2020);
+        assert_eq!(stats.detail_model_skipped, 0);
+        assert_eq!(stats.detail_skipped, 0);
+        let sprite_chunks: Vec<&MeshChunk> = scene
+            .chunks
+            .iter()
+            .filter(|c| c.alpha_test.is_some())
+            .collect();
+        assert_eq!(sprite_chunks.len(), 1, "one detail sprite chunk");
+        let chunk = sprite_chunks[0];
+        let material = chunk.material.as_deref().expect("material set");
+        assert!(!material.is_empty(), "sprite material name non-empty");
+        assert_eq!(material, "detail/detailsprites");
+        assert_eq!(chunk.alpha_test, Some(0.5));
+        assert_eq!(chunk.lightmap_page, None);
+        assert!(chunk.lm_uv.is_empty());
+        assert_eq!(chunk.positions.len(), 4040);
+        assert_eq!(chunk.uv.len(), chunk.positions.len());
+        let tris = chunk.indices.len() / 3;
+        assert_eq!(tris, 2020);
+        // 1010 sprites x 2 tris = 2020 tris (6060 indices); the
+        // brief's ">3600 triangles" cannot mean sprite tris alone
+        // at this census — total scene triangles exceed it easily.
+        assert!(stats.detail_sprites > 900);
+        assert!(chunk.indices.len() > 3600);
+        assert!(scene.triangle_count() > 3600);
+        for pos in &chunk.positions {
+            assert!(pos.iter().all(|c| c.is_finite()), "sprite pos {pos:?}");
+        }
+        for uv in &chunk.uv {
+            assert!(uv.iter().all(|c| c.is_finite()), "sprite uv {uv:?}");
+        }
+        assert_eq!(scene.triangle_count(), stats.triangles);
     }
 
     #[test]

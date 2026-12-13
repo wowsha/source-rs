@@ -22,9 +22,9 @@
 //!   Animated/switchable styles (37, 35, ...) and BUMPLIGHT's three
 //!   extra sample sets (which follow style 0's block, x4 total) are
 //!   out of scope for M3 — later milestones may accumulate styles.
-//!   Displacement lightmaps are approximated like the flat-shaded
-//!   displacement geometry itself (base polygon only); exact
-//!   bump/displacement sampling positions arrive with the disp grid.
+//!   Displacement faces (M6) reuse the same packed rect with
+//!   grid-fraction UVs ([`disp_face_lm_uvs`]); exact lump-34 sample
+//!   positions arrive in M7/M8.
 //! - Per-vertex luxel coordinates use the texinfo lightmap vectors
 //!   *including* the `+w` offset term, exactly as texture UVs do:
 //!   `luxel = dot(pos, lmS.xyz) + lmS.w - mins.x` (and T/y), then the
@@ -344,6 +344,53 @@ pub(crate) fn face_lm_uvs(
         .collect()
 }
 
+/// Per-vertex lightmap UVs (atlas space) for one packed
+/// *displacement* face, from grid fractions `(tx, ty)` in `[0, 1]`
+/// (row-major over the `2^power + 1` grid).
+///
+/// This is the noclip/`docs/FORMATS.md` §4.3 approximation:
+/// continuous luxel coord = `fraction * stored_size + 0.5`, where
+/// `stored_size = count - 1` is the face's
+/// `m_LightmapTextureSizeInLuxels` — equivalently
+/// `fraction * (rect.width - 1) + 0.5` with the packed rect's sample
+/// counts. The result is clamped to the same texel-centre range
+/// `[0.5, count - 0.5]` as [`face_lm_uvs`] before atlas mapping.
+///
+/// Deliberately *not* the texinfo projection of the (displaced)
+/// positions used for flat faces, and deliberately ignoring lump 34
+/// barycentric sample positions and lump 32 lightmap alphas (alphas
+/// are blend weights between lightmap samples, not placement —
+/// exact per-sample positions/alphas are M7/M8 work). The grid
+/// fraction mapping keeps every grid vertex inside the face's own
+/// rect instead of clamping corners that texinfo projection places
+/// slightly outside the luxel extents.
+pub(crate) fn disp_face_lm_uvs(
+    grid_fractions: &[[f32; 2]],
+    rect: PackedRect,
+    page_size: u32,
+) -> Vec<[f32; 2]> {
+    let clamp_coord = |raw: f32, count: u32| -> f32 {
+        if !raw.is_finite() {
+            0.5
+        } else {
+            raw.clamp(0.5, (count as f32 - 0.5).max(0.5))
+        }
+    };
+    let page = page_size as f32;
+    let size_x = (rect.width as f32 - 1.0).max(0.0);
+    let size_y = (rect.height as f32 - 1.0).max(0.0);
+    grid_fractions
+        .iter()
+        .map(|&[tx, ty]| {
+            [
+                (rect.x as f32 + clamp_coord(tx * size_x + 0.5, rect.width)) / page,
+                (rect.y as f32 + clamp_coord(ty * size_y + 0.5, rect.height)) / page,
+            ]
+            .map(|v| if v.is_finite() { v } else { 0.0 })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,5 +531,34 @@ mod tests {
         assert_eq!(px(2, 2), [128, 64, 32, 255], "corner pad = corner luxel");
         assert_eq!(px(3, 0), [0, 0, 0, 0], "beyond the 1px pad: untouched");
         assert_eq!(px(0, 3), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn disp_lm_uvs_use_grid_fractions_over_the_rect() {
+        // 5x5 luxel rect (stored size 4) at page (10, 20) of a 100px
+        // page. Continuous coords: fraction * 4 + 0.5, so 0 -> 0.5
+        // and 1 -> 4.5 (the texel-centre range), 0.25 -> 1.5.
+        let rect = PackedRect {
+            page: 0,
+            x: 10,
+            y: 20,
+            width: 5,
+            height: 5,
+        };
+        let fractions = [[0.0, 0.0], [1.0, 0.0], [0.25, 0.5], [1.0, 1.0]];
+        let uvs = disp_face_lm_uvs(&fractions, rect, 100);
+        let p = 100.0f32;
+        assert_eq!(
+            uvs,
+            vec![
+                [(10.0 + 0.5) / p, (20.0 + 0.5) / p],
+                [(10.0 + 4.5) / p, (20.0 + 0.5) / p],
+                [(10.0 + 1.5) / p, (20.0 + 2.5) / p],
+                [(10.0 + 4.5) / p, (20.0 + 4.5) / p],
+            ]
+        );
+        // Out-of-range fractions clamp to the texel-centre range.
+        let clamped = disp_face_lm_uvs(&[[-1.0, 2.0]], rect, 100);
+        assert_eq!(clamped, vec![[(10.0 + 0.5) / p, (20.0 + 4.5) / p]]);
     }
 }
