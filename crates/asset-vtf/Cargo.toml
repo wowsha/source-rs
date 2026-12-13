@@ -9,3 +9,6 @@ license.workspace = true
 engine-core.workspace = true
 bytemuck.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+asset-vpk.workspace = true

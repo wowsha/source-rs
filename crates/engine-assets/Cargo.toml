@@ -1,0 +1,14 @@
+[package]
+name = "engine-assets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+asset-vpk.workspace = true
+asset-vmt.workspace = true
+asset-vtf.workspace = true
+asset-bsp.workspace = true
+thiserror.workspace = true

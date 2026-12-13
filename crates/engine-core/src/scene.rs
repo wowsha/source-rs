@@ -38,7 +38,17 @@ impl Camera {
     }
 }
 
-/// One draw unit for M1: positions + indices + a flat colour. Normals and
+/// A CPU-side texture ready for upload (RGBA8, tightly packed).
+#[derive(Debug, Clone, Default)]
+pub struct TextureData {
+    /// Asset path/key, e.g. `materials/brick/brickfloor001a.vtf`.
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub rgba8: Vec<u8>,
+}
+
+/// One draw unit: positions + indices + a flat colour. Normals and
 /// materials arrive in later milestones (M2/M3).
 #[derive(Debug, Clone, Default)]
 pub struct MeshChunk {
@@ -50,12 +60,16 @@ pub struct MeshChunk {
     pub color: [f32; 3],
     /// Resolved material name (VMT path without extension), `None` until M2.
     pub material: Option<String>,
+    /// Index into `RenderScene::textures`; `None`/out-of-range falls back to
+    /// the flat colour.
+    pub texture: Option<u32>,
 }
 
 /// Everything the renderer needs for one frame.
 #[derive(Debug, Clone, Default)]
 pub struct RenderScene {
     pub chunks: Vec<MeshChunk>,
+    pub textures: Vec<TextureData>,
 }
 
 impl RenderScene {

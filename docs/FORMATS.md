@@ -636,7 +636,7 @@ v2 vs v1 differences beyond the header: hash sections (ignored), embedded chunks
 |---:|---:|---|
 | 0 | 4 | signature bytes `VTF\0` (= u32 `0x00465456`) |
 | 4 | 4 | version major (7) |
-| 8 | 4 | version minor (surveyed: 0,1,2,3,4; both 7.3 and 7.4 present) |
+| 8 | 4 | version minor (surveyed on this install: **0 and 1 dominate** — 4,257 of 5,232 files are 7.0/7.1; 7.2/7.3/7.4 also occur; exactly **2 files are 7.5**). Accept 7.0–7.5 `[VERIFIED 2026-12-13]` |
 | 12 | 4 | `headerSize` (varies: 64 for 7.0/7.1, 80 for 7.2, 88–112 for 7.3/7.4 incl. resource entries) |
 | 16 | 2 | width u16 |
 | 18 | 2 | height u16 |
@@ -653,10 +653,12 @@ v2 vs v1 differences beyond the header: hash sections (ignored), embedded chunks
 | 61 | 1 | lowResWidth u8 |
 | 62 | 1 | lowResHeight u8 |
 | 63 | 1 | pad |
-| 64 | 2 | depth u16 (≥7.2; pad before it makes some parsers read at 65 — read `headerSize`/resource table rather than hard-coding; noclip reads at 0x41=65) |
+| 64 | 2 | depth u16 (≥7.2; pad before it makes parsers disagree — **shipped files put it at +63**, noclip reads at +65, the SDK declares +64. Tolerate all three and sanity-check: depth must be 1 for 2D textures) `[VERIFIED 2026-12-13]` |
 | 68 | 4 | numResources u32 (≥7.3 only) |
 
 Resource entries (7.3+): start at byte **80** on PC files (struct counted size is 72 — the SDK documents this compiler-padding trap explicitly) `[SDK; VERIFIED headerSize pattern]`. Each entry 8 B: type u32 (big-endian-ish FourCC read as bytes: legacy low-res `01 00 00 00`, legacy image `30 00 00 00`, sheet `10 00 00 00`, CRC `'CRC'`, LOD `'LOD'`, settings `'TS0'`), data offset u32. Flag bit in the type's top byte (`0x02` in the 4th byte per noclip) = no data chunk. Non-legacy resources are length-prefixed (u32 size at data offset). For ≤7.2: low-res image (if any) follows the header, then image data.
+
+**Decoder census `[VERIFIED 2026-12-13]`:** `asset-vtf` decoded **all 5,232 VTFs in the shipped `hl2_textures` VPK with 0 errors**. Formats seen: DXT1/DXT3/DXT5, BGR888, RGB888, BGRA8888/BGRX8888, RGBA8888, A8, UV88, paletted, RGBA16161616F. Non-obvious facts confirmed against bytes: cubemaps store **6 faces** (not 7) in this content; mips are smallest-first in the file; `mip_count = 0/1` and NPOT occur.
 
 ### 9.2 Image data order `[VERIFIED + SDK]`
 
