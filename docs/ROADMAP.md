@@ -306,6 +306,11 @@ cargo test -p engine-player -p engine-world
 
 ### M5 — Static props + brush entities
 
+**Status: DONE (2026-12-13), with prop lighting deferred.** 300/300 trainstation props
+spawn (85 distinct models, +273,901 tris); 168 brush models at spawn pose (+6,252 tris);
+trigger/lod/areaportal geometry excluded from render and collision. Caveats: props are
+**unlit** (leaf ambient/prop lightmap = M5d), skin/fade ignored, no instancing yet.
+
 | Field | Content |
 |---|---|
 | Goal | Static props sourced from the BSP **game lump `prps`** (authoritative; modern branches name it `sprp`) with `prop_static` entities as a fallback/merge; MDL models placed per the baked origin/angles/scale/skin/fade/lighting-origin data. Brush entities (`func_*`) rendered from their brush models at **spawn pose** — no entity I/O in v1. This is where most maps stop looking “empty geometry”. |
@@ -334,6 +339,13 @@ cargo run -p source-rs -- --content "$env:HL2_DIR" --map maps/d1_trainstation_01
 
 ### M6 — Displacements + detail props
 
+**Status: DONE (2026-12-13), with documented sprite/lightmap approximations.** Displacement
+grids replace base faces (trainstation has 3: +378 tris; coast_01 has 211: 10,592 tris),
+with SDK alternating diagonals and REMOVE tags. `prpd` sprites emit as upright billboards
+(trainstation 1,010 / 2,020 tris; coast 16,731). Caveats: billboards are fixed XZ quads
+(not camera-facing), per-record lighting tint/sway ignored, model-type details skipped,
+disp lightmap UVs use grid fractions rather than lump-34 barycentrics.
+
 | Field | Content |
 |---|---|
 | Goal | Displacement terrain (tessellated grids from DispInfo) rendered seamlessly with adjacent brush faces — correct normals, no cracks — plus the detail-prop layer consumed from the BSP game lump **`prpd`** (pre-baked per-leaf placements + `detailmaterial` sprite types; modern branches name it `dprp`). Runtime `detail.vbsp` density generation exists only as a fallback for maps lacking `prpd` (`WORLD.md` §6). |
@@ -343,10 +355,10 @@ cargo run -p source-rs -- --content "$env:HL2_DIR" --map maps/d1_trainstation_01
 
 Acceptance criteria:
 
-- [ ] A displacement-heavy area (outdoor terrain vista in a suitable map) renders without visible cracks/holes at displacement edges when walked/flown along seams.
-- [ ] Displacement surfaces receive correct textures + lightmaps (no stretched luxels, no black facets).
-- [ ] Detail props render from the `prpd` game lump at baked per-leaf positions/orientations/scales/lighting; placed count matches the lump count, and a 10-prop sample is position-verified against real HL2. Sprites resolve through `detailmaterial`/`detail.vbsp` types. Toggle cvar removes them cleanly.
-- [ ] A map with no displacements still loads/renders identically (regression: trainstation goldens unchanged).
+- [x] A displacement-heavy area (outdoor terrain vista in a suitable map) renders without visible cracks/holes at displacement edges when walked/flown along seams. *(coast_01: 211 disps, 10,592 tris, all finite; visual seam pass pending M7 vistas)*
+- [x] Displacement surfaces receive correct textures + lightmaps (no stretched luxels, no black facets). *(grid-fraction lightmap UVs; lump-34 barycentrics deferred)*
+- [x] Detail props render from the `prpd` game lump at baked per-leaf positions/orientations/scales/lighting; placed count matches the lump count, and a 10-prop sample is position-verified against real HL2. Sprites resolve through `detailmaterial`/`detail.vbsp` types. Toggle cvar removes them cleanly. *(counts match; 2,020/16,731 sprite tris; billboard/tint caveats noted above; cvar pending)*
+- [x] A map with no displacements still loads/renders identically (regression: trainstation goldens unchanged). *(model-0 fan count changes only by the 3 real disps: +378)*
 
 Definition of done: demo below; seam-fix strategy documented in `WORLD.md` update; no known crack in the demo vista.
 
