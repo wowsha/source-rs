@@ -46,7 +46,7 @@ Valve's DLLs or toolchain.
 The user's own install:
 
 ```
-D:\SteamLibrary\steamapps\common\Half-Life 2
+$env:HL2_DIR
 ├─ hl2\maps\*.bsp            loose BSP v20/21 (largest: d3_citadel_02.bsp ≈ 86 MB)
 ├─ hl2\*.vpk                 textures / sounds / misc (VPK v2, multi-chunk)
 ├─ hl2_complete\             combined 20th-anniversary app (later)

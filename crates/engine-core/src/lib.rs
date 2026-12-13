@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
-//! Core primitives shared by every crate: units, ids, and common errors.
+//! Core primitives shared by every crate: units, ids, common errors, and the
+//! plain-data scene handoff between world and renderer.
 //!
 //! Keep this crate thin. If a type needs I/O, GPU access, or parsing, it does
-//! not belong here (see `docs/CRATE_MAP.md`). Math types (`Vec3`, `Mat4`,
-//! `QAngle`, ...) deliberately do **not** live here yet: the renderer/world
-//! crates will pick a math library (glam) and decide the exact aliases.
+//! not belong here (see `docs/CRATE_MAP.md`). `glam` is re-exported for call
+//! sites; scene types use it but stay free of `wgpu`.
+
+pub mod scene;
 
 pub mod units {
     //! Source units: 1 Hammer unit == 1 inch == 0.0254 m exactly (design intent).

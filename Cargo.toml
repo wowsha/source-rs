@@ -6,6 +6,8 @@ members = [
     "crates/asset-vpk",
     "crates/asset-bsp",
     "crates/testkit",
+    "crates/engine-world",
+    "crates/engine-render",
     "crates/app",
     "xtask",
 ]
@@ -22,6 +24,13 @@ engine-core = { path = "crates/engine-core" }
 asset-kv = { path = "crates/asset-kv" }
 asset-vpk = { path = "crates/asset-vpk" }
 asset-bsp = { path = "crates/asset-bsp" }
+engine-world = { path = "crates/engine-world" }
+engine-render = { path = "crates/engine-render" }
+
+wgpu = "31"
+winit = "0.30"
+glam = { version = "0.34", features = ["bytemuck"] }
+pollster = "1"
 
 thiserror = "2"
 bytemuck = { version = "1", features = ["derive"] }

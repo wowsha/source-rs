@@ -1,0 +1,19 @@
+//! CPU-side world: BSP bytes -> chunks for the renderer.
+//!
+//! M1 scope: brush faces -> triangles, grouped into chunks, flat colour.
+//! PVS, materials, props, lightmaps and collision arrive later
+//! (`docs/WORLD.md`). Implemented by the `world` agent.
+
+use thiserror::Error;
+
+pub mod geometry;
+
+#[derive(Debug, Error)]
+pub enum WorldError {
+    #[error("bsp error: {0}")]
+    Bsp(#[from] asset_bsp::BspError),
+    #[error("malformed geometry: {0}")]
+    Geometry(String),
+}
+
+pub use geometry::build_scene;

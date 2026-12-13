@@ -1239,13 +1239,13 @@ community-maintained, directionally right, verify numbers/structs in corpus;
 
 ### 17.1 Ground truth: `bin\vbspinfo.exe` on real maps
 
-Shipshipped with HL2 at `D:\SteamLibrary\steamapps\common\Half-Life 2\bin\vbspinfo.exe`.
+Shipshipped with HL2 at `$env:HL2_DIR\bin\vbspinfo.exe`.
 It prints lump object counts/sizes and total triangle count — our `bsp_stats`
 (§14.2) must reconcile with it before any budget in §2/§12 is believed.
 
 ```powershell
 # exact command (PowerShell, paths quoted — spaces in install path):
-& "D:\SteamLibrary\steamapps\common\Half-Life 2\bin\vbspinfo.exe" "D:\SteamLibrary\steamapps\common\Half-Life 2\hl2\maps\d3_citadel_02.bsp"
+& "$env:HL2_DIR\bin\vbspinfo.exe" "$env:HL2_DIR\hl2\maps\d3_citadel_02.bsp"
 # smallest useful form, from bin\:
 .\vbspinfo.exe ..\hl2\maps\d1_trainstation_01.bsp
 ```

@@ -11,7 +11,7 @@
   31.0.x unless marked `[UNVERIFIED]`. Re-check before pinning in `Cargo.toml`;
   wgpu breaks API roughly quarterly.
 - **Content source:** user-owned HL2 install, e.g.
-  `D:\SteamLibrary\steamapps\common\Half-Life 2`. No content is shipped.
+  `$env:HL2_DIR`. No content is shipped.
 
 ## Vocabulary (shared with sibling docs)
 

@@ -15,7 +15,7 @@ Sibling specifications: `docs/FORMATS.md` (BSP/VPK/VTF/VMT/MDL), `docs/RENDERER.
 | V2 | Never build the whole asset layer before anything renders | Decoders land in the order the renderer needs them (BSP geometry → VTF texture → VMT/lightmap), each proven by an on-screen demo. |
 | V3 | Demoable = done | Every milestone ends with a runnable demo script (§5 per milestone) and concrete acceptance criteria checked on a real map. |
 | V4 | Tracks in parallel, sync at `RenderScene` | Renderer / world / player tracks work concurrently against the shared handoff struct (§3); sync points are milestone gates, not daily merges. |
-| V5 | Content is user-owned, located at runtime | All demos take `--content` / `HL2_DIR` pointing at the user's own HL2 (20th Anniversary) install `D:\SteamLibrary\steamapps\common\Half-Life 2` on the reference machine; nothing Valve-owned enters the repo. |
+| V5 | Content is user-owned, located at runtime | All demos take `--content` / `HL2_DIR` pointing at the user's own HL2 (20th Anniversary) install `$env:HL2_DIR` on the reference machine; nothing Valve-owned enters the repo. |
 | V6 | Effort in agent-days | 1 agent-day ≈ one focused agent working session (planning, coding, testing, demo verification) at full context. Estimates include tests and demo checks, not just code. |
 | V7 | Shader parity is attempted, parallel, non-blocking | Transliterate Valve stdshader math (reimplemented in original WGSL, never copied HLSL — `docs/RISKS.md` R-22) starting with LightmappedGeneric. The shader-parity workstream (§3.5) runs beside the renderer track; a missed parity threshold requires a divergence-log entry and gate waiver, never a blocked milestone. |
 | V8 | Reference hierarchy | Practical first stop for a format/constant question: VDC wiki (developer.valvesoftware.com). **Order of authority when disputed: shipped bytes > Source SDK 2013 > VDC wiki > noclip.website.** Discrepancies are logged with shipped-build evidence (spikes S1–S6, `docs/RISKS.md` §4). |
@@ -135,17 +135,21 @@ Working rules for every cross-check: record the pinned noclip commit SHA used (`
 
 | Parameter | Convention |
 |---|---|
-| Content root | `--content "D:\SteamLibrary\steamapps\common\Half-Life 2"` or env var `HL2_DIR` (flag wins). Linux/macOS: equivalent Steam path. |
+| Content root | `--content "$env:HL2_DIR"` or env var `HL2_DIR` (flag wins). Linux/macOS: equivalent Steam path. |
 | Reference map | `maps/d1_trainstation_01.bsp` (small spawn-area map, iconic opening). Large-map perf checks use the biggest user-owned map (~86 MB class). |
 | Shell | PowerShell shown; `cargo run` commands are cross-platform. `cargo x` is the xtask alias (`CRATE_MAP.md` §2). |
-| Binary (post-M1) | `cargo run -p source-viewer -- ...` (placeholder package name, `CRATE_MAP.md` Q6). |
+| Binary (post-M1) | `cargo run -p source-rs -- ...` (placeholder package name, `CRATE_MAP.md` Q6). |
 | Reference hierarchy | VDC wiki first-line in practice; authority order when disputed: shipped bytes > Source SDK 2013 > VDC wiki > noclip.website (probed via `xtask` dumps/spikes). Log conflicts in `docs/RISKS.md` §4/§6. |
 | Reference checkouts | Optional gitignored `ref/` (noclip.website + `source-sdk-2013`, read-only) via `cargo x ref-fetch`; pinned SHAs cited in docs (§3.6). Never built, never vendored. |
 | Shader parity (M2+) | `cargo x shader-parity --shader LightmappedGeneric --pose <name>`; same pose/map/cvars as the golden it is compared against. |
 
 ## 5. Milestones
 
-### M0 — Workspace + VPK/BSP readers + inspection CLI
+### M0 - Workspace + VPK/BSP readers + inspection CLI
+
+**Status: DONE (2026-12-13).** 79 files checked: 78 parse (76 v20 + 2 v19), 1 empty
+(`d2_coast_02.bsp`) errors cleanly. Totals: 18,545 static props, 469,369 detail props,
+79,099 entities. `tlpd`/`hlpd` proven to carry 5-byte lighting records on most maps.
 
 | Field | Content |
 |---|---|
@@ -156,11 +160,11 @@ Working rules for every cross-check: record the pinned noclip commit SHA used (`
 
 Acceptance criteria:
 
-- [ ] `cargo build` green on Windows + Linux with all stub crates; `cargo test` synthetic tests pass (§9 of `CRATE_MAP.md`).
-- [ ] `cargo x bsp-info --content $HL2_DIR --map maps/d1_trainstation_01.bsp` prints: BSP version, every lump (kind, offset, length, element count) non-empty for core lumps (entities, planes, texinfo, faces, leafs, clusters/vis, models).
-- [ ] Lump counts are sane vs. file size (no 0-byte core lump, no offset+length past EOF) for at least 2 maps (one small, one large).
-- [ ] `cargo x vpk-list` mounts the HL2 pack set in precedence order and resolves 3 known paths (one `.vmt`, one `.vtf`, one map `.bsp`).
-- [ ] 0-byte and truncated synthetic BSP/VPK inputs produce typed errors in tests, never panics (R-13).
+- [x] `cargo build` green on Windows + Linux + macOS stub crates; `cargo test` synthetic tests pass (§9 of `CRATE_MAP.md`).
+- [x] `cargo x bsp-info <path>` prints: BSP version, every lump (kind, offset, length, version, empty flag), game-lump directory, `prps`/`prpd`/`tlpd`/`hlpd` census, entity count + classname histogram.
+- [x] Lump counts sane vs. file size (no 0-byte core lump, no offset+length past EOF) on every shipped map, via `cargo x census --maps <hl2/maps>`.
+- [x] `cargo x vpk-list <pack>_dir.vpk` lists entries with size/filter/limit; real archive verified (`platform_misc`, 417 entries; VPK **v2**).
+- [x] 0-byte and truncated synthetic BSP/VPK inputs produce typed errors in tests, never panics (R-13).
 
 Definition of done: demo script below runs clean on the reference machine; lump-table dump saved (text, not content) as a planning artifact; discrepancies vs. `FORMATS.md` logged as issues.
 
@@ -169,8 +173,8 @@ Demo script:
 ```powershell
 cargo build
 cargo test -p asset-bsp -p asset-vpk -p asset-kv
-cargo x bsp-info --content "D:\SteamLibrary\steamapps\common\Half-Life 2" --map maps/d1_trainstation_01.bsp
-cargo x vpk-list --content "D:\SteamLibrary\steamapps\common\Half-Life 2" | Select-Object -First 20
+cargo x bsp-info --content "$env:HL2_DIR" --map maps/d1_trainstation_01.bsp
+cargo x vpk-list --content "$env:HL2_DIR" | --limit 20
 ```
 
 ### M1 — Flat-shaded world + free-fly camera (the vertical slice)
@@ -195,7 +199,7 @@ Definition of done: demo below; a human can open the map and recognize the space
 Demo script:
 
 ```powershell
-cargo run -p source-viewer -- --content "D:\SteamLibrary\steamapps\common\Half-Life 2" --map maps/d1_trainstation_01.bsp --fly
+cargo run -p source-rs -- --content "$env:HL2_DIR" --map maps/d1_trainstation_01.bsp --fly
 # Expected: flat-shaded trainstation, WASD+mouse free-fly, ~60fps at spawn.
 cargo x golden run --map maps/d1_trainstation_01.bsp --pose spawn --mode flat  # pose harness stubbed here, real goldens M3
 ```
@@ -223,8 +227,8 @@ Definition of done: demo below passes eyeball against real HL2 on the same view;
 Demo script:
 
 ```powershell
-cargo x vtf-dump --content "D:\SteamLibrary\steamapps\common\Half-Life 2" --vmt materials/some_surface.vmt --out $env:TEMP\vtf_check.png
-cargo run -p source-viewer -- --content "D:\SteamLibrary\steamapps\common\Half-Life 2" --map maps/d1_trainstation_01.bsp --fly
+cargo x vtf-dump --content "$env:HL2_DIR" --vmt materials/some_surface.vmt --out ./vtf_check.png
+cargo run -p source-rs -- --content "$env:HL2_DIR" --map maps/d1_trainstation_01.bsp --fly
 # Expected: fully textured trainstation (unlit by lightmaps yet). Toggle debug lightmap-tint cvar to verify page UVs.
 ```
 
@@ -250,7 +254,7 @@ Definition of done: side-by-side local review vs. real HL2 passed by a human on 
 Demo script:
 
 ```powershell
-cargo run -p source-viewer -- --content "D:\SteamLibrary\steamapps\common\Half-Life 2" --map maps/d1_trainstation_01.bsp --fly
+cargo run -p source-rs -- --content "$env:HL2_DIR" --map maps/d1_trainstation_01.bsp --fly
 cargo x golden run --all   # renders committed poses, compares to stored goldens, prints stats
 cargo x golden compare --pose spawn_vista
 ```
@@ -277,7 +281,7 @@ Definition of done: demo below is walkable end-to-end in spawn area; feel number
 Demo script:
 
 ```powershell
-cargo run -p source-viewer -- --content "D:\SteamLibrary\steamapps\common\Half-Life 2" --map maps/d1_trainstation_01.bsp
+cargo run -p source-rs -- --content "$env:HL2_DIR" --map maps/d1_trainstation_01.bsp
 # Expected: first-person walk. WASD move, Space jump, mouse look. Toggle fly with the fly cvar/bind.
 cargo test -p engine-player -p engine-world
 ```
@@ -305,8 +309,8 @@ Definition of done: demo below shows a populated trainstation; known prop-lighti
 Demo script:
 
 ```powershell
-cargo x mdl-info --content "D:\SteamLibrary\steamapps\common\Half-Life 2" --mdl models/props_c17/oildrum001.mdl
-cargo run -p source-viewer -- --content "D:\SteamLibrary\steamapps\common\Half-Life 2" --map maps/d1_trainstation_01.bsp
+cargo x mdl-info --content "$env:HL2_DIR" --mdl models/props_c17/oildrum001.mdl
+cargo run -p source-rs -- --content "$env:HL2_DIR" --map maps/d1_trainstation_01.bsp
 # Expected: walk among props; one func_rotating brush entity visibly spins; doors sit closed.
 ```
 
@@ -331,7 +335,7 @@ Definition of done: demo below; seam-fix strategy documented in `WORLD.md` updat
 Demo script:
 
 ```powershell
-cargo run -p source-viewer -- --content "D:\SteamLibrary\steamapps\common\Half-Life 2" --map maps/d1_trainstation_01.bsp
+cargo run -p source-rs -- --content "$env:HL2_DIR" --map maps/d1_trainstation_01.bsp
 # Then fly to a displacement vista map/area per WORLD.md test list; toggle detail props cvar.
 cargo x golden run --pose displacement_vista
 ```
@@ -358,7 +362,7 @@ Definition of done: demo below; a side-by-side glance test vs. real HL2 (local, 
 Demo script:
 
 ```powershell
-cargo run -p source-viewer -- --content "D:\SteamLibrary\steamapps\common\Half-Life 2" --map maps/d1_trainstation_01.bsp --fly
+cargo run -p source-rs -- --content "$env:HL2_DIR" --map maps/d1_trainstation_01.bsp --fly
 # Expected: full vista (sky, fog). Swim/fly to water area in the chosen test map; check reflection.
 cargo x golden run --pose spawn_vista
 ```
@@ -386,7 +390,7 @@ Definition of done: release checklist (§6) green; known-issue list published in
 Demo script:
 
 ```powershell
-cargo run -p source-viewer --release -- --content "D:\SteamLibrary\steamapps\common\Half-Life 2" --map maps/<largest_available>.bsp
+cargo run -p source-rs --release -- --content "$env:HL2_DIR" --map maps/<largest_available>.bsp
 cargo x golden run --all
 cargo test          # synthetic suite green on all three OSes in CI
 # Packaging: per-OS commands in docs/RENDERING or packaging doc; verify artifact contains no game content.

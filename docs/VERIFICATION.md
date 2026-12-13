@@ -15,7 +15,7 @@ Authorities: shipped bytes > Source SDK 2013 > VDC wiki > noclip.website.
 
 | Fact | Value | Evidence |
 |---|---|---|
-| Game build | Half-Life 2 (20th Anniversary), Source 1 | install tree at `D:\SteamLibrary\steamapps\common\Half-Life 2` |
+| Game build | Half-Life 2 (20th Anniversary), Source 1 | install tree at `$env:HL2_DIR` |
 | Content roots | `hl2`, `hl2_complete`, `episodic`, `ep2`, `lostcoast`, `hl2mp`, `platform` | directory listing |
 | Maps | loose `hl2\maps\*.bsp`, not VPK-packed — 79 files: 76 × BSP v20, 2 × BSP v19 (`intro.bsp`, `credits.bsp`), 1 × 0 bytes | directory listing + header scan |
 | Largest map | `d3_citadel_02.bsp` ≈ 86,920,996 B | directory listing |
@@ -36,7 +36,7 @@ Verified on `hl2\maps\d1_trainstation_01.bsp`:
 Reproduce:
 
 ```powershell
-$p="D:\SteamLibrary\steamapps\common\Half-Life 2\hl2\maps\d1_trainstation_01.bsp"
+$p="$env:HL2_DIR\hl2\maps\d1_trainstation_01.bsp"
 $fs=[IO.File]::OpenRead($p); $br=[IO.BinaryReader]::new($fs)
 [Text.Encoding]::ASCII.GetString($br.ReadBytes(4)); $br.ReadInt32()   # VBSP, 20
 # then 64 × (i32 off, i32 len, i32 ver, i32 pad)

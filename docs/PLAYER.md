@@ -11,7 +11,7 @@ Authority order: shipped 20th Anniversary build > Source SDK 2013 SP source >
 
 Confidence tags used throughout: `[SDK]` = read in ValveSoftware/source-sdk-2013
 SP branch source; `[LOCAL]` = read in the real install at
-`D:\SteamLibrary\steamapps\common\Half-Life 2`; `[RECALLED]` = from memory,
+`$env:HL2_DIR`; `[RECALLED]` = from memory,
 plausible but unverified; `[UNVERIFIED]` = explicitly not yet measured.
 A wrong constant silently ruins feel, so untagged prose is design opinion,
 and every number carries a tag.

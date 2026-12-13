@@ -14,7 +14,7 @@ Sibling specifications: `docs/FORMATS.md`, `docs/RENDERER.md`, `docs/WORLD.md`, 
 | Review cadence | Re-score at every milestone gate (`ROADMAP.md` §6). A risk's likelihood/impact is re-rated with evidence from the last demo, not optimism. |
 | Owner-track | `Formats` / `World` / `Renderer` / `Player` / `Tooling` / `PM` (program management). The owner-track runs the early-signal check at its milestone. |
 | Scoring | Likelihood and Impact each L/M/H. H×H risks get a §3 contingency. Any risk hitting its early signal is escalated to the next milestone gate immediately. |
-| Reference machine | Content at `D:\SteamLibrary\steamapps\common\Half-Life 2` (user's HL2 20th Anniversary install); reference map `d1_trainstation_01`. Sizes up to ~86 MB. |
+| Reference machine | Content at `$env:HL2_DIR` (user's HL2 20th Anniversary install); reference map `d1_trainstation_01`. Sizes up to ~86 MB. |
 | Residual risk | After mitigation, residual exposure is accepted explicitly at the gate; “mitigated” never means “deleted from the register”. |
 | Authority order | When a format/constant fact is disputed: **shipped bytes > Source SDK 2013 > VDC wiki (developer.valvesoftware.com) > noclip.website**. VDC is the practical first stop; shipped-build probes (spikes, `xtask` dumps) settle disputes. Record the winning source + pinned SHA where a reference checkout was used. |
 
@@ -169,7 +169,7 @@ Run S1–S3 inside M0, S4 inside M2, S5 seeded in M1 and confirmed in M4. Each s
 | How content is located | `--content <path>` CLI flag first, else `HL2_DIR` environment variable, else documented Steam-library search defaults. Resolution lives in `app`/`xtask` only (B2, `CRATE_MAP.md` §6). |
 | CI | No Valve assets in CI, ever. Integration tests (§9.2 of `CRATE_MAP.md`) skip cleanly without `HL2_DIR`; goldens were rendered on a dev machine from local content and contain our pixels only. |
 | Reference images | Side-by-side real-HL2 screenshots are local QA aids only — never committed, never published with the repo. Golden *pose metadata* (camera + cvars + map name) is committable; source pixels are not. |
-| Naming/branding | Placeholder binary name `source-viewer`; avoid Valve trademarks in packaging/artifacts implying endorsement (CRATE_MAP Q6). |
+| Naming/branding | Placeholder binary name `source-rs`; avoid Valve trademarks in packaging/artifacts implying endorsement (CRATE_MAP Q6). |
 | Project license | **Our code is MIT licensed** (`license = "MIT"` in the workspace manifest; Q4 in `CRATE_MAP.md` closed). It covers our code only and grants no rights in Valve content. Third-party attributions live in the repo-root `NOTICE` file (§5.1). |
 | Enforcement | `.gitignore` covers asset extensions, content dirs, and `ref/`; pre-push grep for asset extensions in the tree; milestone gate checklist includes “no Valve-owned bytes added” (`ROADMAP.md` §6). |
 

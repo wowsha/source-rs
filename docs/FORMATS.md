@@ -4,7 +4,7 @@ Status: draft v0.1
 Owner: formats agent
 Last updated: 2026-12-13
 Scope: Reading shipped Half-Life 2 (20th Anniversary, Source 1) data for a Rust + wgpu first-person BSP map viewer; no writing of Valve-format files.
-Provenance: Inspected `D:\SteamLibrary\steamapps\common\Half-Life 2` on disk — `hl2\maps\*.bsp` lump directories, `bin\vbspinfo.exe` output, `hl2\*.vpk` directory trees and sampled VTF/VMT/MDL payloads, `hl2\gameinfo.txt`; cross-checked Valve's public `source-sdk-2013` headers (`bspfile.h`, `vtf.h`) fetched from GitHub, and (see §15) noclip.website's Source parser. VDC wiki pages were bot-blocked on fetch (Anubis); only search snippets were obtained — see References.
+Provenance: Inspected `$env:HL2_DIR` on disk — `hl2\maps\*.bsp` lump directories, `bin\vbspinfo.exe` output, `hl2\*.vpk` directory trees and sampled VTF/VMT/MDL payloads, `hl2\gameinfo.txt`; cross-checked Valve's public `source-sdk-2013` headers (`bspfile.h`, `vtf.h`) fetched from GitHub, and (see §15) noclip.website's Source parser. VDC wiki pages were bot-blocked on fetch (Anubis); only search snippets were obtained — see References.
 
 Evidence tags: **[VERIFIED]** = bytes/counts read from the shipped install in this session (method in §13.3). **[SDK]** = Valve `source-sdk-2013` header. **[UNVERIFIED]** = recalled or inferred, not checked against shipped bytes. **[UNVERIFIED — web unavailable]** = VDC page could not be fetched.
 
@@ -504,7 +504,7 @@ id=hlpd flags=0 ver=0 off=23203804 len=4
 id=prps flags=0 ver=6 off=23203808 len=31834
 ```
 
-PowerShell cross-check: `& "D:\SteamLibrary\steamapps\common\Half-Life 2\bin\vbspinfo.exe" "...\d1_trainstation_01.bsp"` (expect static props 31834 B). Arithmetic proving record sizes `[VERIFIED 2026-12-13]`: `prps` 4 + 86×128 + 4 + 807×2 + 4 + 300×**64** = 31834 exactly; `prpd` 4 + 0×128 + 4 + 7×32 + 4 + 1010×**52** = 52756 exactly (model-dict stride is 128 B, sprite-dict stride 32 B — verified on maps with modelDict>0, e.g. d1_canals_06: 128-stride accounting is exact, 32-stride is not).
+PowerShell cross-check: `& "$env:HL2_DIR\bin\vbspinfo.exe" "...\d1_trainstation_01.bsp"` (expect static props 31834 B). Arithmetic proving record sizes `[VERIFIED 2026-12-13]`: `prps` 4 + 86×128 + 4 + 807×2 + 4 + 300×**64** = 31834 exactly; `prpd` 4 + 0×128 + 4 + 7×32 + 4 + 1010×**52** = 52756 exactly (model-dict stride is 128 B, sprite-dict stride 32 B — verified on maps with modelDict>0, e.g. d1_canals_06: 128-stride accounting is exact, 32-stride is not).
 
 | Map | prps ver | dict | leaves | props (stride) | prpd ver | model/sprite dict | detail props |
 |---|---:|---:|---:|---:|---:|---:|---:|

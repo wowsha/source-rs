@@ -1,10 +1,30 @@
 //! Developer tooling: asset inspection and test harnesses. Never shipped.
 //!
-//! M0 subcommand: `bsp-info` (lump table + game lump census).
+//! Commands:
+//! - `bsp-info <bsp>`: BSP header, lump table, game-lump listing, prop and
+//!   entity census for one map.
+//! - `vpk-list <dir.vpk> [--limit N] [--filter <substr>]`: header plus
+//!   `size path` lines for a VPK directory archive.
+//! - `census --maps <dir>`: one greppable line per `*.bsp` file plus a
+//!   totals line; the CI-friendly regression format over a maps folder.
+//!
+//! Every command body is a pure-ish `run_*` function returning its full
+//! output as a `String`, so tests assert on strings instead of captured
+//! stdout. Output is stable, plain-text and greppable: no colours, no
+//! box-drawing tables.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
+use asset_bsp::{
+    BspFile, DetailPropLighting, DetailProps, EntityEntry, GAME_LUMP_DETAIL_LIGHTING_HDR_LEGACY,
+    GAME_LUMP_DETAIL_LIGHTING_HDR_MODERN, GAME_LUMP_DETAIL_LIGHTING_LEGACY,
+    GAME_LUMP_DETAIL_LIGHTING_MODERN, GAME_LUMP_DETAIL_PROPS_LEGACY, GAME_LUMP_DETAIL_PROPS_MODERN,
+    GAME_LUMP_STATIC_PROPS_LEGACY, GAME_LUMP_STATIC_PROPS_MODERN, LUMP_GAME_LUMP, StaticProps,
+};
+use asset_vpk::VpkArchive;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -26,20 +46,1261 @@ enum Command {
         dir_vpk: PathBuf,
         #[arg(long, default_value_t = 50)]
         limit: usize,
+        /// Only show entries whose path contains this substring
+        /// (case-insensitive).
+        #[arg(long)]
+        filter: Option<String>,
+    },
+    /// Census every `*.bsp` in a directory: one line per map plus totals.
+    Census {
+        /// Directory containing `.bsp` files.
+        #[arg(long)]
+        maps: PathBuf,
     },
 }
 
-fn main() -> Result<()> {
-    match Cli::parse().command {
-        Command::BspInfo { bsp } => bsp_info(&bsp),
-        Command::VpkList { dir_vpk, limit } => vpk_list(&dir_vpk, limit),
+fn main() {
+    let cli = Cli::parse();
+    let outcome: Result<(String, bool)> = match cli.command {
+        Command::BspInfo { bsp } => run_bsp_info(&bsp).map(|text| (text, false)),
+        Command::VpkList {
+            dir_vpk,
+            limit,
+            filter,
+        } => run_vpk_list(&dir_vpk, limit, filter.as_deref()).map(|text| (text, false)),
+        Command::Census { maps } => run_census(&maps).map(|census| {
+            let failed = !census.success;
+            (census.text, failed)
+        }),
+    };
+    match outcome {
+        Ok((text, failed)) => {
+            print!("{text}");
+            if failed {
+                std::process::exit(1);
+            }
+        }
+        Err(err) => {
+            // One clean line, never a backtrace.
+            eprintln!("error: {:#}", one_line(err));
+            std::process::exit(1);
+        }
     }
 }
 
-fn bsp_info(_bsp: &PathBuf) -> Result<()> {
-    anyhow::bail!("bsp-info not implemented yet (M0)")
+/// Collapse any embedded newlines so errors are always one line.
+fn one_line(text: impl std::fmt::Display) -> String {
+    let raw = text.to_string();
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    cleaned.trim().to_string()
 }
 
-fn vpk_list(_dir_vpk: &PathBuf, _limit: usize) -> Result<()> {
-    anyhow::bail!("vpk-list not implemented yet (M0)")
+/// File stem (map name), falling back to the file name, then "unknown".
+fn map_name(path: &Path) -> String {
+    if let Some(stem) = path.file_stem() {
+        let stem = stem.to_string_lossy();
+        if !stem.is_empty() {
+            return stem.into_owned();
+        }
+    }
+    if let Some(name) = path.file_name() {
+        let name = name.to_string_lossy();
+        if !name.is_empty() {
+            return name.into_owned();
+        }
+    }
+    "unknown".to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Lump names (docs/FORMATS.md §1.2)
+// ---------------------------------------------------------------------------
+
+const LUMP_NAMES: [&str; 64] = [
+    "ENTITIES",                       // 0
+    "PLANES",                         // 1
+    "TEXDATA",                        // 2
+    "VERTEXES",                       // 3
+    "VISIBILITY",                     // 4
+    "NODES",                          // 5
+    "TEXINFO",                        // 6
+    "FACES",                          // 7
+    "LIGHTING",                       // 8
+    "OCCLUSION",                      // 9
+    "LEAVES",                         // 10
+    "FACEIDS",                        // 11
+    "EDGES",                          // 12
+    "SURFEDGES",                      // 13
+    "MODELS",                         // 14
+    "WORLDLIGHTS",                    // 15
+    "LEAFFACES",                      // 16
+    "LEAFBRUSHES",                    // 17
+    "BRUSHES",                        // 18
+    "BRUSHSIDES",                     // 19
+    "AREAS",                          // 20
+    "AREAPORTALS",                    // 21
+    "UNUSED0",                        // 22
+    "UNUSED1",                        // 23
+    "UNUSED2",                        // 24
+    "UNUSED3",                        // 25
+    "DISPINFO",                       // 26
+    "ORIGINALFACES",                  // 27
+    "PHYSDISP",                       // 28
+    "PHYSCOLLIDE",                    // 29
+    "VERTNORMALS",                    // 30
+    "VERTNORMALINDICES",              // 31
+    "DISP_LIGHTMAP_ALPHAS",           // 32
+    "DISP_VERTS",                     // 33
+    "DISP_LIGHTMAP_SAMPLE_POSITIONS", // 34
+    "GAME_LUMP",                      // 35
+    "LEAFWATERDATA",                  // 36
+    "PRIMITIVES",                     // 37
+    "PRIMVERTS",                      // 38
+    "PRIMINDICES",                    // 39
+    "PAKFILE",                        // 40
+    "CLIPPORTALVERTS",                // 41
+    "CUBEMAPS",                       // 42
+    "TEXDATA_STRING_DATA",            // 43
+    "TEXDATA_STRING_TABLE",           // 44
+    "OVERLAYS",                       // 45
+    "LEAFMINDISTTOWATER",             // 46
+    "FACE_MACRO_TEXTURE_INFO",        // 47
+    "DISP_TRIS",                      // 48
+    "PHYSCOLLIDESURFACE",             // 49
+    "WATEROVERLAYS",                  // 50
+    "LEAF_AMBIENT_INDEX_HDR",         // 51
+    "LEAF_AMBIENT_INDEX",             // 52
+    "LIGHTING_HDR",                   // 53
+    "WORLDLIGHTS_HDR",                // 54
+    "LEAF_AMBIENT_LIGHTING_HDR",      // 55
+    "LEAF_AMBIENT_LIGHTING",          // 56
+    "XZIPPAKFILE",                    // 57
+    "FACES_HDR",                      // 58
+    "MAP_FLAGS",                      // 59
+    "OVERLAY_FADES",                  // 60
+    "lump61",                         // 61 (no known name in shipped HL2)
+    "lump62",                         // 62
+    "lump63",                         // 63
+];
+
+fn lump_name(idx: usize) -> String {
+    match LUMP_NAMES.get(idx) {
+        Some(name) => (*name).to_string(),
+        None => format!("lump{idx}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Game lump header (lump 35 directory only)
+// ---------------------------------------------------------------------------
+
+/// One game-lump directory entry, as stored in the file.
+///
+/// `asset-bsp` deliberately rejects a whole game lump when any sub-lump
+/// has the LZMA flag set, and exposes no header-only listing, so xtask
+/// reads the 16-byte directory entries itself and only then calls the
+/// typed sub-lump parsers per entry. That lets `bsp-info` report the
+/// LZMA flag (and still census the uncompressed siblings) instead of
+/// failing outright on a compressed sibling.
+#[derive(Debug, Clone)]
+struct GameEntryInfo {
+    id: String,
+    id_bytes: [u8; 4],
+    flags: u16,
+    version: u16,
+    fileofs: i32,
+    filelen: i32,
+}
+
+impl GameEntryInfo {
+    fn is_compressed(&self) -> bool {
+        self.flags & 1 != 0
+    }
+}
+
+fn u16_at(bytes: &[u8], offset: usize) -> std::result::Result<u16, String> {
+    let slice = bytes
+        .get(offset..offset + 2)
+        .ok_or_else(|| format!("truncated game lump header at byte {offset}"))?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn i32_at(bytes: &[u8], offset: usize) -> std::result::Result<i32, String> {
+    let slice = bytes
+        .get(offset..offset + 4)
+        .ok_or_else(|| format!("truncated game lump header at byte {offset}"))?;
+    Ok(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Parse just the lump-35 directory, in file order.
+fn parse_game_lump_header(bsp: &BspFile) -> std::result::Result<Vec<GameEntryInfo>, String> {
+    let lump = bsp.lumps[LUMP_GAME_LUMP];
+    if lump.length == 0 {
+        return Ok(Vec::new());
+    }
+    let bytes = bsp.bytes();
+    let lump_start = lump.offset as usize;
+    let count = i32_at(bytes, lump_start)?;
+    if count < 0 {
+        return Err(format!("negative game-lump sub-lump count {count}"));
+    }
+    let count = count as usize;
+    let header_size = 4usize
+        .checked_add(count.checked_mul(16).ok_or("game-lump count overflows")?)
+        .ok_or("game-lump count overflows")?;
+    if header_size > lump.length as usize {
+        return Err(format!(
+            "game lump header ({count} entries, {header_size} bytes) exceeds lump length {}",
+            lump.length
+        ));
+    }
+    let mut entries = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = lump_start + 4 + i * 16;
+        let id_slice = bytes
+            .get(base..base + 4)
+            .ok_or_else(|| format!("truncated game lump entry {i}"))?;
+        let id_bytes = [id_slice[0], id_slice[1], id_slice[2], id_slice[3]];
+        let entry = GameEntryInfo {
+            id: String::from_utf8_lossy(&id_bytes).into_owned(),
+            id_bytes,
+            flags: u16_at(bytes, base + 4)?,
+            version: u16_at(bytes, base + 6)?,
+            fileofs: i32_at(bytes, base + 8)?,
+            filelen: i32_at(bytes, base + 12)?,
+        };
+        if entry.fileofs < 0 || entry.filelen < 0 {
+            return Err(format!("sub-lump {} has negative offset/length", entry.id));
+        }
+        let end = (entry.fileofs as usize)
+            .checked_add(entry.filelen as usize)
+            .ok_or_else(|| format!("sub-lump {} range overflows", entry.id))?;
+        if end > bytes.len() {
+            return Err(format!(
+                "sub-lump {} out of bounds: offset {} len {} file {}",
+                entry.id,
+                entry.fileofs,
+                entry.filelen,
+                bytes.len()
+            ));
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+fn find_entry<'a>(entries: &'a [GameEntryInfo], ids: &[[u8; 4]]) -> Option<&'a GameEntryInfo> {
+    entries.iter().find(|e| ids.contains(&e.id_bytes))
+}
+
+fn entry_data<'a>(
+    bsp: &'a BspFile,
+    entry: &GameEntryInfo,
+) -> std::result::Result<&'a [u8], String> {
+    let start = entry.fileofs as usize;
+    let end = start
+        .checked_add(entry.filelen as usize)
+        .ok_or_else(|| format!("sub-lump {} range overflows", entry.id))?;
+    bsp.bytes()
+        .get(start..end)
+        .ok_or_else(|| format!("sub-lump {} out of bounds", entry.id))
+}
+
+// ---------------------------------------------------------------------------
+// Per-map census extraction
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct StaticSummary {
+    version: u16,
+    dict: usize,
+    leaves: usize,
+    props: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DetailSummary {
+    version: u16,
+    models: usize,
+    sprites: usize,
+    props: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LightingSummary {
+    version: u16,
+    records: usize,
+}
+
+#[derive(Debug)]
+enum SubLumpCensus<T> {
+    Absent,
+    Present(T),
+    /// Present in the directory but not parsed (e.g. LZMA-flagged).
+    Unavailable(String),
+}
+
+#[derive(Debug)]
+struct ExtractedCensus {
+    static_props: SubLumpCensus<StaticSummary>,
+    detail_props: SubLumpCensus<DetailSummary>,
+    tlpd: SubLumpCensus<LightingSummary>,
+    hlpd: SubLumpCensus<LightingSummary>,
+    entities: Vec<EntityEntry>,
+}
+
+/// Extract census counts. Hard parse errors (malformed uncompressed
+/// sub-lumps, malformed entities) are `Err`; LZMA-flagged sub-lumps are
+/// reported as `Unavailable` so sibling sub-lumps still census.
+fn extract_census(
+    bsp: &BspFile,
+    entries: &[GameEntryInfo],
+) -> std::result::Result<ExtractedCensus, String> {
+    let static_props = match find_entry(
+        entries,
+        &[GAME_LUMP_STATIC_PROPS_LEGACY, GAME_LUMP_STATIC_PROPS_MODERN],
+    ) {
+        None => SubLumpCensus::Absent,
+        Some(entry) if entry.is_compressed() => {
+            SubLumpCensus::Unavailable(format!("{} lzma", entry.id))
+        }
+        Some(entry) => {
+            let data = entry_data(bsp, entry)?;
+            let parsed = StaticProps::parse_for_bsp_version(data, entry.version, bsp.version)
+                .map_err(one_line)?;
+            SubLumpCensus::Present(StaticSummary {
+                version: parsed.version,
+                dict: parsed.dict.len(),
+                leaves: parsed.leaves.len(),
+                props: parsed.props.len(),
+            })
+        }
+    };
+
+    let detail_props = match find_entry(
+        entries,
+        &[GAME_LUMP_DETAIL_PROPS_LEGACY, GAME_LUMP_DETAIL_PROPS_MODERN],
+    ) {
+        None => SubLumpCensus::Absent,
+        Some(entry) if entry.is_compressed() => {
+            SubLumpCensus::Unavailable(format!("{} lzma", entry.id))
+        }
+        Some(entry) => {
+            let data = entry_data(bsp, entry)?;
+            let parsed = DetailProps::parse(data, entry.version).map_err(one_line)?;
+            SubLumpCensus::Present(DetailSummary {
+                version: parsed.version,
+                models: parsed.models.len(),
+                sprites: parsed.sprites.len(),
+                props: parsed.props.len(),
+            })
+        }
+    };
+
+    let tlpd = lighting_census(
+        bsp,
+        entries,
+        &[
+            GAME_LUMP_DETAIL_LIGHTING_LEGACY,
+            GAME_LUMP_DETAIL_LIGHTING_MODERN,
+        ],
+    )?;
+    let hlpd = lighting_census(
+        bsp,
+        entries,
+        &[
+            GAME_LUMP_DETAIL_LIGHTING_HDR_LEGACY,
+            GAME_LUMP_DETAIL_LIGHTING_HDR_MODERN,
+        ],
+    )?;
+
+    let entities = bsp.entities().map_err(one_line)?;
+
+    Ok(ExtractedCensus {
+        static_props,
+        detail_props,
+        tlpd,
+        hlpd,
+        entities,
+    })
+}
+
+fn lighting_census(
+    bsp: &BspFile,
+    entries: &[GameEntryInfo],
+    ids: &[[u8; 4]],
+) -> std::result::Result<SubLumpCensus<LightingSummary>, String> {
+    match find_entry(entries, ids) {
+        None => Ok(SubLumpCensus::Absent),
+        Some(entry) if entry.is_compressed() => {
+            Ok(SubLumpCensus::Unavailable(format!("{} lzma", entry.id)))
+        }
+        Some(entry) => {
+            let data = entry_data(bsp, entry)?;
+            let parsed = DetailPropLighting::parse(data, entry.version).map_err(one_line)?;
+            Ok(SubLumpCensus::Present(LightingSummary {
+                version: parsed.version,
+                records: parsed.entries.len(),
+            }))
+        }
+    }
+}
+
+/// Top-10 classname histogram: count descending, classname ascending on
+/// ties (deterministic). Entities without a classname count as `(none)`.
+fn classname_histogram(entities: &[EntityEntry]) -> Vec<(String, usize)> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for entity in entities {
+        let name = entity.classname().unwrap_or("(none)");
+        *counts.entry(name.to_string()).or_insert(0) += 1;
+    }
+    let mut ranked: Vec<(String, usize)> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(10);
+    ranked
+}
+
+// ---------------------------------------------------------------------------
+// bsp-info
+// ---------------------------------------------------------------------------
+
+fn run_bsp_info(path: &Path) -> Result<String> {
+    let bytes = fs::read(path).map_err(|e| anyhow!("{}: {}", path.display(), one_line(e)))?;
+    if bytes.is_empty() {
+        return Err(anyhow!("{}: empty file (0 bytes)", path.display()));
+    }
+    let bsp = BspFile::parse(&bytes).map_err(|e| anyhow!("{}: {}", path.display(), one_line(e)))?;
+    format_bsp_info(path, &bsp).map_err(|e| anyhow!("{}: {}", path.display(), one_line(e)))
+}
+
+fn format_bsp_info(path: &Path, bsp: &BspFile) -> std::result::Result<String, String> {
+    let bytes = bsp.bytes();
+    let magic = bytes
+        .get(0..4)
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_else(|| "?".to_string());
+
+    let mut out = String::new();
+    out.push_str(&format!("map: {}\n", map_name(path)));
+    out.push_str(&format!("magic: {magic}\n"));
+    out.push_str(&format!("version: {}\n", bsp.version));
+    out.push_str(&format!("size: {}\n", bytes.len()));
+    out.push_str(&format!("map_revision: {}\n", bsp.map_revision));
+
+    out.push_str("lumps:\n");
+    for (idx, lump) in bsp.lumps.iter().enumerate() {
+        let name = lump_name(idx);
+        if lump.length == 0 {
+            out.push_str(&format!(
+                "{idx} {name} {} {} {} empty\n",
+                lump.offset, lump.length, lump.version
+            ));
+        } else {
+            out.push_str(&format!(
+                "{idx} {name} {} {} {}\n",
+                lump.offset, lump.length, lump.version
+            ));
+        }
+    }
+
+    let entries = parse_game_lump_header(bsp)?;
+    if entries.is_empty() {
+        out.push_str("game_lump: empty\n");
+    } else {
+        out.push_str("game_lump:\n");
+        for entry in &entries {
+            if entry.is_compressed() {
+                out.push_str(&format!(
+                    "{} {} {} lzma\n",
+                    entry.id, entry.version, entry.filelen
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{} {} {}\n",
+                    entry.id, entry.version, entry.filelen
+                ));
+            }
+        }
+    }
+
+    let census = extract_census(bsp, &entries)?;
+    out.push_str("census:\n");
+    match &census.static_props {
+        SubLumpCensus::Absent => out.push_str("prps: none\n"),
+        SubLumpCensus::Present(s) => out.push_str(&format!(
+            "prps version={} dict={} leaves={} props={}\n",
+            s.version, s.dict, s.leaves, s.props
+        )),
+        SubLumpCensus::Unavailable(reason) => {
+            out.push_str(&format!("prps: unavailable ({reason})\n"));
+        }
+    }
+    match &census.detail_props {
+        SubLumpCensus::Absent => out.push_str("prpd: none\n"),
+        SubLumpCensus::Present(s) => out.push_str(&format!(
+            "prpd version={} models={} sprites={} props={}\n",
+            s.version, s.models, s.sprites, s.props
+        )),
+        SubLumpCensus::Unavailable(reason) => {
+            out.push_str(&format!("prpd: unavailable ({reason})\n"));
+        }
+    }
+    match &census.tlpd {
+        SubLumpCensus::Absent => out.push_str("tlpd: none\n"),
+        SubLumpCensus::Present(s) => out.push_str(&format!(
+            "tlpd version={} records={}\n",
+            s.version, s.records
+        )),
+        SubLumpCensus::Unavailable(reason) => {
+            out.push_str(&format!("tlpd: unavailable ({reason})\n"));
+        }
+    }
+    match &census.hlpd {
+        SubLumpCensus::Absent => out.push_str("hlpd: none\n"),
+        SubLumpCensus::Present(s) => out.push_str(&format!(
+            "hlpd version={} records={}\n",
+            s.version, s.records
+        )),
+        SubLumpCensus::Unavailable(reason) => {
+            out.push_str(&format!("hlpd: unavailable ({reason})\n"));
+        }
+    }
+    out.push_str(&format!("entities={}\n", census.entities.len()));
+
+    let histogram = classname_histogram(&census.entities);
+    if histogram.is_empty() {
+        out.push_str("classnames: none\n");
+    } else {
+        out.push_str("classnames:\n");
+        for (classname, count) in &histogram {
+            out.push_str(&format!("{classname} {count}\n"));
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// vpk-list
+// ---------------------------------------------------------------------------
+
+fn run_vpk_list(path: &Path, limit: usize, filter: Option<&str>) -> Result<String> {
+    let archive =
+        VpkArchive::open(path).map_err(|e| anyhow!("{}: {}", path.display(), one_line(e)))?;
+    let needle = filter.map(str::to_lowercase);
+    let mut out = String::new();
+    out.push_str(&format!("version: {}\n", archive.version));
+    out.push_str(&format!("entries: {}\n", archive.entries.len()));
+    let shown = archive
+        .entries
+        .iter()
+        .filter(|entry| {
+            needle
+                .as_ref()
+                .is_none_or(|n| entry.path.to_lowercase().contains(n.as_str()))
+        })
+        .take(limit);
+    for entry in shown {
+        out.push_str(&format!("{} {}\n", entry.byte_len(), entry.path));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// census
+// ---------------------------------------------------------------------------
+
+struct CensusOutcome {
+    text: String,
+    success: bool,
+}
+
+#[derive(Debug)]
+struct MapSummary {
+    name: String,
+    version: i32,
+    prps_props: usize,
+    prpd_props: usize,
+    entities: usize,
+    status: String,
+}
+
+impl MapSummary {
+    fn error(name: String, version: i32, message: String) -> Self {
+        MapSummary {
+            name,
+            version,
+            prps_props: 0,
+            prpd_props: 0,
+            entities: 0,
+            status: format!("error: {}", one_line(message)),
+        }
+    }
+}
+
+fn summarize_map(path: &Path) -> MapSummary {
+    let name = map_name(path);
+    match fs::metadata(path) {
+        Ok(meta) if meta.len() == 0 => {
+            return MapSummary {
+                name,
+                version: 0,
+                prps_props: 0,
+                prpd_props: 0,
+                entities: 0,
+                status: "empty (expected)".to_string(),
+            };
+        }
+        Ok(_) => {}
+        Err(e) => return MapSummary::error(name, 0, e.to_string()),
+    }
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) => return MapSummary::error(name, 0, e.to_string()),
+    };
+    if bytes.is_empty() {
+        return MapSummary {
+            name,
+            version: 0,
+            prps_props: 0,
+            prpd_props: 0,
+            entities: 0,
+            status: "empty (expected)".to_string(),
+        };
+    }
+    let bsp = match BspFile::parse(&bytes) {
+        Ok(bsp) => bsp,
+        Err(e) => return MapSummary::error(name, 0, e.to_string()),
+    };
+    let version = bsp.version;
+    let entries = match parse_game_lump_header(&bsp) {
+        Ok(entries) => entries,
+        Err(e) => return MapSummary::error(name, version, e),
+    };
+    let census = match extract_census(&bsp, &entries) {
+        Ok(census) => census,
+        Err(e) => return MapSummary::error(name, version, e),
+    };
+
+    let prps_props = match &census.static_props {
+        SubLumpCensus::Present(s) => s.props,
+        _ => 0,
+    };
+    let prpd_props = match &census.detail_props {
+        SubLumpCensus::Present(s) => s.props,
+        _ => 0,
+    };
+
+    // Any unavailable (LZMA) sub-lump is a census error: its count
+    // cannot be reported, so the run must fail loudly (exit 1).
+    let mut unavailable: Vec<String> = Vec::new();
+    if let SubLumpCensus::Unavailable(reason) = &census.static_props {
+        unavailable.push(format!("prps unavailable ({reason})"));
+    }
+    if let SubLumpCensus::Unavailable(reason) = &census.detail_props {
+        unavailable.push(format!("prpd unavailable ({reason})"));
+    }
+    if let SubLumpCensus::Unavailable(reason) = &census.tlpd {
+        unavailable.push(format!("tlpd unavailable ({reason})"));
+    }
+    if let SubLumpCensus::Unavailable(reason) = &census.hlpd {
+        unavailable.push(format!("hlpd unavailable ({reason})"));
+    }
+    let status = if unavailable.is_empty() {
+        "ok".to_string()
+    } else {
+        format!("error: {}", unavailable.join("; "))
+    };
+
+    MapSummary {
+        name,
+        version,
+        prps_props,
+        prpd_props,
+        entities: census.entities.len(),
+        status,
+    }
+}
+
+fn run_census(maps_dir: &Path) -> Result<CensusOutcome> {
+    let read_dir =
+        fs::read_dir(maps_dir).map_err(|e| anyhow!("{}: {}", maps_dir.display(), one_line(e)))?;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in read_dir {
+        let entry = entry.map_err(|e| anyhow!("{}: {}", maps_dir.display(), one_line(e)))?;
+        let path = entry.path();
+        let is_bsp = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("bsp"));
+        if is_bsp {
+            paths.push(path);
+        }
+    }
+    paths.sort_by(|a, b| {
+        let a_name = a
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let b_name = b
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        a_name.cmp(&b_name).then_with(|| a.cmp(b))
+    });
+
+    let summaries: Vec<MapSummary> = paths.iter().map(|p| summarize_map(p)).collect();
+
+    let mut out = String::new();
+    let mut ok = 0usize;
+    let mut empty = 0usize;
+    let mut errors = 0usize;
+    let mut version19 = 0usize;
+    let mut version20 = 0usize;
+    let mut version21 = 0usize;
+    let mut total_prps = 0usize;
+    let mut total_prpd = 0usize;
+    let mut total_entities = 0usize;
+    for summary in &summaries {
+        out.push_str(&format!(
+            "{} {} {} {} {} {}\n",
+            summary.name,
+            summary.version,
+            summary.prps_props,
+            summary.prpd_props,
+            summary.entities,
+            summary.status
+        ));
+        match summary.status.as_str() {
+            "ok" => ok += 1,
+            "empty (expected)" => empty += 1,
+            _ => errors += 1,
+        }
+        match summary.version {
+            19 => version19 += 1,
+            20 => version20 += 1,
+            21 => version21 += 1,
+            _ => {}
+        }
+        total_prps += summary.prps_props;
+        total_prpd += summary.prpd_props;
+        total_entities += summary.entities;
+    }
+    out.push_str(&format!(
+        "total maps={} ok={} empty={} errors={} version19={} version20={} version21={} prps_props={} prpd_props={} entities={}\n",
+        summaries.len(),
+        ok,
+        empty,
+        errors,
+        version19,
+        version20,
+        version21,
+        total_prps,
+        total_prpd,
+        total_entities
+    ));
+
+    Ok(CensusOutcome {
+        text: out,
+        success: errors == 0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // ---------- temp dir ----------
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let unique = format!(
+                "xtask-test-{name}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::SeqCst)
+            );
+            let path = std::env::temp_dir().join(unique);
+            fs::create_dir_all(&path).expect("create temp dir");
+            TempDir { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    // ---------- synthetic BSP builder ----------
+
+    fn put_u16(buf: &mut Vec<u8>, v: u16) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn put_i32(buf: &mut Vec<u8>, v: i32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn put_u32(buf: &mut Vec<u8>, v: u32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn put_f32(buf: &mut Vec<u8>, v: f32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn put_vec3(buf: &mut Vec<u8>, v: [f32; 3]) {
+        for c in v {
+            put_f32(buf, c);
+        }
+    }
+    fn put_name_slot(buf: &mut Vec<u8>, name: &str) {
+        let mut slot = [0u8; 128];
+        slot[..name.len()].copy_from_slice(name.as_bytes());
+        buf.extend_from_slice(&slot);
+    }
+
+    /// `prps` v6: dict=2, leaves=1, props=2 (stride 64).
+    fn make_prps() -> Vec<u8> {
+        let mut buf = Vec::new();
+        put_u32(&mut buf, 2);
+        put_name_slot(&mut buf, "models/props_test/a.mdl");
+        put_name_slot(&mut buf, "models/props_test/b.mdl");
+        put_u32(&mut buf, 1);
+        put_u16(&mut buf, 42);
+        put_u32(&mut buf, 2);
+        for _ in 0..2 {
+            put_vec3(&mut buf, [1.0, 2.0, 3.0]); // origin
+            put_vec3(&mut buf, [0.0, 90.0, 0.0]); // angles
+            put_u16(&mut buf, 0); // prop_type
+            put_u16(&mut buf, 0); // first_leaf
+            put_u16(&mut buf, 1); // leaf_count
+            buf.push(6); // solid
+            buf.push(0x10); // flags
+            put_i32(&mut buf, 0); // skin
+            put_f32(&mut buf, 0.0);
+            put_f32(&mut buf, 0.0);
+            put_vec3(&mut buf, [4.0, 5.0, 6.0]); // lighting origin
+            put_f32(&mut buf, 1.0); // forced fade scale (v5+)
+            put_u16(&mut buf, 0); // min dx (v6)
+            put_u16(&mut buf, 9); // max dx (v6)
+        }
+        assert_eq!(buf.len(), 4 + 2 * 128 + 4 + 2 + 4 + 2 * 64);
+        buf
+    }
+
+    /// `prpd` v4: models=0, sprites=1, props=2 (52-byte records).
+    fn make_prpd() -> Vec<u8> {
+        let mut buf = Vec::new();
+        put_u32(&mut buf, 0);
+        put_u32(&mut buf, 1);
+        for v in [-8.0f32, 0.0, 8.0, 16.0, 0.0, 0.0, 0.5, 0.5] {
+            put_f32(&mut buf, v);
+        }
+        put_u32(&mut buf, 2);
+        buf.extend_from_slice(&[0u8; 52]);
+        buf.extend_from_slice(&[0u8; 52]);
+        assert_eq!(buf.len(), 4 + 4 + 32 + 4 + 2 * 52);
+        buf
+    }
+
+    struct SyntheticBsp {
+        bytes: Vec<u8>,
+        entities_len: usize,
+        prpd_len: usize,
+        tlpd_len: usize,
+        hlpd_len: usize,
+        prps_len: usize,
+    }
+
+    fn make_synthetic_bsp(prps_flags: u16) -> SyntheticBsp {
+        let entities: &[u8] = b"{\n\"classname\" \"worldspawn\"\n}\n{\n\"classname\" \"info_player_start\"\n}\n{\n\"classname\" \"info_player_start\"\n}\n{\n\"classname\" \"prop_static\"\n}\n{\n\"classname\" \"prop_static\"\n}\n{\n\"classname\" \"prop_static\"\n}\n";
+        let prpd = make_prpd();
+        // tlpd: one 5-byte record; hlpd: empty (count 0, 4 bytes).
+        let mut tlpd = Vec::new();
+        put_u32(&mut tlpd, 1);
+        tlpd.extend_from_slice(&[10, 20, 30, 2, 5]);
+        let mut hlpd = Vec::new();
+        put_u32(&mut hlpd, 0);
+        let prps = make_prps();
+
+        let ent_off = 1036usize; // HEADER_SIZE
+        let gl_off = ent_off + entities.len();
+        let header = 4 + 4 * 16;
+        let prpd_off = gl_off + header;
+        let tlpd_off = prpd_off + prpd.len();
+        let hlpd_off = tlpd_off + tlpd.len();
+        let prps_off = hlpd_off + hlpd.len();
+
+        let mut gl = Vec::new();
+        put_i32(&mut gl, 4);
+        for (id, flags, ver, off, len) in [
+            (*b"prpd", 0u16, 4u16, prpd_off, prpd.len()),
+            (*b"tlpd", 0u16, 0u16, tlpd_off, tlpd.len()),
+            (*b"hlpd", 0u16, 0u16, hlpd_off, hlpd.len()),
+            (*b"prps", prps_flags, 6u16, prps_off, prps.len()),
+        ] {
+            gl.extend_from_slice(&id);
+            put_u16(&mut gl, flags);
+            put_u16(&mut gl, ver);
+            put_i32(&mut gl, off as i32);
+            put_i32(&mut gl, len as i32);
+        }
+        gl.extend_from_slice(&prpd);
+        gl.extend_from_slice(&tlpd);
+        gl.extend_from_slice(&hlpd);
+        gl.extend_from_slice(&prps);
+
+        let mut file = vec![0u8; gl_off + gl.len()];
+        file[0..4].copy_from_slice(b"VBSP");
+        file[4..8].copy_from_slice(&20i32.to_le_bytes());
+        let write_lump = |file: &mut Vec<u8>, idx: usize, off: usize, len: usize| {
+            let base = 8 + idx * 16;
+            file[base..base + 4].copy_from_slice(&(off as i32).to_le_bytes());
+            file[base + 4..base + 8].copy_from_slice(&(len as i32).to_le_bytes());
+        };
+        write_lump(&mut file, 0, ent_off, entities.len());
+        write_lump(&mut file, 35, gl_off, gl.len());
+        file[1032..1036].copy_from_slice(&7i32.to_le_bytes());
+        file[ent_off..ent_off + entities.len()].copy_from_slice(entities);
+        file[gl_off..gl_off + gl.len()].copy_from_slice(&gl);
+
+        SyntheticBsp {
+            bytes: file,
+            entities_len: entities.len(),
+            prpd_len: prpd.len(),
+            tlpd_len: tlpd.len(),
+            hlpd_len: hlpd.len(),
+            prps_len: prps.len(),
+        }
+    }
+
+    fn make_empty_bsp() -> Vec<u8> {
+        let mut file = vec![0u8; 1036];
+        file[0..4].copy_from_slice(b"VBSP");
+        file[4..8].copy_from_slice(&20i32.to_le_bytes());
+        file
+    }
+
+    fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, bytes).expect("write test file");
+        path
+    }
+
+    // ---------- bsp-info tests ----------
+
+    #[test]
+    fn bsp_info_synthetic_contains_expected_lines() {
+        let tmp = TempDir::new("bsp-info");
+        let built = make_synthetic_bsp(0);
+        assert_eq!(built.prpd_len, 148);
+        assert_eq!(built.tlpd_len, 9);
+        assert_eq!(built.hlpd_len, 4);
+        assert_eq!(built.prps_len, 398);
+        let path = write_file(&tmp.path, "testmap.bsp", &built.bytes);
+
+        let out = run_bsp_info(&path).expect("bsp-info should succeed");
+
+        assert!(out.contains("map: testmap"), "{out}");
+        assert!(out.contains("magic: VBSP"), "{out}");
+        assert!(out.contains("version: 20"), "{out}");
+        assert!(
+            out.contains(&format!("size: {}\n", built.bytes.len())),
+            "{out}"
+        );
+        assert!(out.contains("map_revision: 7"), "{out}");
+
+        // Lump table: idx name offset length version, empty flagged.
+        assert!(
+            out.contains(&format!("0 ENTITIES 1036 {} 0\n", built.entities_len)),
+            "{out}"
+        );
+        assert!(out.contains("1 PLANES 0 0 0 empty"), "{out}");
+        assert!(out.contains("35 GAME_LUMP"), "{out}");
+        assert!(out.contains("61 lump61 0 0 0 empty"), "{out}");
+        assert!(out.contains("63 lump63 0 0 0 empty"), "{out}");
+        assert_eq!(out.lines().filter(|l| l.contains(" empty")).count(), 62);
+
+        // Game lump sub-lumps, in file order.
+        let p_prpd = out.find("prpd 4 148").expect("prpd line");
+        let p_tlpd = out.find("tlpd 0 9").expect("tlpd line");
+        let p_hlpd = out.find("hlpd 0 4").expect("hlpd line");
+        let p_prps = out.find("prps 6 398").expect("prps line");
+        assert!(
+            p_prpd < p_tlpd && p_tlpd < p_hlpd && p_hlpd < p_prps,
+            "{out}"
+        );
+
+        // Census.
+        assert!(
+            out.contains("prps version=6 dict=2 leaves=1 props=2"),
+            "{out}"
+        );
+        assert!(
+            out.contains("prpd version=4 models=0 sprites=1 props=2"),
+            "{out}"
+        );
+        assert!(out.contains("tlpd version=0 records=1"), "{out}");
+        assert!(out.contains("hlpd version=0 records=0"), "{out}");
+        assert!(out.contains("entities=6"), "{out}");
+
+        // Histogram: top 10 descending, ties by name.
+        assert!(out.contains("prop_static 3"), "{out}");
+        assert!(out.contains("info_player_start 2"), "{out}");
+        assert!(out.contains("worldspawn 1"), "{out}");
+        let h1 = out.find("prop_static 3").expect("histogram 1");
+        let h2 = out.find("info_player_start 2").expect("histogram 2");
+        let h3 = out.find("worldspawn 1").expect("histogram 3");
+        assert!(h1 < h2 && h2 < h3, "{out}");
+    }
+
+    #[test]
+    fn bsp_info_empty_bsp_header_only() {
+        let tmp = TempDir::new("bsp-empty");
+        let path = write_file(&tmp.path, "hollow.bsp", &make_empty_bsp());
+        let out = run_bsp_info(&path).expect("empty-lump bsp should succeed");
+        assert!(out.contains("game_lump: empty"), "{out}");
+        assert!(out.contains("prps: none"), "{out}");
+        assert!(out.contains("prpd: none"), "{out}");
+        assert!(out.contains("tlpd: none"), "{out}");
+        assert!(out.contains("hlpd: none"), "{out}");
+        assert!(out.contains("entities=0"), "{out}");
+        assert!(out.contains("classnames: none"), "{out}");
+    }
+
+    #[test]
+    fn bsp_info_zero_byte_file_is_one_line_error() {
+        let tmp = TempDir::new("bsp-zero");
+        let path = write_file(&tmp.path, "zero.bsp", &[]);
+        let err = run_bsp_info(&path).expect_err("0-byte file must be an error");
+        let msg = format!("{err}");
+        assert!(msg.contains("empty file (0 bytes)"), "{msg}");
+        assert!(!msg.contains('\n'), "error must be one line: {msg}");
+    }
+
+    #[test]
+    fn bsp_info_malformed_inputs_do_not_panic() {
+        let tmp = TempDir::new("bsp-bad");
+        // Truncated (shorter than the 1036-byte header).
+        let short = write_file(&tmp.path, "short.bsp", &[0u8; 100]);
+        assert!(run_bsp_info(&short).is_err());
+        // Bad magic.
+        let mut bad = make_empty_bsp();
+        bad[0..4].copy_from_slice(b"XXXX");
+        let bad_path = write_file(&tmp.path, "badmagic.bsp", &bad);
+        assert!(run_bsp_info(&bad_path).is_err());
+        // Lump out of bounds.
+        let mut oob = make_empty_bsp();
+        oob[8 + 16..8 + 16 + 4].copy_from_slice(&5000i32.to_le_bytes());
+        oob[8 + 16 + 4..8 + 16 + 8].copy_from_slice(&16i32.to_le_bytes());
+        let oob_path = write_file(&tmp.path, "oob.bsp", &oob);
+        assert!(run_bsp_info(&oob_path).is_err());
+        // Missing file.
+        assert!(run_bsp_info(&tmp.path.join("missing.bsp")).is_err());
+    }
+
+    #[test]
+    fn bsp_info_reports_lzma_flag_without_failing() {
+        let tmp = TempDir::new("bsp-lzma");
+        let built = make_synthetic_bsp(1); // LZMA flag on prps only
+        let path = write_file(&tmp.path, "compressed.bsp", &built.bytes);
+        let out = run_bsp_info(&path).expect("lzma-flagged bsp-info should succeed");
+        assert!(out.contains("prps 6 398 lzma"), "{out}");
+        assert!(out.contains("prps: unavailable (prps lzma)"), "{out}");
+        // Uncompressed siblings still census.
+        assert!(
+            out.contains("prpd version=4 models=0 sprites=1 props=2"),
+            "{out}"
+        );
+        assert!(out.contains("tlpd version=0 records=1"), "{out}");
+    }
+
+    // ---------- census tests ----------
+
+    #[test]
+    fn census_synthetic_ok_and_empty() {
+        let tmp = TempDir::new("census-ok");
+        let built = make_synthetic_bsp(0);
+        write_file(&tmp.path, "a_map.bsp", &built.bytes);
+        write_file(&tmp.path, "b_empty.bsp", &[]);
+        // Non-BSP files are ignored.
+        write_file(&tmp.path, "notes.txt", b"not a map");
+
+        let outcome = run_census(&tmp.path).expect("census should run");
+        assert!(outcome.success, "{}", outcome.text);
+        assert!(
+            outcome.text.contains("a_map 20 2 2 6 ok"),
+            "{}",
+            outcome.text
+        );
+        assert!(
+            outcome.text.contains("b_empty 0 0 0 0 empty (expected)"),
+            "{}",
+            outcome.text
+        );
+        assert!(
+            outcome.text.contains(
+                "total maps=2 ok=1 empty=1 errors=0 version19=0 version20=1 version21=0 prps_props=2 prpd_props=2 entities=6"
+            ),
+            "{}",
+            outcome.text
+        );
+        // Sorted by file name.
+        let pa = outcome.text.find("a_map").expect("a line");
+        let pb = outcome.text.find("b_empty").expect("b line");
+        assert!(pa < pb);
+    }
+
+    #[test]
+    fn census_parse_error_fails_but_prints_summary() {
+        let tmp = TempDir::new("census-err");
+        write_file(&tmp.path, "bad.bsp", b"not a bsp at all");
+        let outcome = run_census(&tmp.path).expect("census should run");
+        assert!(!outcome.success);
+        assert!(
+            outcome.text.contains("bad 0 0 0 0 error:"),
+            "{}",
+            outcome.text
+        );
+        assert!(
+            outcome.text.contains("total maps=1 ok=0 empty=0 errors=1"),
+            "{}",
+            outcome.text
+        );
+    }
+
+    #[test]
+    fn census_missing_dir_is_error() {
+        let tmp = TempDir::new("census-missing");
+        assert!(run_census(&tmp.path.join("nope")).is_err());
+    }
+
+    // ---------- synthetic VPK builder + tests ----------
+
+    struct VpkSpec {
+        ext: &'static str,
+        dir: &'static str,
+        filename: &'static str,
+        preload: &'static [u8],
+        chunks: Vec<(u16, u32, u32)>, // archive_index, offset, length
+    }
+
+    fn push_cstr(out: &mut Vec<u8>, text: &str) {
+        out.extend_from_slice(text.as_bytes());
+        out.push(0);
+    }
+
+    fn build_vpk(tmp: &TempDir, version: u32, specs: &[VpkSpec]) -> PathBuf {
+        let mut tree: Vec<u8> = Vec::new();
+        for spec in specs {
+            push_cstr(&mut tree, spec.ext);
+            push_cstr(&mut tree, spec.dir);
+            push_cstr(&mut tree, spec.filename);
+            tree.extend_from_slice(&0u32.to_le_bytes()); // crc
+            tree.extend_from_slice(&(spec.preload.len() as u16).to_le_bytes());
+            for &(index, offset, length) in &spec.chunks {
+                tree.extend_from_slice(&index.to_le_bytes());
+                tree.extend_from_slice(&offset.to_le_bytes());
+                tree.extend_from_slice(&length.to_le_bytes());
+            }
+            tree.extend_from_slice(&0xFFFFu16.to_le_bytes()); // chunk terminator
+            tree.extend_from_slice(spec.preload);
+            push_cstr(&mut tree, ""); // end of filenames
+            push_cstr(&mut tree, ""); // end of directories
+        }
+        push_cstr(&mut tree, ""); // end of extensions
+
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(&0x55AA_1234u32.to_le_bytes());
+        bytes.extend_from_slice(&version.to_le_bytes());
+        bytes.extend_from_slice(&(tree.len() as u32).to_le_bytes());
+        if version == 2 {
+            bytes.extend_from_slice(&0u32.to_le_bytes()); // embedded chunk size
+            bytes.extend_from_slice(&0u32.to_le_bytes()); // chunk hashes size
+            bytes.extend_from_slice(&0u32.to_le_bytes()); // self hashes size
+            bytes.extend_from_slice(&0u32.to_le_bytes()); // signature size
+        }
+        bytes.extend_from_slice(&tree);
+        write_file(&tmp.path, "sample_dir.vpk", &bytes)
+    }
+
+    fn sample_vpk_specs() -> Vec<VpkSpec> {
+        vec![
+            VpkSpec {
+                ext: "txt",
+                dir: " ",
+                filename: "README",
+                preload: b"hello", // 5, preload-only
+                chunks: vec![],
+            },
+            VpkSpec {
+                ext: "txt",
+                dir: "docs",
+                filename: "notes",
+                preload: b"ab", // 2 + chunk 10 = 12
+                chunks: vec![(0, 0, 10)],
+            },
+            VpkSpec {
+                ext: "bin",
+                dir: "data",
+                filename: "raw",
+                preload: b"", // chunk only, 4
+                chunks: vec![(0, 10, 4)],
+            },
+        ]
+    }
+
+    #[test]
+    fn vpk_list_v1_sizes_limit_and_filter() {
+        let tmp = TempDir::new("vpk-v1");
+        let path = build_vpk(&tmp, 1, &sample_vpk_specs());
+
+        let out = run_vpk_list(&path, 50, None).expect("vpk-list v1");
+        assert!(out.contains("version: 1"), "{out}");
+        assert!(out.contains("entries: 3"), "{out}");
+        assert!(out.contains("5 readme.txt"), "{out}");
+        assert!(out.contains("12 docs/notes.txt"), "{out}");
+        assert!(out.contains("4 data/raw.bin"), "{out}");
+
+        // Limit applies after filtering.
+        let limited = run_vpk_list(&path, 1, None).expect("limited");
+        assert!(limited.contains("5 readme.txt"), "{limited}");
+        assert!(!limited.contains("docs/notes.txt"), "{limited}");
+
+        // Filter is case-insensitive.
+        let filtered = run_vpk_list(&path, 50, Some("NOTES")).expect("filtered");
+        assert!(filtered.contains("12 docs/notes.txt"), "{filtered}");
+        assert!(!filtered.contains("readme.txt"), "{filtered}");
+        assert!(filtered.contains("entries: 3"), "{filtered}");
+
+        // No match: headers only.
+        let none = run_vpk_list(&path, 50, Some("zzz")).expect("no match");
+        assert!(none.contains("entries: 3"), "{none}");
+        assert!(!none.contains(".txt"), "{none}");
+    }
+
+    #[test]
+    fn vpk_list_v2_header() {
+        let tmp = TempDir::new("vpk-v2");
+        let path = build_vpk(&tmp, 2, &sample_vpk_specs());
+        let out = run_vpk_list(&path, 50, None).expect("vpk-list v2");
+        assert!(out.contains("version: 2"), "{out}");
+        assert!(out.contains("entries: 3"), "{out}");
+        assert!(out.contains("12 docs/notes.txt"), "{out}");
+    }
+
+    #[test]
+    fn vpk_list_malformed_does_not_panic() {
+        let tmp = TempDir::new("vpk-bad");
+        let path = write_file(&tmp.path, "bad_dir.vpk", b"garbage-data");
+        assert!(run_vpk_list(&path, 50, None).is_err());
+        let empty = write_file(&tmp.path, "empty_dir.vpk", &[]);
+        assert!(run_vpk_list(&empty, 50, None).is_err());
+        assert!(run_vpk_list(&tmp.path.join("missing_dir.vpk"), 50, None).is_err());
+    }
 }
