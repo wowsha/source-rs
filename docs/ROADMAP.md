@@ -103,7 +103,7 @@ Goal: visually match Valve's Source stdshaders by reimplementing their math in o
 | LightmappedGeneric integration + gate | M3, inside existing M3 effort | Transliterated module becomes the renderer's LightmappedGeneric shader (or its measured divergences are logged and the renderer-track shader is kept with the transliteration as reference). | M3 acceptance criterion below. |
 | Next families (opportunistic) | M5–M7, post-v1 if time runs out | UnlitGeneric (cheap, good second candidate), then Water/Sky only if M7 experiments justify the cost. Each family gets the same spike→gate→divergence-log treatment. | Per-family `shader-parity` reports; no milestone depends on them. |
 
-**Shader-parity acceptance criterion (M3 gate, non-blocking):** for the committed golden poses that are dominated by LightmappedGeneric surfaces (`spawn_vista`, interior pose), rendered with the transliterated module at the same map, pose, resolution (1080p), and cvars as the stored golden, the diff ratio is **≤2% of pixels with any channel Δ>16**, and mean absolute error ≤4/255 per channel. A miss does not block M3 exit; it requires (a) a divergence-log entry classifying each cause (gamma/tonemap, precision, sampler state, omitted DX9 legacy path), (b) a recorded decision (adopt transliteration, hybrid, or renderer-track shader), and (c) re-score of `docs/RISKS.md` R-21/R-05 at the gate. A pass is evidence for visual parity, not proof of pixel identity.
+**Shader-parity acceptance criterion (M3 gate, non-blocking, D11):** rendered with the transliterated LightmappedGeneric WGSL at the same map, pose, resolution (1080p) and cvars as the stored golden, the frame must pass the **"a player says: yep, that's HL2"** bar: at side-by-side review per pose there is no structural, lighting, colour or haze anomaly a player would notice at a glance. Numeric diff (percent of pixels with any channel Δ>16, mean absolute error per channel) is recorded per pose as a **diagnostic**, never as a pass/fail gate. A miss still requires (a) a divergence-log entry classifying each cause (gamma/tonemap, precision, sampler state, omitted DX9 legacy path), (b) a recorded decision (adopt transliteration, hybrid, or renderer-track shader), and (c) re-score of `docs/RISKS.md` R-21/R-05 at the gate. 1:1 pixel parity is explicitly **not** a goal.
 
 | Divergence class | Typical cause | Logged where |
 |---|---|---|
@@ -243,7 +243,7 @@ Acceptance criteria:
 - [ ] Lightmap pages upload as texture arrays/pages within Metal-safe limits or the documented fallback (R-03) is active on macOS.
 - [ ] Golden harness live: ≥3 committed poses (spawn vista, interior, detail close-up); `cargo x golden compare` reports pass/Δ stats; diff PNGs generated on failure.
 - [ ] Gamma/tonemap cvars exist (`r_gamma`-style per `PLAYER.md` vocabulary) and defaults are the tuned values, not placeholders.
-- [ ] **Shader-parity criterion (§3.5, non-blocking):** with the transliterated LightmappedGeneric WGSL active, the `spawn_vista` and interior golden poses (same map/pose/resolution/cvars as stored goldens) achieve diff ratio **≤2% pixels with any channel Δ>16** and mean abs error ≤4/255. A miss requires a divergence-log entry + adopt/hybrid/reject decision recorded at this gate (waiver, not a blocked milestone).
+- [ ] **Shader-parity criterion (§3.5, non-blocking, D11):** with the transliterated LightmappedGeneric WGSL active, the `spawn_vista` and interior golden poses (same map/pose/resolution/cvars) pass the "that's HL2" side-by-side bar; numeric diffs are recorded as diagnostics only. A miss requires a divergence-log entry + adopt/hybrid/reject decision at this gate (waiver, never a blocked milestone).
 
 Definition of done: side-by-side local review vs. real HL2 passed by a human on the 3 golden poses; harness in CI-adjacent manual run documented.
 
@@ -409,12 +409,13 @@ cargo test          # synthetic suite green on all three OSes in CI
 |---|---|---|
 | 1 | Other content sets: HL2 episodes (EP1/EP2), Portal, CS:S mounts | Same parsers, new mount/preference rules + DX-era texture variants; cheapest content win. |
 | 2 | MDL animation for props (idle/door cycles, flexes) | Builds on M5 static pipeline; needed before any dynamic prop work. |
-| 3 | Dynamic props + simple physics objects (crates/barrels) | First gameplay-adjacent system; explicitly out of Phase 1 scope. |
-| 4 | Audio (ambient/music/footsteps via existing assets) | Valve audio formats + mixing; no rendering dependency. |
-| 5 | UI/HUD polish + main menu | Phase 1 ships a viewer shell; a Source-style menu is post-v1. |
+| 3 | Dynamic props + rigid-body physics — **Rapier** (D12), behind a trait | `engine-physics` wraps Rapier; `engine-world` owns the collision trait so the solver can be swapped. Jolt is the fallback only if Rapier stalls. |
+| 4 | Audio (ambient/music/footsteps via existing assets) | Valve audio formats + mixing; no rendering dependency. Candidate: `kira`. |
+| 5 | UI: **VGUI-like retained widget system** (D13) — `engine-ui` | Panel tree, `.res` layouts, scheme files, console + map browser + HUD. Source's VGUI2 is the reference; egui stays dev-tooling only. |
 | 6 | Scripting (entity I/O simulation: triggers, relays, doors logic) | Moves from “brush entities animate transform” (M5) to “entities behave”. |
 | 7 | Networking / multiplayer | Largest scope item; only after scripting; not planned in detail here. |
 | 8 | Web/wasm target | Explicitly non-goal for desktop Phase 1; revisit only if wgpu/web constraints are re-evaluated. |
+| 9 | Public-release prep (D14) | Content locator + first-run UX, disclaimer, per-OS packaging/signing, no Valve fonts/schemes in the repo. |
 
 ## 8. Planning notes / open decisions
 
@@ -422,6 +423,6 @@ cargo test          # synthetic suite green on all three OSes in CI
 |---|---|---|---|
 | D1 | macOS texture-array strategy (R-03 fallback) | M3 | Assume fallback path (per-page textures / capped array) is needed on Metal until proven otherwise. |
 | D2 | Water reflection approach (cubemap vs. planar) | M7 design | Cubemap/sky-reflection approximation; planar only if M7 effort allows. |
-| D3 | Detail-prop placement fidelity vs. `WORLD.md` | M6 | Placement from detail objects lump; visual fidelity secondary to correctness. |
+| D3 | Detail-prop placement fidelity vs. `WORLD.md` | M6 | Consume the baked `prpd` per-leaf placements; sprite orientation/shape details from `FORMATS.md` §6A.3 |
 | D4 | Binary name/branding | M8 | Placeholder `source-viewer` (CRATE_MAP Q6). |
 | D5 | Whether `naga_oil` shader composition is adopted | M2 | Plain WGSL until a composition need is demonstrated. |

@@ -33,6 +33,10 @@ Valve's DLLs or toolchain.
 | D8 | Planning artifact | Doc set under `docs\`, consumable by later coding agents | 2026-12-13 |
 | D9 | License | MIT for all our code; third-party attributions in `NOTICE` | 2026-12-13 |
 | D10 | Prior art | `magcius/noclip.website` (MIT) is an allowed reference; read + adapt, attribute | 2026-12-13 |
+| D11 | Shader bar | "A player says *yep, that's HL2*" — close, not 1:1. Numeric diffs are diagnostics, not gates. | 2026-12-13 |
+| D12 | Physics engine (post-v1) | **Rapier**, behind a trait so it can be swapped; Havok is legacy, Jolt is the fallback if Rapier stalls. | 2026-12-13 |
+| D13 | UI (v1.5+) | Own **VGUI-like** retained widget system (panels, `.res` layouts, scheme), not a debug-only egui overlay. egui is allowed for dev tools only. | 2026-12-13 |
+| D14 | Distribution | Eventual **public release**; repo ships no Valve assets, fonts, schemes or UI skins. | 2026-12-13 |
 
 ### Content location
 
@@ -221,19 +225,20 @@ player movement/physics, so it is not useful for `PLAYER.md`.
 
 ---
 
-## 10. Open questions for the human (to resolve at plan review)
+## 10. Decisions resolved at plan review (2026-12-13)
 
-1. **Repo bootstrap:** initialize `git` in `D:\source` now, or after the doc set is
-   reviewed? (Affects whether agents can commit.)
-2. **Reference checkouts:** may I clone noclip.website and `source-sdk-2013` into a
-   gitignored `D:\source\ref\` so later agents can read them without network round-trips?
-   (Both are read-only references; neither is ever vendored into the crate tree.)
-3. **Shader parity ambition:** which shaders *must* be 1:1 (lightmapped world, water, sky)
-   vs "close enough" (phong specular, ssbump, decals)?
-4. **Physics later:** when physics arrives, Rapier vs a custom Source-parity solver? The
-   v1 answer is "none", but the crate map should not paint us into a corner.
-5. **Audio/video later:** `kira` vs `cpal`-level, and do we care about matching HL2's
-   DSP/footstep behaviour, or just sound?
-6. **UI ambition:** dev-only egui overlay, or a real Source-style main menu/map browser?
-7. **Distribution:** personal build only, or eventual public release (affects the
-   asset-location UX and legal posture)?
+| # | Question | Answer | Consequence |
+|---|---|---|---|
+| Q1 | Repo bootstrap | **Yes** — `git init` done, docs committed as `e721807` | Future agents may commit; `.gitattributes` normalizes LF |
+| Q2 | Reference checkouts | **Yes** — `ref/noclip`, `ref/source-sdk-2013`, gitignored | Pinned SHAs in `VERIFICATION.md` V6 / `NOTICE`; `xtask ref-fetch` recreates them |
+| Q3 | Shader parity ambition | **"Close", not 1:1** (D11) | Gate is perceptual; numeric diff is logged, never blocking |
+| Q4 | Physics later | **Rapier** behind a trait (D12) | `engine-physics` crate is post-v1; collision trait in `engine-world` stays engine-agnostic |
+| Q5 | Audio later | Not yet decided; `kira` is the default candidate | Out of v1; no crate commitment |
+| Q6 | UI ambition | **VGUI-like retained UI** (D13) | `engine-ui` crate + `.res`/scheme parsing post-v1; egui stays dev-only |
+| Q7 | Distribution | **Public release eventually** (D14) | Content locator UX, no assets/fonts/schemes in repo, disclaimer in README |
+
+### Remaining small questions (non-blocking)
+
+1. **Repo name / binary name** — currently `source-viewer`; rename before first public push.
+2. **Public repo or private-until-v1?** — affects whether the disclaimer and README land now.
+3. **Audio scope when it arrives** — HL2-accurate DSP/footsteps, or "just sounds right"?

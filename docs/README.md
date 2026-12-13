@@ -22,6 +22,8 @@ decisions are stated as open.
 - **Authority order**: shipped bytes > Source SDK 2013 > VDC wiki > noclip.website.
 - **Shaders**: reimplement Source stdshader math in original WGSL; no HLSL copying.
 - **v1 is a viewer.** No NPCs, weapons, physics objects, or networking.
+- **Shaders aim for "that's HL2", not 1:1** (D11); diffs are diagnostics.
+- **Post-v1:** Rapier physics (D12), VGUI-like UI (D13), eventual public release (D14).
 - **Every milestone is demoable**, or it is not done.
 
 ## Reference checkouts (optional, local only)
