@@ -2935,6 +2935,7 @@ dependencies = [
  "asset-vpk",
  "clap",
  "engine-core",
+ "testkit",
 ]
 
 [[package]]

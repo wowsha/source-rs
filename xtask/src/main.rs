@@ -7,6 +7,16 @@
 //!   `size path` lines for a VPK directory archive.
 //! - `census --maps <dir>`: one greppable line per `*.bsp` file plus a
 //!   totals line; the CI-friendly regression format over a maps folder.
+//! - `golden compare <a.ppm> <b.ppm> [--threshold N] [--max-pct P]
+//!   [--max-mean M]`: compare two PPM golden images; prints dimensions,
+//!   mean absolute error, percent over threshold and PASS/FAIL; exit 1
+//!   on FAIL (or on unreadable/mismatched inputs).
+//! - `golden record --pose <file> --out <dir>`: does not render (the app
+//!   owns rendering); prints the exact `source-rs --screenshot` command
+//!   to run for the pose. Workflow: record prints commands, the user
+//!   runs them, `golden compare` checks the results.
+//! - `pose show <file>`: parse a golden pose file and print its
+//!   normalized fields (verifies the file).
 //!
 //! Every command body is a pure-ish `run_*` function returning its full
 //! output as a `String`, so tests assert on strings instead of captured
@@ -26,6 +36,7 @@ use asset_bsp::{
 };
 use asset_vpk::VpkArchive;
 use clap::{Parser, Subcommand};
+use testkit::{PoseFile, PoseMode, compare_images, format_number, read_ppm};
 
 #[derive(Parser)]
 #[command(name = "xtask", about = "source-rs developer tooling")]
@@ -57,6 +68,61 @@ enum Command {
         #[arg(long)]
         maps: PathBuf,
     },
+    /// Golden-image workflow: `record` prints app screenshot commands,
+    /// `compare` checks two PPMs (exit 1 on FAIL).
+    Golden {
+        #[command(subcommand)]
+        command: GoldenCommand,
+    },
+    /// Inspect golden pose files.
+    Pose {
+        #[command(subcommand)]
+        command: PoseCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum GoldenCommand {
+    /// Compare two PPM images; PASS iff percent-over-threshold and
+    /// mean absolute error are within the limits. Exit 1 on FAIL.
+    Compare {
+        /// First (golden) PPM.
+        a: PathBuf,
+        /// Second (actual) PPM.
+        b: PathBuf,
+        /// Per-channel delta strictly above this counts as "over".
+        #[arg(long, default_value_t = 16)]
+        threshold: u8,
+        /// Max percent of pixels over the threshold (inclusive).
+        #[arg(long = "max-pct", default_value_t = 2.0)]
+        max_pct: f32,
+        /// Max mean absolute error per channel, 0..=255 (inclusive).
+        #[arg(long = "max-mean", default_value_t = 4.0)]
+        max_mean: f32,
+    },
+    /// Print the exact `source-rs --screenshot` command for a pose.
+    /// Does not render: run the printed command, then `golden compare`.
+    Record {
+        /// Pose file (see `testkit::pose` for the format).
+        #[arg(long)]
+        pose: PathBuf,
+        /// Directory the screenshot PPM will be written to
+        /// (`<out>/<pose-stem>.ppm`); created if missing.
+        #[arg(long)]
+        out: PathBuf,
+        /// Content root for `--content`; defaults to `$HL2_DIR`.
+        #[arg(long)]
+        content: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PoseCommand {
+    /// Parse a pose file and print its normalized fields.
+    Show {
+        /// Pose file to parse and print.
+        file: PathBuf,
+    },
 }
 
 fn main() {
@@ -72,6 +138,23 @@ fn main() {
             let failed = !census.success;
             (census.text, failed)
         }),
+        Command::Golden {
+            command:
+                GoldenCommand::Compare {
+                    a,
+                    b,
+                    threshold,
+                    max_pct,
+                    max_mean,
+                },
+        } => run_golden_compare(&a, &b, threshold, max_pct, max_mean)
+            .map(|outcome| (outcome.text, !outcome.passed)),
+        Command::Golden {
+            command: GoldenCommand::Record { pose, out, content },
+        } => run_golden_record(&pose, &out, content.as_deref()).map(|text| (text, false)),
+        Command::Pose {
+            command: PoseCommand::Show { file },
+        } => run_pose_show(&file).map(|text| (text, false)),
     };
     match outcome {
         Ok((text, failed)) => {
@@ -808,6 +891,111 @@ fn run_census(maps_dir: &Path) -> Result<CensusOutcome> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// golden compare / record, pose show (testkit PPM + pose)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct GoldenCompareOutcome {
+    text: String,
+    passed: bool,
+}
+
+fn read_ppm_for_compare(path: &Path) -> Result<testkit::Image> {
+    read_ppm(path).map_err(|e| anyhow!("{}: {}", path.display(), one_line(e)))
+}
+
+fn run_golden_compare(
+    a_path: &Path,
+    b_path: &Path,
+    threshold: u8,
+    max_pct: f32,
+    max_mean: f32,
+) -> Result<GoldenCompareOutcome> {
+    if !max_pct.is_finite() || max_pct < 0.0 {
+        return Err(anyhow!("--max-pct must be finite and >= 0, got {max_pct}"));
+    }
+    if !max_mean.is_finite() || max_mean < 0.0 {
+        return Err(anyhow!(
+            "--max-mean must be finite and >= 0, got {max_mean}"
+        ));
+    }
+    let a = read_ppm_for_compare(a_path)?;
+    let b = read_ppm_for_compare(b_path)?;
+    let stats = compare_images(&a, &b, threshold).map_err(|e| {
+        anyhow!(
+            "{} vs {}: {}",
+            a_path.display(),
+            b_path.display(),
+            one_line(e)
+        )
+    })?;
+    let passed = stats.passes(max_pct, max_mean);
+    let mut text = format!("width: {}\nheight: {}\n", a.width, a.height);
+    text.push_str(&stats.report(threshold, max_pct, max_mean));
+    Ok(GoldenCompareOutcome { text, passed })
+}
+
+/// Quote a path/value for the printed shell command only when it
+/// contains whitespace (PowerShell and POSIX shells both accept the
+/// double quotes; the `$env:HL2_DIR` placeholder needs no quoting in
+/// PowerShell and is left bare).
+fn shell_quote_if_needed(value: &str) -> String {
+    if value.chars().any(char::is_whitespace) {
+        format!("\"{value}\"")
+    } else {
+        value.to_string()
+    }
+}
+
+fn run_golden_record(pose_path: &Path, out_dir: &Path, content: Option<&Path>) -> Result<String> {
+    let text = fs::read_to_string(pose_path)
+        .map_err(|e| anyhow!("{}: {}", pose_path.display(), one_line(e)))?;
+    let pose =
+        PoseFile::parse(&text).map_err(|e| anyhow!("{}: {}", pose_path.display(), one_line(e)))?;
+    fs::create_dir_all(out_dir).map_err(|e| anyhow!("{}: {}", out_dir.display(), one_line(e)))?;
+
+    let stem = pose_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "pose".to_string());
+    let screenshot = out_dir.join(format!("{stem}.ppm"));
+
+    let content_display = match content {
+        Some(content) => content.display().to_string(),
+        None => match testkit::hl2_dir() {
+            Some(dir) => dir.display().to_string(),
+            None => "$env:HL2_DIR".to_string(),
+        },
+    };
+    let fly_flag = match pose.mode {
+        PoseMode::Fly => " --fly",
+        PoseMode::Walk => "",
+    };
+
+    Ok(format!(
+        "cargo run -p source-rs -- --content {} --map {}{} --position {} --angles {} --fov {} --width {} --height {} --screenshot {}\n",
+        shell_quote_if_needed(&content_display),
+        pose.map,
+        fly_flag,
+        pose.position_arg(),
+        pose.angles_arg(),
+        format_number(pose.fov),
+        pose.width,
+        pose.height,
+        shell_quote_if_needed(&screenshot.display().to_string()),
+    ))
+}
+
+fn run_pose_show(path: &Path) -> Result<String> {
+    let text =
+        fs::read_to_string(path).map_err(|e| anyhow!("{}: {}", path.display(), one_line(e)))?;
+    let pose =
+        PoseFile::parse(&text).map_err(|e| anyhow!("{}: {}", path.display(), one_line(e)))?;
+    Ok(pose.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1302,5 +1490,194 @@ mod tests {
         let empty = write_file(&tmp.path, "empty_dir.vpk", &[]);
         assert!(run_vpk_list(&empty, 50, None).is_err());
         assert!(run_vpk_list(&tmp.path.join("missing_dir.vpk"), 50, None).is_err());
+    }
+
+    // ---------- golden / pose tests ----------
+
+    fn write_ppm_file(dir: &Path, name: &str, image: &testkit::Image) -> PathBuf {
+        let path = dir.join(name);
+        testkit::write_ppm(&path, image).expect("write synthetic ppm");
+        path
+    }
+
+    #[test]
+    fn golden_compare_identical_passes() {
+        let tmp = TempDir::new("golden-pass");
+        let image = testkit::Image {
+            width: 2,
+            height: 1,
+            rgba8: vec![10, 20, 30, 255, 200, 210, 220, 255],
+        };
+        let a = write_ppm_file(&tmp.path, "a.ppm", &image);
+        let b = write_ppm_file(&tmp.path, "b.ppm", &image);
+
+        let outcome = run_golden_compare(&a, &b, 8, 2.0, 4.0).expect("compare runs");
+        assert!(
+            outcome.passed,
+            "identical images must pass: {}",
+            outcome.text
+        );
+        assert!(outcome.text.contains("width: 2"), "{}", outcome.text);
+        assert!(outcome.text.contains("height: 1"), "{}", outcome.text);
+        assert!(
+            outcome.text.contains("mean_abs_error: 0.000"),
+            "{}",
+            outcome.text
+        );
+        assert!(
+            outcome.text.contains("percent_over_threshold: 0.00%"),
+            "{}",
+            outcome.text
+        );
+        assert!(outcome.text.contains("result: PASS"), "{}", outcome.text);
+    }
+
+    #[test]
+    fn golden_compare_large_difference_fails() {
+        let tmp = TempDir::new("golden-fail");
+        let a_img = testkit::Image {
+            width: 2,
+            height: 1,
+            rgba8: vec![0, 0, 0, 255, 255, 255, 255, 255],
+        };
+        let b_img = testkit::Image {
+            width: 2,
+            height: 1,
+            rgba8: vec![0, 0, 0, 255, 0, 0, 0, 255],
+        };
+        let a = write_ppm_file(&tmp.path, "a.ppm", &a_img);
+        let b = write_ppm_file(&tmp.path, "b.ppm", &b_img);
+
+        // One of two pixels differs by 255 per channel: pct_over=50%,
+        // mean_abs = 3*255/8 = 95.625. Both breach the default limits;
+        // loosening only the limits to exactly the stats passes.
+        let outcome = run_golden_compare(&a, &b, 8, 2.0, 4.0).expect("compare runs");
+        assert!(
+            !outcome.passed,
+            "large difference must fail: {}",
+            outcome.text
+        );
+        assert!(outcome.text.contains("result: FAIL"), "{}", outcome.text);
+        assert!(
+            outcome.text.contains("percent_over_threshold: 50.00%"),
+            "{}",
+            outcome.text
+        );
+        assert!(
+            outcome.text.contains("mean_abs_error: 95.625"),
+            "{}",
+            outcome.text
+        );
+        let loosened = run_golden_compare(&a, &b, 8, 50.0, 95.625).expect("compare runs");
+        assert!(loosened.passed, "boundary limits are inclusive");
+    }
+
+    #[test]
+    fn golden_compare_errors_are_clean() {
+        let tmp = TempDir::new("golden-err");
+        let a_img = testkit::Image {
+            width: 2,
+            height: 1,
+            rgba8: vec![0u8; 8],
+        };
+        let b_img = testkit::Image {
+            width: 1,
+            height: 1,
+            rgba8: vec![0u8; 4],
+        };
+        let a = write_ppm_file(&tmp.path, "a.ppm", &a_img);
+        let b = write_ppm_file(&tmp.path, "b.ppm", &b_img);
+        let err = run_golden_compare(&a, &b, 8, 2.0, 4.0).expect_err("size mismatch");
+        assert!(format!("{err}").contains("dimension mismatch"), "{err}");
+
+        let bad = write_file(&tmp.path, "bad.ppm", b"P6\n1 1\n65535\n\x00\x00\x00");
+        assert!(run_golden_compare(&bad, &a, 8, 2.0, 4.0).is_err());
+        assert!(run_golden_compare(&tmp.path.join("missing.ppm"), &a, 8, 2.0, 4.0).is_err());
+        assert!(run_golden_compare(&a, &b, 8, -1.0, 4.0).is_err());
+        assert!(run_golden_compare(&a, &b, 8, 2.0, f32::NAN).is_err());
+    }
+
+    const POSE_TEXT: &str = "\
+map d1_trainstation_01
+pos 128 -64 64.5
+angles -5 90
+fov 90
+size 1920 1080
+mode fly
+";
+
+    #[test]
+    fn pose_show_prints_normalized_fields() {
+        let tmp = TempDir::new("pose-show");
+        // Shuffled input with a comment still prints normalized order.
+        let path = write_file(
+            &tmp.path,
+            "spawn.pose",
+            b"# c\nmode fly\nsize 1920 1080\nfov 90\nangles -5 90\npos 128 -64 64.5\nmap d1_trainstation_01\n",
+        );
+        let out = run_pose_show(&path).expect("pose show runs");
+        assert_eq!(out, POSE_TEXT);
+    }
+
+    #[test]
+    fn pose_show_bad_file_errors_with_line() {
+        let tmp = TempDir::new("pose-bad");
+        let path = write_file(&tmp.path, "bad.pose", b"map m\nbogus 1\n");
+        let err = run_pose_show(&path).expect_err("bad pose must error");
+        let msg = format!("{err}");
+        assert!(msg.contains("line 2"), "{msg}");
+        assert!(msg.contains("unknown key"), "{msg}");
+        assert!(run_pose_show(&tmp.path.join("missing.pose")).is_err());
+    }
+
+    #[test]
+    fn golden_record_prints_exact_app_command_fly() {
+        let tmp = TempDir::new("golden-record");
+        let pose = write_file(&tmp.path, "spawn.pose", POSE_TEXT.as_bytes());
+        let out_dir = tmp.path.join("goldens");
+        let content = PathBuf::from("/hl2");
+        let out = run_golden_record(&pose, &out_dir, Some(&content)).expect("record runs");
+        let screenshot = out_dir.join("spawn.ppm");
+        let expected = format!(
+            "cargo run -p source-rs -- --content /hl2 --map d1_trainstation_01 --fly \
+             --position 128,-64,64.5 --angles -5,90 --fov 90 --width 1920 --height 1080 \
+             --screenshot {}\n",
+            screenshot.display()
+        );
+        assert_eq!(out, expected);
+        assert!(
+            out_dir.is_dir(),
+            "record creates the output dir for the app"
+        );
+    }
+
+    #[test]
+    fn golden_record_walk_has_no_fly_flag_and_placeholder_content() {
+        let tmp = TempDir::new("golden-record-walk");
+        let walk = POSE_TEXT.replace("mode fly", "mode walk");
+        let pose = write_file(&tmp.path, "vista.pose", walk.as_bytes());
+        let out_dir = tmp.path.join("out");
+        let out = run_golden_record(&pose, &out_dir, Some(&PathBuf::from("HL2ROOT")))
+            .expect("record runs");
+        assert!(out.contains("--content HL2ROOT"), "{out}");
+        assert!(
+            !out.contains("--fly"),
+            "walk mode must not pass --fly: {out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "--screenshot {}",
+                out_dir.join("vista.ppm").display()
+            )),
+            "{out}"
+        );
+        // Bad pose file: clean error, no command.
+        let bad = write_file(&tmp.path, "bad.pose", b"nonsense\n");
+        assert!(run_golden_record(&bad, &out_dir, None).is_err());
+        // The no-content-override path resolves HL2_DIR or the placeholder;
+        // either way the command skeleton is present.
+        let out = run_golden_record(&pose, &out_dir, None).expect("record runs");
+        assert!(out.contains("--content "), "{out}");
+        assert!(out.contains("--map d1_trainstation_01"), "{out}");
     }
 }

@@ -10,5 +10,6 @@ engine-core.workspace = true
 asset-kv.workspace = true
 asset-vpk.workspace = true
 asset-bsp.workspace = true
+testkit = { path = "../crates/testkit" }
 anyhow.workspace = true
 clap.workspace = true
