@@ -6,6 +6,7 @@
 //! not belong here (see `docs/CRATE_MAP.md`). `glam` is re-exported for call
 //! sites; scene types use it but stay free of `wgpu`.
 
+pub mod collision;
 pub mod scene;
 
 pub mod units {

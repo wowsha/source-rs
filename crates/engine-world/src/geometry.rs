@@ -35,6 +35,14 @@
 //!   (never a divide-by-zero) and counts the vertex in
 //!   [`WorldStats::uv_missing`].
 //!
+//! M3 scope notes: face lightmaps are packed into atlas pages
+//! (see `lightmap` module) and chunks are grouped by
+//! `(material, lightmap_page)` — a chunk carries one page index, so
+//! unlit faces form their own `None`-page chunks and lit faces split
+//! by page. `lm_uv` is parallel to `positions` exactly when the
+//! chunk has a page, empty otherwise. Animated styles and bump
+//! sample sets are not accumulated yet (style 0 only).
+//!
 //! M2 scope notes: displacement faces (`dispinfo >= 0`) are still
 //! emitted as their flat base polygon — displacement grids replace
 //! them in a later milestone (`docs/WORLD.md` §3.3). A face whose
@@ -50,16 +58,24 @@ use asset_bsp::BspFile;
 use engine_core::scene::{MeshChunk, RenderScene};
 
 use crate::WorldError;
+use crate::lightmap::{self, LightmapAtlas};
 
 /// Counts from one [`build_scene_with_stats`] run.
 ///
 /// `faces` is the number of faces in model 0's range that were
 /// considered (emitted + [`skipped`](WorldStats::skipped));
 /// `triangles` is the number of triangles emitted; `materials` is the
-/// number of chunks emitted (one per distinct material name, plus any
-/// synthetic fallback chunks); `uv_missing` is the number of emitted
-/// vertices whose UV had at least one component fall back to `0.0`
-/// (zero texdata dimension or unresolvable texinfo/texdata).
+/// number of **distinct** material names emitted (chunks may outnumber
+/// it: chunks split by lightmap page, see module docs); `uv_missing`
+/// is the number of emitted vertices whose UV had at least one
+/// component fall back to `0.0` (zero texdata dimension or
+/// unresolvable texinfo/texdata); `lightmap_pages` is the number of
+/// atlas pages built; `luxels` is the total number of style-0 luxels
+/// packed into those pages; `lm_missing` is the number of faces that
+/// claimed samples (`lightofs >= 0`) but could not be packed (empty
+/// styles, bad/negative size, block outside the lighting lump,
+/// rect larger than a page, or unresolvable texinfo). Faces with
+/// `lightofs < 0` are unlit by definition and never count missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WorldStats {
     pub faces: usize,
@@ -67,6 +83,9 @@ pub struct WorldStats {
     pub triangles: usize,
     pub materials: usize,
     pub uv_missing: usize,
+    pub lightmap_pages: usize,
+    pub luxels: usize,
+    pub lm_missing: usize,
 }
 
 /// Deterministic flat colour for a material name, each channel in
@@ -113,6 +132,8 @@ struct ResolvedTexInfo {
     material: String,
     texture_s: [f32; 4],
     texture_t: [f32; 4],
+    lightmap_s: [f32; 4],
+    lightmap_t: [f32; 4],
     width: i32,
     height: i32,
 }
@@ -138,6 +159,8 @@ fn resolve_texinfos(
                 material,
                 texture_s: texinfo.texture_s(),
                 texture_t: texinfo.texture_t(),
+                lightmap_s: texinfo.lightmap_s(),
+                lightmap_t: texinfo.lightmap_t(),
                 width: texdata.map_or(0, |td| td.width),
                 height: texdata.map_or(0, |td| td.height),
             }
@@ -200,6 +223,16 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
     // Unresolvable chains fall back per-texinfo (see module docs)
     // rather than failing here.
     let resolved_texinfos = resolve_texinfos(&bsp, tex_infos, tex_datas);
+    // Lighting bytes: prefer LDR (lump 8) while M3 has no HDR tonemap — HDR
+    // luxels are linear and need exposure/tonemap or they read too dark.
+    // Both lumps share the ColorRGBExp32 encoding; revisit at M7.
+    let lighting_ldr = bsp.lighting()?;
+    let lighting: &[u8] = if lighting_ldr.is_empty() {
+        bsp.lighting_hdr()?
+    } else {
+        lighting_ldr
+    };
+    let mut atlas = LightmapAtlas::default();
 
     let Some(model0) = models.first() else {
         return Err(geometry_error(
@@ -228,9 +261,11 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
     }
 
     let mut stats = WorldStats::default();
-    // BTreeMap: chunks come out sorted by material name (stable
-    // alphabetical order), deterministically.
-    let mut chunks: BTreeMap<String, MeshChunk> = BTreeMap::new();
+    // BTreeMap: chunks come out sorted by (material name, lightmap
+    // page) — stable alphabetical order, deterministically. A chunk
+    // carries a single page index, so lit faces of one material split
+    // across pages and unlit faces (`None`) form their own chunks.
+    let mut chunks: BTreeMap<(String, Option<u32>), MeshChunk> = BTreeMap::new();
 
     for (face_index, face) in faces.iter().enumerate().skip(first_face).take(num_faces) {
         stats.faces += 1;
@@ -319,16 +354,49 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
             }
         }
 
-        let chunk = chunks.entry(material.clone()).or_insert_with(|| MeshChunk {
-            positions: Vec::new(),
-            uv: Vec::new(),
-            indices: Vec::new(),
-            color: color_for_material(&material),
-            material: Some(material),
-            texture: None,
-            lm_uv: Vec::new(),
-            lightmap_page: None,
-        });
+        // Lightmap: pack style-0 luxels for claimed faces
+        // (`lightofs >= 0`). Unlit faces keep `lightmap_page = None`
+        // (renderer falls back to white); claimed-but-unpackable
+        // faces count in `lm_missing` and stay unlit.
+        let mut lm_uvs: Vec<[f32; 2]> = Vec::new();
+        let mut lightmap_page: Option<u32> = None;
+        if face.lightofs() >= 0 {
+            let packed = match resolved {
+                Some(r) => lightmap::pack_face(&mut atlas, face, lighting).map(|rect| {
+                    let uvs = lightmap::face_lm_uvs(
+                        &polygon,
+                        r.lightmap_s,
+                        r.lightmap_t,
+                        face,
+                        rect,
+                        atlas.page_size(),
+                    );
+                    (rect, uvs)
+                }),
+                None => None,
+            };
+            match packed {
+                Some((rect, uvs)) => {
+                    stats.luxels += (rect.width as usize) * (rect.height as usize);
+                    lightmap_page = Some(rect.page);
+                    lm_uvs = uvs;
+                }
+                None => stats.lm_missing += 1,
+            }
+        }
+
+        let chunk = chunks
+            .entry((material.clone(), lightmap_page))
+            .or_insert_with(|| MeshChunk {
+                positions: Vec::new(),
+                uv: Vec::new(),
+                indices: Vec::new(),
+                color: color_for_material(&material),
+                material: Some(material),
+                texture: None,
+                lm_uv: Vec::new(),
+                lightmap_page,
+            });
         let base = u32::try_from(chunk.positions.len()).map_err(|_| {
             geometry_error(format!(
                 "chunk for material {} exceeds u32 vertex indices",
@@ -337,10 +405,15 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
         })?;
         chunk.positions.extend_from_slice(&polygon);
         chunk.uv.extend(uvs);
+        chunk.lm_uv.extend(lm_uvs);
         debug_assert_eq!(
             chunk.uv.len(),
             chunk.positions.len(),
             "MeshChunk.uv must stay parallel to positions"
+        );
+        debug_assert!(
+            chunk.lightmap_page.is_none() || chunk.lm_uv.len() == chunk.positions.len(),
+            "MeshChunk.lm_uv must stay parallel to positions when lit"
         );
         for i in 1..polygon.len() - 1 {
             chunk
@@ -353,10 +426,22 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
 
     for chunk in chunks.values() {
         debug_assert_eq!(chunk.uv.len(), chunk.positions.len());
+        debug_assert!(
+            (chunk.lightmap_page.is_some() && chunk.lm_uv.len() == chunk.positions.len())
+                || (chunk.lightmap_page.is_none() && chunk.lm_uv.is_empty()),
+            "MeshChunk lm_uv/page invariant violated"
+        );
     }
-    stats.materials = chunks.len();
+    stats.materials = chunks
+        .keys()
+        .map(|(name, _)| name.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let pages = atlas.into_pages();
+    stats.lightmap_pages = pages.len();
     let scene = RenderScene {
         chunks: chunks.into_values().collect(),
+        lightmap_pages: pages,
         ..Default::default()
     };
     Ok((scene, stats))
@@ -374,13 +459,40 @@ mod tests {
     }
 
     fn face_record(firstedge: i32, numedges: i16, texinfo: i16) -> Vec<u8> {
+        face_record_lit(
+            firstedge,
+            numedges,
+            texinfo,
+            [0, 255, 255, 255],
+            -1,
+            [0, 0],
+            [0, 0],
+        )
+    }
+
+    /// Face record with explicit lightmap fields (offsets per
+    /// `docs/FORMATS.md` §2.1: styles @16, lightofs @20, mins @28,
+    /// size @36 — size is count-1 per axis).
+    fn face_record_lit(
+        firstedge: i32,
+        numedges: i16,
+        texinfo: i16,
+        styles: [u8; 4],
+        lightofs: i32,
+        mins: [i32; 2],
+        size: [i32; 2],
+    ) -> Vec<u8> {
         let mut rec = vec![0u8; 56];
         put_at(&mut rec, 4, &firstedge.to_le_bytes());
         put_at(&mut rec, 8, &numedges.to_le_bytes());
         put_at(&mut rec, 10, &texinfo.to_le_bytes());
         put_at(&mut rec, 12, &(-1i16).to_le_bytes()); // dispinfo
-        put_at(&mut rec, 16, &[0, 255, 255, 255]); // styles
-        put_at(&mut rec, 20, &(-1i32).to_le_bytes()); // lightofs
+        put_at(&mut rec, 16, &styles);
+        put_at(&mut rec, 20, &lightofs.to_le_bytes());
+        put_at(&mut rec, 28, &mins[0].to_le_bytes());
+        put_at(&mut rec, 32, &mins[1].to_le_bytes());
+        put_at(&mut rec, 36, &size[0].to_le_bytes());
+        put_at(&mut rec, 40, &size[1].to_le_bytes());
         rec
     }
 
@@ -394,11 +506,27 @@ mod tests {
     /// One 72-byte texinfo record with the given texture axes/flags/
     /// texdata index (lightmap axes zeroed; unused by the UV path).
     fn texinfo_record(s: [f32; 4], t: [f32; 4], flags: i32, texdata: i32) -> Vec<u8> {
+        texinfo_record_lm(s, t, [0.0; 4], [0.0; 4], flags, texdata)
+    }
+
+    /// Texinfo record with explicit lightmap axes (@32/@48).
+    fn texinfo_record_lm(
+        s: [f32; 4],
+        t: [f32; 4],
+        lm_s: [f32; 4],
+        lm_t: [f32; 4],
+        flags: i32,
+        texdata: i32,
+    ) -> Vec<u8> {
         let mut rec = Vec::with_capacity(72);
-        for v in s.iter().chain(t.iter()) {
+        for v in s
+            .iter()
+            .chain(t.iter())
+            .chain(lm_s.iter())
+            .chain(lm_t.iter())
+        {
             rec.extend_from_slice(&v.to_le_bytes());
         }
-        rec.extend_from_slice(&[0u8; 32]); // lightmap vecs
         rec.extend_from_slice(&flags.to_le_bytes());
         rec.extend_from_slice(&texdata.to_le_bytes());
         assert_eq!(rec.len(), 72);
@@ -445,6 +573,64 @@ mod tests {
         texdata_records: &[Vec<u8>],
         names: &[&str],
     ) -> Vec<u8> {
+        let mut face_bytes = Vec::new();
+        for &(firstedge, numedges, texinfo) in faces {
+            face_bytes.extend_from_slice(&face_record(firstedge, numedges, texinfo));
+        }
+        make_bsp_core(
+            vertices,
+            edges,
+            surfedges,
+            &face_bytes,
+            models,
+            texinfo_records,
+            texdata_records,
+            names,
+            &[],
+        )
+    }
+
+    /// Builder for lightmap tests: explicit face records plus extra
+    /// raw lumps (lighting 8 / HDR 53; lengths must stay 4-aligned and
+    /// are written before the string-data lump).
+    #[allow(clippy::too_many_arguments)]
+    fn make_bsp_lit(
+        vertices: &[[f32; 3]],
+        edges: &[[u16; 2]],
+        surfedges: &[i32],
+        face_records: &[Vec<u8>],
+        models: &[(i32, i32)],
+        texinfo_records: &[Vec<u8>],
+        texdata_records: &[Vec<u8>],
+        names: &[&str],
+        extra_lumps: &[(usize, Vec<u8>)],
+    ) -> Vec<u8> {
+        let face_bytes: Vec<u8> = face_records.concat();
+        make_bsp_core(
+            vertices,
+            edges,
+            surfedges,
+            &face_bytes,
+            models,
+            texinfo_records,
+            texdata_records,
+            names,
+            extra_lumps,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_bsp_core(
+        vertices: &[[f32; 3]],
+        edges: &[[u16; 2]],
+        surfedges: &[i32],
+        face_bytes_in: &[u8],
+        models: &[(i32, i32)],
+        texinfo_records: &[Vec<u8>],
+        texdata_records: &[Vec<u8>],
+        names: &[&str],
+        extra_lumps: &[(usize, Vec<u8>)],
+    ) -> Vec<u8> {
         let mut vertex_bytes = Vec::new();
         for v in vertices {
             for c in v {
@@ -461,10 +647,7 @@ mod tests {
         for s in surfedges {
             surfedge_bytes.extend_from_slice(&s.to_le_bytes());
         }
-        let mut face_bytes = Vec::new();
-        for &(firstedge, numedges, texinfo) in faces {
-            face_bytes.extend_from_slice(&face_record(firstedge, numedges, texinfo));
-        }
+        let face_bytes = face_bytes_in;
         let mut model_bytes = Vec::new();
         for &(firstface, numfaces) in models {
             model_bytes.extend_from_slice(&model_record(firstface, numfaces));
@@ -473,17 +656,23 @@ mod tests {
         let texdata_bytes: Vec<u8> = texdata_records.concat();
         let (string_data, string_table) = string_lumps(names);
 
-        let lumps: Vec<(usize, Vec<u8>)> = vec![
+        let mut lumps: Vec<(usize, Vec<u8>)> = vec![
             (asset_bsp::LUMP_VERTEXES, vertex_bytes),
             (asset_bsp::LUMP_TEXINFO, texinfo_bytes),
             (asset_bsp::LUMP_TEXDATA, texdata_bytes),
-            (asset_bsp::LUMP_FACES, face_bytes),
+            (asset_bsp::LUMP_FACES, face_bytes.to_vec()),
             (asset_bsp::LUMP_EDGES, edge_bytes),
             (asset_bsp::LUMP_SURFEDGES, surfedge_bytes),
             (asset_bsp::LUMP_MODELS, model_bytes),
             (asset_bsp::LUMP_TEXDATA_STRING_TABLE, string_table),
-            (asset_bsp::LUMP_TEXDATA_STRING_DATA, string_data),
         ];
+        // Extra lumps (lighting etc.) before string data so offsets
+        // stay 4-aligned; their lengths must be multiples of 4.
+        for (idx, bytes) in extra_lumps {
+            assert_eq!(bytes.len() % 4, 0, "extra lump {idx} must be 4-aligned");
+            lumps.push((*idx, bytes.clone()));
+        }
+        lumps.push((asset_bsp::LUMP_TEXDATA_STRING_DATA, string_data));
         let total: usize = lumps.iter().map(|(_, b)| b.len()).sum();
         let mut file = vec![0u8; HEADER_SIZE + total];
         file[0..4].copy_from_slice(b"VBSP");
@@ -561,7 +750,10 @@ mod tests {
                 skipped: 0,
                 triangles: 2,
                 materials: 1,
-                uv_missing: 0
+                uv_missing: 0,
+                lightmap_pages: 0,
+                luxels: 0,
+                lm_missing: 0
             }
         );
         assert_eq!(scene.chunks.len(), 1);
@@ -570,6 +762,10 @@ mod tests {
         assert_eq!(chunk.indices, vec![0, 1, 2, 0, 2, 3]);
         assert_eq!(scene.triangle_count(), 2);
         assert_eq!(chunk.material.as_deref(), Some("dev/default"));
+        // Builder faces are unlit (lightofs -1): no page, no lm_uv.
+        assert_eq!(chunk.lightmap_page, None);
+        assert!(chunk.lm_uv.is_empty());
+        assert!(scene.lightmap_pages.is_empty());
         // Baseline texinfo scale 0.25, texdata 64x128, zero offsets:
         // (0,0,0)->(0,0), (128,0,0)->(32/64, 0), (128,128,0)->(0.5,
         // 32/128), (0,128,0)->(0, 0.25).
@@ -776,7 +972,10 @@ mod tests {
                 skipped: 1,
                 triangles: 2,
                 materials: 1,
-                uv_missing: 0
+                uv_missing: 0,
+                lightmap_pages: 0,
+                luxels: 0,
+                lm_missing: 0
             }
         );
         assert_eq!(scene.chunks.len(), 1);
@@ -836,6 +1035,582 @@ mod tests {
         assert!(matches!(build_scene(&bytes), Err(WorldError::Geometry(_))));
     }
 
+    // ---------- lightmaps (M3 synthetic) ----------
+
+    /// One lit quad: world 0..128 in X/Y, lightmap vectors 1/64 per
+    /// unit with `w = 1.0` on both axes, face mins `[1,1]`, stored
+    /// size `[1,1]` (a 2x2 luxel block). So `dot + w - mins` spans
+    /// `0..2` — dropping either the `+w` term or the mins subtraction
+    /// shifts every lm_uv asserted below.
+    fn lit_quad_bytes(extra_lumps: &[(usize, Vec<u8>)]) -> Vec<u8> {
+        let (vertices, edges, surfedges) = quad_parts();
+        make_bsp_lit(
+            &vertices,
+            &edges,
+            &surfedges,
+            &[face_record_lit(
+                0,
+                4,
+                0,
+                [0, 255, 255, 255],
+                0,
+                [1, 1],
+                [1, 1],
+            )],
+            &[(0, 1)],
+            &[texinfo_record_lm(
+                [0.25, 0.0, 0.0, 0.0],
+                [0.0, 0.25, 0.0, 0.0],
+                [1.0 / 64.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0 / 64.0, 0.0, 1.0],
+                0,
+                0,
+            )],
+            &[texdata_record(0, 64, 128)],
+            &["DEV/LIT"],
+            extra_lumps,
+        )
+    }
+
+    fn page_pixel(page: &engine_core::scene::LightmapPage, x: usize, y: usize) -> [u8; 4] {
+        let i = (y * page.width as usize + x) * 4;
+        [
+            page.rgba8[i],
+            page.rgba8[i + 1],
+            page.rgba8[i + 2],
+            page.rgba8[i + 3],
+        ]
+    }
+
+    #[test]
+    fn lit_quad_decodes_luxels_packs_and_lm_uv() {
+        // 2x2 luxels, row-major (s fastest):
+        //   (0,0) exp 0:  [255,0,0,0]     -> (255,0,0)
+        //   (1,0) exp -1: [0,255,0,255]   -> (0,128,0)  (0.5*255=127.5->128)
+        //   (0,1) exp +1: [0,0,128,1]     -> (0,0,255)  (128*2/255>1 clamps)
+        //   (1,1) exp 0:  [128,64,32,0]   -> (128,64,32)
+        let lighting: Vec<u8> =
+            [255, 0, 0, 0, 0, 255, 0, 255, 0, 0, 128, 1, 128, 64, 32, 0].to_vec();
+        let bytes = lit_quad_bytes(&[(asset_bsp::LUMP_LIGHTING, lighting)]);
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("lit quad builds");
+        assert_eq!(stats.lightmap_pages, 1);
+        assert_eq!(stats.luxels, 4);
+        assert_eq!(stats.lm_missing, 0);
+        assert_eq!(stats.materials, 1);
+        assert_eq!(scene.lightmap_pages.len(), 1);
+        assert_eq!(scene.chunks.len(), 1);
+        let chunk = &scene.chunks[0];
+        assert_eq!(chunk.lightmap_page, Some(0));
+        assert_eq!(chunk.lm_uv.len(), chunk.positions.len());
+        // Hand-computed (see lit_quad_bytes): continuous luxel coords
+        // clamped to the rect's texel-centre range [0.5, 1.5] (raw
+        // far-edge coords are 2.5), atlas = (0 + coord)/1024.
+        let p = 1024.0f32;
+        assert_eq!(
+            chunk.lm_uv,
+            vec![
+                [0.5 / p, 0.5 / p],
+                [1.5 / p, 0.5 / p],
+                [1.5 / p, 1.5 / p],
+                [0.5 / p, 1.5 / p],
+            ]
+        );
+        for uv in &chunk.lm_uv {
+            assert!(uv.iter().all(|c| (0.0..=1.0).contains(c)), "lm_uv {uv:?}");
+        }
+        let page = &scene.lightmap_pages[0];
+        assert_eq!((page.width, page.height), (1024, 1024));
+        assert_eq!(page.rgba8.len(), 1024 * 1024 * 4);
+        assert_eq!(page_pixel(page, 0, 0), [255, 0, 0, 255]);
+        assert_eq!(page_pixel(page, 1, 0), [0, 128, 0, 255]);
+        assert_eq!(page_pixel(page, 0, 1), [0, 0, 255, 255]);
+        assert_eq!(page_pixel(page, 1, 1), [128, 64, 32, 255]);
+        // 1-luxel padding after the rect (right and below) is
+        // edge-replicated, so edge filtering blends the face's own
+        // edge colour, never black padding or a neighbour rect.
+        assert_eq!(page_pixel(page, 2, 0), [0, 128, 0, 255]);
+        assert_eq!(page_pixel(page, 0, 2), [0, 0, 255, 255]);
+        assert_eq!(page_pixel(page, 2, 2), [128, 64, 32, 255]);
+        assert_eq!(page_pixel(page, 3, 0), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn ldr_lump_preferred_over_hdr_with_hdr_fallback() {
+        // Production policy (geometry.rs): LDR (lump 8) first while
+        // M3 has no HDR tonemap; HDR (lump 53) only as fallback.
+        let ldr = [255u8, 0, 0, 0].repeat(4);
+        let hdr = [0u8, 255, 0, 0].repeat(4);
+        let bytes = lit_quad_bytes(&[
+            (asset_bsp::LUMP_LIGHTING, ldr),
+            (asset_bsp::LUMP_LIGHTING_HDR, hdr.clone()),
+        ]);
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("builds");
+        assert_eq!(stats.lightmap_pages, 1);
+        assert_eq!(stats.luxels, 4);
+        assert_eq!(page_pixel(&scene.lightmap_pages[0], 0, 0), [255, 0, 0, 255]);
+
+        // LDR absent/empty -> HDR block is used.
+        let bytes = lit_quad_bytes(&[(asset_bsp::LUMP_LIGHTING_HDR, hdr)]);
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("builds");
+        assert_eq!(stats.lightmap_pages, 1);
+        assert_eq!(page_pixel(&scene.lightmap_pages[0], 0, 0), [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn lit_and_unlit_faces_of_one_material_split() {
+        let (vertices, edges, _) = quad_parts();
+        let surfedges = [1, -2, 3, -4, 1, -2, 3, -4];
+        let lighting = [64u8, 128, 192, 0].repeat(4);
+        let bytes = make_bsp_lit(
+            &vertices,
+            &edges,
+            &surfedges,
+            &[
+                face_record_lit(0, 4, 0, [0, 255, 255, 255], 0, [1, 1], [1, 1]),
+                face_record(4, 4, 0), // unlit: lightofs -1
+            ],
+            &[(0, 2)],
+            &[texinfo_record_lm(
+                [0.25, 0.0, 0.0, 0.0],
+                [0.0, 0.25, 0.0, 0.0],
+                [1.0 / 64.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0 / 64.0, 0.0, 1.0],
+                0,
+                0,
+            )],
+            &[texdata_record(0, 64, 128)],
+            &["DEV/LIT"],
+            &[(asset_bsp::LUMP_LIGHTING, lighting)],
+        );
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("builds");
+        assert_eq!(stats.materials, 1, "one distinct material");
+        assert_eq!(scene.chunks.len(), 2, "split by (material, page)");
+        // Key order (name, None) sorts before (name, Some(_)).
+        assert_eq!(scene.chunks[0].lightmap_page, None);
+        assert!(scene.chunks[0].lm_uv.is_empty());
+        assert_eq!(scene.chunks[1].lightmap_page, Some(0));
+        assert_eq!(scene.chunks[1].lm_uv.len(), 4);
+        assert_eq!(stats.lightmap_pages, 1);
+        assert_eq!(stats.lm_missing, 0);
+    }
+
+    #[test]
+    fn many_lit_faces_overflow_to_multiple_pages() {
+        let (vertices, edges, face_surfedges) = quad_parts();
+        const FACES: usize = 300;
+        const LUXELS_PER_FACE: usize = 64 * 64; // stored size [63,63]
+        let mut surfedges = Vec::with_capacity(FACES * 4);
+        let mut face_records = Vec::with_capacity(FACES);
+        for i in 0..FACES {
+            surfedges.extend_from_slice(&face_surfedges);
+            face_records.push(face_record_lit(
+                (i * 4) as i32,
+                4,
+                0,
+                [0, 255, 255, 255],
+                (i * LUXELS_PER_FACE * 4) as i32,
+                [0, 0],
+                [63, 63],
+            ));
+        }
+        let mut lighting = vec![0u8; FACES * LUXELS_PER_FACE * 4];
+        for px in lighting.chunks_exact_mut(4) {
+            px.copy_from_slice(&[128, 64, 32, 0]);
+        }
+        let bytes = make_bsp_lit(
+            &vertices,
+            &edges,
+            &surfedges,
+            &face_records,
+            &[(0, FACES as i32)],
+            &[texinfo_record_lm(
+                [0.25, 0.0, 0.0, 0.0],
+                [0.0, 0.25, 0.0, 0.0],
+                [0.5, 0.0, 0.0, 0.0],
+                [0.0, 0.5, 0.0, 0.0],
+                0,
+                0,
+            )],
+            &[texdata_record(0, 64, 128)],
+            &["DEV/LIT"],
+            &[(asset_bsp::LUMP_LIGHTING, lighting)],
+        );
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("builds");
+        assert!(stats.lightmap_pages >= 2, "pages {}", stats.lightmap_pages);
+        assert_eq!(stats.lightmap_pages, scene.lightmap_pages.len());
+        assert_eq!(stats.luxels, FACES * LUXELS_PER_FACE);
+        assert_eq!(stats.lm_missing, 0);
+        assert_eq!(stats.faces, FACES);
+        assert_eq!(stats.triangles, FACES * 2);
+        assert!(scene.chunks.len() >= 2, "chunks split across pages");
+        for chunk in &scene.chunks {
+            assert!(chunk.lightmap_page.is_some());
+            assert_eq!(chunk.lm_uv.len(), chunk.positions.len());
+            for uv in &chunk.lm_uv {
+                assert!(uv.iter().all(|c| (0.0..=1.0).contains(c)), "lm_uv {uv:?}");
+            }
+        }
+    }
+
+    // ---------- direct-vs-atlas lightmap audit (HL2-gated) ----------
+
+    /// For every lit model-0 face of d1_trainstation_01: compare
+    /// (a) every raw luxel decoded straight from the lighting lump
+    /// against the production atlas texel at the face's packed rect,
+    /// and (b) per-vertex samples — direct (nearest + bilinear over
+    /// the face's own block) vs the scene's `lm_uv` sampled in the
+    /// production atlas (nearest + bilinear). Reports the global max
+    /// errors, the worst 10 faces, and every `metal/metalgate001a`
+    /// (spawn gate) face with its direct-data mean. Regression
+    /// assertions: packing integrity and interior bilinear sampling
+    /// stay within rounding (<=1 LSB); gate faces obey the same bound
+    /// (their brightness is whatever the lump data says — printed).
+    #[test]
+    fn hl2_lightmap_direct_vs_atlas() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        let path = maps.join("d1_trainstation_01.bsp");
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return;
+        }
+        let bytes = std::fs::read(&path).expect("read trainstation");
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("trainstation builds");
+        let bsp = BspFile::parse(&bytes).expect("parse");
+        let faces = bsp.faces().expect("faces");
+        let vertices = bsp.vertices().expect("vertices");
+        let edges = bsp.edges().expect("edges");
+        let surf_edges = bsp.surf_edges().expect("surfedges");
+        let tex_infos = bsp.tex_infos().expect("texinfos");
+        let tex_datas = bsp.tex_datas().expect("texdatas");
+        let resolved_texinfos = resolve_texinfos(&bsp, tex_infos, tex_datas);
+        // Mirror production lump choice (geometry.rs): LDR preferred.
+        let lighting_ldr = bsp.lighting().expect("lighting");
+        let lighting: &[u8] = if lighting_ldr.is_empty() {
+            bsp.lighting_hdr().expect("lighting hdr")
+        } else {
+            lighting_ldr
+        };
+        let model0 = bsp.models().expect("models")[0];
+        let first_face = model0.firstface as usize;
+        let num_faces = model0.numfaces as usize;
+
+        // Independent luxel decode (not `lightmap::decode_luxel`):
+        // byte * 2^(signed exp) / 255, clamped, rounded.
+        let direct_decode = |luxel: [u8; 4]| -> [u8; 3] {
+            let scale = 2f32.powi(i32::from(luxel[3] as i8)) / 255.0;
+            [
+                ((f32::from(luxel[0]) * scale).clamp(0.0, 1.0) * 255.0).round() as u8,
+                ((f32::from(luxel[1]) * scale).clamp(0.0, 1.0) * 255.0).round() as u8,
+                ((f32::from(luxel[2]) * scale).clamp(0.0, 1.0) * 255.0).round() as u8,
+            ]
+        };
+        let bilinear = |get: &dyn Fn(i32, i32) -> [f64; 3], x: f32, y: f32| -> [f64; 3] {
+            let x0 = x.floor() as i32;
+            let y0 = y.floor() as i32;
+            let fx = f64::from(x - x0 as f32);
+            let fy = f64::from(y - y0 as f32);
+            let c00 = get(x0, y0);
+            let c10 = get(x0 + 1, y0);
+            let c01 = get(x0, y0 + 1);
+            let c11 = get(x0 + 1, y0 + 1);
+            let mut out = [0.0f64; 3];
+            for c in 0..3 {
+                out[c] = c00[c] * (1.0 - fx) * (1.0 - fy)
+                    + c10[c] * fx * (1.0 - fy)
+                    + c01[c] * (1.0 - fx) * fy
+                    + c11[c] * fx * fy;
+            }
+            out
+        };
+
+        struct FaceReport {
+            face: usize,
+            material: String,
+            rect: crate::lightmap::PackedRect,
+            lightofs: i32,
+            style0: u8,
+            max_luxel_diff: u8,
+            max_vertex_nearest_diff: u8,
+            max_vertex_bilinear_diff: f64,
+            clamped_verts: usize,
+            direct_block_mean: [f64; 3],
+        }
+
+        let mut sim = LightmapAtlas::new(crate::lightmap::LIGHTMAP_PAGE_SIZE);
+        let mut cursors: BTreeMap<(String, Option<u32>), usize> = BTreeMap::new();
+        let mut reports: Vec<FaceReport> = Vec::new();
+        let mut global_max_luxel = 0u8;
+        let mut global_max_nearest = 0u8;
+        let mut global_max_bilinear = 0f64;
+        let mut page_edge_rects = 0usize;
+
+        for (face_index, face) in faces.iter().enumerate().skip(first_face).take(num_faces) {
+            if face.numedges < 3 {
+                continue;
+            }
+            let numedges = face.numedges as usize;
+            let firstedge = face.firstedge as usize;
+            let mut polygon: Vec<[f32; 3]> = Vec::with_capacity(numedges);
+            for j in 0..numedges {
+                let se = surf_edges[firstedge + j];
+                let edge = &edges[se.unsigned_abs() as usize];
+                let vi = if se >= 0 { edge.v[0] } else { edge.v[1] } as usize;
+                polygon.push(vertices[vi].position);
+            }
+            let texinfo_index = i32::from(face.texinfo);
+            let resolved = usize::try_from(texinfo_index)
+                .ok()
+                .and_then(|i| resolved_texinfos.get(i));
+            let material = resolved.map_or_else(
+                || fallback_material_name(texinfo_index),
+                |r| r.material.clone(),
+            );
+            // Production packs only here: lightofs>=0, resolved texinfo.
+            let rect_opt = if face.lightofs() >= 0 && resolved.is_some() {
+                lightmap::pack_face(&mut sim, face, lighting)
+            } else {
+                None
+            };
+            let page_key = rect_opt.map(|r| r.page);
+            let chunk = scene
+                .chunks
+                .iter()
+                .find(|c| {
+                    c.material.as_deref() == Some(material.as_str()) && c.lightmap_page == page_key
+                })
+                .unwrap_or_else(|| {
+                    panic!("face {face_index}: no chunk for ({material}, {page_key:?})")
+                });
+            let cursor = cursors.entry((material.clone(), page_key)).or_insert(0);
+            assert_eq!(
+                &chunk.positions[*cursor..*cursor + polygon.len()],
+                polygon.as_slice(),
+                "face {face_index} ({material}): chunk positions mismatch"
+            );
+            let scene_lm: &[[f32; 2]] = if page_key.is_some() {
+                &chunk.lm_uv[*cursor..*cursor + polygon.len()]
+            } else {
+                &[]
+            };
+            *cursor += polygon.len();
+
+            let Some(rect) = rect_opt else { continue };
+            let r = resolved.expect("resolved checked above");
+            let page = &scene.lightmap_pages[rect.page as usize];
+            let (pw, ph) = (page.width as usize, page.height as usize);
+            if rect.x + rect.width == page.width || rect.y + rect.height == page.height {
+                page_edge_rects += 1;
+            }
+            let w = rect.width as usize;
+            let h = rect.height as usize;
+            let start = face.lightofs() as usize;
+            let block = &lighting[start..start + w * h * 4];
+            let direct_px = |i: usize, j: usize| -> [u8; 3] {
+                let s = (j * w + i) * 4;
+                direct_decode([block[s], block[s + 1], block[s + 2], block[s + 3]])
+            };
+            // (a) Packing integrity: every luxel at its rect texel.
+            let mut face_max_luxel = 0u8;
+            let mut block_sum = [0f64; 3];
+            for j in 0..h {
+                for i in 0..w {
+                    let d = direct_px(i, j);
+                    for c in 0..3 {
+                        block_sum[c] += f64::from(d[c]);
+                    }
+                    let aoff = ((rect.y as usize + j) * pw + rect.x as usize + i) * 4;
+                    for (c, &dv) in d.iter().enumerate() {
+                        let diff = dv.abs_diff(page.rgba8[aoff + c]);
+                        face_max_luxel = face_max_luxel.max(diff);
+                    }
+                }
+            }
+            global_max_luxel = global_max_luxel.max(face_max_luxel);
+            // (b) Per-vertex sampling via the scene's lm_uv.
+            let mins = face.lightmap_mins();
+            let mut face_max_nearest = 0u8;
+            let mut face_max_bilinear = 0f64;
+            let mut clamped_verts = 0usize;
+            for (pos, uv) in polygon.iter().zip(scene_lm.iter()) {
+                let cont = |vec: [f32; 4], min: i32| {
+                    pos[0] * vec[0] + pos[1] * vec[1] + pos[2] * vec[2] + vec[3] - min as f32 + 0.5
+                };
+                let cx = cont(r.lightmap_s, mins[0]);
+                let cy = cont(r.lightmap_t, mins[1]);
+                if !(0.0..=w as f32).contains(&cx) || !(0.0..=h as f32).contains(&cy) {
+                    clamped_verts += 1;
+                }
+                let ccx = cx.clamp(0.0, w as f32);
+                let ccy = cy.clamp(0.0, h as f32);
+                // Nearest direct vs nearest atlas (floor of uv*page).
+                let ix = ((ccx.floor() as i32).clamp(0, w as i32 - 1)) as usize;
+                let iy = ((ccy.floor() as i32).clamp(0, h as i32 - 1)) as usize;
+                let d = direct_px(ix, iy);
+                let ax = ((uv[0] * pw as f32) as i32).clamp(0, pw as i32 - 1) as usize;
+                let ay = ((uv[1] * ph as f32) as i32).clamp(0, ph as i32 - 1) as usize;
+                let aoff = (ay * pw + ax) * 4;
+                for (c, &dv) in d.iter().enumerate() {
+                    face_max_nearest = face_max_nearest.max(dv.abs_diff(page.rgba8[aoff + c]));
+                }
+                // Bilinear over the block vs bilinear over the atlas,
+                // only where the footprint stays inside the rect.
+                let bx = ccx - 0.5;
+                let by = ccy - 0.5;
+                let axf = uv[0] * pw as f32 - 0.5;
+                let ayf = uv[1] * ph as f32 - 0.5;
+                let in_rect = bx >= 0.0
+                    && by >= 0.0
+                    && (bx.floor() as i32 + 1) < w as i32
+                    && (by.floor() as i32 + 1) < h as i32
+                    && (axf.floor() as i32) >= rect.x as i32
+                    && (ayf.floor() as i32) >= rect.y as i32
+                    && (axf.floor() as i32 + 1) < (rect.x + rect.width) as i32
+                    && (ayf.floor() as i32 + 1) < (rect.y + rect.height) as i32;
+                if in_rect {
+                    let direct_b = bilinear(
+                        &|x, y| {
+                            let v = direct_px(
+                                x.clamp(0, w as i32 - 1) as usize,
+                                y.clamp(0, h as i32 - 1) as usize,
+                            );
+                            [f64::from(v[0]), f64::from(v[1]), f64::from(v[2])]
+                        },
+                        bx,
+                        by,
+                    );
+                    let atlas_b = bilinear(
+                        &|x, y| {
+                            let xx = x.clamp(0, pw as i32 - 1) as usize;
+                            let yy = y.clamp(0, ph as i32 - 1) as usize;
+                            let o = (yy * pw + xx) * 4;
+                            [
+                                f64::from(page.rgba8[o]),
+                                f64::from(page.rgba8[o + 1]),
+                                f64::from(page.rgba8[o + 2]),
+                            ]
+                        },
+                        axf,
+                        ayf,
+                    );
+                    for c in 0..3 {
+                        face_max_bilinear = face_max_bilinear.max((direct_b[c] - atlas_b[c]).abs());
+                    }
+                }
+            }
+            global_max_nearest = global_max_nearest.max(face_max_nearest);
+            global_max_bilinear = global_max_bilinear.max(face_max_bilinear);
+            let n = (w * h) as f64;
+            reports.push(FaceReport {
+                face: face_index,
+                material: material.clone(),
+                rect,
+                lightofs: face.lightofs(),
+                style0: face.styles()[0],
+                max_luxel_diff: face_max_luxel,
+                max_vertex_nearest_diff: face_max_nearest,
+                max_vertex_bilinear_diff: face_max_bilinear,
+                clamped_verts,
+                direct_block_mean: [block_sum[0] / n, block_sum[1] / n, block_sum[2] / n],
+            });
+        }
+        // Every chunk vertex accounted for exactly once by the walk.
+        for chunk in &scene.chunks {
+            let key = (
+                chunk.material.clone().expect("material"),
+                chunk.lightmap_page,
+            );
+            assert_eq!(
+                cursors.get(&key).copied().unwrap_or(0),
+                chunk.positions.len(),
+                "chunk {key:?} positions not fully walked"
+            );
+        }
+
+        reports.sort_by_key(|r| {
+            std::cmp::Reverse((r.max_vertex_nearest_diff, r.max_vertex_bilinear_diff as i64))
+        });
+        eprintln!(
+            "direct-vs-atlas: lit_faces={} max_luxel_diff={} max_vertex_nearest_diff={} \
+             max_vertex_bilinear_diff(interior)={:.2}",
+            reports.len(),
+            global_max_luxel,
+            global_max_nearest,
+            global_max_bilinear
+        );
+        for r in reports.iter().take(10) {
+            eprintln!(
+                "  worst face {} mat={} page={} rect=({},{},{}x{}) lightofs={} style0={} \
+                 luxel_diff={} nearest_diff={} bilinear_diff={:.2} clamped_verts={} \
+                 direct_mean={:.1}/{:.1}/{:.1}",
+                r.face,
+                r.material,
+                r.rect.page,
+                r.rect.x,
+                r.rect.y,
+                r.rect.width,
+                r.rect.height,
+                r.lightofs,
+                r.style0,
+                r.max_luxel_diff,
+                r.max_vertex_nearest_diff,
+                r.max_vertex_bilinear_diff,
+                r.clamped_verts,
+                r.direct_block_mean[0],
+                r.direct_block_mean[1],
+                r.direct_block_mean[2]
+            );
+        }
+        let mut gate_faces = 0usize;
+        for r in reports
+            .iter()
+            .filter(|r| r.material == "metal/metalgate001a")
+        {
+            gate_faces += 1;
+            eprintln!(
+                "  gate face {} page={} rect=({},{},{}x{}) lightofs={} style0={} \
+                 direct_mean={:.2}/{:.2}/{:.2} (bytes) luxel_diff={} nearest_diff={} \
+                 bilinear_diff={:.2} clamped_verts={}",
+                r.face,
+                r.rect.page,
+                r.rect.x,
+                r.rect.y,
+                r.rect.width,
+                r.rect.height,
+                r.lightofs,
+                r.style0,
+                r.direct_block_mean[0],
+                r.direct_block_mean[1],
+                r.direct_block_mean[2],
+                r.max_luxel_diff,
+                r.max_vertex_nearest_diff,
+                r.max_vertex_bilinear_diff,
+                r.clamped_verts
+            );
+            assert!(
+                r.max_luxel_diff <= 1 && r.max_vertex_bilinear_diff <= 1.0,
+                "gate face {} direct-vs-atlas mismatch",
+                r.face
+            );
+        }
+        assert!(gate_faces > 0, "gate faces found");
+        assert!(
+            global_max_luxel <= 1,
+            "packing integrity: max luxel diff {global_max_luxel}"
+        );
+        assert!(
+            global_max_bilinear <= 1.0,
+            "interior bilinear direct-vs-atlas max diff {global_max_bilinear}"
+        );
+        eprintln!(
+            "direct-vs-atlas summary: stats pages={} luxels={} lm_missing={} gate_faces={} \
+             page_edge_rects={}",
+            stats.lightmap_pages, stats.luxels, stats.lm_missing, gate_faces, page_edge_rects
+        );
+    }
+
     // ---------- real HL2 content (HL2_DIR-gated) ----------
 
     fn hl2_maps_dir() -> Option<std::path::PathBuf> {
@@ -865,11 +1640,16 @@ mod tests {
         let (scene, stats) = build_scene_with_stats(&bytes).expect("trainstation builds");
         let elapsed = start.elapsed();
         eprintln!(
-            "d1_trainstation_01: faces={} skipped={} triangles={} chunks={} build={}ms",
+            "d1_trainstation_01: faces={} skipped={} triangles={} chunks={} materials={} \
+             lm_pages={} luxels={} lm_missing={} build={}ms",
             stats.faces,
             stats.skipped,
             stats.triangles,
             scene.chunks.len(),
+            stats.materials,
+            stats.lightmap_pages,
+            stats.luxels,
+            stats.lm_missing,
             elapsed.as_millis()
         );
         // Top materials by triangle count (diagnostic + report fodder).
@@ -892,19 +1672,37 @@ mod tests {
         assert!(stats.triangles > 10_000, "triangles {}", stats.triangles);
         assert_eq!(stats.skipped, 0);
         assert_eq!(scene.triangle_count(), stats.triangles);
-        assert_eq!(stats.materials, scene.chunks.len());
+        // Distinct materials; chunks split further by lightmap page.
+        let distinct: std::collections::BTreeSet<&str> = scene
+            .chunks
+            .iter()
+            .map(|c| c.material.as_deref().expect("material set"))
+            .collect();
+        assert_eq!(stats.materials, distinct.len());
+        assert!(
+            scene.chunks.len() >= stats.materials,
+            "chunks {} < materials {}",
+            scene.chunks.len(),
+            stats.materials
+        );
         assert_eq!(stats.uv_missing, 0, "every trainstation face resolves UVs");
         assert!(stats.materials > 100, "materials {}", stats.materials);
+        // Lightmaps: pages built, luxels packed, nothing claimed missing.
+        assert!(stats.lightmap_pages > 0, "no lightmap pages");
+        assert_eq!(stats.lightmap_pages, scene.lightmap_pages.len());
+        assert!(stats.luxels > 0, "no luxels packed");
+        assert_eq!(stats.lm_missing, 0, "trainstation lit faces all pack");
 
         let materials: Vec<&str> = scene
             .chunks
             .iter()
             .map(|c| c.material.as_deref().expect("material set"))
             .collect();
-        // Chunks are in stable alphabetical material order.
+        // Chunks are in stable alphabetical material order (a material
+        // repeats adjacently across its lightmap pages).
         assert!(
-            materials.windows(2).all(|w| w[0] < w[1]),
-            "material order not strictly ascending"
+            materials.windows(2).all(|w| w[0] <= w[1]),
+            "material order not non-decreasing"
         );
         // Names look like HL2 materials: normalized lowercase with '/'.
         for name in &materials {
@@ -951,7 +1749,107 @@ mod tests {
                     chunk.material
                 );
             }
+            // Lightmap invariant: lit chunks carry parallel lm_uv in
+            // [0,1] on a valid page; unlit chunks carry none.
+            match chunk.lightmap_page {
+                Some(page_index) => {
+                    assert!(
+                        (page_index as usize) < scene.lightmap_pages.len(),
+                        "chunk {:?} page {page_index} out of range",
+                        chunk.material
+                    );
+                    assert_eq!(
+                        chunk.lm_uv.len(),
+                        chunk.positions.len(),
+                        "material {:?}",
+                        chunk.material
+                    );
+                    for uv in &chunk.lm_uv {
+                        assert!(
+                            uv.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)),
+                            "lm_uv {uv:?} outside [0,1] in {:?}",
+                            chunk.material
+                        );
+                    }
+                }
+                None => assert!(
+                    chunk.lm_uv.is_empty(),
+                    "unlit chunk {:?} carries lm_uv",
+                    chunk.material
+                ),
+            }
         }
+
+        // Brightness sanity: sample every lit vertex's nearest texel
+        // through lm_uv — interior samples must be neither pure white
+        // nor pure black overall (and vary).
+        let (page_min, page_mean, page_max) = {
+            let mut sum = 0u64;
+            let mut n = 0u64;
+            let mut lo = 255u8;
+            let mut hi = 0u8;
+            for page in &scene.lightmap_pages {
+                for px in page.rgba8.chunks_exact(4) {
+                    for &v in &px[..3] {
+                        sum += u64::from(v);
+                        n += 1;
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                }
+            }
+            (lo, sum as f64 / n.max(1) as f64, hi)
+        };
+        let mut sum = 0u64;
+        let mut n = 0u64;
+        let mut lo = 255u8;
+        let mut hi = 0u8;
+        let mut black = 0u64;
+        let mut white = 0u64;
+        for chunk in &scene.chunks {
+            if let Some(page_index) = chunk.lightmap_page {
+                let page = &scene.lightmap_pages[page_index as usize];
+                for uv in &chunk.lm_uv {
+                    let x = ((uv[0] * page.width as f32) as i32).clamp(0, page.width as i32 - 1)
+                        as usize;
+                    let y = ((uv[1] * page.height as f32) as i32).clamp(0, page.height as i32 - 1)
+                        as usize;
+                    let base = (y * page.width as usize + x) * 4;
+                    for &v in &page.rgba8[base..base + 3] {
+                        sum += u64::from(v);
+                        n += 1;
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                        black += u64::from(v == 0);
+                        white += u64::from(v == 255);
+                    }
+                }
+            }
+        }
+        let sampled_mean = sum as f64 / n.max(1) as f64;
+        eprintln!(
+            "lightmap brightness: pages(global) min={} mean={:.2} max={}; \
+             sampled(via lm_uv) n={} min={} mean={:.2} max={} black={:.1}% white={:.1}%",
+            page_min,
+            page_mean,
+            page_max,
+            n,
+            lo,
+            sampled_mean,
+            hi,
+            black as f64 * 100.0 / n.max(1) as f64,
+            white as f64 * 100.0 / n.max(1) as f64
+        );
+        assert!(n > 0, "no lit vertices sampled");
+        assert!(
+            (1.0..254.0).contains(&sampled_mean),
+            "sampled mean {sampled_mean} looks pure black/white"
+        );
+        assert!(hi > lo, "sampled lightmap has no variation");
+        assert!(
+            (black as f64) < 0.9 * n as f64 && (white as f64) < 0.9 * n as f64,
+            "sampled lightmap almost all black or white"
+        );
     }
 
     #[test]
@@ -978,23 +1876,51 @@ mod tests {
                 build_scene_with_stats(&bytes).unwrap_or_else(|e| panic!("{name} builds: {e}"));
             let elapsed = start.elapsed();
             eprintln!(
-                "{name}: faces={} skipped={} triangles={} chunks={} build={}ms",
+                "{name}: faces={} skipped={} triangles={} chunks={} lm_pages={} luxels={} \
+                 lm_missing={} build={}ms",
                 stats.faces,
                 stats.skipped,
                 stats.triangles,
                 scene.chunks.len(),
+                stats.lightmap_pages,
+                stats.luxels,
+                stats.lm_missing,
                 elapsed.as_millis()
             );
             assert!(stats.faces > 0, "{name}: no faces");
             assert!(stats.triangles > 0, "{name}: no triangles");
             assert_eq!(scene.triangle_count(), stats.triangles, "{name}");
-            assert_eq!(stats.materials, scene.chunks.len(), "{name}");
+            assert!(
+                stats.materials <= scene.chunks.len(),
+                "{name}: materials {} > chunks {}",
+                stats.materials,
+                scene.chunks.len()
+            );
+            assert!(stats.lightmap_pages > 0, "{name}: no lightmap pages");
+            assert_eq!(stats.lightmap_pages, scene.lightmap_pages.len(), "{name}");
+            assert!(stats.luxels > 0, "{name}: no luxels packed");
             for chunk in &scene.chunks {
                 assert_eq!(chunk.uv.len(), chunk.positions.len(), "{name}");
                 assert!(
                     chunk.material.as_deref().is_some_and(|m| !m.is_empty()),
                     "{name}: material set"
                 );
+                match chunk.lightmap_page {
+                    Some(page_index) => {
+                        assert!(
+                            (page_index as usize) < scene.lightmap_pages.len(),
+                            "{name}: page out of range"
+                        );
+                        assert_eq!(chunk.lm_uv.len(), chunk.positions.len(), "{name}");
+                        for uv in &chunk.lm_uv {
+                            assert!(
+                                uv.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)),
+                                "{name}: lm_uv {uv:?}"
+                            );
+                        }
+                    }
+                    None => assert!(chunk.lm_uv.is_empty(), "{name}: unlit lm_uv"),
+                }
             }
         }
     }

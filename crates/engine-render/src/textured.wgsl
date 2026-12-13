@@ -1,35 +1,60 @@
-// M2 textured pipeline: same vertex layout and view-projection uniform
-// as the flat pipeline (`shader.wgsl`), plus a base texture in bind
-// group 1 sampled in the fragment shader. Original shader written for
-// this project (no Valve HLSL).
+// M2/M3 textured pipeline, with M3-calibration lightmap colour modes:
+// same vertex layout and view-projection uniform as the flat pipeline
+// (`shader.wgsl`), plus a base texture and a lightmap in bind group 1,
+// sampled in the fragment shader. Original shader written for this
+// project (no Valve HLSL).
 //
-// Colour handling: the texture is uploaded as `Rgba8UnormSrgb`, so the
-// hardware decodes sRGB -> linear on sample. The render target is also
-// `*UnormSrgb`, so the hardware encodes linear -> sRGB on write. A
-// texture texel therefore round-trips unchanged (e.g. 50% grey in,
-// ~50% grey out) with no gamma maths in shader code. Vertex colour is
-// a tint multiplied over the texel; the CPU side stores white for
-// textured chunks so textures show their true colours.
+// Colour plumbing (all modes): the base texture is uploaded as
+// `Rgba8UnormSrgb` (hardware sRGB -> linear on sample), lightmap pages
+// as `Rgba8Unorm` (linear luxels, no hardware decode), and the render
+// target is `*UnormSrgb` (hardware linear -> sRGB on write).
+//
+// Lightmap modes (`uniforms.lighting_mode`, see `LightingMode` in
+// `lib.rs` for the believed Source DX9 formula and reasoning):
+//   0 Linear:        out = A_lin * clamp(L_lin * scale, 0, 1)
+//   1 GammaSpace:    out = pow(pow(A_lin, 1/2.2)
+//                              * clamp(pow(L_lin, 1/2.2) * scale, 0, 1), 2.2)
+//   2 GammaLightmap: out = A_lin * clamp(pow(L_lin, 1/2.2) * scale, 0, 1)
+// where A includes the per-vertex tint (white for textured chunks).
+// Modes 1/2 gamma-encode the *lightmap* as well as the albedo: Source's
+// luxel byte was a gamma-space value, and omitting that step (applying
+// pow(..., 2.2) to a product that contains the linear light) double-
+// gamma darkens shadows. In every mode the light factor is clamped to
+// [0, 1] before multiplying, so output never exceeds the authored
+// texture: fully lit beams/skylights stay at their texel values.
+//
+// Fallback: chunks with no usable lightmap (page index out of range,
+// page failed to upload, or empty `lm_uv`) carry `lm_enabled = 0` and
+// skip all lightmap maths: `out = A_lin` at full brightness in every
+// mode and at any scale (emissive/unlit surfaces are unaffected).
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
+    lightmap_scale: f32,
+    lighting_mode: u32,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 
 @group(1) @binding(0) var base_texture: texture_2d<f32>;
 @group(1) @binding(1) var base_sampler: sampler;
+@group(1) @binding(2) var lightmap_texture: texture_2d<f32>;
+@group(1) @binding(3) var lightmap_sampler: sampler;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec3<f32>,
+    @location(3) lm_uv: vec2<f32>,
+    @location(4) lm_enabled: f32,
 };
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) color: vec3<f32>,
     @location(1) uv: vec2<f32>,
+    @location(2) lm_uv: vec2<f32>,
+    @location(3) lm_enabled: f32,
 };
 
 @vertex
@@ -38,11 +63,43 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     output.clip_position = uniforms.view_proj * vec4<f32>(input.position, 1.0);
     output.color = input.color;
     output.uv = input.uv;
+    output.lm_uv = input.lm_uv;
+    output.lm_enabled = input.lm_enabled;
     return output;
 }
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let texel = textureSample(base_texture, base_sampler, input.uv);
-    return vec4<f32>(texel.rgb * input.color, texel.a);
+    // Linear albedo (hardware-decoded) times the per-vertex tint.
+    let albedo = texel.rgb * input.color;
+    if input.lm_enabled <= 0.5 {
+        return vec4<f32>(albedo, texel.a);
+    }
+    let lm = textureSample(lightmap_texture, lightmap_sampler, input.lm_uv);
+    var out_linear = albedo;
+    if uniforms.lighting_mode == 2u {
+        // GammaLightmap: gamma-encoded light only, linear multiply.
+        let light = clamp(
+            pow(max(lm.rgb, vec3<f32>(0.0)), vec3<f32>(0.45454545)) * uniforms.lightmap_scale,
+            vec3<f32>(0.0),
+            vec3<f32>(1.0),
+        );
+        out_linear = albedo * light;
+    } else if uniforms.lighting_mode == 1u {
+        // GammaSpace: gamma-space product (Source DX9 form), converted
+        // back to linear for the sRGB target's hardware encode.
+        let albedo_gamma = pow(max(albedo, vec3<f32>(0.0)), vec3<f32>(0.45454545));
+        let light_gamma = clamp(
+            pow(max(lm.rgb, vec3<f32>(0.0)), vec3<f32>(0.45454545)) * uniforms.lightmap_scale,
+            vec3<f32>(0.0),
+            vec3<f32>(1.0),
+        );
+        out_linear = pow(albedo_gamma * light_gamma, vec3<f32>(2.2));
+    } else {
+        // Linear (mode 0 and any unknown code): plain linear multiply.
+        let light = clamp(lm.rgb * uniforms.lightmap_scale, vec3<f32>(0.0), vec3<f32>(1.0));
+        out_linear = albedo * light;
+    }
+    return vec4<f32>(out_linear, texel.a);
 }

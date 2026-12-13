@@ -1371,6 +1371,7 @@ mod tests {
         let mut scene = RenderScene {
             chunks: vec![textured, fake_chunk(Some("concrete/wall"))],
             textures: vec![shared_texture()],
+            ..Default::default()
         };
         let stats = wire_textures(&mut scene, None, true);
         assert!(scene.textures.is_empty());

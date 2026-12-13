@@ -28,6 +28,9 @@ pub const LUMP_TEXDATA: usize = 2;
 pub const LUMP_VERTEXES: usize = 3;
 pub const LUMP_TEXINFO: usize = 6;
 pub const LUMP_FACES: usize = 7;
+/// LDR face lightmap samples (`ColorRGBExp32` luxels, `docs/FORMATS.md`
+/// §6.1). Raw bytes only — decoding lives in `engine-world`.
+pub const LUMP_LIGHTING: usize = 8;
 pub const LUMP_EDGES: usize = 12;
 pub const LUMP_SURFEDGES: usize = 13;
 pub const LUMP_MODELS: usize = 14;
@@ -39,6 +42,11 @@ pub const LUMP_TEXDATA_STRING_TABLE: usize = 44;
 /// HDR face lump. M1 reads [`LUMP_FACES`]; in shipped v20 files the two
 /// lumps have equal lengths (see `docs/FORMATS.md` §1.2).
 pub const LUMP_FACES_HDR: usize = 58;
+/// HDR face lightmap samples (same 4-byte luxel encoding as lump 8 in
+/// shipped v20 files; prefer over [`LUMP_LIGHTING`] when non-empty,
+/// `docs/FORMATS.md` §1.2). Leaf ambient light cubes (lumps
+/// 51/52/55/56) are deliberately not exposed yet — later milestone.
+pub const LUMP_LIGHTING_HDR: usize = 53;
 
 /// Game-lump sub-lump ids, legacy (HL2) and modern spellings.
 pub const GAME_LUMP_STATIC_PROPS_LEGACY: [u8; 4] = *b"prps";
@@ -266,6 +274,55 @@ pub struct DFace {
 }
 
 impl DFace {
+    /// Byte offset of the first lightstyle's samples into the lighting
+    /// lump, or -1 when the face has no lightmap samples
+    /// (`lightofs` @20, `docs/FORMATS.md` §2.1; SDK `dface_t::lightofs`).
+    pub fn lightofs(&self) -> i32 {
+        self.lightofs
+    }
+
+    /// Lightmap style ids (`styles` @16): entries up to the first
+    /// `255` terminator. Empty means unlit (e.g. `(255,255,255,255)`).
+    /// Shipped lit faces are typically `(0)`; animated/switchable
+    /// styles (37, 35, ...) follow in the byte order stored.
+    pub fn styles(&self) -> &[u8] {
+        let end = self
+            .styles
+            .iter()
+            .position(|&s| s == 255)
+            .unwrap_or(self.styles.len());
+        &self.styles[..end]
+    }
+
+    /// Lightmap texture minimums in luxels
+    /// (`m_LightmapTextureMinsInLuxels` @28): the luxel-space origin
+    /// subtracted by the per-vertex lightmap UV formula
+    /// (`docs/FORMATS.md` §3.4). May be negative.
+    pub fn lightmap_mins(&self) -> [i32; 2] {
+        self.lightmap_texture_mins_in_luxels
+    }
+
+    /// Raw stored lightmap size (`m_LightmapTextureSizeInLuxels` @36).
+    ///
+    /// **This is the sample count minus one per axis**, not the count:
+    /// shipped semantics (`docs/FORMATS.md` §2.1, SDK vrad
+    /// `width = size[0] + 1` everywhere, e.g.
+    /// `utils/vrad/lightmap.cpp:579`). A stored `[0, 0]` is a 1x1
+    /// lightmap. Use [`DFace::lightmap_sample_count`] for the counts.
+    pub fn lightmap_size(&self) -> [i32; 2] {
+        self.lightmap_texture_size_in_luxels
+    }
+
+    /// Sample counts per axis (`lightmap_size() + 1`), or `None` if
+    /// either stored component is negative (malformed).
+    pub fn lightmap_sample_count(&self) -> Option<[u32; 2]> {
+        let [w, h] = self.lightmap_texture_size_in_luxels;
+        if w < 0 || h < 0 {
+            return None;
+        }
+        Some([(w as u32) + 1, (h as u32) + 1])
+    }
+
     /// Decoded prim count (low 15 bits of `num_prims`).
     pub fn prim_count(&self) -> u16 {
         self.num_prims & 0x7fff
@@ -574,6 +631,21 @@ impl<'a> BspFile<'a> {
     /// files duplicate it as `FACES_HDR` (lump 58) at equal length.
     pub fn faces(&self) -> Result<&[DFace], BspError> {
         self.typed_lump_slice(LUMP_FACES)
+    }
+
+    /// Raw LDR lighting lump (lump 8): `ColorRGBExp32` luxels
+    /// addressed by [`DFace::lightofs`]. Bounds-checked via the lump
+    /// directory, but not decoded here — callers decode (and must
+    /// bounds-check each face's `lightofs` block themselves).
+    pub fn lighting(&self) -> Result<&[u8], BspError> {
+        self.lump_bytes(LUMP_LIGHTING)
+    }
+
+    /// Raw HDR lighting lump (lump 53), same encoding as
+    /// [`BspFile::lighting`]. Empty in v19 maps; prefer it over the
+    /// LDR lump when non-empty (`docs/FORMATS.md` §1.2 HDR rule).
+    pub fn lighting_hdr(&self) -> Result<&[u8], BspError> {
+        self.lump_bytes(LUMP_LIGHTING_HDR)
     }
 
     /// Edge vertex-index pairs (lump 12).
@@ -2019,6 +2091,93 @@ mod tests {
                 record_size: 56
             })
         ));
+    }
+
+    // ---------- face lightmap fields + lighting lumps ----------
+
+    fn bare_face(styles: [u8; 4], lightofs: i32, size: [i32; 2]) -> DFace {
+        DFace {
+            planenum: 0,
+            side: 0,
+            on_node: 0,
+            firstedge: 0,
+            numedges: 4,
+            texinfo: 0,
+            dispinfo: -1,
+            surface_fog_volume_id: -1,
+            styles,
+            lightofs,
+            area: 0.0,
+            lightmap_texture_mins_in_luxels: [-3, 7],
+            lightmap_texture_size_in_luxels: size,
+            orig_face: 0,
+            num_prims: 0,
+            first_prim_id: 0,
+            smoothing_groups: 0,
+        }
+    }
+
+    #[test]
+    fn face_lightmap_accessors() {
+        // Offsets verified in typed_geometry_lumps_round_trip above
+        // (record bytes: styles @16, lightofs @20, mins @28, size @36).
+        let lit = bare_face([0, 255, 255, 255], 4096, [4, 5]);
+        assert_eq!(lit.lightofs(), 4096);
+        assert_eq!(lit.styles(), &[0u8][..]);
+        assert_eq!(lit.lightmap_mins(), [-3, 7]);
+        assert_eq!(lit.lightmap_size(), [4, 5]);
+        // Stored size is count-1 (SDK/Formats): [4,5] -> 5x6 samples.
+        assert_eq!(lit.lightmap_sample_count(), Some([5, 6]));
+
+        let multi = bare_face([0, 37, 33, 255], 0, [0, 0]);
+        assert_eq!(multi.styles(), &[0u8, 37, 33][..]);
+        // Stored [0,0] is a real 1x1 lightmap, not empty.
+        assert_eq!(multi.lightmap_sample_count(), Some([1, 1]));
+
+        let unlit = bare_face([255, 255, 255, 255], -1, [0, 0]);
+        assert_eq!(unlit.lightofs(), -1);
+        assert!(unlit.styles().is_empty());
+
+        let full = bare_face([1, 2, 3, 4], 8, [9, 9]);
+        assert_eq!(full.styles(), &[1u8, 2, 3, 4][..]);
+
+        let negative = bare_face([0, 255, 255, 255], 0, [-1, 3]);
+        assert_eq!(negative.lightmap_sample_count(), None);
+    }
+
+    #[test]
+    fn lighting_lumps_round_trip() {
+        // LDR lump 8 and HDR lump 53 payloads, both 4-aligned.
+        let ldr: [u8; 8] = [10, 20, 30, 1, 40, 50, 60, 255];
+        let hdr: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let total = HEADER_SIZE + ldr.len() + hdr.len();
+        let mut file = vec![0u8; total];
+        file[0..4].copy_from_slice(b"VBSP");
+        file[4..8].copy_from_slice(&20i32.to_le_bytes());
+        let write = |file: &mut Vec<u8>, idx: usize, off: usize, len: usize| {
+            let base = 8 + idx * 16;
+            file[base..base + 4].copy_from_slice(&(off as i32).to_le_bytes());
+            file[base + 4..base + 8].copy_from_slice(&(len as i32).to_le_bytes());
+        };
+        write(&mut file, LUMP_LIGHTING, HEADER_SIZE, ldr.len());
+        write(
+            &mut file,
+            LUMP_LIGHTING_HDR,
+            HEADER_SIZE + ldr.len(),
+            hdr.len(),
+        );
+        file[HEADER_SIZE..HEADER_SIZE + ldr.len()].copy_from_slice(&ldr);
+        file[HEADER_SIZE + ldr.len()..].copy_from_slice(&hdr);
+
+        let bsp = BspFile::parse(&file).expect("lighting bsp");
+        assert_eq!(bsp.lighting().expect("ldr"), &ldr[..]);
+        assert_eq!(bsp.lighting_hdr().expect("hdr"), &hdr[..]);
+
+        // Empty lumps view as empty raw bytes (v19 maps have no HDR).
+        let empty = make_empty_bsp();
+        let bsp = BspFile::parse(&empty).expect("empty bsp");
+        assert!(bsp.lighting().expect("ldr empty").is_empty());
+        assert!(bsp.lighting_hdr().expect("hdr empty").is_empty());
     }
 
     // ---------- texdata / texture names ----------

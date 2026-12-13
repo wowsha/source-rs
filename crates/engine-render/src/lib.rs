@@ -1,12 +1,19 @@
-//! wgpu renderer: a flat-shaded pipeline plus (M2) a textured pipeline
-//! sharing one vertex layout and one depth buffer. No frame graph yet —
-//! that arrives in M2/M3 (`docs/RENDERER.md`).
+//! wgpu renderer: a flat-shaded pipeline plus (M2) a textured pipeline,
+//! extended in M3 with baked-lightmap modulation, sharing one vertex
+//! layout and one depth buffer. No frame graph yet — that arrives in
+//! later milestones (`docs/RENDERER.md`).
 //!
-//! Pipeline design (M2): two render pipelines, chosen over one pipeline
-//! with a dummy-texture bind for flat chunks — the flat path keeps its
-//! exact M1 layout (group 0 only), the textured path adds group 1
-//! (texture + sampler, bind group 0 = camera uniform, 1 = texture).
-//! Both share the vertex layout and the vertex shader shape.
+//! Pipeline design: two render pipelines, chosen over one pipeline with
+//! a dummy-texture bind for flat chunks — the flat path keeps its exact
+//! M1 layout (group 0 only), the textured path adds group 1 (bind group
+//! 0 = camera uniform, 1 = base texture + lightmap page, each with its
+//! own sampler). Both share the vertex layout and vertex shader shape.
+//!
+//! Upload caching (M3): scene textures and lightmap pages are uploaded
+//! once per scene signature (see [`SceneCache`]) instead of on every
+//! frame; both entry points share that cache. Vertex/index buffers are
+//! still rebuilt per draw — only textures, pages and their bind groups
+//! are cached.
 //!
 //! Two entry points are mandatory:
 //! - [`Renderer::new_headless`] + [`Renderer::render_rgba`] for tests (no
@@ -16,10 +23,11 @@
 //!   presented without any readback. Both paths share the WGSL, pipeline
 //!   construction and chunk-draw loop below.
 
+use std::collections::HashMap;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use engine_core::scene::{Camera, RenderScene, TextureData};
+use engine_core::scene::{Camera, LightmapPage, MeshChunk, RenderScene, TextureData};
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 
@@ -37,6 +45,108 @@ pub enum RenderError {
     Readback(String),
 }
 
+/// Default multiplier applied to sampled lightmap texels before they
+/// modulate the base texture ("overbright", M3).
+///
+/// Source's LDR path multiplies baked lighting by ~2 before the final
+/// gamma encode. In this renderer the final encode is the hardware
+/// linear→sRGB conversion of the `*UnormSrgb` target, and the scaled
+/// light term is clamped to `[0, 1]` per channel in the fragment shader
+/// (see `textured.wgsl`), so the default lifts dark luxels without
+/// brightening fully lit ones past white. Chunks with no usable
+/// lightmap ignore the scale entirely (their light term is exactly
+/// white), which keeps the M2 unlit/textured look unchanged.
+///
+/// This is a calibration constant, not a claim of bit parity:
+/// `docs/RENDERER.md` §7.4 leaves the LDR lightmap interpretation as the
+/// main tuning lever (its candidate starting point there is a raw
+/// multiplier of 1.0 with gamma decoding). Golden-image tuning can move
+/// it at runtime via `set_lightmap_scale` without recompiling shaders.
+pub const DEFAULT_LIGHTMAP_SCALE: f32 = 2.0;
+
+/// Colour-curve mode for lightmapped diffuse shading (`lighting_mode`
+/// uniform; see `textured.wgsl` for the shader-side formulae).
+///
+/// Reference point — the believed Source DX9 LDR path: textures were
+/// sampled *without* sRGB decode (`A_g = byte/255`), lightmap luxels
+/// lived in an 8-bit texture as gamma-encoded bytes (`L_g`, the
+/// gamma-space counterpart of the RGBE-decoded linear luxel), and the
+/// fragment shader computed the saturating gamma-space product
+/// `display = A_g * clamp(L_g * overbright, 0, 1)` directly into the
+/// (non-sRGB) framebuffer — no final gamma pass, which is why unlit
+/// surfaces show their authored bytes. Our pipeline differs in plumbing
+/// only: base textures decode sRGB→linear in hardware, pages hold
+/// *linear* luxels, and the target is `*UnormSrgb`, so each mode below
+/// converts factors into/out of that working space.
+///
+/// Measured against the linear M3 pipeline (T = sRGB 128, L = 0.2
+/// linear, scale 2): linear displays at 0.33, the gamma-space modes at
+/// ~0.48–0.49 — the brighter mid-tones HL2 shows. (The naive gamma
+/// emulation `pow(A_g * clamp(L_lin * scale), 2.2)` would instead
+/// display ~0.19: it applies the 2.2 power to the light factor too,
+/// double-gamma darkening exactly the shadows that need lifting. The
+/// lightmap factor must be gamma-encoded, as Source's luxel byte was.)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LightingMode {
+    /// Option A (the M3 behaviour): correct linear multiply,
+    /// `A_lin * clamp(L_lin * scale, 0, 1)`. Physically tidy, but reads
+    /// dark against HL2 because Source never linearized for LDR.
+    Linear,
+    /// Option B (corrected): Source DX9 gamma-space emulation,
+    /// `pow(pow(A_lin, 1/2.2) * clamp(pow(L_lin, 1/2.2) * scale, 0, 1), 2.2)`
+    /// written to the sRGB target, whose hardware encode reproduces the
+    /// gamma product on display. Never brighter than the authored
+    /// texture (both gamma factors ≤ 1 when the tint is), so fully lit
+    /// beams cannot clip past their texel values.
+    #[default]
+    GammaSpace,
+    /// Option C: gamma-encode only the lightmap
+    /// (`pow(L, 1/2.2)` — what pre-encoding pages at upload would store),
+    /// keep the linear base multiply. Brighter than `GammaSpace` in
+    /// dark luxels, less faithful to the DX9 product.
+    GammaLightmap,
+}
+
+impl LightingMode {
+    /// Uniform code written to the GPU (`lighting_mode` in WGSL).
+    fn code(self) -> u32 {
+        match self {
+            LightingMode::Linear => 0,
+            LightingMode::GammaSpace => 1,
+            LightingMode::GammaLightmap => 2,
+        }
+    }
+
+    /// Parse a uniform/cvar code (`0`/`1`/`2`); `None` for anything else.
+    pub fn from_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(LightingMode::Linear),
+            1 => Some(LightingMode::GammaSpace),
+            2 => Some(LightingMode::GammaLightmap),
+            _ => None,
+        }
+    }
+}
+
+/// Default [`LightingMode`] for both renderers: the Source DX9
+/// gamma-space emulation above. M7 HDR/tonemap calibration can switch
+/// modes at runtime via `set_lighting_mode` without recompiling.
+pub const DEFAULT_LIGHTING_MODE: LightingMode = LightingMode::GammaSpace;
+
+/// Upload-cache counters, exposed for tests and diagnostics.
+///
+/// `uploads` counts scene textures/pages actually written to the GPU
+/// (one per successful `queue.write_texture` of scene data; the shared
+/// 1x1 dummy lightmap created at renderer construction is not counted).
+/// `cache_rebuilds` counts how often the scene signature changed and
+/// the cache was rebuilt. Identical consecutive renders leave both
+/// unchanged after the first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    pub uploads: u64,
+    pub cache_rebuilds: u64,
+}
+
 /// Neutral dark blue-grey clear colour (linear values written to the
 /// `Rgba8UnormSrgb` target).
 const CLEAR_COLOR: wgpu::Color = wgpu::Color {
@@ -50,24 +160,34 @@ const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// Interleaved vertex shared by both pipelines: position (location 0),
-/// uv (location 1), colour (location 2). Flat chunks carry uv for layout
-/// compatibility only; the flat fragment shader ignores it.
+/// uv (location 1), colour (location 2), lightmap uv (location 3) and a
+/// per-chunk 0/1 lightmap-enable flag (location 4, replicated per
+/// vertex). Flat chunks carry uv/lm attributes for layout compatibility
+/// only; the flat fragment shader ignores them.
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct Vertex {
     position: [f32; 3],
     uv: [f32; 2],
     color: [f32; 3],
+    lm_uv: [f32; 2],
+    lm_enabled: f32,
 }
 
-/// `std140`-style uniform block: a single `mat4x4<f32>` (64 bytes, naturally
-/// 16-byte aligned). Column-major, matching both `glam::Mat4` and WGSL.
+/// `std140`-style uniform block: a `mat4x4<f32>` plus the lightmap
+/// overbright scale and lighting-mode code, padded to the WGSL uniform
+/// struct size (80 bytes, 16-byte aligned). Column-major matrix,
+/// matching both `glam::Mat4` and WGSL. Both shaders declare this same
+/// block; the flat shader simply never reads the lightmap fields.
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct Uniforms {
     // Flat column-major (`Mat4::to_cols_array`); identical memory layout to
     // the WGSL `mat4x4<f32>` declaration.
     view_proj: [f32; 16],
+    lightmap_scale: f32,
+    lighting_mode: u32,
+    _pad: [f32; 2],
 }
 
 /// Offscreen renderer: renders a scene to an RGBA8 buffer. Used by tests and
@@ -83,6 +203,11 @@ pub struct Renderer {
     bind_group_layout: wgpu::BindGroupLayout,
     texture_bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    lightmap_sampler: wgpu::Sampler,
+    /// Cached scene texture/page uploads, keyed by scene signature.
+    cache: SceneCache,
+    lightmap_scale: f32,
+    lighting_mode: LightingMode,
     /// `min(adapter, device)` limit for texture dimensions, so a request is
     /// rejected here with an error instead of a validation panic in wgpu.
     max_texture_dimension_2d: u32,
@@ -146,7 +271,9 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
         label: Some("engine-render:uniforms-layout"),
         entries: &[wgpu::BindGroupLayoutEntry {
             binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX,
+            // Vertex reads view_proj; the textured fragment shader reads
+            // lightmap_scale, so the shared block is visible to both.
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
@@ -156,6 +283,8 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
         }],
     });
 
+    // Group 1 (per textured draw, cached per texture/page pair): base
+    // texture + repeat sampler, lightmap page + clamp sampler.
     let texture_bind_group_layout =
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("engine-render:texture-layout"),
@@ -172,6 +301,22 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
@@ -248,6 +393,20 @@ fn make_pipeline(
                 offset: (size_of::<[f32; 3]>() + size_of::<[f32; 2]>()) as wgpu::BufferAddress,
                 shader_location: 2,
             },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: (size_of::<[f32; 3]>() + size_of::<[f32; 2]>() + size_of::<[f32; 3]>())
+                    as wgpu::BufferAddress,
+                shader_location: 3,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32,
+                offset: (size_of::<[f32; 3]>()
+                    + size_of::<[f32; 2]>()
+                    + size_of::<[f32; 3]>()
+                    + size_of::<[f32; 2]>()) as wgpu::BufferAddress,
+                shader_location: 4,
+            },
         ],
     };
 
@@ -320,6 +479,36 @@ fn make_sampler(device: &wgpu::Device) -> wgpu::Sampler {
     })
 }
 
+/// Lightmap sampler: linear filtering, clamp-to-edge addressing (atlas
+/// UVs are page-local and must never wrap into a neighbouring region).
+/// Pages are mip-0 only, as with base textures in M2.
+fn make_lightmap_sampler(device: &wgpu::Device) -> wgpu::Sampler {
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("engine-render:lightmap-sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        lod_min_clamp: 0.0,
+        lod_max_clamp: 32.0,
+        compare: None,
+        anisotropy_clamp: 1,
+        border_color: None,
+    })
+}
+
+/// Clamp a user-supplied lightmap scale into a sane range; non-finite
+/// input (NaN/inf) falls back to [`DEFAULT_LIGHTMAP_SCALE`].
+fn sanitize_lightmap_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(0.0, 16.0)
+    } else {
+        DEFAULT_LIGHTMAP_SCALE
+    }
+}
+
 fn make_depth_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("engine-render:depth-target"),
@@ -344,9 +533,14 @@ fn make_uniform_bind_group(
     device: &wgpu::Device,
     bind_group_layout: &wgpu::BindGroupLayout,
     camera: &Camera,
+    lightmap_scale: f32,
+    lighting_mode: LightingMode,
 ) -> (wgpu::Buffer, wgpu::BindGroup) {
     let uniforms = Uniforms {
         view_proj: camera.view_proj().to_cols_array(),
+        lightmap_scale,
+        lighting_mode: lighting_mode.code(),
+        _pad: [0.0; 2],
     };
     let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("engine-render:uniforms"),
@@ -372,55 +566,80 @@ struct UploadedTexture {
     view: wgpu::TextureView,
 }
 
-/// Upload every entry of `scene.textures` as an `Rgba8UnormSrgb` texture
-/// (mip 0 only in M2; the sampler's LOD clamps to the single level).
-/// Malformed entries (zero/oversized dimensions, pixel data whose length
-/// is not exactly `width * height * 4`) upload as `None`, and chunks
-/// referencing them fall back to the flat pipeline.
-///
-/// TODO(M2b): cache uploads across frames keyed by texture identity;
-/// per-call upload here is acceptable for M2 correctness but re-uploads
-/// every texture on every `render` / `render_rgba` call.
-fn upload_textures(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    scene: &RenderScene,
-) -> Vec<Option<UploadedTexture>> {
-    scene
-        .textures
-        .iter()
-        .map(|tex| upload_texture(device, queue, tex))
-        .collect()
-}
-
+/// Upload one base texture as `Rgba8UnormSrgb` (mip 0 only; the sampler's
+/// LOD clamps to the single level, so hardware decodes sRGB→linear on
+/// sample). Malformed entries (zero/oversized dimensions, pixel data
+/// whose length is not exactly `width * height * 4`) upload as `None`,
+/// and chunks referencing them fall back to the flat pipeline.
 fn upload_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     tex: &TextureData,
 ) -> Option<UploadedTexture> {
+    upload_rgba8(
+        device,
+        queue,
+        tex.width,
+        tex.height,
+        &tex.rgba8,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        "engine-render:texture",
+    )
+}
+
+/// Upload one lightmap page as `Rgba8Unorm` — linear, deliberately *not*
+/// sRGB: hardware must not gamma-decode baked luxels (the shader applies
+/// the overbright scale in linear space instead; `docs/RENDERER.md`
+/// §5.5/§7.4). Malformed pages upload as `None` and chunks referencing
+/// them take the white lightmap fallback.
+fn upload_lightmap_page(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    page: &LightmapPage,
+) -> Option<UploadedTexture> {
+    upload_rgba8(
+        device,
+        queue,
+        page.width,
+        page.height,
+        &page.rgba8,
+        wgpu::TextureFormat::Rgba8Unorm,
+        "engine-render:lightmap-page",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_rgba8(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    rgba8: &[u8],
+    format: wgpu::TextureFormat,
+    label: &'static str,
+) -> Option<UploadedTexture> {
     let max_dimension = device.limits().max_texture_dimension_2d;
-    if tex.width == 0 || tex.height == 0 || tex.width > max_dimension || tex.height > max_dimension
-    {
+    if width == 0 || height == 0 || width > max_dimension || height > max_dimension {
         return None;
     }
-    let expected_len = (tex.width as usize)
-        .checked_mul(tex.height as usize)?
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)?
         .checked_mul(4)?;
-    if tex.rgba8.len() != expected_len {
+    if rgba8.len() != expected_len {
         return None;
     }
 
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("engine-render:texture"),
+        label: Some(label),
         size: wgpu::Extent3d {
-            width: tex.width,
-            height: tex.height,
+            width,
+            height,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
         texture_binding_view_dimension: None,
@@ -428,18 +647,18 @@ fn upload_texture(
 
     // `queue.write_texture` accepts tight rows, but pad to the 256-byte
     // copy alignment anyway so the layout is valid on every backend/call.
-    let unpadded_row = tex.width as usize * 4;
+    let unpadded_row = width as usize * 4;
     let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
     let padded_row = unpadded_row.div_ceil(alignment) * alignment;
     let mut padded: Vec<u8> = Vec::new();
     let data: &[u8] = if padded_row == unpadded_row {
-        &tex.rgba8
+        rgba8
     } else {
-        padded.resize(padded_row * tex.height as usize, 0);
-        for row in 0..tex.height as usize {
+        padded.resize(padded_row * height as usize, 0);
+        for row in 0..height as usize {
             let src = row * unpadded_row;
             let dst = row * padded_row;
-            padded[dst..dst + unpadded_row].copy_from_slice(&tex.rgba8[src..src + unpadded_row]);
+            padded[dst..dst + unpadded_row].copy_from_slice(&rgba8[src..src + unpadded_row]);
         }
         &padded
     };
@@ -456,11 +675,11 @@ fn upload_texture(
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(bytes_per_row),
-            rows_per_image: Some(tex.height),
+            rows_per_image: Some(height),
         },
         wgpu::Extent3d {
-            width: tex.width,
-            height: tex.height,
+            width,
+            height,
             depth_or_array_layers: 1,
         },
     );
@@ -468,15 +687,16 @@ fn upload_texture(
     Some(UploadedTexture { texture, view })
 }
 
-/// Per-draw texture bind group (group 1: texture view + shared sampler).
-///
-/// TODO(M2b): cache one bind group per texture instead of creating one
-/// per textured chunk draw.
+/// Per-draw texture bind group (group 1: base texture + repeat sampler,
+/// lightmap page + clamp sampler). Created once per (texture, page)
+/// pair by [`SceneCache`] and reused every frame thereafter.
 fn make_texture_bind_group(
     device: &wgpu::Device,
     texture_bind_group_layout: &wgpu::BindGroupLayout,
     sampler: &wgpu::Sampler,
-    uploaded: &UploadedTexture,
+    lightmap_sampler: &wgpu::Sampler,
+    base_view: &wgpu::TextureView,
+    lightmap_view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("engine-render:texture"),
@@ -484,29 +704,234 @@ fn make_texture_bind_group(
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
-                resource: wgpu::BindingResource::TextureView(&uploaded.view),
+                resource: wgpu::BindingResource::TextureView(base_view),
             },
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: wgpu::BindingResource::Sampler(sampler),
             },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(lightmap_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(lightmap_sampler),
+            },
         ],
     })
+}
+
+/// Cheap identity of everything the upload cache depends on: texture
+/// names/dimensions/pixel lengths, lightmap page dimensions/pixel
+/// lengths, and per-chunk routing (texture index, lightmap page index,
+/// `lm_uv`/`positions`/`indices` lengths — chunk count is implied by
+/// the routing list's length). Pixel *contents* are deliberately not
+/// hashed: replacing a texture in place must change its length, dims,
+/// name or count to invalidate, which is the producer contract the
+/// cache relies on (hashing megabytes of pixels per frame would defeat
+/// the cache's purpose).
+/// `(name, width, height, pixel length)` for one base texture.
+type TextureIdentity = (String, u32, u32, usize);
+/// `(width, height, pixel length)` for one lightmap page.
+type PageIdentity = (u32, u32, usize);
+/// `(texture index, lightmap page index, lm_uv len, positions len,
+/// indices len)` for one chunk.
+type ChunkRouting = (Option<u32>, Option<u32>, usize, usize, usize);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SceneSignature {
+    textures: Vec<TextureIdentity>,
+    lightmap_pages: Vec<PageIdentity>,
+    chunks: Vec<ChunkRouting>,
+}
+
+fn scene_signature(scene: &RenderScene) -> SceneSignature {
+    SceneSignature {
+        textures: scene
+            .textures
+            .iter()
+            .map(|tex| (tex.name.clone(), tex.width, tex.height, tex.rgba8.len()))
+            .collect(),
+        lightmap_pages: scene
+            .lightmap_pages
+            .iter()
+            .map(|page| (page.width, page.height, page.rgba8.len()))
+            .collect(),
+        chunks: scene
+            .chunks
+            .iter()
+            .map(|chunk| {
+                (
+                    chunk.texture,
+                    chunk.lightmap_page,
+                    chunk.lm_uv.len(),
+                    chunk.positions.len(),
+                    chunk.indices.len(),
+                )
+            })
+            .collect(),
+    }
+}
+
+/// The lightmap page a chunk actually samples: `Some(index)` only when
+/// the chunk carries lightmap UVs *and* names a page that uploaded
+/// successfully. Everything else (no page, out-of-range page, malformed
+/// page, empty `lm_uv`) takes the white fallback.
+fn valid_lightmap_page(chunk: &MeshChunk, pages: &[Option<UploadedTexture>]) -> Option<usize> {
+    if chunk.lm_uv.is_empty() {
+        return None;
+    }
+    let index = chunk
+        .lightmap_page
+        .and_then(|page| usize::try_from(page).ok())?;
+    if pages.get(index).is_some_and(Option::is_some) {
+        Some(index)
+    } else {
+        None
+    }
+}
+
+/// Cached GPU uploads for one scene: base textures, lightmap pages, and
+/// one group-1 bind group per (texture, page) pair actually used by a
+/// chunk. Rebuilt only when [`scene_signature`] changes; see
+/// [`SceneCache::ensure`]. Shared by both renderers (one instance each).
+struct SceneCache {
+    signature: Option<SceneSignature>,
+    textures: Vec<Option<UploadedTexture>>,
+    lightmap_pages: Vec<Option<UploadedTexture>>,
+    /// Keyed by `(texture index, lightmap page index)`; `None` page =
+    /// the dummy white page (sampled but ignored via `lm_enabled = 0`).
+    texture_bind_groups: HashMap<(usize, Option<usize>), wgpu::BindGroup>,
+    dummy_lightmap: UploadedTexture,
+    stats: CacheStats,
+}
+
+impl SceneCache {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        // 1x1 opaque white page, bound wherever a chunk has no usable
+        // lightmap. Not counted in `stats.uploads` (not scene data).
+        let dummy_lightmap = upload_rgba8(
+            device,
+            queue,
+            1,
+            1,
+            &[255, 255, 255, 255],
+            wgpu::TextureFormat::Rgba8Unorm,
+            "engine-render:lightmap-dummy",
+        )
+        .expect("1x1 dummy lightmap must upload");
+        Self {
+            signature: None,
+            textures: Vec::new(),
+            lightmap_pages: Vec::new(),
+            texture_bind_groups: HashMap::new(),
+            dummy_lightmap,
+            stats: CacheStats::default(),
+        }
+    }
+
+    /// Upload `scene`'s textures/pages and build their bind groups if
+    /// the scene signature differs from the cached one; otherwise keep
+    /// the existing GPU resources untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn ensure(
+        &mut self,
+        scene: &RenderScene,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture_bind_group_layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        lightmap_sampler: &wgpu::Sampler,
+    ) {
+        let signature = scene_signature(scene);
+        if self.signature.as_ref() == Some(&signature) {
+            return;
+        }
+        self.signature = Some(signature);
+        self.stats.cache_rebuilds += 1;
+
+        let mut textures = Vec::with_capacity(scene.textures.len());
+        for tex in &scene.textures {
+            let uploaded = upload_texture(device, queue, tex);
+            if uploaded.is_some() {
+                self.stats.uploads += 1;
+            }
+            textures.push(uploaded);
+        }
+        self.textures = textures;
+
+        let mut pages = Vec::with_capacity(scene.lightmap_pages.len());
+        for page in &scene.lightmap_pages {
+            let uploaded = upload_lightmap_page(device, queue, page);
+            if uploaded.is_some() {
+                self.stats.uploads += 1;
+            }
+            pages.push(uploaded);
+        }
+        self.lightmap_pages = pages;
+
+        // One bind group per (texture, page) pair the chunks use.
+        self.texture_bind_groups.clear();
+        for chunk in &scene.chunks {
+            let texture_index = chunk
+                .texture
+                .and_then(|index| usize::try_from(index).ok())
+                .filter(|&index| self.textures.get(index).is_some_and(Option::is_some));
+            let Some(texture_index) = texture_index else {
+                continue;
+            };
+            let page_index = valid_lightmap_page(chunk, &self.lightmap_pages);
+            let key = (texture_index, page_index);
+            if self.texture_bind_groups.contains_key(&key) {
+                continue;
+            }
+            let base_view = self.textures[texture_index]
+                .as_ref()
+                .expect("filtered above: textured index has an upload")
+                .view
+                .clone();
+            let lightmap_view = match page_index {
+                Some(page) => self.lightmap_pages[page]
+                    .as_ref()
+                    .expect("valid_lightmap_page: page has an upload")
+                    .view
+                    .clone(),
+                None => self.dummy_lightmap.view.clone(),
+            };
+            let bind_group = make_texture_bind_group(
+                device,
+                texture_bind_group_layout,
+                sampler,
+                lightmap_sampler,
+                &base_view,
+                &lightmap_view,
+            );
+            self.texture_bind_groups.insert(key, bind_group);
+        }
+    }
 }
 
 /// Draw every chunk of `scene` into an already-begun render pass. Shared
 /// by the headless and windowed paths so both present identical geometry.
 ///
 /// A chunk takes the textured pipeline only when its `texture` index is
-/// in range *and* that texture uploaded successfully; otherwise (index
-/// out of range, empty `scene.textures`, malformed texture data) it takes
-/// the flat pipeline with its debug colour. Textured chunks store a white
+/// in range, that texture uploaded successfully, and the cache built a
+/// bind group for its (texture, page) pair; otherwise (index out of
+/// range, empty `scene.textures`, malformed texture data) it takes the
+/// flat pipeline with its debug colour. Textured chunks store a white
 /// vertex colour, so the texture shows its true colours; the textured
 /// fragment shader still multiplies by vertex colour.
 ///
-/// TODO(M2b): buffers and texture bind groups are recreated per call (and
-/// per chunk). Cache them keyed by scene/chunk/texture identity once
-/// per-frame uploads are profiled.
+/// Lightmaps: a chunk whose `lightmap_page` is in range, whose page
+/// uploaded, and whose `lm_uv` is non-empty samples that page
+/// (`lm_enabled = 1`); every other chunk samples the dummy white page
+/// with `lm_enabled = 0`, i.e. a white (1, 1, 1) light term. Flat chunks
+/// never sample a lightmap. Vertex/index buffers are still rebuilt per
+/// draw; only textures/pages/bind groups come from the cache.
+///
+/// TODO: cache vertex/index buffers keyed by chunk identity once
+/// per-frame buffer creation is profiled.
 #[allow(clippy::too_many_arguments)]
 fn draw_chunks(
     pass: &mut wgpu::RenderPass<'_>,
@@ -515,9 +940,7 @@ fn draw_chunks(
     uniform_bind_group: &wgpu::BindGroup,
     flat_pipeline: &wgpu::RenderPipeline,
     textured_pipeline: &wgpu::RenderPipeline,
-    texture_bind_group_layout: &wgpu::BindGroupLayout,
-    uploaded_textures: &[Option<UploadedTexture>],
-    sampler: &wgpu::Sampler,
+    cache: &SceneCache,
 ) {
     for chunk in &scene.chunks {
         if chunk.positions.is_empty() || chunk.indices.is_empty() {
@@ -535,8 +958,14 @@ fn draw_chunks(
         let texture_index = chunk
             .texture
             .and_then(|index| usize::try_from(index).ok())
-            .filter(|&index| uploaded_textures.get(index).is_some_and(Option::is_some));
-        let textured = texture_index.is_some();
+            .filter(|&index| cache.textures.get(index).is_some_and(Option::is_some));
+        let page_index = valid_lightmap_page(chunk, &cache.lightmap_pages);
+        // The cache prebuilt one bind group per (texture, page) pair; a
+        // missing entry (cannot happen while the signature matches) is
+        // a flat fallback, never a panic.
+        let texture_bind_group =
+            texture_index.and_then(|index| cache.texture_bind_groups.get(&(index, page_index)));
+        let textured = texture_bind_group.is_some();
         // Textured chunks show true texture colours (white tint); flat
         // chunks keep their debug colour.
         let color = if textured {
@@ -544,9 +973,10 @@ fn draw_chunks(
         } else {
             chunk.color
         };
+        let lm_enabled = if page_index.is_some() { 1.0 } else { 0.0 };
 
         // Missing/short uv data must not panic: absent entries become
-        // (0, 0), extra entries are ignored.
+        // (0, 0), extra entries are ignored. Same for lightmap UVs.
         let vertices: Vec<Vertex> = chunk
             .positions
             .iter()
@@ -555,6 +985,8 @@ fn draw_chunks(
                 position,
                 uv: chunk.uv.get(index).copied().unwrap_or([0.0, 0.0]),
                 color,
+                lm_uv: chunk.lm_uv.get(index).copied().unwrap_or([0.0, 0.0]),
+                lm_enabled,
             })
             .collect();
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -569,14 +1001,9 @@ fn draw_chunks(
         });
 
         pass.set_bind_group(0, uniform_bind_group, &[]);
-        if let Some(index) = texture_index {
-            let uploaded = uploaded_textures[index]
-                .as_ref()
-                .expect("filtered above: textured index has an upload");
-            let texture_bind_group =
-                make_texture_bind_group(device, texture_bind_group_layout, sampler, uploaded);
+        if let Some(bind_group) = texture_bind_group {
             pass.set_pipeline(textured_pipeline);
-            pass.set_bind_group(1, &texture_bind_group, &[]);
+            pass.set_bind_group(1, bind_group, &[]);
         } else {
             pass.set_pipeline(flat_pipeline);
         }
@@ -617,6 +1044,8 @@ impl Renderer {
 
         let pipelines = build_pipelines(&device, COLOR_FORMAT);
         let sampler = make_sampler(&device);
+        let lightmap_sampler = make_lightmap_sampler(&device);
+        let cache = SceneCache::new(&device, &queue);
 
         Ok(Self {
             instance,
@@ -627,8 +1056,62 @@ impl Renderer {
             bind_group_layout: pipelines.bind_group_layout,
             texture_bind_group_layout: pipelines.texture_bind_group_layout,
             sampler,
+            lightmap_sampler,
+            cache,
+            lightmap_scale: DEFAULT_LIGHTMAP_SCALE,
+            lighting_mode: DEFAULT_LIGHTING_MODE,
             max_texture_dimension_2d,
         })
+    }
+
+    /// Current lightmap overbright scale (see [`DEFAULT_LIGHTMAP_SCALE`]).
+    pub fn lightmap_scale(&self) -> f32 {
+        self.lightmap_scale
+    }
+
+    /// Set the lightmap overbright scale applied to sampled lightmap
+    /// texels of lightmapped chunks. Non-finite values reset to the
+    /// default; finite values clamp to `0.0..=16.0`. Chunks without a
+    /// usable lightmap are unaffected (white light term, no scaling).
+    pub fn set_lightmap_scale(&mut self, scale: f32) {
+        self.lightmap_scale = sanitize_lightmap_scale(scale);
+    }
+
+    /// Current lightmap colour-curve mode (see [`LightingMode`]).
+    pub fn lighting_mode(&self) -> LightingMode {
+        self.lighting_mode
+    }
+
+    /// Set the lightmap colour-curve mode for subsequent renders.
+    /// Uniform-only change: no texture/page re-upload is triggered.
+    pub fn set_lighting_mode(&mut self, mode: LightingMode) {
+        self.lighting_mode = mode;
+    }
+
+    /// Upload-cache counters (see [`CacheStats`]).
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache.stats
+    }
+
+    /// Number of scene textures/pages uploaded to the GPU so far.
+    pub fn uploads(&self) -> u64 {
+        self.cache.stats.uploads
+    }
+
+    /// Number of scene-signature changes that rebuilt the upload cache.
+    pub fn cache_rebuilds(&self) -> u64 {
+        self.cache.stats.cache_rebuilds
+    }
+
+    /// Rebuild the upload cache iff `scene`'s signature changed.
+    fn ensure_scene_cache(&mut self, scene: &RenderScene) {
+        let device = self.device.clone();
+        let queue = self.queue.clone();
+        let layout = self.texture_bind_group_layout.clone();
+        let sampler = self.sampler.clone();
+        let lightmap_sampler = self.lightmap_sampler.clone();
+        self.cache
+            .ensure(scene, &device, &queue, &layout, &sampler, &lightmap_sampler);
     }
 
     /// Render `scene` at `width`x`height` and return tightly packed RGBA8.
@@ -666,11 +1149,16 @@ impl Renderer {
         let depth_texture = make_depth_texture(&self.device, width, height);
         let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let (_uniform_buffer, bind_group) =
-            make_uniform_bind_group(&self.device, &self.bind_group_layout, camera);
-        // Per-call upload for M2 (see `upload_textures` TODO). Kept alive
-        // until after the submission below.
-        let uploaded_textures = upload_textures(&self.device, &self.queue, scene);
+        let (_uniform_buffer, bind_group) = make_uniform_bind_group(
+            &self.device,
+            &self.bind_group_layout,
+            camera,
+            self.lightmap_scale,
+            self.lighting_mode,
+        );
+        // Upload textures/pages only when the scene signature changed;
+        // the cache (and its GPU resources) outlives this call.
+        self.ensure_scene_cache(scene);
 
         let mut encoder = self
             .device
@@ -710,9 +1198,7 @@ impl Renderer {
                 &bind_group,
                 &self.flat_pipeline,
                 &self.textured_pipeline,
-                &self.texture_bind_group_layout,
-                &uploaded_textures,
-                &self.sampler,
+                &self.cache,
             );
         }
 
@@ -815,6 +1301,10 @@ pub struct WindowRenderer {
     bind_group_layout: wgpu::BindGroupLayout,
     texture_bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    lightmap_sampler: wgpu::Sampler,
+    cache: SceneCache,
+    lightmap_scale: f32,
+    lighting_mode: LightingMode,
     config: wgpu::SurfaceConfiguration,
     depth_texture: Option<wgpu::Texture>,
 }
@@ -902,6 +1392,8 @@ impl WindowRenderer {
 
         let pipelines = build_pipelines(&device, format);
         let sampler = make_sampler(&device);
+        let lightmap_sampler = make_lightmap_sampler(&device);
+        let cache = SceneCache::new(&device, &queue);
         let depth_texture = make_depth_texture(&device, width, height);
 
         Ok(Self {
@@ -914,9 +1406,59 @@ impl WindowRenderer {
             bind_group_layout: pipelines.bind_group_layout,
             texture_bind_group_layout: pipelines.texture_bind_group_layout,
             sampler,
+            lightmap_sampler,
+            cache,
+            lightmap_scale: DEFAULT_LIGHTMAP_SCALE,
+            lighting_mode: DEFAULT_LIGHTING_MODE,
             config,
             depth_texture: Some(depth_texture),
         })
+    }
+
+    /// Current lightmap overbright scale (see [`DEFAULT_LIGHTMAP_SCALE`]).
+    pub fn lightmap_scale(&self) -> f32 {
+        self.lightmap_scale
+    }
+
+    /// Set the lightmap overbright scale; see [`Renderer::set_lightmap_scale`].
+    pub fn set_lightmap_scale(&mut self, scale: f32) {
+        self.lightmap_scale = sanitize_lightmap_scale(scale);
+    }
+
+    /// Current lightmap colour-curve mode (see [`LightingMode`]).
+    pub fn lighting_mode(&self) -> LightingMode {
+        self.lighting_mode
+    }
+
+    /// Set the lightmap colour-curve mode; see [`Renderer::set_lighting_mode`].
+    pub fn set_lighting_mode(&mut self, mode: LightingMode) {
+        self.lighting_mode = mode;
+    }
+
+    /// Upload-cache counters (see [`CacheStats`]).
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache.stats
+    }
+
+    /// Number of scene textures/pages uploaded to the GPU so far.
+    pub fn uploads(&self) -> u64 {
+        self.cache.stats.uploads
+    }
+
+    /// Number of scene-signature changes that rebuilt the upload cache.
+    pub fn cache_rebuilds(&self) -> u64 {
+        self.cache.stats.cache_rebuilds
+    }
+
+    /// Rebuild the upload cache iff `scene`'s signature changed.
+    fn ensure_scene_cache(&mut self, scene: &RenderScene) {
+        let device = self.device.clone();
+        let queue = self.queue.clone();
+        let layout = self.texture_bind_group_layout.clone();
+        let sampler = self.sampler.clone();
+        let lightmap_sampler = self.lightmap_sampler.clone();
+        self.cache
+            .ensure(scene, &device, &queue, &layout, &sampler, &lightmap_sampler);
     }
 
     /// Current swap-chain size `(width, height)`.
@@ -1015,11 +1557,16 @@ impl WindowRenderer {
         })?;
         let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let (_uniform_buffer, bind_group) =
-            make_uniform_bind_group(&self.device, &self.bind_group_layout, camera);
-        // Per-call upload for M2 (see `upload_textures` TODO). Kept alive
-        // until after the submission below.
-        let uploaded_textures = upload_textures(&self.device, &self.queue, scene);
+        let (_uniform_buffer, bind_group) = make_uniform_bind_group(
+            &self.device,
+            &self.bind_group_layout,
+            camera,
+            self.lightmap_scale,
+            self.lighting_mode,
+        );
+        // Upload textures/pages only when the scene signature changed;
+        // the cache (and its GPU resources) outlives this call.
+        self.ensure_scene_cache(scene);
 
         let mut encoder = self
             .device
@@ -1059,9 +1606,7 @@ impl WindowRenderer {
                 &bind_group,
                 &self.flat_pipeline,
                 &self.textured_pipeline,
-                &self.texture_bind_group_layout,
-                &uploaded_textures,
-                &self.sampler,
+                &self.cache,
             );
         }
 
@@ -1081,7 +1626,7 @@ impl WindowRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_core::scene::{Camera, MeshChunk, RenderScene, TextureData};
+    use engine_core::scene::{Camera, LightmapPage, MeshChunk, RenderScene, TextureData};
     use glam::Vec3;
 
     const SIZE: u32 = 64;
@@ -1175,6 +1720,54 @@ mod tests {
                 0, 0, 255, 255, 255, 255, 255, 255,
             ],
         }
+    }
+
+    /// 1x1 solid-grey base texture.
+    fn solid_texture(name: &str, value: u8) -> TextureData {
+        TextureData {
+            name: name.to_string(),
+            width: 1,
+            height: 1,
+            rgba8: vec![value, value, value, 255],
+        }
+    }
+
+    /// 1x1 solid-grey lightmap page (linear bytes; alpha unused).
+    fn solid_lightmap_page(value: u8) -> LightmapPage {
+        LightmapPage {
+            width: 1,
+            height: 1,
+            rgba8: vec![value, value, value, 255],
+        }
+    }
+
+    /// Textured quad (texture 0, white base tint) with configurable
+    /// lightmap routing. LM UVs sit at the page centre so any page size
+    /// samples the intended texel(s).
+    fn lightmapped_quad(lightmap_page: Option<u32>, with_lm_uv: bool) -> MeshChunk {
+        let mut chunk = quad_at(10.0, 5.0, [1.0, 0.0, 0.0], quad_uvs(), Some(0));
+        chunk.lightmap_page = lightmap_page;
+        if with_lm_uv {
+            chunk.lm_uv = vec![[0.5, 0.5]; 4];
+        }
+        chunk
+    }
+
+    /// sRGB byte back to linear intensity (for brightness-ratio checks
+    /// that must hold in linear space, not in encoded bytes).
+    fn srgb_to_linear(byte: u8) -> f32 {
+        let c = f32::from(byte) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    /// Mean linear intensity of the centre pixel's RGB channels.
+    fn centre_linear(image: &[u8]) -> f32 {
+        let px = center(image);
+        (srgb_to_linear(px[0]) + srgb_to_linear(px[1]) + srgb_to_linear(px[2])) / 3.0
     }
 
     fn assert_dominant(pixel: [u8; 4], channel: usize, label: &str) {
@@ -1364,6 +1957,7 @@ mod tests {
         let scene = RenderScene {
             chunks: vec![quad_at(10.0, 5.0, [0.0, 0.0, 0.0], quad_uvs(), Some(0))],
             textures: vec![texture_2x2()],
+            ..Default::default()
         };
         let image = renderer
             .render_rgba(&scene, &camera_looking_plus_x(), SIZE, SIZE)
@@ -1415,6 +2009,7 @@ mod tests {
         let scene = RenderScene {
             chunks: vec![quad_at(10.0, 5.0, [1.0, 0.0, 0.0], quad_uvs(), Some(0))],
             textures: vec![grey],
+            ..Default::default()
         };
         let image = renderer
             .render_rgba(&scene, &camera_looking_plus_x(), SIZE, SIZE)
@@ -1447,6 +2042,7 @@ mod tests {
         let scene = RenderScene {
             chunks: vec![chunk],
             textures: Vec::new(),
+            ..Default::default()
         };
         let image = renderer
             .render_rgba(&scene, &camera_looking_plus_x(), SIZE, SIZE)
@@ -1463,6 +2059,7 @@ mod tests {
         let scene = RenderScene {
             chunks: vec![chunk],
             textures: vec![texture_2x2()],
+            ..Default::default()
         };
         let image = renderer
             .render_rgba(&scene, &camera_looking_plus_x(), SIZE, SIZE)
@@ -1484,6 +2081,7 @@ mod tests {
                 height: 2,
                 rgba8: vec![255, 0, 0],
             }],
+            ..Default::default()
         };
         let image = renderer
             .render_rgba(&scene, &camera_looking_plus_x(), SIZE, SIZE)
@@ -1518,6 +2116,7 @@ mod tests {
                 Some(0),
             )],
             textures: vec![red],
+            ..Default::default()
         };
         let image = renderer
             .render_rgba(&scene, &camera_looking_plus_x(), SIZE, SIZE)
@@ -1543,5 +2142,393 @@ mod tests {
             centre[1] > 180 && centre[0] < 80,
             "oversized-uv flat triangle should still render (green), got {centre:?}"
         );
+    }
+
+    #[test]
+    fn scene_signature_tracks_lengths_counts_and_routing() {
+        // Pure-CPU: runnable even without a GPU.
+        let scene = RenderScene {
+            chunks: vec![lightmapped_quad(Some(0), true)],
+            textures: vec![solid_texture("test-sig", 128)],
+            lightmap_pages: vec![solid_lightmap_page(255)],
+        };
+        let signature = scene_signature(&scene);
+        assert_eq!(signature, scene_signature(&scene.clone()));
+
+        // Texture pixel-length change (the cache test's mutation).
+        let mut mutated = scene.clone();
+        mutated.textures[0].rgba8.pop();
+        assert_ne!(signature, scene_signature(&mutated));
+
+        // Lightmap page-count change. Pixel *contents* at equal length
+        // are intentionally not part of the identity (see signature doc).
+        let mut mutated = scene.clone();
+        mutated.lightmap_pages.push(solid_lightmap_page(0));
+        assert_ne!(signature, scene_signature(&mutated));
+
+        // Chunk lightmap routing change.
+        let mut mutated = scene.clone();
+        mutated.chunks[0].lightmap_page = Some(7);
+        assert_ne!(signature, scene_signature(&mutated));
+    }
+
+    #[test]
+    fn white_lightmap_page_leaves_textured_surface_unchanged() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        // Mid-grey base (not white) so the test distinguishes clamping
+        // the scaled *light* term (white page stays white) from
+        // clamping only the final output (which would brighten the
+        // grey base under the default scale of 2.0).
+        let grey_base = || solid_texture("test-lm-white-base", 128);
+        let unlit = RenderScene {
+            chunks: vec![lightmapped_quad(None, false)],
+            textures: vec![grey_base()],
+            ..Default::default()
+        };
+        let lit = RenderScene {
+            chunks: vec![lightmapped_quad(Some(0), true)],
+            textures: vec![grey_base()],
+            lightmap_pages: vec![solid_lightmap_page(255)],
+        };
+        let camera = camera_looking_plus_x();
+        let unlit_image = renderer
+            .render_rgba(&unlit, &camera, SIZE, SIZE)
+            .expect("render should succeed");
+        let lit_image = renderer
+            .render_rgba(&lit, &camera, SIZE, SIZE)
+            .expect("render should succeed");
+        let unlit_centre = center(&unlit_image);
+        let lit_centre = center(&lit_image);
+        for (channel, (&unlit_value, &lit_value)) in unlit_centre
+            .iter()
+            .zip(lit_centre.iter())
+            .enumerate()
+            .take(3)
+        {
+            assert!(
+                (100..=160).contains(&unlit_value),
+                "unlit grey base channel {channel} = {unlit_value}, want ~128"
+            );
+            let diff = (i32::from(lit_value) - i32::from(unlit_value)).abs();
+            assert!(
+                diff <= 3,
+                "white lightmap must not change channel {channel}: unlit {unlit_centre:?} vs lit {lit_centre:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fifty_percent_grey_lightmap_halves_brightness_at_unit_scale() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        // Pin the overbright scale to 1.0 to isolate the multiply: at
+        // the default 2.0 a 0.5 luxel saturates `clamp(0.5 * 2) = 1`
+        // and is (correctly, by design) no longer half. Mode is pinned
+        // to Linear because this test measures the linear multiply; the
+        // default GammaSpace curve is pinned by its own test below.
+        renderer.set_lightmap_scale(1.0);
+        renderer.set_lighting_mode(LightingMode::Linear);
+
+        let camera = camera_looking_plus_x();
+        let unlit = RenderScene {
+            chunks: vec![lightmapped_quad(None, false)],
+            textures: vec![solid_texture("test-lm-grey-base", 255)],
+            ..Default::default()
+        };
+        let grey_lit = RenderScene {
+            chunks: vec![lightmapped_quad(Some(0), true)],
+            textures: vec![solid_texture("test-lm-grey-base", 255)],
+            lightmap_pages: vec![solid_lightmap_page(128)],
+        };
+        let unlit_image = renderer
+            .render_rgba(&unlit, &camera, SIZE, SIZE)
+            .expect("render should succeed");
+        let grey_image = renderer
+            .render_rgba(&grey_lit, &camera, SIZE, SIZE)
+            .expect("render should succeed");
+
+        let unlit_linear = centre_linear(&unlit_image);
+        let grey_linear = centre_linear(&grey_image);
+        assert!(
+            unlit_linear > 0.9,
+            "white base without lightmap should be ~1.0 linear, got {unlit_linear}"
+        );
+        let ratio = grey_linear / unlit_linear;
+        assert!(
+            (0.38..=0.62).contains(&ratio),
+            "50% grey lightmap at scale 1.0 should give ~0.5x brightness (linear), got ratio {ratio} \
+             (unlit {unlit_linear}, grey {grey_linear}, centre {:?})",
+            center(&grey_image)
+        );
+        // Encoded-byte sanity: sRGB(0.5 linear) is ~188, well below 255
+        // and well above the double-gamma mistake (~128).
+        let px = center(&grey_image);
+        for (channel, &value) in px.iter().enumerate().take(3) {
+            assert!(
+                (165..=215).contains(&value),
+                "grey-lit channel {channel} = {value}, want sRGB-encoded ~188"
+            );
+        }
+    }
+
+    #[test]
+    fn default_overbright_scale_doubles_dark_lightmap_and_clamps_white() {
+        let Some(renderer) = try_renderer() else {
+            return;
+        };
+        assert_eq!(
+            renderer.lightmap_scale(),
+            DEFAULT_LIGHTMAP_SCALE,
+            "fresh renderer must default to the overbright scale"
+        );
+        assert_eq!(DEFAULT_LIGHTMAP_SCALE, 2.0);
+
+        let camera = camera_looking_plus_x();
+        // Each case uses a fresh renderer: swapping page *contents* at
+        // equal length/dims is outside the cache signature's identity
+        // contract (see `scene_signature`), so a same-renderer second
+        // render would correctly reuse the first page's upload. The
+        // producer contract is: changed pixels arrive with a changed
+        // length, dims, name or count.
+        let render_with_page = |page_value: u8| -> Option<f32> {
+            let mut fresh_renderer = try_renderer()?;
+            // This test pins the Linear-mode overbright arithmetic; the
+            // default GammaSpace mode has its own numeric test below.
+            fresh_renderer.set_lighting_mode(LightingMode::Linear);
+            let scene = RenderScene {
+                chunks: vec![lightmapped_quad(Some(0), true)],
+                textures: vec![solid_texture("test-lm-overbright-base", 255)],
+                lightmap_pages: vec![solid_lightmap_page(page_value)],
+            };
+            let image = fresh_renderer
+                .render_rgba(&scene, &camera, SIZE, SIZE)
+                .expect("render should succeed");
+            Some(centre_linear(&image))
+        };
+
+        // White page: clamp(1.0 * 2.0) = 1.0, so still fully lit.
+        let Some(white_linear) = render_with_page(255) else {
+            return;
+        };
+        assert!(
+            white_linear > 0.95,
+            "white page at default scale should stay ~1.0 linear, got {white_linear}"
+        );
+        // Quarter-grey page: clamp((64/255) * 2.0) ~= 0.5 linear.
+        let Some(quarter_linear) = render_with_page(64) else {
+            return;
+        };
+        let ratio = quarter_linear / white_linear;
+        assert!(
+            (0.38..=0.62).contains(&ratio),
+            "quarter-grey page at default scale 2.0 should give ~0.5x the white-page brightness, got ratio {ratio}"
+        );
+    }
+
+    #[test]
+    fn lightmap_page_out_of_range_and_empty_lm_uv_fall_back_to_white() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        // A black page is present in every scene: if any case below
+        // wrongly sampled it, the centre would go black instead of
+        // staying at the white fallback.
+        let cases: [(&str, MeshChunk); 3] = [
+            ("page index out of range", lightmapped_quad(Some(99), true)),
+            (
+                "empty lm_uv with a valid page",
+                lightmapped_quad(Some(0), false),
+            ),
+            ("no page selected", lightmapped_quad(None, true)),
+        ];
+        let camera = camera_looking_plus_x();
+        for (label, chunk) in cases {
+            let scene = RenderScene {
+                chunks: vec![chunk],
+                textures: vec![solid_texture("test-lm-fallback-base", 255)],
+                lightmap_pages: vec![solid_lightmap_page(0)],
+            };
+            let image = renderer
+                .render_rgba(&scene, &camera, SIZE, SIZE)
+                .unwrap_or_else(|e| panic!("{label}: render should succeed, got {e:?}"));
+            let centre = center(&image);
+            assert!(
+                centre[0] > 250 && centre[1] > 250 && centre[2] > 250,
+                "{label}: should fall back to white light (no panic, no black page), got {centre:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn upload_cache_reuses_textures_across_identical_renders() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let scene = RenderScene {
+            chunks: vec![lightmapped_quad(Some(0), true)],
+            textures: vec![solid_texture("test-cache", 255)],
+            lightmap_pages: vec![solid_lightmap_page(255)],
+        };
+        let camera = camera_looking_plus_x();
+
+        renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("first render should succeed");
+        // One base texture + one lightmap page, uploaded once.
+        assert_eq!(
+            renderer.cache_stats(),
+            CacheStats {
+                uploads: 2,
+                cache_rebuilds: 1
+            },
+            "first render uploads each texture/page exactly once"
+        );
+
+        renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("second render should succeed");
+        assert_eq!(
+            renderer.cache_rebuilds(),
+            1,
+            "identical scene must not rebuild"
+        );
+        assert_eq!(renderer.uploads(), 2, "identical scene must not re-upload");
+        assert_eq!(
+            renderer.cache_stats().uploads,
+            renderer.uploads(),
+            "accessor and stats struct must agree"
+        );
+
+        // Mutating a texture's pixel length changes the signature.
+        let mut malformed = scene.clone();
+        malformed.textures[0].rgba8.pop();
+        renderer
+            .render_rgba(&malformed, &camera, SIZE, SIZE)
+            .expect("malformed-texture render should still succeed (flat fallback)");
+        assert_eq!(
+            renderer.cache_rebuilds(),
+            2,
+            "texture length mutation must rebuild the cache"
+        );
+        assert_eq!(
+            renderer.uploads(),
+            3,
+            "rebuild re-uploads the still-valid page (+1); the malformed texture uploads nothing"
+        );
+
+        // Mutating the lightmap page count changes the signature and
+        // re-uploads the whole scene (1 texture + 2 pages).
+        let mut more_pages = scene.clone();
+        more_pages.lightmap_pages.push(solid_lightmap_page(255));
+        renderer
+            .render_rgba(&more_pages, &camera, SIZE, SIZE)
+            .expect("extra-page render should succeed");
+        assert_eq!(
+            renderer.cache_rebuilds(),
+            3,
+            "page-count mutation must rebuild the cache"
+        );
+        assert_eq!(
+            renderer.uploads(),
+            6,
+            "rebuild re-uploads every texture/page (1 texture + 2 pages on top of the previous 3)"
+        );
+    }
+
+    #[test]
+    fn lighting_mode_codes_roundtrip_and_default_is_gamma_space() {
+        // Pure-CPU: runnable even without a GPU.
+        assert_eq!(LightingMode::from_code(0), Some(LightingMode::Linear));
+        assert_eq!(LightingMode::from_code(1), Some(LightingMode::GammaSpace));
+        assert_eq!(
+            LightingMode::from_code(2),
+            Some(LightingMode::GammaLightmap)
+        );
+        assert_eq!(LightingMode::from_code(3), None);
+        assert_eq!(DEFAULT_LIGHTING_MODE, LightingMode::GammaSpace);
+        assert_eq!(LightingMode::default(), DEFAULT_LIGHTING_MODE);
+    }
+
+    /// Pins the default GammaSpace (Source DX9 gamma-space) curve with
+    /// known inputs. Expected values computed offline from the shader
+    /// formula (sRGB decode/encode are the hardware piecewise curves;
+    /// the 2.2 exponents are the DX9 gamma approximations):
+    ///
+    /// - T = sRGB 128 (A_lin ≈ 0.2159, A_g ≈ 0.4977), L = 0.502 linear
+    ///   (page byte 128; L_g ≈ 0.731), scale 2.0: light saturates to 1,
+    ///   display = A_g = 0.4977 → byte ≈ 128. Band ±6 for the
+    ///   2.2-vs-sRGB curve mismatch and filtering.
+    /// - Unlit (no lightmap) at any mode/scale: byte 128 (full
+    ///   brightness, no gamma maths applied).
+    /// - T = 128, L = 0.2 (page byte 51, L_g ≈ 0.4809): scales
+    ///   0.5/1.0/2.0 display at ≈ 24 / 59 / 123 — strictly increasing.
+    #[test]
+    fn gamma_space_mode_pins_source_curve_and_scale_is_monotonic() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        assert_eq!(renderer.lighting_mode(), LightingMode::GammaSpace);
+        let camera = camera_looking_plus_x();
+
+        let assert_centre_in = |image: &[u8], lo: u8, hi: u8, label: &str| {
+            let px = center(image);
+            for (channel, &value) in px.iter().enumerate().take(3) {
+                assert!(
+                    (lo..=hi).contains(&value),
+                    "{label}: channel {channel} = {value}, want {lo}..={hi} (centre {px:?})"
+                );
+            }
+        };
+
+        // Unlit fallback: full authored brightness in the default mode.
+        let unlit = RenderScene {
+            chunks: vec![lightmapped_quad(None, false)],
+            textures: vec![solid_texture("test-gammaspace-base", 128)],
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&unlit, &camera, SIZE, SIZE)
+            .expect("unlit render should succeed");
+        assert_centre_in(&image, 122, 134, "unlit mid-grey at default mode");
+
+        // L = 0.5 (page byte 128) at the default scale 2.0: saturates.
+        let half_lit = RenderScene {
+            chunks: vec![lightmapped_quad(Some(0), true)],
+            textures: vec![solid_texture("test-gammaspace-base", 128)],
+            lightmap_pages: vec![solid_lightmap_page(128)],
+        };
+        let image = renderer
+            .render_rgba(&half_lit, &camera, SIZE, SIZE)
+            .expect("half-lit render should succeed");
+        assert_centre_in(&image, 122, 134, "L=0.5 gamma-space at scale 2.0");
+
+        // Monotonicity in lightmap_scale at L = 0.2 (page byte 51) on a
+        // fresh renderer (same-length page content swaps are outside
+        // the upload-cache signature, per its documented contract).
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let scene = RenderScene {
+            chunks: vec![lightmapped_quad(Some(0), true)],
+            textures: vec![solid_texture("test-gammaspace-base", 128)],
+            lightmap_pages: vec![solid_lightmap_page(51)],
+        };
+        let mut previous: i32 = -1;
+        for (scale, lo, hi) in [(0.5f32, 19u8, 30u8), (1.0, 52, 66), (2.0, 117, 129)] {
+            renderer.set_lightmap_scale(scale);
+            let image = renderer
+                .render_rgba(&scene, &camera, SIZE, SIZE)
+                .expect("monotonic render should succeed");
+            assert_centre_in(&image, lo, hi, "L=0.2 gamma-space scale sweep");
+            let value = i32::from(center(&image)[0]);
+            assert!(
+                value > previous,
+                "output must increase with lightmap_scale: scale {scale} gave {value}, previous {previous}"
+            );
+            previous = value;
+        }
     }
 }

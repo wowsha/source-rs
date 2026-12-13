@@ -7,6 +7,7 @@
 use thiserror::Error;
 
 pub mod geometry;
+pub mod lightmap;
 
 #[derive(Debug, Error)]
 pub enum WorldError {
@@ -17,3 +18,4 @@ pub enum WorldError {
 }
 
 pub use geometry::{WorldStats, build_scene, build_scene_with_stats};
+pub use lightmap::{LIGHTMAP_PADDING, LIGHTMAP_PAGE_SIZE};
