@@ -61,6 +61,15 @@ pub const LUMP_FACES_HDR: usize = 58;
 /// `docs/FORMATS.md` §1.2). Leaf ambient light cubes (lumps
 /// 51/52/55/56) are deliberately not exposed yet — later milestone.
 pub const LUMP_LIGHTING_HDR: usize = 53;
+/// World lights (`dworldlight_t`, lump 15; HDR twin lump 54). VRAD's
+/// per-light records for prop/dynamic lighting: origin, intensity,
+/// normal, emission type/style, spot cone, radius and the
+/// constant/linear/quadratic attenuation triple. Version 0 records
+/// are 88 bytes; version 1 records are 100 bytes with an extra
+/// shadow-cast offset vector after `normal` (SDK `bspfile.h`,
+/// verified on shipped HL2 v20 bytes: lump version 0, 88-byte stride).
+pub const LUMP_WORLDLIGHTS: usize = 15;
+pub const LUMP_WORLDLIGHTS_HDR: usize = 54;
 /// Displacement infos (`ddispinfo_t`, 176 bytes; `docs/FORMATS.md` §2.9).
 pub const LUMP_DISPINFO: usize = 26;
 /// Per-sample displacement lightmap alpha bytes (lump 32). Empty in all
@@ -516,6 +525,59 @@ impl DLeaf {
     pub fn flags(&self) -> i16 {
         ((self.area_flags >> 9) & 0x007f) as i16
     }
+}
+
+/// `dworldlight_t` emission types (`emittype_t`, SDK `bspfile.h`):
+/// surface (area) light, point light, spotlight, directional sky
+/// light, Quake-style linear-falloff light, and spherical sky ambient.
+pub const DWORLD_LIGHT_SURFACE: i32 = 0;
+pub const DWORLD_LIGHT_POINT: i32 = 1;
+pub const DWORLD_LIGHT_SPOTLIGHT: i32 = 2;
+pub const DWORLD_LIGHT_SKY: i32 = 3;
+pub const DWORLD_LIGHT_QUAKE: i32 = 4;
+pub const DWORLD_LIGHT_SKY_AMBIENT: i32 = 5;
+/// `DWL_FLAGS_INAMBIENTCUBE`: the light was already baked into the
+/// per-leaf ambient cubes, so prop lighting must not add it again
+/// when leaf ambient samples exist.
+pub const DWORLD_LIGHT_FLAG_IN_AMBIENT_CUBE: i32 = 0x01;
+
+/// One `dworldlight_t` record (lumps 15/54), normalised to owned
+/// fields because the two lump versions have different strides
+/// (88 bytes v0; v1 inserts `shadow_cast_offset` after `normal`,
+/// making 100 bytes — `shadow_cast_offset` is zero for v0). All
+/// fields are preserved verbatim: consumers apply their own fixups
+/// (e.g. deriving an effective radius from the attenuation triple
+/// when `radius == 0`, or the all-zero-attenuation point/spot
+/// default) at lighting time, never at parse time. Intensities are
+/// linear HDR values in shipped files (the HDR lump is preferred by
+/// [`BspFile::world_lights`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DWorldLight {
+    pub origin: [f32; 3],
+    pub intensity: [f32; 3],
+    pub normal: [f32; 3],
+    /// Present only in lump-version-1 records; `[0.0; 3]` for v0.
+    pub shadow_cast_offset: [f32; 3],
+    pub cluster: i32,
+    /// One of the `DWORLD_LIGHT_*` emission types.
+    pub light_type: i32,
+    /// Light style index (`>= 0` scales intensity by the style).
+    pub style: i32,
+    /// Spot penumbra start/end cosines (`emit_spotlight` only).
+    pub stopdot: f32,
+    pub stopdot2: f32,
+    pub exponent: f32,
+    /// Cutoff distance; `0.0` means "derive from attenuation".
+    pub radius: f32,
+    /// Falloff: `1 / (constant_attn + linear_attn*d + quadratic_attn*d^2)`.
+    pub constant_attn: f32,
+    pub linear_attn: f32,
+    pub quadratic_attn: f32,
+    /// `DWORLD_LIGHT_FLAG_*` bits.
+    pub flags: i32,
+    pub texinfo: i32,
+    /// Entity index this light is relative to (`-1` = world).
+    pub owner: i32,
 }
 
 /// `dbrush_t` (lump 18, 12 bytes): a convex brush volume, the unit
@@ -1460,6 +1522,77 @@ impl<'a> BspFile<'a> {
             });
         }
         Ok(leaves)
+    }
+
+    /// World lights (lump 54 HDR preferred, else lump 15), normalised
+    /// to owned [`DWorldLight`] records like [`BspFile::leaves`]: the
+    /// lump version selects the stride (v0 = 88 bytes, v1 = 100 bytes
+    /// with a shadow-cast offset after `normal`). An unknown version
+    /// or a length that is not a multiple of the stride is a typed
+    /// error naming the chosen lump — never a panic. Empty lumps
+    /// yield an empty vec. These records feed prop/dynamic lighting
+    /// later; the world builder currently only counts them.
+    pub fn world_lights(&self) -> Result<Vec<DWorldLight>, BspError> {
+        let hdr = self.lump_bytes(LUMP_WORLDLIGHTS_HDR)?;
+        let (lump, bytes) = if hdr.is_empty() {
+            (LUMP_WORLDLIGHTS, self.lump_bytes(LUMP_WORLDLIGHTS)?)
+        } else {
+            (LUMP_WORLDLIGHTS_HDR, hdr)
+        };
+        let version = self.lumps[lump].version;
+        let stride: usize = match version {
+            0 => 88,
+            1 => 100,
+            other => {
+                return Err(BspError::InvalidLumpData {
+                    lump,
+                    message: format!("unsupported worldlight lump version {other}"),
+                });
+            }
+        };
+        if bytes.len() % stride != 0 {
+            return Err(BspError::InvalidLumpLength {
+                lump,
+                length: bytes.len() as u32,
+                record_size: stride,
+            });
+        }
+        let f32_at = |rec: &[u8], off: usize| {
+            f32::from_le_bytes([rec[off], rec[off + 1], rec[off + 2], rec[off + 3]])
+        };
+        let i32_at = |rec: &[u8], off: usize| {
+            i32::from_le_bytes([rec[off], rec[off + 1], rec[off + 2], rec[off + 3]])
+        };
+        let mut lights = Vec::with_capacity(bytes.len() / stride);
+        for rec in bytes.chunks_exact(stride) {
+            let vec3_at =
+                |off: usize| [f32_at(rec, off), f32_at(rec, off + 4), f32_at(rec, off + 8)];
+            let (shadow_cast_offset, base) = if version == 1 {
+                (vec3_at(36), 48usize)
+            } else {
+                ([0.0; 3], 36usize)
+            };
+            lights.push(DWorldLight {
+                origin: vec3_at(0),
+                intensity: vec3_at(12),
+                normal: vec3_at(24),
+                shadow_cast_offset,
+                cluster: i32_at(rec, base),
+                light_type: i32_at(rec, base + 4),
+                style: i32_at(rec, base + 8),
+                stopdot: f32_at(rec, base + 12),
+                stopdot2: f32_at(rec, base + 16),
+                exponent: f32_at(rec, base + 20),
+                radius: f32_at(rec, base + 24),
+                constant_attn: f32_at(rec, base + 28),
+                linear_attn: f32_at(rec, base + 32),
+                quadratic_attn: f32_at(rec, base + 36),
+                flags: i32_at(rec, base + 40),
+                texinfo: i32_at(rec, base + 44),
+                owner: i32_at(rec, base + 48),
+            });
+        }
+        Ok(lights)
     }
 
     /// Per-leaf face indices (lump 16, `u16` per entry): leaf `i`
@@ -3164,6 +3297,129 @@ mod tests {
         assert!(bsp.leaves().expect("empty leaves").is_empty());
         assert!(bsp.brushes().expect("empty brushes").is_empty());
         assert!(bsp.nodes().expect("empty nodes").is_empty());
+    }
+
+    // ---------- world lights (dworldlight_t) ----------
+
+    fn worldlight_record(version: u32, origin_x: f32) -> Vec<u8> {
+        let stride = if version == 1 { 100 } else { 88 };
+        let mut rec = vec![0u8; stride];
+        let put_f = |rec: &mut [u8], off: usize, v: f32| {
+            rec[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let put_i = |rec: &mut [u8], off: usize, v: i32| {
+            rec[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        for (i, v) in [origin_x, 2.0, 3.0].iter().enumerate() {
+            put_f(&mut rec, i * 4, *v);
+        }
+        for (i, v) in [10.0, 20.0, 30.0].iter().enumerate() {
+            put_f(&mut rec, 12 + i * 4, *v);
+        }
+        for (i, v) in [0.0, 0.0, 1.0].iter().enumerate() {
+            put_f(&mut rec, 24 + i * 4, *v);
+        }
+        let base = if version == 1 {
+            for (i, v) in [7.0, 8.0, 9.0].iter().enumerate() {
+                put_f(&mut rec, 36 + i * 4, *v);
+            }
+            48
+        } else {
+            36
+        };
+        put_i(&mut rec, base, -1); // cluster
+        put_i(&mut rec, base + 4, DWORLD_LIGHT_SPOTLIGHT);
+        put_i(&mut rec, base + 8, 3); // style
+        put_f(&mut rec, base + 12, 0.5);
+        put_f(&mut rec, base + 16, 0.25);
+        put_f(&mut rec, base + 20, 2.0);
+        put_f(&mut rec, base + 24, 512.0);
+        put_f(&mut rec, base + 28, 0.1);
+        put_f(&mut rec, base + 32, 0.01);
+        put_f(&mut rec, base + 36, 0.001);
+        put_i(&mut rec, base + 40, DWORLD_LIGHT_FLAG_IN_AMBIENT_CUBE);
+        put_i(&mut rec, base + 44, 17);
+        put_i(&mut rec, base + 48, -1);
+        rec
+    }
+
+    #[test]
+    fn world_lights_round_trip_v0_v1_and_hdr_preference() {
+        for version in [0u32, 1] {
+            let bytes = assemble_versioned_lumps(&[(
+                LUMP_WORLDLIGHTS,
+                version,
+                worldlight_record(version, 1.0),
+            )]);
+            let bsp = BspFile::parse(&bytes).expect("worldlight bsp");
+            let lights = bsp.world_lights().expect("world lights");
+            assert_eq!(lights.len(), 1);
+            let light = lights[0];
+            assert_eq!(light.origin, [1.0, 2.0, 3.0]);
+            assert_eq!(light.intensity, [10.0, 20.0, 30.0]);
+            assert_eq!(light.normal, [0.0, 0.0, 1.0]);
+            assert_eq!(
+                light.shadow_cast_offset,
+                if version == 1 {
+                    [7.0, 8.0, 9.0]
+                } else {
+                    [0.0; 3]
+                }
+            );
+            assert_eq!(light.cluster, -1);
+            assert_eq!(light.light_type, DWORLD_LIGHT_SPOTLIGHT);
+            assert_eq!(light.style, 3);
+            assert_eq!(light.stopdot, 0.5);
+            assert_eq!(light.stopdot2, 0.25);
+            assert_eq!(light.exponent, 2.0);
+            assert_eq!(light.radius, 512.0);
+            assert_eq!(light.constant_attn, 0.1);
+            assert_eq!(light.linear_attn, 0.01);
+            assert_eq!(light.quadratic_attn, 0.001);
+            assert_eq!(light.flags, DWORLD_LIGHT_FLAG_IN_AMBIENT_CUBE);
+            assert_eq!(light.texinfo, 17);
+            assert_eq!(light.owner, -1);
+        }
+        // HDR lump (54) wins over LDR (15) when both are present.
+        let bytes = assemble_versioned_lumps(&[
+            (LUMP_WORLDLIGHTS, 0, worldlight_record(0, 1.0)),
+            (LUMP_WORLDLIGHTS_HDR, 0, worldlight_record(0, 42.0)),
+        ]);
+        let bsp = BspFile::parse(&bytes).expect("hdr preference bsp");
+        let lights = bsp.world_lights().expect("hdr world lights");
+        assert_eq!(lights.len(), 1);
+        assert_eq!(lights[0].origin[0], 42.0, "HDR lump preferred");
+        // Empty lumps view as no lights.
+        let empty = make_empty_bsp();
+        let bsp = BspFile::parse(&empty).expect("empty bsp");
+        assert!(bsp.world_lights().expect("empty lights").is_empty());
+    }
+
+    #[test]
+    fn world_lights_malformed_are_typed_errors() {
+        // Truncated v0 record (89 bytes): not a multiple of 88.
+        let mut rec = worldlight_record(0, 1.0);
+        rec.push(0);
+        let bytes = assemble_versioned_lumps(&[(LUMP_WORLDLIGHTS, 0, rec)]);
+        let bsp = BspFile::parse(&bytes).expect("parseable container");
+        assert!(matches!(
+            bsp.world_lights(),
+            Err(BspError::InvalidLumpLength {
+                lump: LUMP_WORLDLIGHTS,
+                length: 89,
+                record_size: 88
+            })
+        ));
+        // Unknown lump version.
+        let bytes = assemble_versioned_lumps(&[(LUMP_WORLDLIGHTS, 9, worldlight_record(0, 1.0))]);
+        let bsp = BspFile::parse(&bytes).expect("parseable container");
+        assert!(matches!(
+            bsp.world_lights(),
+            Err(BspError::InvalidLumpData {
+                lump: LUMP_WORLDLIGHTS,
+                ..
+            })
+        ));
     }
 
     // ---------- face lightmap fields + lighting lumps ----------

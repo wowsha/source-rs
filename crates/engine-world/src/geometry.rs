@@ -108,7 +108,9 @@
 //! camera-facing (SCREEN_ALIGNED_VERTICAL, per-record sway
 //! included) — a per-frame billboard the static scene cannot
 //! express; expanding sprites camera-facing (or re-emitting with
-//! camera yaw) remains M7b renderer work. Two cheap v1 fixes on
+//! camera yaw) remains renderer work. The chunks are tagged
+//! [`SurfaceKind::Sprite`] (M7b) so the renderer can camera-face
+//! them per frame from this same static data. Two cheap v1 fixes on
 //! top of the yaw-free quad: the origin is lifted 0.5u along the
 //! paired surface normal (face plane via the record's leaf +
 //! LEAFFACES; +Z fallback) so quads do not z-fight the surface,
@@ -152,8 +154,35 @@
 //!   orange `TOOLS/TOOLSTRIGGER` plane bug).
 //! - **Fog**: the selected `env_fog_controller` populates
 //!   `RenderScene.fog` (master spawnflag wins, else first enabled,
-//!   else `None`; colour normalised to 0..1). `env_tonemap_controller`
-//!   / `color_correction` presence is noted only (logged, not applied).
+//!   else `None`; colour normalised to 0..1). `color_correction`
+//!   presence is noted only (logged, not applied).
+//! - **Sun / tonemap / light environment (M7b)**: the first present
+//!   `env_sun` populates `RenderScene.sun` per the SDK `CSun`
+//!   semantics (see [`env_sun`]): with `use_angles`, the direction
+//!   toward the sun is the negation of `SetupLightNormalFromProps`
+//!   over the separate `pitch`/`angle` keys (falling back to the
+//!   `angles` yaw/pitch), `color` is `rendercolor` normalised to
+//!   0..1 times `hdrcolorscale`, and `size` defaults to 16; with
+//!   `use_angles = 0` the direction points from the `target` entity
+//!   to the sun entity. The first present `env_tonemap_controller`
+//!   populates `RenderScene.tonemap` (see [`env_tonemap`]: the
+//!   `exposure` / `percent_target` / `min_log_lum` / `max_log_lum` /
+//!   `rate` keys over sane defaults; percent values above 1 are the
+//!   authored-percent form and scale by 1/100). `light_environment`
+//!   `_light`/`_ambient` colours are read for logging only (see
+//!   [`light_environment_summary`]) — baked lightmaps already carry
+//!   that light, so nothing is duplicated into them. Detail-sprite
+//!   chunks are tagged [`SurfaceKind::Sprite`] (instead of opaque)
+//!   so the renderer can camera-face them; the chunk key already
+//!   carried the surface kind, so sprite chunks never merge with
+//!   opaque ones. Water material-driven fog is not read (no VMT
+//!   access here); water faces/chunks keep their geometry and are
+//!   counted in [`WorldStats::water_faces`] /
+//!   [`WorldStats::water_triangles`] only. World-light records
+//!   (`dworldlight_t`, via `asset_bsp::BspFile::world_lights`) for
+//!   prop lighting are parsed in `asset-bsp` now and counted in
+//!   [`WorldStats::world_lights`]; consuming them waits for a
+//!   `RenderScene` field (engine-core is frozen for this milestone).
 //! - **Water**: faces tag as [`SurfaceKind::Water`] when any of: the
 //!   brush entity is `func_water_analog`; texinfo flags carry
 //!   `SURF_WATER` (0x20 per the M7 brief; the SDK names 0x20
@@ -191,7 +220,9 @@ use std::collections::{BTreeMap, HashSet};
 use asset_bsp::{
     BspFile, CDispTri, CDispVert, DDispInfo, DFace, DModel, DOVerlay, DetailProps, EntityEntry,
 };
-use engine_core::scene::{FogParams, MeshChunk, RenderScene, SkyDesc, SurfaceKind};
+use engine_core::scene::{
+    FogParams, MeshChunk, RenderScene, SkyDesc, SunDesc, SurfaceKind, TonemapDesc,
+};
 use glam::{Mat4, Vec3};
 
 use crate::WorldError;
@@ -250,6 +281,9 @@ use crate::transform::entity_transform;
 /// the triangles they emitted (also subsets — `triangles` is the
 /// scene total, so model-0 triangles =
 /// `triangles - brush_triangles - detail_triangles - overlay_tris`).
+/// M7b: `world_lights` counts the parsed `dworldlight_t` records
+/// (HDR lump preferred, see `asset_bsp::BspFile::world_lights`);
+/// they are not consumed by the static scene yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WorldStats {
     pub faces: usize,
@@ -284,6 +318,9 @@ pub struct WorldStats {
     /// degenerate/absurd — counted per referenced face). Overlay
     /// faces skipped for clipping/malformed reasons do not count.
     pub overlay_faces_skipped: usize,
+    /// Parsed `dworldlight_t` records (M7b; counted only — prop
+    /// lighting consumption is later work, see module docs).
+    pub world_lights: usize,
 }
 
 /// Deterministic flat colour for a material name, each channel in
@@ -873,8 +910,18 @@ fn entity_i32(entity: &EntityEntry, key: &str) -> Option<i32> {
 /// parseable leading components kept. fogcolor2/fogdir/fogblend
 /// (sky blending) are not represented in [`FogParams`].
 fn fog_color(entity: &EntityEntry) -> [f32; 3] {
+    entity_color(entity, "fogcolor")
+}
+
+/// `"r g b"` colour key normalised to 0..1: components authored
+/// above 1 are the shipped 0..255 form and scale by 1/255; values
+/// already in 0..1 pass through. Missing/malformed/non-finite data
+/// falls back to white with any parseable leading components kept.
+/// Colours stay in display (gamma-encoded) units here, exactly like
+/// [`FogParams::color`]; linearisation is the renderer's job.
+fn entity_color(entity: &EntityEntry, key: &str) -> [f32; 3] {
     let mut color = [1.0f32; 3];
-    let Some(raw) = entity.get_str("fogcolor") else {
+    let Some(raw) = entity.get_str(key) else {
         return color;
     };
     let values: Vec<f32> = raw
@@ -996,28 +1043,219 @@ fn sky_desc(entities: &[EntityEntry]) -> Option<SkyDesc> {
     })
 }
 
-/// Presence-only env controllers (M7 task 2): `env_tonemap_controller`
-/// and `color_correction` are detected and logged here; applying
-/// tonemap state / a correction LUT is renderer work (no fields for
-/// either exist in `RenderScene` yet). Returns
-/// `(tonemap_count, color_correction_count)`.
-fn note_env_controllers(entities: &[EntityEntry]) -> (usize, usize) {
-    let tonemap = entities
-        .iter()
-        .filter(|e| entity_is(e, "env_tonemap_controller"))
-        .count();
+/// Presence-only `color_correction` note (M7 task 2, kept in M7b):
+/// a correction LUT is renderer work and `RenderScene` has no field
+/// for it, so presence is detected and logged here. Returns the
+/// `color_correction` count. (`env_tonemap_controller` is no longer
+/// presence-only — see [`env_tonemap`].)
+fn note_color_correction(entities: &[EntityEntry]) -> usize {
     let correction = entities
         .iter()
         .filter(|e| entity_is(e, "color_correction"))
         .count();
-    if tonemap > 0 || correction > 0 {
+    if correction > 0 {
         eprintln!(
-            "engine-world: env_tonemap_controller x{tonemap}, color_correction \
-             x{correction} present; presence only in M7 world half \
-             (tonemap/LUT application is renderer work)"
+            "engine-world: color_correction x{correction} present; presence \
+             only in world half (correction LUT application is renderer work)"
         );
     }
-    (tonemap, correction)
+    correction
+}
+
+/// Direction toward the sun for a `use_angles` `env_sun`, following
+/// the SDK server `CSun::Activate` (`game/server/sun.cpp` +
+/// `SetupLightNormalFromProps` in `public/map_utils.cpp`): the
+/// light's travel direction is
+/// `(cos yaw_eff * cos pitch_eff, sin yaw_eff * cos pitch_eff,
+/// sin pitch_eff)` where `pitch_eff`/`yaw_eff` come from the
+/// separate `pitch`/`angle` keys when non-zero and fall back to the
+/// `angles` pitch/yaw otherwise (roll is ignored, as in the SDK);
+/// the sun direction is its negation. Shipped HL2 maps rely on the
+/// separate keys: `d2_coast_01` authors `angles "0 235 0"` with
+/// `pitch "-25"`, so the sun sits 25 degrees up — reading only
+/// `angles` would put it on the horizon. For a level sun
+/// (`pitch_eff == 0`) this is exactly `-forward` from `angles` in
+/// the `crate::transform` convention (yaw 0 -> `(-1, 0, 0)`, yaw 90
+/// -> `(0, -1, 0)`); the `angle` key's `ANGLE_UP`/`ANGLE_DOWN`
+/// sentinels (-1/-2) collapse the horizontal part to zero as in the
+/// SDK. A degenerate result (zero-length light direction, only
+/// reachable via the sentinels with `pitch_eff == 0`) falls back to
+/// straight up.
+fn sun_direction_from_angles(entity: &EntityEntry) -> [f32; 3] {
+    let angles = finite_or_zero(entity.angles().unwrap_or([0.0, 0.0, 0.0]));
+    let yaw_key = entity_f32(entity, "angle");
+    let pitch_key = entity_f32(entity, "pitch");
+    let pitch_eff = pitch_key.filter(|p| *p != 0.0).unwrap_or(angles[0]);
+    let light_dir = if matches!(yaw_key, Some(-1.0) | Some(-2.0)) {
+        Vec3::new(0.0, 0.0, pitch_eff.to_radians().sin())
+    } else {
+        let yaw_eff = yaw_key.filter(|y| *y != 0.0).unwrap_or(angles[1]);
+        let (sy, cy) = yaw_eff.to_radians().sin_cos();
+        let (sp, cp) = pitch_eff.to_radians().sin_cos();
+        Vec3::new(cy * cp, sy * cp, sp)
+    };
+    let toward_sun = -light_dir;
+    if toward_sun.length() > 1e-6 {
+        toward_sun.normalize().to_array()
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+/// Direction toward the sun for a `use_angles = 0` `env_sun` (SDK
+/// `CSun::Activate` else-branch): from the entity named by the
+/// `target` key toward the sun entity's origin. When no such
+/// target exists (or it shares the sun's origin) the SDK keeps the
+/// constructor default direction `(0, 0, 1)`.
+fn sun_direction_from_target(entity: &EntityEntry, entities: &[EntityEntry]) -> [f32; 3] {
+    let origin = Vec3::from_array(finite_or_zero(entity.origin().unwrap_or([0.0, 0.0, 0.0])));
+    if let Some(target_name) = entity
+        .get_str("target")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(target) = entities.iter().find(|e| {
+            e.targetname()
+                .is_some_and(|name| name.trim().eq_ignore_ascii_case(target_name))
+        }) {
+            let target_origin =
+                Vec3::from_array(finite_or_zero(target.origin().unwrap_or([0.0, 0.0, 0.0])));
+            let delta = origin - target_origin;
+            if delta.length() > 1e-6 {
+                return delta.normalize().to_array();
+            }
+        }
+    }
+    [0.0, 0.0, 1.0]
+}
+
+/// Sun billboard state from the first present `env_sun` (M7b):
+/// there is no load-time off key for `env_sun` in the SDK datadesc
+/// (`m_bOn` defaults true and only inputs toggle it), so the first
+/// `env_sun` entity is the enabled one. `color` is the
+/// `rendercolor` key normalised to 0..1 (display units, like fog)
+/// multiplied by `hdrcolorscale` (default 1.0 when absent — shipped
+/// maps author `.5`); `size` defaults to 16 (SDK constructor
+/// default). Direction: see [`sun_direction_from_angles`] /
+/// [`sun_direction_from_target`].
+fn env_sun(entities: &[EntityEntry]) -> Option<SunDesc> {
+    let entity = entities.iter().find(|e| entity_is(e, "env_sun"))?;
+    let direction = if entity_i32(entity, "use_angles") == Some(0) {
+        sun_direction_from_target(entity, entities)
+    } else {
+        sun_direction_from_angles(entity)
+    };
+    let scale = entity_f32(entity, "hdrcolorscale")
+        .filter(|s| *s >= 0.0)
+        .unwrap_or(1.0);
+    let base = entity_color(entity, "rendercolor");
+    let color = [base[0] * scale, base[1] * scale, base[2] * scale];
+    let size = entity_f32(entity, "size")
+        .filter(|s| *s > 0.0)
+        .unwrap_or(16.0);
+    Some(SunDesc {
+        direction,
+        color,
+        size,
+    })
+}
+
+/// Tonemap state from the first present `env_tonemap_controller`
+/// (M7b). The SDK 2013 controller has no load-time keyfields (state
+/// arrives via inputs), and shipped HL2 controllers are bare
+/// (`targetname`/`classname` only), so presence is the enable signal
+/// and every field falls back to a sane default: `exposure` 1.0,
+/// `percent_target` 0.5, `min_log_lum` -8.0, `max_log_lum` -1.0,
+/// `rate` 1.0. Authored keys override: `exposure`, `percent_target`,
+/// `min_log_lum`, `max_log_lum`, `rate`. A `percent_target` above 1
+/// is the authored whole-percent form (Source's
+/// `mat_tonemap_percent_target` default is 60, i.e. 60%) and scales
+/// by 1/100 into the stored fraction, mirroring the fog colour
+/// heuristic. Application (including any auto-exposure histogram)
+/// is renderer work.
+fn env_tonemap(entities: &[EntityEntry]) -> Option<TonemapDesc> {
+    let entity = entities
+        .iter()
+        .find(|e| entity_is(e, "env_tonemap_controller"))?;
+    let percent_target = match entity_f32(entity, "percent_target") {
+        Some(v) if v > 1.0 => v / 100.0,
+        Some(v) => v,
+        None => 0.5,
+    };
+    Some(TonemapDesc {
+        exposure: entity_f32(entity, "exposure").unwrap_or(1.0),
+        percent_target,
+        min_log_lum: entity_f32(entity, "min_log_lum").unwrap_or(-8.0),
+        max_log_lum: entity_f32(entity, "max_log_lum").unwrap_or(-1.0),
+        rate: entity_f32(entity, "rate").unwrap_or(1.0),
+    })
+}
+
+/// First three components of a `"r g b [intensity]"` light colour
+/// key (`_light` / `_ambient` family), normalised like
+/// [`entity_color`]. The trailing intensity component shipped maps
+/// carry (e.g. `"255 244 213 700"`) is not part of the colour.
+fn light_color_key(entity: &EntityEntry, key: &str) -> Option<[f32; 3]> {
+    let raw = entity.get_str(key)?;
+    let values: Vec<f32> = raw
+        .split_whitespace()
+        .filter_map(|t| t.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
+        .collect();
+    if values.len() < 3 {
+        return None;
+    }
+    let rgb = [values[0], values[1], values[2]];
+    // The HDR keys ship as the -1 sentinel when unused; never report
+    // that as a colour.
+    if rgb == [-1.0, -1.0, -1.0] {
+        return None;
+    }
+    let scale = if rgb.iter().any(|v| *v > 1.0) {
+        1.0 / 255.0
+    } else {
+        1.0
+    };
+    Some([
+        (rgb[0] * scale).clamp(0.0, 1.0),
+        (rgb[1] * scale).clamp(0.0, 1.0),
+        (rgb[2] * scale).clamp(0.0, 1.0),
+    ])
+}
+
+/// `light_environment` summary for logging (M7b): how many exist and
+/// the first one's sun/ambient colours (HDR key preferred when it is
+/// not the `-1` sentinel, else the LDR key). The colours are
+/// already baked into the face lightmaps by VRAD, so they are read
+/// for diagnostics only and never duplicated into lightmaps.
+fn light_environment_summary(
+    entities: &[EntityEntry],
+) -> (usize, Option<[f32; 3]>, Option<[f32; 3]>) {
+    let mut count = 0usize;
+    let mut light: Option<[f32; 3]> = None;
+    let mut ambient: Option<[f32; 3]> = None;
+    for entity in entities
+        .iter()
+        .filter(|e| entity_is(e, "light_environment"))
+    {
+        count += 1;
+        if count == 1 {
+            light =
+                light_color_key(entity, "_lightHDR").or_else(|| light_color_key(entity, "_light"));
+            ambient = light_color_key(entity, "_ambientHDR")
+                .or_else(|| light_color_key(entity, "_ambient"));
+        }
+    }
+    (count, light, ambient)
+}
+
+fn note_light_environments(entities: &[EntityEntry]) {
+    let (count, light, ambient) = light_environment_summary(entities);
+    if count > 0 {
+        eprintln!(
+            "engine-world: light_environment x{count} (first sun={light:?} \
+             ambient={ambient:?}; baked into lightmaps, not duplicated)"
+        );
+    }
 }
 
 /// Everything sprite placement needs beyond the `prpd` records:
@@ -1181,7 +1419,11 @@ fn tint_bucket(color: [f32; 3]) -> ((u8, u8, u8), [f32; 3]) {
 /// the `detail_*` counters in `stats` (including `triangles`,
 /// which grows by the emitted sprite triangles). Returns one
 /// chunk per tint bucket (empty when no sprite was emitted).
-/// `alpha_test = Some(0.5)`, `translucent = false` throughout.
+/// `alpha_test = Some(0.5)`, `translucent = false`,
+/// `surface = SurfaceKind::Sprite` (M7b: the renderer camera-faces
+/// these) throughout. Sprite chunks are emitted separately from the
+/// face chunks (whose map key already carries the surface kind), so
+/// they can never merge with opaque chunks of the same material.
 ///
 /// Quad per sprite, lifted origin = planted base centre:
 /// `BL=(ox-hw, oy, oz)`, `BR=(ox+hw, oy, oz)`,
@@ -1278,7 +1520,7 @@ fn emit_detail_sprites(
             blend: Vec::new(),
             texture2: None,
             translucent: false,
-            surface: SurfaceKind::Opaque,
+            surface: SurfaceKind::Sprite,
         });
         let base = u32::try_from(chunk.positions.len()).map_err(|_| {
             geometry_error("detail sprite chunk exceeds u32 vertex indices".to_string())
@@ -1301,6 +1543,7 @@ fn emit_detail_sprites(
         debug_assert!(chunk.lm_uv.is_empty() && chunk.lightmap_page.is_none());
         debug_assert_eq!(chunk.alpha_test, Some(0.5));
         debug_assert!(!chunk.translucent);
+        debug_assert_eq!(chunk.surface, SurfaceKind::Sprite);
     }
     Ok(chunks)
 }
@@ -2158,14 +2401,21 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
         .len();
     let pages = atlas.into_pages();
     stats.lightmap_pages = pages.len();
-    // M7 env state (module docs): fog selection, 2D sky descriptor,
-    // tonemap/color-correction presence note.
-    let _ = note_env_controllers(&entities);
+    // World lights are parsed now (prop-lighting input) and counted;
+    // consuming them needs a RenderScene field (module docs).
+    stats.world_lights = bsp.world_lights()?.len();
+    // M7/M7b env state (module docs): fog selection, 2D sky
+    // descriptor, sun billboard, tonemap controller, plus
+    // presence-only notes (color correction, light environments).
+    let _ = note_color_correction(&entities);
+    note_light_environments(&entities);
     let scene = RenderScene {
         chunks: chunk_vec,
         lightmap_pages: pages,
         fog: env_fog(&entities),
         sky: sky_desc(&entities),
+        sun: env_sun(&entities),
+        tonemap: env_tonemap(&entities),
         ..Default::default()
     };
     Ok((scene, stats))
@@ -2511,7 +2761,8 @@ mod tests {
                 overlays: 0,
                 overlay_tris: 0,
                 tool_faces_skipped: 0,
-                overlay_faces_skipped: 0
+                overlay_faces_skipped: 0,
+                world_lights: 0
             }
         );
         assert_eq!(scene.chunks.len(), 1);
@@ -2749,7 +3000,8 @@ mod tests {
                 overlays: 0,
                 overlay_tris: 0,
                 tool_faces_skipped: 0,
-                overlay_faces_skipped: 0
+                overlay_faces_skipped: 0,
+                world_lights: 0
             }
         );
         assert_eq!(scene.chunks.len(), 1);
@@ -3573,6 +3825,7 @@ mod tests {
             .find(|c| c.material.as_deref() == Some("detail/detailsprites"))
             .expect("detail sprite chunk");
         assert_eq!(chunk.alpha_test, Some(0.5));
+        assert_eq!(chunk.surface, SurfaceKind::Sprite, "billboard chunks");
         assert_eq!(chunk.lightmap_page, None);
         assert!(chunk.lm_uv.is_empty());
         assert_eq!(chunk.positions.len(), 8);
@@ -3621,6 +3874,7 @@ mod tests {
             .expect("flat chunk");
         assert_eq!(flat.positions.len(), 4);
         assert_eq!(flat.alpha_test, None);
+        assert_eq!(flat.surface, SurfaceKind::Opaque, "flat faces stay opaque");
     }
 
     #[test]
@@ -3845,6 +4099,207 @@ mod tests {
         // Neither skyname nor sky_camera: no sky.
         let (scene, _) = env_quad_bsp("{\n\"classname\" \"worldspawn\"\n}\n");
         assert!(scene.sky.is_none());
+    }
+
+    fn sun_entity(c: &str) -> String {
+        format!("{{\n\"classname\" \"env_sun\"\n{c}}}\n")
+    }
+
+    fn tonemap_entity(c: &str) -> String {
+        format!("{{\n\"classname\" \"env_tonemap_controller\"\n{c}}}\n")
+    }
+
+    fn assert_dir_close(got: [f32; 3], want: [f32; 3], what: &str) {
+        for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+            assert!(
+                (g - w).abs() < 1e-5,
+                "{what}: direction[{i}] {g} != {w} (got {got:?}, want {want:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn env_sun_yaw_zero_and_ninety_are_minus_forward() {
+        let worldspawn = "{\n\"classname\" \"worldspawn\"\n}\n";
+        // Yaw 0: forward (+X) negated -> toward (-1, 0, 0). Colour is
+        // rendercolor/255 folded with hdrcolorscale 0.5.
+        let sun = sun_entity(
+            "\"use_angles\" \"1\"\n\"angles\" \"0 0 0\"\n\
+             \"rendercolor\" \"255 0 128\"\n\"size\" \"24\"\n\"hdrcolorscale\" \"0.5\"\n",
+        );
+        let (scene, _) = env_quad_bsp(&format!("{worldspawn}{sun}"));
+        let sun = scene.sun.expect("env_sun selected");
+        assert_dir_close(sun.direction, [-1.0, 0.0, 0.0], "yaw 0");
+        assert_eq!(sun.color[0], 0.5);
+        assert_eq!(sun.color[1], 0.0);
+        assert!(
+            (sun.color[2] - 128.0 / 255.0 * 0.5).abs() < 1e-6,
+            "{:?}",
+            sun.color
+        );
+        assert_eq!(sun.size, 24.0);
+
+        // Yaw 90: forward (+Y) negated -> toward (0, -1, 0).
+        let sun = sun_entity("\"use_angles\" \"1\"\n\"angles\" \"0 90 0\"\n");
+        let (scene, _) = env_quad_bsp(&format!("{worldspawn}{sun}"));
+        let sun = scene.sun.expect("env_sun selected");
+        assert_dir_close(sun.direction, [0.0, -1.0, 0.0], "yaw 90");
+
+        // Bare env_sun: SDK defaults (white, size 16, level direction
+        // from yaw 0/pitch 0).
+        let (scene, _) = env_quad_bsp(&format!("{worldspawn}{}", sun_entity("")));
+        let sun = scene.sun.expect("bare env_sun selected");
+        assert_dir_close(sun.direction, [-1.0, 0.0, 0.0], "bare defaults");
+        assert_eq!(sun.color, [1.0, 1.0, 1.0]);
+        assert_eq!(sun.size, 16.0);
+
+        // No env_sun at all: no sun.
+        let (scene, _) = env_quad_bsp(worldspawn);
+        assert!(scene.sun.is_none(), "no env_sun -> None");
+    }
+
+    #[test]
+    fn env_sun_pitch_key_lifts_sun_like_shipped_coast() {
+        // d2_coast_01 authors angles "0 235 0" with a separate
+        // pitch key "-25" (SDK SetupLightNormalFromProps): light
+        // travel = (cos235*cos25, sin235*cos25, -sin25)-signed, so
+        // toward-sun = (0.5198, 0.7424, 0.4226) hand-computed from
+        // cos235=-0.573576, sin235=-0.819152, cos25=0.906308,
+        // sin25=0.422618.
+        let worldspawn = "{\n\"classname\" \"worldspawn\"\n}\n";
+        let sun = sun_entity(
+            "\"use_angles\" \"1\"\n\"angles\" \"0 235 0\"\n\"pitch\" \"-25\"\n\
+             \"rendercolor\" \"255 244 213\"\n\"size\" \"24\"\n\"HDRColorScale\" \".5\"\n",
+        );
+        let (scene, _) = env_quad_bsp(&format!("{worldspawn}{sun}"));
+        let sun = scene.sun.expect("coast-like env_sun");
+        assert_dir_close(sun.direction, [0.51984, 0.7424, 0.42262], "coast pitch key");
+        let len =
+            (sun.direction[0].powi(2) + sun.direction[1].powi(2) + sun.direction[2].powi(2)).sqrt();
+        assert!((len - 1.0).abs() < 1e-5, "unit direction, len {len}");
+        assert_eq!(sun.color[0], 0.5);
+        assert!(
+            (sun.color[1] - 244.0 / 255.0 * 0.5).abs() < 1e-6,
+            "{:?}",
+            sun.color
+        );
+        assert!(
+            (sun.color[2] - 213.0 / 255.0 * 0.5).abs() < 1e-6,
+            "{:?}",
+            sun.color
+        );
+        assert_eq!(sun.size, 24.0);
+    }
+
+    #[test]
+    fn env_sun_target_path_and_first_wins() {
+        let worldspawn = "{\n\"classname\" \"worldspawn\"\n}\n";
+        // use_angles=0: direction from target origin to sun origin.
+        let sun =
+            sun_entity("\"use_angles\" \"0\"\n\"origin\" \"100 0 0\"\n\"target\" \"the_target\"\n");
+        let target = "{\n\"classname\" \"info_target\"\n\"targetname\" \"the_target\"\n\
+                      \"origin\" \"0 0 0\"\n}\n";
+        let (scene, _) = env_quad_bsp(&format!("{worldspawn}{sun}{target}"));
+        let sun = scene.sun.expect("target-path env_sun");
+        assert_dir_close(sun.direction, [1.0, 0.0, 0.0], "target path");
+
+        // use_angles=0 with no resolvable target: SDK default (0,0,1).
+        let sun = sun_entity("\"use_angles\" \"0\"\n\"target\" \"missing\"\n");
+        let (scene, _) = env_quad_bsp(&format!("{worldspawn}{sun}"));
+        assert_dir_close(
+            scene.sun.expect("fallback env_sun").direction,
+            [0.0, 0.0, 1.0],
+            "target fallback",
+        );
+
+        // First env_sun wins.
+        let first = sun_entity("\"use_angles\" \"1\"\n\"angles\" \"0 0 0\"\n");
+        let second = sun_entity("\"use_angles\" \"1\"\n\"angles\" \"0 90 0\"\n");
+        let (scene, _) = env_quad_bsp(&format!("{worldspawn}{first}{second}"));
+        assert_dir_close(
+            scene.sun.expect("first env_sun wins").direction,
+            [-1.0, 0.0, 0.0],
+            "first wins",
+        );
+    }
+
+    #[test]
+    fn env_tonemap_defaults_and_overrides() {
+        let worldspawn = "{\n\"classname\" \"worldspawn\"\n}\n";
+        // Bare controller (the shipped HL2 form): all defaults.
+        let bare = tonemap_entity("\"targetname\" \"tonemap_controller\"\n");
+        let (scene, _) = env_quad_bsp(&format!("{worldspawn}{bare}"));
+        let tm = scene.tonemap.expect("bare tonemap controller selected");
+        assert_eq!(tm.exposure, 1.0);
+        assert_eq!(tm.percent_target, 0.5);
+        assert_eq!(tm.min_log_lum, -8.0);
+        assert_eq!(tm.max_log_lum, -1.0);
+        assert_eq!(tm.rate, 1.0);
+
+        // Overrides; percent_target in authored whole-percent form
+        // (60) scales to the 0.60 fraction.
+        let full = tonemap_entity(
+            "\"exposure\" \"1.5\"\n\"percent_target\" \"60\"\n\
+             \"min_log_lum\" \"-5\"\n\"max_log_lum\" \"0\"\n\"rate\" \"2.5\"\n",
+        );
+        let (scene, _) = env_quad_bsp(&format!("{worldspawn}{full}"));
+        let tm = scene.tonemap.expect("full tonemap controller selected");
+        assert_eq!(tm.exposure, 1.5);
+        assert!(
+            (tm.percent_target - 0.6).abs() < 1e-6,
+            "{}",
+            tm.percent_target
+        );
+        assert_eq!(tm.min_log_lum, -5.0);
+        assert_eq!(tm.max_log_lum, 0.0);
+        assert_eq!(tm.rate, 2.5);
+
+        // Fraction-form percent_target passes through untouched.
+        let frac = tonemap_entity("\"percent_target\" \"0.25\"\n");
+        let (scene, _) = env_quad_bsp(&format!("{worldspawn}{frac}"));
+        assert_eq!(
+            scene.tonemap.expect("fraction percent").percent_target,
+            0.25
+        );
+
+        // Absent: no tonemap.
+        let (scene, _) = env_quad_bsp(worldspawn);
+        assert!(scene.tonemap.is_none(), "no controller -> None");
+    }
+
+    #[test]
+    fn light_environment_summary_reads_first_sun_and_ambient() {
+        let mk = |pairs: &[(&str, &str)]| EntityEntry {
+            fields: asset_kv::KvObject {
+                entries: pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), asset_kv::KvValue::Str(v.to_string())))
+                    .collect(),
+            },
+        };
+        // Coast-like keys: HDR sentinel ignored, LDR colours read,
+        // trailing intensity component dropped.
+        let first = mk(&[
+            ("classname", "light_environment"),
+            ("_light", "255 244 213 700"),
+            ("_lightHDR", "-1 -1 -1 1"),
+            ("_ambient", "187 206 213 100"),
+            ("_ambientHDR", "-1 -1 -1 1"),
+        ]);
+        let second = mk(&[("classname", "light_environment"), ("_light", "1 2 3")]);
+        let (count, light, ambient) = light_environment_summary(&[first, second]);
+        assert_eq!(count, 2);
+        let light = light.expect("first sun colour");
+        assert_eq!(light[0], 1.0);
+        assert!((light[1] - 244.0 / 255.0).abs() < 1e-6, "{light:?}");
+        assert!((light[2] - 213.0 / 255.0).abs() < 1e-6, "{light:?}");
+        let ambient = ambient.expect("first ambient colour");
+        assert!((ambient[0] - 187.0 / 255.0).abs() < 1e-6, "{ambient:?}");
+        assert!((ambient[1] - 206.0 / 255.0).abs() < 1e-6, "{ambient:?}");
+        assert!((ambient[2] - 213.0 / 255.0).abs() < 1e-6, "{ambient:?}");
+
+        let (count, light, ambient) = light_environment_summary(&[]);
+        assert_eq!((count, light, ambient), (0, None, None));
     }
 
     #[test]
@@ -5193,6 +5648,7 @@ mod tests {
         for chunk in &sprite_chunks {
             assert_eq!(chunk.material.as_deref(), Some("detail/detailsprites"));
             assert_eq!(chunk.alpha_test, Some(0.5));
+            assert_eq!(chunk.surface, SurfaceKind::Sprite, "billboard chunks");
             assert!(!chunk.translucent);
             assert_eq!(chunk.lightmap_page, None);
             assert!(chunk.lm_uv.is_empty());
@@ -5397,6 +5853,155 @@ mod tests {
             sky.chunks.is_empty(),
             "3D sky extraction deferred (documented in module docs)"
         );
+    }
+
+    /// M7b HL2: coast `env_sun` (angles "0 235 0" + pitch "-25",
+    /// rendercolor 255 244 213, HDRColorScale .5, size 24) and its
+    /// bare `env_tonemap_controller`; trainstation has a bare
+    /// tonemap controller but NO `env_sun`; detail-sprite chunks are
+    /// Sprite-tagged billboards; world-light census (lump 54 =
+    /// lump 15 bytes / 88); pre-existing overlay/water/terrain
+    /// counts unchanged.
+    #[test]
+    fn hl2_env_sun_tonemap_sprites_worldlights() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        // --- d2_coast_01 ---
+        let coast = maps.join("d2_coast_01.bsp");
+        if coast.exists() {
+            let bytes = std::fs::read(&coast).expect("read coast");
+            let (scene, stats) = build_scene_with_stats(&bytes).expect("coast builds");
+            let sun = scene.sun.expect("coast env_sun present");
+            eprintln!(
+                "coast M7b: sun direction={:?} color={:?} size={} tonemap={:?} \
+                 sprite_chunks={} detail_sprites={} world_lights={} \
+                 overlays={} water_faces={} displacement_faces={}",
+                sun.direction,
+                sun.color,
+                sun.size,
+                scene.tonemap,
+                scene
+                    .chunks
+                    .iter()
+                    .filter(|c| c.surface == SurfaceKind::Sprite)
+                    .count(),
+                stats.detail_sprites,
+                stats.world_lights,
+                stats.overlays,
+                stats.water_faces,
+                stats.displacement_faces,
+            );
+            assert_dir_close(sun.direction, [0.51984, 0.7424, 0.42262], "coast sun");
+            assert_eq!(sun.color[0], 0.5);
+            assert!(
+                (sun.color[1] - 244.0 / 255.0 * 0.5).abs() < 1e-6,
+                "{:?}",
+                sun.color
+            );
+            assert!(
+                (sun.color[2] - 213.0 / 255.0 * 0.5).abs() < 1e-6,
+                "{:?}",
+                sun.color
+            );
+            assert_eq!(sun.size, 24.0);
+            let tm = scene.tonemap.expect("coast tonemap controller present");
+            assert_eq!(
+                (
+                    tm.exposure,
+                    tm.percent_target,
+                    tm.min_log_lum,
+                    tm.max_log_lum,
+                    tm.rate
+                ),
+                (1.0, 0.5, -8.0, -1.0, 1.0),
+                "bare coast controller -> defaults"
+            );
+            assert_eq!(stats.world_lights, 62, "coast lump54 5456 bytes / 88");
+            // Sprite billboards: tagged, alpha-tested, tris accounted.
+            let sprite_chunks: Vec<&MeshChunk> = scene
+                .chunks
+                .iter()
+                .filter(|c| c.surface == SurfaceKind::Sprite)
+                .collect();
+            assert!(!sprite_chunks.is_empty(), "coast sprite chunks > 0");
+            assert!(stats.detail_sprites > 0, "coast detail sprites > 0");
+            for chunk in &sprite_chunks {
+                assert_eq!(chunk.alpha_test, Some(0.5));
+                assert!(!chunk.translucent);
+            }
+            assert_eq!(
+                sprite_chunks
+                    .iter()
+                    .map(|c| c.indices.len() / 3)
+                    .sum::<usize>(),
+                stats.detail_triangles,
+                "sprite chunk tris == detail_triangles"
+            );
+            // Existing counts unchanged in kind: terrain still
+            // tessellates, water stats still agree with chunks.
+            assert!(stats.displacement_faces > 0, "coast terrain present");
+            let water_tris: usize = scene
+                .chunks
+                .iter()
+                .filter(|c| c.surface == SurfaceKind::Water)
+                .map(|c| c.indices.len() / 3)
+                .sum();
+            assert_eq!(water_tris, stats.water_triangles, "coast water unchanged");
+            assert_eq!(scene.triangle_count(), stats.triangles);
+        } else {
+            eprintln!("skipping: {} not found", coast.display());
+        }
+        // --- d1_trainstation_01 ---
+        let station = maps.join("d1_trainstation_01.bsp");
+        if station.exists() {
+            let bytes = std::fs::read(&station).expect("read trainstation");
+            let (scene, stats) = build_scene_with_stats(&bytes).expect("trainstation builds");
+            eprintln!(
+                "trainstation M7b: sun={:?} tonemap={:?} sprite_chunks={} \
+                 world_lights={} overlays={}",
+                scene.sun,
+                scene.tonemap,
+                scene
+                    .chunks
+                    .iter()
+                    .filter(|c| c.surface == SurfaceKind::Sprite)
+                    .count(),
+                stats.world_lights,
+                stats.overlays,
+            );
+            assert!(
+                scene.sun.is_none(),
+                "trainstation has no env_sun (verified census)"
+            );
+            let tm = scene
+                .tonemap
+                .expect("trainstation tonemap controller present");
+            assert_eq!(
+                (
+                    tm.exposure,
+                    tm.percent_target,
+                    tm.min_log_lum,
+                    tm.max_log_lum,
+                    tm.rate
+                ),
+                (1.0, 0.5, -8.0, -1.0, 1.0),
+                "bare trainstation controller -> defaults"
+            );
+            assert_eq!(stats.world_lights, 535, "trainstation lump54 47080 / 88");
+            assert_eq!(stats.overlays, 22, "overlay census unchanged");
+            assert!(
+                scene
+                    .chunks
+                    .iter()
+                    .any(|c| c.surface == SurfaceKind::Sprite),
+                "trainstation sprite chunks > 0"
+            );
+            assert_eq!(scene.triangle_count(), stats.triangles);
+        } else {
+            eprintln!("skipping: {} not found", station.display());
+        }
     }
 
     /// Tool-material faces never reach chunks (live orange
