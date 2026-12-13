@@ -9,6 +9,7 @@ use thiserror::Error;
 pub mod collision;
 pub mod geometry;
 pub mod lightmap;
+pub mod transform;
 
 #[derive(Debug, Error)]
 pub enum WorldError {
@@ -21,3 +22,4 @@ pub enum WorldError {
 pub use collision::{CollisionStats, CollisionWorld};
 pub use geometry::{WorldStats, build_scene, build_scene_with_stats};
 pub use lightmap::{LIGHTMAP_PADDING, LIGHTMAP_PAGE_SIZE};
+pub use transform::{entity_angle_matrix, entity_transform};

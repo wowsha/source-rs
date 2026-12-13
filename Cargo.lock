@@ -186,6 +186,8 @@ dependencies = [
 name = "asset-mdl"
 version = "0.1.0"
 dependencies = [
+ "asset-bsp",
+ "asset-vpk",
  "bytemuck",
  "engine-core",
  "thiserror 2.0.21",

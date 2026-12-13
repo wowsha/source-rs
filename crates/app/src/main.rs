@@ -1418,6 +1418,23 @@ impl ApplicationHandler for App {
                                     self.toggle_grab();
                                     return;
                                 }
+                                KeyCode::F2 => {
+                                    let s = &self.player.state;
+                                    tracing::info!(
+                                        "player pos=({:.2},{:.2},{:.2}) vel=({:.2},{:.2},{:.2}) on_ground={} ducked={} yaw={:.1} pitch={:.1}",
+                                        s.position.x,
+                                        s.position.y,
+                                        s.position.z,
+                                        s.velocity.x,
+                                        s.velocity.y,
+                                        s.velocity.z,
+                                        s.on_ground,
+                                        s.ducked,
+                                        self.player.yaw,
+                                        self.player.pitch
+                                    );
+                                    return;
+                                }
                                 // F3 toggles walk <-> fly without restarting.
                                 KeyCode::F3 => {
                                     self.toggle_camera_mode();

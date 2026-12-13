@@ -56,9 +56,9 @@
 //! typed [`WorldError::Bsp`] errors from `asset-bsp`. Nothing here
 //! panics on bad input.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use asset_bsp::BspFile;
+use asset_bsp::{BspFile, EntityEntry};
 use engine_core::collision::{CollisionQuery, Hull, Trace};
 use glam::{Mat3, Vec3};
 
@@ -82,6 +82,10 @@ const MASK_PLAYERSOLID_BRUSHONLY: i32 = 0x1 /* SOLID */
 pub struct CollisionStats {
     /// Brush models in the BSP (model 0 = world).
     pub models: usize,
+    /// Brush models skipped because their entity is not player-solid
+    /// (`func_lod`, `func_illusionary`, `func_brush` Solidity=Never or
+    /// StartDisabled, areaportals/occluders).
+    pub models_non_solid: usize,
     /// Brush records in lump 18.
     pub brushes_total: usize,
     /// Brushes assigned to a model via leaf brushes.
@@ -95,7 +99,38 @@ pub struct CollisionStats {
     pub planes: usize,
 }
 
-/// One bounding plane of a solid brush (`normal·x <= dist`,
+/// Returns a reason when a brush entity must not contribute player collision.
+///
+/// Source semantics (`src/game/server/modelentities.cpp`, `func_lod.cpp`):
+/// `func_lod` adds `FSOLID_NOT_SOLID`; `func_brush` has `Solidity`
+/// (`0=Toggle, 1=Never, 2=Always`) and `StartDisabled`; areaportals and
+/// occluders are non-solid. Missing `Solidity` means Toggle (solid unless
+/// disabled).
+fn non_solid_entity(entity: &EntityEntry) -> Option<&'static str> {
+    let class = entity.classname()?.trim().to_ascii_lowercase();
+    if class.starts_with("trigger_") {
+        return Some("trigger volume");
+    }
+    match class.as_str() {
+        "func_lod" => Some("FSOLID_NOT_SOLID"),
+        "func_illusionary" => Some("illusionary"),
+        "func_areaportal" | "func_areaportalwindow" => Some("areaportal"),
+        "func_occluder" => Some("occluder"),
+        "func_brush" => {
+            let solidity = entity.fields.get_i64("Solidity").unwrap_or(0);
+            let start_disabled = entity.fields.get_i64("StartDisabled").unwrap_or(0) != 0;
+            if solidity == 1 {
+                Some("Solidity=Never")
+            } else if solidity != 2 && start_disabled {
+                Some("StartDisabled")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// normal facing out of the brush, unit length).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct BrushPlane {
@@ -124,21 +159,10 @@ pub struct CollisionWorld {
     stats: CollisionStats,
 }
 
-/// Source `AngleMatrix` for QAngle `(pitch, yaw, roll)` in degrees:
-/// columns are the images of the +X/+Y/+Z axes, i.e.
-/// `R = Rz(yaw)·Ry(pitch)·Rx(roll)` with Source's pitch sign
-/// (positive pitch looks down, so +X maps to z = -sin(pitch)).
-/// Formulas from `AngleMatrix` in
-/// `ref/source-sdk-2013/src/mathlib/mathlib_base.cpp`.
+/// Source `AngleMatrix` rotation, shared with geometry building
+/// (see `crate::transform` for the convention and its tests).
 fn angle_matrix(pitch_deg: f32, yaw_deg: f32, roll_deg: f32) -> Mat3 {
-    let (sp, cp) = pitch_deg.to_radians().sin_cos();
-    let (sy, cy) = yaw_deg.to_radians().sin_cos();
-    let (sr, cr) = roll_deg.to_radians().sin_cos();
-    Mat3::from_cols(
-        Vec3::new(cp * cy, cp * sy, -sp),
-        Vec3::new(sp * sr * cy - cr * sy, sp * sr * sy + cr * cy, sr * cp),
-        Vec3::new(sp * cr * cy + sr * sy, sp * cr * sy - sr * cy, cr * cp),
-    )
+    crate::transform::entity_rotation([pitch_deg, yaw_deg, roll_deg])
 }
 
 /// Transform a local plane by `x_world = R·x_local + origin`:
@@ -400,6 +424,8 @@ impl CollisionWorld {
 
         // model index -> (rotation, origin) from the owning entity.
         let mut transforms: HashMap<i32, (Mat3, Vec3)> = HashMap::new();
+        // Model indices whose entity is not player-solid at spawn.
+        let mut non_solid_models: HashSet<i32> = HashSet::new();
         for entity in &entities {
             let Some(model_str) = entity.get_str("model") else {
                 continue;
@@ -410,7 +436,16 @@ impl CollisionWorld {
             let Ok(index) = index_str.trim().parse::<i32>() else {
                 continue;
             };
-            if index <= 0 || transforms.contains_key(&index) {
+            if index <= 0 {
+                continue;
+            }
+            if let Some(reason) = non_solid_entity(entity) {
+                let _ = reason;
+                stats.models_non_solid += 1;
+                non_solid_models.insert(index);
+                continue;
+            }
+            if transforms.contains_key(&index) {
                 continue;
             }
             let origin = entity.origin().map(Vec3::from_array).unwrap_or(Vec3::ZERO);
@@ -421,7 +456,30 @@ impl CollisionWorld {
 
         let mut assigned = vec![false; brushes.len()];
         let mut solid: Vec<SolidBrush> = Vec::new();
+        // Brushes referenced by non-solid entity models must be excluded even
+        // if world (model 0) leaves also list them: LEAFBRUSHES is global, and
+        // the assignment below is first-model-wins, so model 0 would otherwise
+        // claim trigger/func_lod brushes as world geometry.
+        let mut non_solid_brushes: HashSet<usize> = HashSet::new();
+        for &model_index in &non_solid_models {
+            let Some(model) = models.get(model_index as usize) else {
+                continue;
+            };
+            for leaf_index in collect_model_leaves(model.headnode, nodes, leaves.len()) {
+                let leaf = &leaves[leaf_index];
+                let first = usize::from(leaf.first_leafbrush);
+                let count = usize::from(leaf.num_leafbrushes);
+                for k in 0..count {
+                    if let Some(&brush) = leaf_brushes.get(first + k) {
+                        non_solid_brushes.insert(usize::from(brush));
+                    }
+                }
+            }
+        }
         for (model_index, model) in models.iter().enumerate() {
+            if non_solid_models.contains(&(model_index as i32)) {
+                continue;
+            }
             let (rot, origin) = if model_index == 0 {
                 (Mat3::IDENTITY, Vec3::ZERO)
             } else {
@@ -444,6 +502,10 @@ impl CollisionWorld {
                 for &brush_id in brush_ids {
                     let brush_index = usize::from(brush_id);
                     if brush_index >= brushes.len() || assigned[brush_index] {
+                        continue;
+                    }
+                    if non_solid_brushes.contains(&brush_index) {
+                        assigned[brush_index] = true;
                         continue;
                     }
                     assigned[brush_index] = true;
@@ -1192,5 +1254,61 @@ mod tests {
             "sweep time: {:?} per sweep over {} solid brushes",
             per_sweep, stats.brushes_solid
         );
+    }
+
+    /// Regression: a live session got stuck at this exact position (F2
+    /// readout) with `on_ground=false` and zero horizontal velocity. The
+    /// player was embedded in a brush that world-model leaves had claimed
+    /// (a trigger/`func_lod` brush). After entity-solidity filtering, the
+    /// standing hull there must be free, and a downward probe must land.
+    #[test]
+    fn hl2_reported_stuck_position_is_not_embedded() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        let path = maps.join("d1_trainstation_01.bsp");
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return;
+        }
+        let bytes = std::fs::read(&path).expect("read trainstation");
+        let world = CollisionWorld::from_bytes(&bytes).expect("collision world builds");
+        let hull = feet_hull();
+        let stuck = Vec3::new(-4304.03, -820.80, -31.97);
+
+        let zero = world.sweep(hull, stuck, stuck);
+        eprintln!("reported stuck pos zero-length sweep: {zero:?}");
+        assert!(
+            !zero.startsolid,
+            "reported stuck position must not be inside solid: {zero:?}"
+        );
+
+        let down = world.sweep(hull, stuck, stuck + Vec3::new(0.0, 0.0, -4.0));
+        eprintln!("reported stuck pos down sweep: {down:?}");
+        assert!(
+            down.fraction < 1.0,
+            "must find the floor below the reported position: {down:?}"
+        );
+        assert!(down.normal.z > 0.7, "floor normal: {:?}", down.normal);
+
+        // Slide in the eight horizontal directions: none may start solid.
+        for (dx, dy) in [
+            (1.0, 0.0),
+            (-1.0, 0.0),
+            (0.0, 1.0),
+            (0.0, -1.0),
+            (0.7, 0.7),
+            (-0.7, 0.7),
+            (0.7, -0.7),
+            (-0.7, -0.7),
+        ] {
+            let dir = Vec3::new(dx, dy, 0.0).normalize() * 64.0;
+            let t = world.sweep(hull, stuck, stuck + dir);
+            assert!(
+                !t.startsolid,
+                "stuck position must not be embedded when sliding {dx},{dy}: {t:?}"
+            );
+        }
     }
 }

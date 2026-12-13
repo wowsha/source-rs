@@ -43,6 +43,21 @@
 //! chunk has a page, empty otherwise. Animated styles and bump
 //! sample sets are not accumulated yet (style 0 only).
 //!
+//! M5 scope notes: brush entities (models 1..n, mapped from entity
+//! `model "*N"` keys) are emitted at spawn pose in addition to
+//! model 0, after all model-0 faces, into the same
+//! `(material, lightmap_page)` chunks. Stored brush-model verts are
+//! model-local (VBSP subtracts the entity origin; `dmodel.mins/maxs`
+//! bound the local verts), so emitted positions are
+//! `T(origin)·R(angles)·local` with the Source `AngleMatrix`
+//! convention (`crate::transform`), while texture/lightmap UVs are
+//! computed from the *local* polygon — texinfo axes and offsets are
+//! stored in model-local space too (verified on shipped bytes: luxel
+//! coords from local positions land inside each face's
+//! `mins..mins+size` span, from world positions they are off by
+//! `axis·origin`). `MeshChunk` carries no normal buffer, so there
+//! are no normals to rotate. See `WorldStats` for the brush counts.
+//!
 //! M2 scope notes: displacement faces (`dispinfo >= 0`) are still
 //! emitted as their flat base polygon — displacement grids replace
 //! them in a later milestone (`docs/WORLD.md` §3.3). A face whose
@@ -52,30 +67,47 @@
 //! `uv_missing`, rather than aborting the whole map for one bad face;
 //! shipped HL2 maps resolve every face.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use asset_bsp::BspFile;
+use asset_bsp::{BspFile, DFace, DModel, EntityEntry};
 use engine_core::scene::{MeshChunk, RenderScene};
+use glam::{Mat4, Vec3};
 
 use crate::WorldError;
 use crate::lightmap::{self, LightmapAtlas};
+use crate::transform::entity_transform;
 
 /// Counts from one [`build_scene_with_stats`] run.
 ///
-/// `faces` is the number of faces in model 0's range that were
-/// considered (emitted + [`skipped`](WorldStats::skipped));
-/// `triangles` is the number of triangles emitted; `materials` is the
-/// number of **distinct** material names emitted (chunks may outnumber
-/// it: chunks split by lightmap page, see module docs); `uv_missing`
-/// is the number of emitted vertices whose UV had at least one
-/// component fall back to `0.0` (zero texdata dimension or
-/// unresolvable texinfo/texdata); `lightmap_pages` is the number of
-/// atlas pages built; `luxels` is the total number of style-0 luxels
-/// packed into those pages; `lm_missing` is the number of faces that
-/// claimed samples (`lightofs >= 0`) but could not be packed (empty
-/// styles, bad/negative size, block outside the lighting lump,
-/// rect larger than a page, or unresolvable texinfo). Faces with
-/// `lightofs < 0` are unlit by definition and never count missing.
+/// `faces` is the number of faces considered across model 0 and all
+/// emitted brush models (model-0 faces = `faces - brush_faces`);
+/// `triangles` is the number of triangles emitted in total
+/// (model-0 triangles = `triangles - brush_triangles`);
+/// `materials` is the number of **distinct** material names emitted
+/// (chunks may outnumber it: chunks split by lightmap page, see
+/// module docs); `uv_missing` is the number of emitted vertices
+/// whose UV had at least one component fall back to `0.0` (zero
+/// texdata dimension or unresolvable texinfo/texdata);
+/// `lightmap_pages` is the number of atlas pages built; `luxels`
+/// is the total number of style-0 luxels packed into those pages;
+/// `lm_missing` is the number of faces that claimed samples
+/// (`lightofs >= 0`) but could not be packed (empty styles,
+/// bad/negative size, block outside the lighting lump, rect larger
+/// than a page, or unresolvable texinfo). Faces with `lightofs < 0`
+/// are unlit by definition and never count missing.
+///
+/// Brush-entity counts (M5): `brush_models` is the number of distinct
+/// models 1..n placed from entities and processed (including models
+/// that turn out to have zero faces); `brush_faces` /
+/// `brush_triangles` are the faces considered / triangles emitted
+/// from those models. `brush_skipped` counts brush candidates that
+/// were *not* processed: unparseable `model "*…"` strings, `*0`,
+/// indexes with no such model, models already claimed by an earlier
+/// entity, `prop_*` entities (studio models, not brushes), models
+/// with a bad face range, and `func_breakable_surf` /
+/// `func_areaportal` models that produce no visible geometry.
+/// Entities whose `model` does not start with `*` (`.mdl` paths,
+/// sprites) are not brush candidates and never count here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WorldStats {
     pub faces: usize,
@@ -86,6 +118,10 @@ pub struct WorldStats {
     pub lightmap_pages: usize,
     pub luxels: usize,
     pub lm_missing: usize,
+    pub brush_models: usize,
+    pub brush_faces: usize,
+    pub brush_triangles: usize,
+    pub brush_skipped: usize,
 }
 
 /// Deterministic flat colour for a material name, each channel in
@@ -198,6 +234,121 @@ fn geometry_error(message: String) -> WorldError {
     WorldError::Geometry(message)
 }
 
+/// One brush entity's spawn placement: model index plus the
+/// `T(origin)·R(angles)` transform applied to its local verts.
+struct BrushPlacement {
+    model_index: usize,
+    transform: Mat4,
+}
+
+/// Parse a brush-model reference `"*<n>"`. Anything else (studio
+/// model paths, sprites, plain numbers, garbage) is `None` — callers
+/// treat a `*`-prefixed but unparseable/index-less value as a skipped
+/// brush candidate rather than an error, so one bad entity key never
+/// loses the map. Whitespace around the value and index is tolerated
+/// (Hammer never writes it; hand-authored maps might).
+fn parse_brush_model_index(model: &str) -> Option<usize> {
+    let digits = model.trim().strip_prefix('*')?;
+    digits.trim().parse::<usize>().ok()
+}
+
+/// Whether a model range would emit at least one triangle (a face
+/// with >= 3 edges). Ranges that are negative, overflowing or past
+/// the faces lump count as no geometry here; the caller re-validates
+/// the range before emitting.
+fn model_has_visible_geometry(model: &DModel, faces: &[DFace]) -> bool {
+    let Ok(first) = usize::try_from(model.firstface) else {
+        return false;
+    };
+    let Ok(count) = usize::try_from(model.numfaces) else {
+        return false;
+    };
+    let Some(end) = first.checked_add(count) else {
+        return false;
+    };
+    faces
+        .get(first..end)
+        .is_some_and(|range| range.iter().any(|f| f.numedges >= 3))
+}
+
+/// Finite-or-default for an authored vector: a `NaN`/`inf` component
+/// (reachable via the `"inf"`/`"NaN"` spellings `f32::from_str`
+/// accepts) would poison every emitted position, so the whole
+/// vector falls back to zero, matching a missing key.
+fn finite_or_zero(v: [f32; 3]) -> [f32; 3] {
+    if Vec3::from_array(v).is_finite() {
+        v
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+}
+
+/// Map entities to brush placements in entity-lump encounter order
+/// (first entity wins per model index; duplicates are skipped, as
+/// the collision builder treats them). Returns the placements and
+/// the number of brush candidates skipped — see [`WorldStats`] for
+/// exactly what counts. Classnames are matched case-insensitively;
+/// a missing classname is treated as a generic brush candidate (the
+/// engine's generic entity fallback renders any `*N` model).
+/// `func_door`/`func_brush`/`func_wall`/`func_rotating` and every
+/// other mapped class render at spawn pose; only `prop_*` (studio
+/// models) and geometry-less `func_breakable_surf` /
+/// `func_areaportal` are skipped.
+fn brush_placements(
+    entities: &[EntityEntry],
+    models: &[DModel],
+    faces: &[DFace],
+) -> (Vec<BrushPlacement>, usize) {
+    let mut placements: Vec<BrushPlacement> = Vec::new();
+    let mut placed: HashSet<usize> = HashSet::new();
+    let mut skipped = 0usize;
+    for entity in entities {
+        let Some(model_str) = entity.get_str("model") else {
+            continue;
+        };
+        if !model_str.trim().starts_with('*') {
+            continue; // .mdl path / sprite / plain number: not a brush candidate
+        }
+        let Some(model_index) = parse_brush_model_index(model_str).filter(|&i| i > 0) else {
+            skipped += 1;
+            continue;
+        };
+        let Some(model) = models.get(model_index) else {
+            skipped += 1;
+            continue;
+        };
+        let classname = entity.classname().unwrap_or("").trim().to_ascii_lowercase();
+        if classname.starts_with("prop_") || placed.contains(&model_index) {
+            skipped += 1;
+            continue;
+        }
+        // Trigger volumes are never drawn (their brush faces use the orange
+        // `tools/toolstrigger` material). The same goes for portals, occluders
+        // and `func_lod` (distance-only geometry with no LOD fade yet).
+        let always_invisible = classname.starts_with("trigger_")
+            || matches!(
+                classname.as_str(),
+                "func_areaportal" | "func_areaportalwindow" | "func_occluder" | "func_lod"
+            );
+        if always_invisible {
+            skipped += 1;
+            continue;
+        }
+        if classname == "func_breakable_surf" && !model_has_visible_geometry(model, faces) {
+            skipped += 1;
+            continue;
+        }
+        let origin = finite_or_zero(entity.origin().unwrap_or([0.0, 0.0, 0.0]));
+        let angles = finite_or_zero(entity.angles().unwrap_or([0.0, 0.0, 0.0]));
+        placements.push(BrushPlacement {
+            model_index,
+            transform: entity_transform(origin, angles),
+        });
+        placed.insert(model_index);
+    }
+    (placements, skipped)
+}
+
 /// Build a flat-shaded scene from BSP bytes.
 ///
 /// `data` is the whole `.bsp` file. Returns chunks grouped by material
@@ -267,8 +418,42 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
     // across pages and unlit faces (`None`) form their own chunks.
     let mut chunks: BTreeMap<(String, Option<u32>), MeshChunk> = BTreeMap::new();
 
-    for (face_index, face) in faces.iter().enumerate().skip(first_face).take(num_faces) {
+    // Emission order (M5): every model-0 face first, in index order,
+    // with no transform; then brush-model faces in entity encounter
+    // order, each face range in index order. Model-0 faces therefore
+    // keep their exact pre-M5 chunk prefixes (positions, UVs, lm_uvs
+    // and atlas rects) when a map has brush entities, and the whole
+    // model-0 path is byte-identical when it has none. A malformed
+    // entity lump loses only the brush transforms (identity
+    // placements are not invented), never model 0.
+    let entities = bsp.entities().unwrap_or_default();
+    let (placements, skipped) = brush_placements(&entities, models, faces);
+    stats.brush_skipped = skipped;
+    // (face index, spawn transform, is-brush-model face)
+    let mut jobs: Vec<(usize, Option<Mat4>, bool)> =
+        Vec::with_capacity(num_faces + placements.len() * 4);
+    jobs.extend((first_face..face_end).map(|i| (i, None, false)));
+    for placement in &placements {
+        let model = &models[placement.model_index];
+        let range = usize::try_from(model.firstface)
+            .ok()
+            .zip(usize::try_from(model.numfaces).ok())
+            .and_then(|(first, count)| first.checked_add(count).map(|end| (first, end)))
+            .filter(|&(_first, end)| end <= faces.len());
+        let Some((first, end)) = range else {
+            stats.brush_skipped += 1;
+            continue;
+        };
+        stats.brush_models += 1;
+        jobs.extend((first..end).map(|i| (i, Some(placement.transform), true)));
+    }
+
+    for &(face_index, transform, is_brush) in &jobs {
+        let face = &faces[face_index];
         stats.faces += 1;
+        if is_brush {
+            stats.brush_faces += 1;
+        }
 
         if face.numedges < 0 {
             return Err(geometry_error(format!(
@@ -404,7 +589,18 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
                 chunk.material.as_deref().unwrap_or("?")
             ))
         })?;
-        chunk.positions.extend_from_slice(&polygon);
+        // Positions only: brush-model verts are model-local and are
+        // placed by the entity spawn transform. UVs/lm_uvs above were
+        // computed from the local polygon on purpose — texinfo axes
+        // are stored in that same local space (module docs).
+        match transform {
+            None => chunk.positions.extend_from_slice(&polygon),
+            Some(mat) => chunk.positions.extend(
+                polygon
+                    .iter()
+                    .map(|p| mat.transform_point3(Vec3::from_array(*p)).to_array()),
+            ),
+        }
         chunk.uv.extend(uvs);
         chunk.lm_uv.extend(lm_uvs);
         debug_assert_eq!(
@@ -423,6 +619,9 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
         }
         debug_assert_eq!(chunk.uv.len(), chunk.positions.len());
         stats.triangles += polygon.len() - 2;
+        if is_brush {
+            stats.brush_triangles += polygon.len() - 2;
+        }
     }
 
     for chunk in chunks.values() {
@@ -754,7 +953,11 @@ mod tests {
                 uv_missing: 0,
                 lightmap_pages: 0,
                 luxels: 0,
-                lm_missing: 0
+                lm_missing: 0,
+                brush_models: 0,
+                brush_faces: 0,
+                brush_triangles: 0,
+                brush_skipped: 0
             }
         );
         assert_eq!(scene.chunks.len(), 1);
@@ -976,7 +1179,11 @@ mod tests {
                 uv_missing: 0,
                 lightmap_pages: 0,
                 luxels: 0,
-                lm_missing: 0
+                lm_missing: 0,
+                brush_models: 0,
+                brush_faces: 0,
+                brush_triangles: 0,
+                brush_skipped: 0
             }
         );
         assert_eq!(scene.chunks.len(), 1);
@@ -1034,6 +1241,163 @@ mod tests {
         // Negative numfaces.
         let bytes = make_bsp(&vertices, &edges, &surfedges, &[(0, 4, 0)], &[(0, -1)]);
         assert!(matches!(build_scene(&bytes), Err(WorldError::Geometry(_))));
+    }
+
+    // ---------- brush entities (M5 synthetic) ----------
+
+    /// Entity-lump bytes padded to a 4-byte multiple (the synthetic
+    /// builder requires 4-aligned lump lengths).
+    fn entities_bytes(text: &str) -> Vec<u8> {
+        let mut bytes = text.as_bytes().to_vec();
+        while bytes.len() % 4 != 0 {
+            bytes.push(b'\n');
+        }
+        bytes
+    }
+
+    #[test]
+    fn brush_entity_yaw90_transforms_positions_uvs_stay_local() {
+        let (vertices, edges, _) = quad_parts();
+        // Two identical quads: face 0 in model 0, face 1 in model 1
+        // owned by a func_door at origin (10,20,30) yawed 90 degrees.
+        let surfedges = [1, -2, 3, -4, 1, -2, 3, -4];
+        let entities = entities_bytes(
+            "{\n\"classname\" \"worldspawn\"\n}\n\
+             {\n\"classname\" \"func_door\"\n\"model\" \"*1\"\n\
+             \"origin\" \"10 20 30\"\n\"angles\" \"0 90 0\"\n}\n",
+        );
+        let bytes = make_bsp_lit(
+            &vertices,
+            &edges,
+            &surfedges,
+            &[face_record(0, 4, 0), face_record(4, 4, 0)],
+            &[(0, 1), (1, 1)],
+            &[texinfo_record(
+                [0.25, 0.0, 0.0, 0.0],
+                [0.0, 0.25, 0.0, 0.0],
+                0,
+                0,
+            )],
+            &[texdata_record(0, 64, 128)],
+            &["DEV/DEFAULT"],
+            &[(asset_bsp::LUMP_ENTITIES, entities)],
+        );
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("brush quad builds");
+        assert_eq!(stats.faces, 2);
+        assert_eq!(stats.brush_faces, 1);
+        assert_eq!(stats.triangles, 4);
+        assert_eq!(stats.brush_triangles, 2);
+        assert_eq!(stats.brush_models, 1);
+        assert_eq!(stats.brush_skipped, 0);
+        assert_eq!(scene.chunks.len(), 1, "same material merges both faces");
+        let chunk = &scene.chunks[0];
+        // Model-0 quad is byte-identical to the stored verts.
+        assert_eq!(&chunk.positions[0..4], &vertices[..]);
+        // Yaw +90 (Rz90: x,y -> -y,x) then translate by (10,20,30),
+        // hand-computed from the local quad (0,0,0),(128,0,0),
+        // (128,128,0),(0,128,0). Tolerance covers f32 cos(90deg) != 0.
+        let expected = [
+            [10.0, 20.0, 30.0],
+            [10.0, 148.0, 30.0],
+            [-118.0, 148.0, 30.0],
+            [-118.0, 20.0, 30.0],
+        ];
+        for (got, want) in chunk.positions[4..8].iter().zip(expected.iter()) {
+            for c in 0..3 {
+                assert!(
+                    (got[c] - want[c]).abs() < 1e-3,
+                    "brush vertex {got:?} vs hand-computed {want:?}"
+                );
+            }
+        }
+        // UVs come from the LOCAL polygon (texinfo axes are stored in
+        // model-local space): identical to the model-0 face's UVs.
+        assert_eq!(&chunk.uv[4..8], &chunk.uv[0..4]);
+        assert_eq!(chunk.indices, vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
+        assert_eq!(chunk.uv.len(), chunk.positions.len());
+    }
+
+    #[test]
+    fn brush_entity_bad_model_strings_and_skips_do_not_panic() {
+        let (vertices, edges, _) = quad_parts();
+        // Five quads; models: 0:(face0) 1:(face1) 2:(face2) 3:(face3)
+        // 4:(no faces). Face 4 exists in the lump but belongs to no
+        // emitted range.
+        let mut surfedges = Vec::new();
+        let mut face_records = Vec::new();
+        for i in 0..5i32 {
+            surfedges.extend_from_slice(&[1, -2, 3, -4]);
+            face_records.push(face_record(i * 4, 4, 0));
+        }
+        let entities = entities_bytes(
+            "{\n\"classname\" \"worldspawn\"\n}\n\
+             {\n\"classname\" \"func_door\"\n\"model\" \"*1\"\n\
+             \"origin\" \"1000 0 0\"\n\"angles\" \"0 0 0\"\n}\n\
+             {\n\"classname\" \"func_door\"\n\"model\" \"*1\"\n\
+             \"origin\" \"2000 0 0\"\n}\n\
+             {\n\"classname\" \"func_brush\"\n\"model\" \"*abc\"\n}\n\
+             {\n\"classname\" \"func_brush\"\n\"model\" \"*99\"\n}\n\
+             {\n\"classname\" \"func_brush\"\n\"model\" \"*0\"\n}\n\
+             {\n\"classname\" \"prop_static\"\n\"model\" \"*2\"\n}\n\
+             {\n\"classname\" \"prop_dynamic\"\n\"model\" \"models/props_x.mdl\"\n}\n\
+             {\n\"classname\" \"func_wall\"\n\"model\" \"*2\"\n\
+             \"origin\" \"inf 0 0\"\n}\n\
+             {\n\"classname\" \"func_breakable_surf\"\n\"model\" \"*3\"\n}\n\
+             {\n\"classname\" \"func_areaportal\"\n\"model\" \"*4\"\n}\n",
+        );
+        let bytes = make_bsp_lit(
+            &vertices,
+            &edges,
+            &surfedges,
+            &face_records,
+            &[(0, 1), (1, 1), (2, 1), (3, 1), (4, 0)],
+            &[texinfo_record(
+                [0.25, 0.0, 0.0, 0.0],
+                [0.0, 0.25, 0.0, 0.0],
+                0,
+                0,
+            )],
+            &[texdata_record(0, 64, 128)],
+            &["DEV/DEFAULT"],
+            &[(asset_bsp::LUMP_ENTITIES, entities)],
+        );
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("bad entities do not abort");
+        // Placed: *1 (first func_door), *2 (func_wall, inf origin
+        // sanitized to identity), *3 (func_breakable_surf has real
+        // faces, so the conditional skip does not fire). Skipped:
+        // duplicate *1, *abc, *99 (no such model), *0, prop_static
+        // *2, func_areaportal *4 (no faces). The .mdl prop is not a
+        // brush candidate at all.
+        assert_eq!(stats.brush_models, 3, "stats {stats:?}");
+        assert_eq!(stats.brush_skipped, 6, "stats {stats:?}");
+        assert_eq!(stats.faces, 4);
+        assert_eq!(stats.brush_faces, 3);
+        assert_eq!(stats.triangles, 8);
+        assert_eq!(stats.brush_triangles, 6);
+        assert_eq!(stats.skipped, 0);
+        assert_eq!(scene.chunks.len(), 1);
+        let chunk = &scene.chunks[0];
+        assert_eq!(chunk.positions.len(), 16);
+        assert_eq!(&chunk.positions[0..4], &vertices[..], "model 0 unchanged");
+        let shifted: Vec<[f32; 3]> = vertices
+            .iter()
+            .map(|v| [v[0] + 1000.0, v[1], v[2]])
+            .collect();
+        assert_eq!(&chunk.positions[4..8], &shifted[..], "first *1 entity wins");
+        assert_eq!(
+            &chunk.positions[8..12],
+            &vertices[..],
+            "inf origin sanitizes to identity, no angles key"
+        );
+        assert_eq!(
+            &chunk.positions[12..16],
+            &vertices[..],
+            "missing origin/angles keys are identity"
+        );
+        for pos in &chunk.positions {
+            assert!(pos.iter().all(|c| c.is_finite()), "finite {pos:?}");
+        }
+        assert_eq!(chunk.uv.len(), chunk.positions.len());
     }
 
     // ---------- lightmaps (M3 synthetic) ----------
@@ -1517,16 +1881,20 @@ mod tests {
                 direct_block_mean: [block_sum[0] / n, block_sum[1] / n, block_sum[2] / n],
             });
         }
-        // Every chunk vertex accounted for exactly once by the walk.
+        // Every model-0 vertex accounted for exactly once by the
+        // walk, as a strict prefix of its chunk: brush-model faces
+        // are appended after all model-0 faces (M5), so a chunk may
+        // carry an unwalked brush tail beyond the cursor.
         for chunk in &scene.chunks {
             let key = (
                 chunk.material.clone().expect("material"),
                 chunk.lightmap_page,
             );
-            assert_eq!(
-                cursors.get(&key).copied().unwrap_or(0),
-                chunk.positions.len(),
-                "chunk {key:?} positions not fully walked"
+            let walked = cursors.get(&key).copied().unwrap_or(0);
+            assert!(
+                walked <= chunk.positions.len(),
+                "chunk {key:?} walked {walked} > {} positions",
+                chunk.positions.len()
             );
         }
 
@@ -1850,6 +2218,141 @@ mod tests {
         assert!(
             (black as f64) < 0.9 * n as f64 && (white as f64) < 0.9 * n as f64,
             "sampled lightmap almost all black or white"
+        );
+    }
+
+    /// M5 brush entities on the reference map: brush models add
+    /// triangles on top of an unchanged model-0 prefix. Regression
+    /// baseline (pre-M5 production run): model 0 = 6976 faces /
+    /// 19541 triangles. Prints the 10 largest brush entities by
+    /// triangle count with classnames (report fodder).
+    #[test]
+    fn hl2_trainstation_brush_entities() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        let path = maps.join("d1_trainstation_01.bsp");
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return;
+        }
+        let bytes = std::fs::read(&path).expect("read trainstation");
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("trainstation builds");
+        let bsp = BspFile::parse(&bytes).expect("parse");
+        let models = bsp.models().expect("models");
+        let faces = bsp.faces().expect("faces");
+        let entities = bsp.entities().expect("entities");
+
+        // Independent model-0 fan count straight from the lumps.
+        let model0 = models[0];
+        let m0_first = model0.firstface as usize;
+        let m0_count = model0.numfaces as usize;
+        let m0_tris: usize = faces[m0_first..m0_first + m0_count]
+            .iter()
+            .filter(|f| f.numedges >= 3)
+            .map(|f| (f.numedges - 2) as usize)
+            .sum();
+        assert_eq!(m0_tris, 19_541, "model-0 fan count drifted");
+        assert_eq!(
+            stats.faces - stats.brush_faces,
+            m0_count,
+            "model-0 faces considered changed"
+        );
+        assert_eq!(
+            stats.faces - stats.brush_faces,
+            6_976,
+            "model-0 regression: faces"
+        );
+        assert_eq!(
+            stats.triangles - stats.brush_triangles,
+            19_541,
+            "model-0 regression: triangles"
+        );
+        assert!(stats.brush_models > 0, "no brush models processed");
+        assert!(stats.brush_triangles > 0, "no brush triangles emitted");
+        assert_eq!(scene.triangle_count(), stats.triangles);
+        assert_eq!(stats.uv_missing, 0, "every face (incl. brush) resolves UVs");
+        assert_eq!(stats.lm_missing, 0, "every claimed face packs, incl. brush");
+        for chunk in &scene.chunks {
+            assert_eq!(chunk.uv.len(), chunk.positions.len());
+            for pos in &chunk.positions {
+                assert!(
+                    pos.iter().all(|c| c.is_finite()),
+                    "non-finite position {pos:?} in {:?}",
+                    chunk.material
+                );
+            }
+        }
+
+        // Per-entity brush triangle table (fan count per model),
+        // independent of the production counters above.
+        let mut rows: Vec<(usize, usize, String)> = Vec::new();
+        for entity in &entities {
+            let Some(model_str) = entity.get_str("model") else {
+                continue;
+            };
+            let Some(index) = parse_brush_model_index(model_str) else {
+                continue;
+            };
+            if index == 0 || index >= models.len() {
+                continue;
+            }
+            let classname = entity.classname().unwrap_or("").to_ascii_lowercase();
+            let invisible = classname.starts_with("prop_")
+                || classname.starts_with("trigger_")
+                || matches!(
+                    classname.as_str(),
+                    "func_areaportal" | "func_areaportalwindow" | "func_occluder" | "func_lod"
+                );
+            if invisible {
+                continue;
+            }
+            let model = &models[index];
+            let first = model.firstface as usize;
+            let count = model.numfaces as usize;
+            let tris: usize = faces[first..first + count]
+                .iter()
+                .filter(|f| f.numedges >= 3)
+                .map(|f| (f.numedges - 2) as usize)
+                .sum();
+            rows.push((tris, index, classname));
+        }
+        let mapped_tris: usize = rows.iter().map(|r| r.0).sum();
+        rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        eprintln!(
+            "brush entities: models_total={} brush_models={} brush_skipped={} \
+             brush_faces={} brush_triangles={} mapped_entities={} mapped_tris={} \
+             world_tris={} total_tris={}",
+            models.len(),
+            stats.brush_models,
+            stats.brush_skipped,
+            stats.brush_faces,
+            stats.brush_triangles,
+            rows.len(),
+            mapped_tris,
+            stats.triangles - stats.brush_triangles,
+            stats.triangles
+        );
+        for (rank, (tris, index, classname)) in rows.iter().take(10).enumerate() {
+            eprintln!(
+                "  brush top{:>2}: model *{index:<3} {:>5} tris  {classname}",
+                rank + 1,
+                tris
+            );
+        }
+        // Trigger volumes, areaportals, occluders and func_lod are never drawn,
+        // so they must be counted as skips; everything else that is mapped must
+        // be processed.
+        assert!(
+            stats.brush_skipped > 0,
+            "trigger/lod/portal models must be skipped, got {}",
+            stats.brush_skipped
+        );
+        assert_eq!(stats.brush_models, rows.len(), "processed == mapped models");
+        assert_eq!(
+            stats.brush_triangles, mapped_tris,
+            "production brush triangles vs independent fan count"
         );
     }
 
