@@ -32,12 +32,23 @@
 // per vertex (0 = disabled). When enabled, texels with `a < alpha_test`
 // are discarded before shading, so perforated materials (e.g. the
 // trainstation gate lattice) show the geometry behind them instead of
-// drawing their transparent texels opaque/black.
+// drawing their transparent texels opaque/black. The same entry point
+// serves the translucent pipeline variant (M7): texel alpha then
+// drives blending, and alpha testing still discards first.
+//
+// Fog (M7): applied last, in the same gamma-space convention as the
+// GammaSpace lightmap mode — see `apply_fog` below.
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
     lightmap_scale: f32,
     lighting_mode: u32,
+    fog_start: f32,
+    fog_end: f32,
+    fog_color: vec3<f32>,
+    fog_max_density: f32,
+    camera_eye: vec3<f32>,
+    zfar: f32,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -63,6 +74,7 @@ struct VertexOutput {
     @location(2) lm_uv: vec2<f32>,
     @location(3) lm_enabled: f32,
     @location(4) alpha_test: f32,
+    @location(5) world_pos: vec3<f32>,
 };
 
 @vertex
@@ -74,7 +86,29 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     output.lm_uv = input.lm_uv;
     output.lm_enabled = input.lm_enabled;
     output.alpha_test = input.alpha_test;
+    output.world_pos = input.position;
     return output;
+}
+
+// Linear fog in gamma space (see `shader.wgsl`): factor from the
+// world distance to the camera eye, mix in gamma space, convert back
+// to linear for the sRGB target. Disabled fog is an exact no-op.
+fn apply_fog(color: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
+    if (uniforms.fog_max_density <= 0.0) {
+        return color;
+    }
+    let dist = length(world_pos - uniforms.camera_eye);
+    let range = uniforms.fog_end - uniforms.fog_start;
+    var factor = 1.0;
+    if (range > 0.0001) {
+        factor = clamp((dist - uniforms.fog_start) / range, 0.0, 1.0);
+    } else if (dist < uniforms.fog_end) {
+        factor = 0.0;
+    }
+    factor *= clamp(uniforms.fog_max_density, 0.0, 1.0);
+    let color_gamma = pow(max(color, vec3<f32>(0.0)), vec3<f32>(0.45454545));
+    let fog_gamma = clamp(uniforms.fog_color, vec3<f32>(0.0), vec3<f32>(1.0));
+    return pow(mix(color_gamma, fog_gamma, factor), vec3<f32>(2.2));
 }
 
 @fragment
@@ -87,33 +121,32 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     }
     // Linear albedo (hardware-decoded) times the per-vertex tint.
     let albedo = texel.rgb * input.color;
-    if input.lm_enabled <= 0.5 {
-        return vec4<f32>(albedo, texel.a);
-    }
-    let lm = textureSample(lightmap_texture, lightmap_sampler, input.lm_uv);
     var out_linear = albedo;
-    if uniforms.lighting_mode == 2u {
-        // GammaLightmap: gamma-encoded light only, linear multiply.
-        let light = clamp(
-            pow(max(lm.rgb, vec3<f32>(0.0)), vec3<f32>(0.45454545)) * uniforms.lightmap_scale,
-            vec3<f32>(0.0),
-            vec3<f32>(1.0),
-        );
-        out_linear = albedo * light;
-    } else if uniforms.lighting_mode == 1u {
-        // GammaSpace: gamma-space product (Source DX9 form), converted
-        // back to linear for the sRGB target's hardware encode.
-        let albedo_gamma = pow(max(albedo, vec3<f32>(0.0)), vec3<f32>(0.45454545));
-        let light_gamma = clamp(
-            pow(max(lm.rgb, vec3<f32>(0.0)), vec3<f32>(0.45454545)) * uniforms.lightmap_scale,
-            vec3<f32>(0.0),
-            vec3<f32>(1.0),
-        );
-        out_linear = pow(albedo_gamma * light_gamma, vec3<f32>(2.2));
-    } else {
-        // Linear (mode 0 and any unknown code): plain linear multiply.
-        let light = clamp(lm.rgb * uniforms.lightmap_scale, vec3<f32>(0.0), vec3<f32>(1.0));
-        out_linear = albedo * light;
+    if input.lm_enabled > 0.5 {
+        let lm = textureSample(lightmap_texture, lightmap_sampler, input.lm_uv);
+        if uniforms.lighting_mode == 2u {
+            // GammaLightmap: gamma-encoded light only, linear multiply.
+            let light = clamp(
+                pow(max(lm.rgb, vec3<f32>(0.0)), vec3<f32>(0.45454545)) * uniforms.lightmap_scale,
+                vec3<f32>(0.0),
+                vec3<f32>(1.0),
+            );
+            out_linear = albedo * light;
+        } else if uniforms.lighting_mode == 1u {
+            // GammaSpace: gamma-space product (Source DX9 form), converted
+            // back to linear for the sRGB target's hardware encode.
+            let albedo_gamma = pow(max(albedo, vec3<f32>(0.0)), vec3<f32>(0.45454545));
+            let light_gamma = clamp(
+                pow(max(lm.rgb, vec3<f32>(0.0)), vec3<f32>(0.45454545)) * uniforms.lightmap_scale,
+                vec3<f32>(0.0),
+                vec3<f32>(1.0),
+            );
+            out_linear = pow(albedo_gamma * light_gamma, vec3<f32>(2.2));
+        } else {
+            // Linear (mode 0 and any unknown code): plain linear multiply.
+            let light = clamp(lm.rgb * uniforms.lightmap_scale, vec3<f32>(0.0), vec3<f32>(1.0));
+            out_linear = albedo * light;
+        }
     }
-    return vec4<f32>(out_linear, texel.a);
+    return vec4<f32>(apply_fog(out_linear, input.world_pos), texel.a);
 }

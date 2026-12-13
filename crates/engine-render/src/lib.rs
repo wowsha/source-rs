@@ -1,7 +1,11 @@
 //! wgpu renderer: a flat-shaded pipeline plus (M2) a textured pipeline,
 //! extended in M3 with baked-lightmap modulation, sharing one vertex
-//! layout and one depth buffer. No frame graph yet — that arrives in
-//! later milestones (`docs/RENDERER.md`).
+//! layout and one depth buffer. M7 adds, in one render pass: fog in the
+//! shared camera uniform (gamma-space, see `apply_fog` in the shaders),
+//! a 2D sky cube after opaque geometry, then back-to-front translucent
+//! chunks and water surfaces (simple fresnel blend; refraction copies
+//! are deferred to M7b). No frame graph yet — that arrives in later
+//! milestones (`docs/RENDERER.md`).
 //!
 //! Pipeline design: two render pipelines, chosen over one pipeline with
 //! a dummy-texture bind for flat chunks — the flat path keeps its exact
@@ -29,7 +33,9 @@ use std::collections::HashMap;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use engine_core::scene::{Camera, LightmapPage, MeshChunk, RenderScene, TextureData};
+use engine_core::scene::{
+    Camera, FogParams, LightmapPage, MeshChunk, RenderScene, SkyDesc, SurfaceKind, TextureData,
+};
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 
@@ -191,11 +197,18 @@ struct Vertex {
     alpha_test: f32,
 }
 
-/// `std140`-style uniform block: a `mat4x4<f32>` plus the lightmap
-/// overbright scale and lighting-mode code, padded to the WGSL uniform
-/// struct size (80 bytes, 16-byte aligned). Column-major matrix,
-/// matching both `glam::Mat4` and WGSL. Both shaders declare this same
-/// block; the flat shader simply never reads the lightmap fields.
+/// `std140`-style uniform block (112 bytes, 16-byte aligned): a
+/// `mat4x4<f32>`, the lightmap overbright scale and lighting-mode code,
+/// linear-fog parameters (M7), and the camera eye / far plane (used for
+/// fog distance, water view vectors and the sky cube). Column-major
+/// matrix, matching both `glam::Mat4` and WGSL. Every shader declares
+/// this same block (`shader.wgsl`, `textured.wgsl`, `water.wgsl`,
+/// `sky.wgsl`); fields a shader does not read are simply unused there.
+///
+/// WGSL layout is the authority: `fog_start`/`fog_end` sit at offsets
+/// 72/76, then the `vec3` fog colour needs 16-byte alignment at 80
+/// (carried in Rust as a 4-wide array whose `w` is the fog max density,
+/// offset 92), and `vec3` camera eye at 96 with `zfar` at 108.
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct Uniforms {
@@ -204,7 +217,87 @@ struct Uniforms {
     view_proj: [f32; 16],
     lightmap_scale: f32,
     lighting_mode: u32,
-    _pad: [f32; 2],
+    fog_start: f32,
+    fog_end: f32,
+    /// `fog_color` (rgb, display/gamma values in `[0, 1]`) packed with
+    /// `fog_max_density` in `w`; 0 when fog is absent/disabled.
+    fog_color_max_density: [f32; 4],
+    /// `camera_eye` (xyz, world/Hammer units) packed with `zfar` in `w`.
+    camera_eye_zfar: [f32; 4],
+}
+
+/// Sky/fog colour used for the water fresnel mix when no fog is
+/// enabled (display/gamma values; the opaque fog factor is 0 then, so
+/// this tint never fogs opaque geometry).
+const DEFAULT_WATER_SKY_COLOR: [f32; 3] = [0.45, 0.65, 0.85];
+
+/// Clamp a fog-related scalar into `[0, 1]`; non-finite input becomes 0.
+fn sanitize_unit(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Sanitized fog parameters as written to the camera uniform. Fog is
+/// uniform-only data (see [`uniforms_for`]): changing values never
+/// rebuilds cached geometry/textures.
+struct FogUniforms {
+    color: [f32; 3],
+    start: f32,
+    end: f32,
+    max_density: f32,
+}
+
+fn fog_uniforms(fog: Option<&FogParams>) -> FogUniforms {
+    match fog {
+        Some(params) if params.enabled => FogUniforms {
+            color: [
+                sanitize_unit(params.color[0]),
+                sanitize_unit(params.color[1]),
+                sanitize_unit(params.color[2]),
+            ],
+            start: if params.start.is_finite() {
+                params.start
+            } else {
+                0.0
+            },
+            end: if params.end.is_finite() {
+                params.end
+            } else if params.start.is_finite() {
+                params.start
+            } else {
+                0.0
+            },
+            max_density: sanitize_unit(params.max_density),
+        },
+        _ => FogUniforms {
+            color: DEFAULT_WATER_SKY_COLOR,
+            start: 0.0,
+            end: 0.0,
+            max_density: 0.0,
+        },
+    }
+}
+
+/// CPU mirror of the shader fog factor (`apply_fog` in the WGSL files),
+/// for tests: linear factor scaled by max density, 0 when disabled or
+/// the density is 0, and a step at `end` for degenerate ranges.
+#[cfg(test)]
+fn fog_factor(dist: f32, start: f32, end: f32, max_density: f32) -> f32 {
+    if max_density <= 0.0 {
+        return 0.0;
+    }
+    let range = end - start;
+    let factor = if range > 0.0001 {
+        ((dist - start) / range).clamp(0.0, 1.0)
+    } else if dist >= end {
+        1.0
+    } else {
+        0.0
+    };
+    factor * max_density
 }
 
 /// Offscreen renderer: renders a scene to an RGBA8 buffer. Used by tests and
@@ -274,12 +367,27 @@ fn validate_dimensions(
     Ok((padded_row_u32, total))
 }
 
-/// The two M2 pipelines plus their bind group layouts.
+/// The M2 pipelines, their M7 translucent/water/sky variants, and their
+/// bind group layouts.
 struct BuiltPipelines {
     bind_group_layout: wgpu::BindGroupLayout,
     texture_bind_group_layout: wgpu::BindGroupLayout,
+    sky_bind_group_layout: wgpu::BindGroupLayout,
     flat_pipeline: wgpu::RenderPipeline,
     textured_pipeline: wgpu::RenderPipeline,
+    /// Flat translucent pass: `shader.wgsl::fs_translucent`, alpha blend.
+    flat_translucent_pipeline: wgpu::RenderPipeline,
+    /// Textured translucent pass: same fragment as opaque textured
+    /// (alpha from texel, alpha test honoured), alpha blend + `LessEqual`.
+    textured_translucent_pipeline: wgpu::RenderPipeline,
+    /// Flat water surfaces: `shader.wgsl::fs_water`, alpha blend.
+    flat_water_pipeline: wgpu::RenderPipeline,
+    /// Textured water surfaces: `water.wgsl::fs_main`, alpha blend.
+    water_pipeline: wgpu::RenderPipeline,
+    /// 2D sky cube: `sky.wgsl`, no depth write + `LessEqual`.
+    sky_pipeline: wgpu::RenderPipeline,
+    /// Unit sky-cube corners (36 non-indexed vertices, `[-1, 1]^3`).
+    sky_vertex_buffer: wgpu::Buffer,
 }
 
 /// Pipelines keyed by target format, built at most once per format.
@@ -374,6 +482,31 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
             ],
         });
 
+    // Sky layout (group 1 for the sky pipeline): six face textures
+    // (rt/lf/bk/ft/up/dn at bindings 0..=5) plus one clamp sampler.
+    let sky_entries: Vec<wgpu::BindGroupLayoutEntry> = (0..6)
+        .map(|binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        })
+        .chain(std::iter::once(wgpu::BindGroupLayoutEntry {
+            binding: 6,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        }))
+        .collect();
+    let sky_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("engine-render:sky-layout"),
+        entries: &sky_entries,
+    });
+
     let flat_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("engine-render:flat-pipeline-layout"),
         bind_group_layouts: &[Some(&bind_group_layout)],
@@ -382,6 +515,11 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
     let textured_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("engine-render:textured-pipeline-layout"),
         bind_group_layouts: &[Some(&bind_group_layout), Some(&texture_bind_group_layout)],
+        immediate_size: 0,
+    });
+    let sky_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("engine-render:sky-pipeline-layout"),
+        bind_group_layouts: &[Some(&bind_group_layout), Some(&sky_bind_group_layout)],
         immediate_size: 0,
     });
 
@@ -393,6 +531,14 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
         label: Some("engine-render:textured"),
         source: wgpu::ShaderSource::Wgsl(include_str!("textured.wgsl").into()),
     });
+    let water_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("engine-render:water"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("water.wgsl").into()),
+    });
+    let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("engine-render:sky"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("sky.wgsl").into()),
+    });
 
     let flat_pipeline = make_pipeline(
         device,
@@ -400,6 +546,10 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
         &flat_layout,
         &flat_shader,
         color_format,
+        "fs_main",
+        None,
+        true,
+        wgpu::CompareFunction::Less,
     );
     let textured_pipeline = make_pipeline(
         device,
@@ -407,22 +557,162 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
         &textured_layout,
         &textured_shader,
         color_format,
+        "fs_main",
+        None,
+        true,
+        wgpu::CompareFunction::Less,
     );
+    let flat_translucent_pipeline = make_pipeline(
+        device,
+        "engine-render:flat-translucent-pipeline",
+        &flat_layout,
+        &flat_shader,
+        color_format,
+        "fs_translucent",
+        Some(ALPHA_BLEND),
+        false,
+        wgpu::CompareFunction::LessEqual,
+    );
+    let textured_translucent_pipeline = make_pipeline(
+        device,
+        "engine-render:textured-translucent-pipeline",
+        &textured_layout,
+        &textured_shader,
+        color_format,
+        "fs_main",
+        Some(ALPHA_BLEND),
+        false,
+        wgpu::CompareFunction::LessEqual,
+    );
+    let flat_water_pipeline = make_pipeline(
+        device,
+        "engine-render:flat-water-pipeline",
+        &flat_layout,
+        &flat_shader,
+        color_format,
+        "fs_water",
+        Some(ALPHA_BLEND),
+        false,
+        wgpu::CompareFunction::LessEqual,
+    );
+    let water_pipeline = make_pipeline(
+        device,
+        "engine-render:water-pipeline",
+        &textured_layout,
+        &water_shader,
+        color_format,
+        "fs_main",
+        Some(ALPHA_BLEND),
+        false,
+        wgpu::CompareFunction::LessEqual,
+    );
+    let sky_pipeline = make_sky_pipeline(device, &sky_layout, &sky_shader, color_format);
+    let sky_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("engine-render:sky-cube"),
+        contents: bytemuck::cast_slice(&sky_cube_vertices()),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
 
     BuiltPipelines {
         bind_group_layout,
         texture_bind_group_layout,
+        sky_bind_group_layout,
         flat_pipeline,
         textured_pipeline,
+        flat_translucent_pipeline,
+        textured_translucent_pipeline,
+        flat_water_pipeline,
+        water_pipeline,
+        sky_pipeline,
+        sky_vertex_buffer,
     }
 }
 
+/// Standard alpha blend for translucent/water passes: colour blends
+/// `SrcAlpha / OneMinusSrcAlpha`; the alpha channel composes coverage
+/// as `One / OneMinusSrcAlpha` (so a translucent surface over an
+/// opaque one leaves an opaque framebuffer alpha).
+const ALPHA_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::SrcAlpha,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
+
+/// Unit sky-cube corners as triangle soup (6 faces x 2 triangles x 3
+/// vertices, positions in `[-1, 1]^3`). Culling is off for the sky
+/// pipeline, so winding does not matter; the vertex shader normalizes
+/// each corner into a view direction and places it at the far distance.
+fn sky_cube_vertices() -> Vec<[f32; 3]> {
+    // Four corners per face, in order around the face.
+    let faces: [[[f32; 3]; 4]; 6] = [
+        // +X
+        [
+            [1.0, -1.0, -1.0],
+            [1.0, 1.0, -1.0],
+            [1.0, 1.0, 1.0],
+            [1.0, -1.0, 1.0],
+        ],
+        // -X
+        [
+            [-1.0, -1.0, -1.0],
+            [-1.0, 1.0, -1.0],
+            [-1.0, 1.0, 1.0],
+            [-1.0, -1.0, 1.0],
+        ],
+        // +Y
+        [
+            [-1.0, 1.0, -1.0],
+            [1.0, 1.0, -1.0],
+            [1.0, 1.0, 1.0],
+            [-1.0, 1.0, 1.0],
+        ],
+        // -Y
+        [
+            [-1.0, -1.0, -1.0],
+            [1.0, -1.0, -1.0],
+            [1.0, -1.0, 1.0],
+            [-1.0, -1.0, 1.0],
+        ],
+        // +Z
+        [
+            [-1.0, -1.0, 1.0],
+            [1.0, -1.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [-1.0, 1.0, 1.0],
+        ],
+        // -Z
+        [
+            [-1.0, -1.0, -1.0],
+            [1.0, -1.0, -1.0],
+            [1.0, 1.0, -1.0],
+            [-1.0, 1.0, -1.0],
+        ],
+    ];
+    let mut vertices = Vec::with_capacity(36);
+    for face in &faces {
+        vertices.extend_from_slice(&[face[0], face[1], face[2], face[0], face[2], face[3]]);
+    }
+    vertices
+}
+
+#[allow(clippy::too_many_arguments)]
 fn make_pipeline(
     device: &wgpu::Device,
     label: &'static str,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     color_format: wgpu::TextureFormat,
+    fragment_entry: &'static str,
+    blend: Option<wgpu::BlendState>,
+    depth_write_enabled: bool,
+    depth_compare: wgpu::CompareFunction,
 ) -> wgpu::RenderPipeline {
     let vertex_layout = wgpu::VertexBufferLayout {
         array_stride: size_of::<Vertex>() as wgpu::BufferAddress,
@@ -497,8 +787,72 @@ fn make_pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
             // wgpu 31: both depth fields are `Option`s.
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Less),
+            depth_write_enabled: Some(depth_write_enabled),
+            depth_compare: Some(depth_compare),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: 1,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(fragment_entry),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Build the 2D sky pipeline: single `Float32x3` position attribute,
+/// no blending, no depth write, `LessEqual` depth test (so a sky
+/// fragment at the far plane only wins where nothing opaque wrote
+/// depth), double-sided.
+fn make_sky_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    color_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let vertex_layout = wgpu::VertexBufferLayout {
+        array_stride: size_of::<[f32; 3]>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: 0,
+            shader_location: 0,
+        }],
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("engine-render:sky-pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[Some(vertex_layout)],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Cw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: Default::default(),
             bias: Default::default(),
         }),
@@ -511,7 +865,11 @@ fn make_pipeline(
             module: shader,
             entry_point: Some("fs_main"),
             compilation_options: Default::default(),
-            targets: &[Some(color_format.into())],
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
         }),
         multiview_mask: None,
         cache: None,
@@ -586,13 +944,35 @@ fn make_depth_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::T
     })
 }
 
-/// CPU-side uniform contents for one frame.
-fn uniforms_for(camera: &Camera, lightmap_scale: f32, lighting_mode: LightingMode) -> Uniforms {
+/// CPU-side uniform contents for one frame. Fog (M7) rides here and
+/// only here: fog values are rewritten per frame via
+/// `queue.write_buffer`, so changing them never enters the scene
+/// signature and never rebuilds textures/geometry.
+fn uniforms_for(
+    camera: &Camera,
+    lightmap_scale: f32,
+    lighting_mode: LightingMode,
+    fog: Option<&FogParams>,
+) -> Uniforms {
+    let fog = fog_uniforms(fog);
+    let sanitize_component = |value: f32| if value.is_finite() { value } else { 0.0 };
     Uniforms {
         view_proj: camera.view_proj().to_cols_array(),
         lightmap_scale,
         lighting_mode: lighting_mode.code(),
-        _pad: [0.0; 2],
+        fog_start: fog.start,
+        fog_end: fog.end,
+        fog_color_max_density: [fog.color[0], fog.color[1], fog.color[2], fog.max_density],
+        camera_eye_zfar: [
+            sanitize_component(camera.eye.x),
+            sanitize_component(camera.eye.y),
+            sanitize_component(camera.eye.z),
+            if camera.zfar.is_finite() && camera.zfar > 0.0 {
+                camera.zfar
+            } else {
+                1000.0
+            },
+        ],
     }
 }
 
@@ -633,8 +1013,9 @@ impl UniformCache {
         camera: &Camera,
         lightmap_scale: f32,
         lighting_mode: LightingMode,
+        fog: Option<&FogParams>,
     ) {
-        let uniforms = uniforms_for(camera, lightmap_scale, lighting_mode);
+        let uniforms = uniforms_for(camera, lightmap_scale, lighting_mode, fog);
         queue.write_buffer(
             &self.buffer,
             0,
@@ -807,6 +1188,39 @@ fn make_texture_bind_group(
     })
 }
 
+/// Sky bind group (group 1 of the sky pipeline): face textures
+/// rt/lf/bk/ft/up/dn at bindings 0..=5 plus the clamp sampler.
+/// Returns `None` unless `sky` is present and every face index is in
+/// range and uploaded — a partial sky is skipped whole (clear colour
+/// shows), never panics.
+fn make_sky_bind_group(
+    device: &wgpu::Device,
+    sky_bind_group_layout: &wgpu::BindGroupLayout,
+    clamp_sampler: &wgpu::Sampler,
+    textures: &[Option<UploadedTexture>],
+    sky: Option<&SkyDesc>,
+) -> Option<wgpu::BindGroup> {
+    let sky = sky?;
+    let mut entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::with_capacity(6);
+    for face in &sky.faces {
+        let index = (*face).and_then(|i| usize::try_from(i).ok())?;
+        let uploaded = textures.get(index).and_then(Option::as_ref)?;
+        entries.push(wgpu::BindGroupEntry {
+            binding: u32::try_from(entries.len()).ok()?,
+            resource: wgpu::BindingResource::TextureView(&uploaded.view),
+        });
+    }
+    entries.push(wgpu::BindGroupEntry {
+        binding: 6,
+        resource: wgpu::BindingResource::Sampler(clamp_sampler),
+    });
+    Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("engine-render:sky"),
+        layout: sky_bind_group_layout,
+        entries: &entries,
+    }))
+}
+
 /// Cheap identity of everything the upload cache depends on: texture
 /// names/dimensions/pixel lengths, lightmap page dimensions/pixel
 /// lengths, and per-chunk routing/geometry shape (texture index,
@@ -821,15 +1235,23 @@ fn make_texture_bind_group(
 /// (hashing megabytes of pixels/vertices per frame would defeat the
 /// cache's purpose). Colour/threshold *scalars* are included because
 /// they are O(1) per chunk and are baked into cached vertex buffers.
-/// Fields this renderer does not yet consume (`fog`/`sky` and the
-/// translucent/water pass flags) are intentionally absent; they must
-/// join this signature when M7 starts consuming them.
+/// M7 additions: per-chunk translucent/water pass flags (they select
+/// the pipeline variant per draw) and the 2D sky face texture indices
+/// (they select the sky bind group, just like chunk texture indices).
+/// Fog is deliberately absent: it is uniform-only data rewritten per
+/// frame, so fog-value changes update pixels without rebuilding any
+/// cached texture/geometry (M7 requirement). The 3D-sky fields of
+/// `SkyDesc` (`scale`/`camera`/`chunks`) are not consumed by the M7
+/// renderer and stay out of the signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SceneSignature {
     textures: Vec<TextureIdentity>,
     lightmap_pages: Vec<PageIdentity>,
     /// One entry per chunk: its length is the chunk count.
     chunks: Vec<ChunkRouting>,
+    /// rt/lf/bk/ft/up/dn texture indices when a sky is present with at
+    /// least one face set; `None` when there is no sky (or no face).
+    sky_faces: Option<[Option<u32>; 6]>,
 }
 
 /// `(name, width, height, pixel length)` for one base texture.
@@ -855,6 +1277,10 @@ struct ChunkRouting {
     alpha_test_bits: Option<u32>,
     /// Flat colour bits, baked into vertex data for flat chunks.
     color_bits: [u32; 3],
+    /// M7: drawn in the translucent pass instead of opaque.
+    translucent: bool,
+    /// M7: drawn as a water surface in the translucent pass.
+    water: bool,
 }
 
 fn scene_signature(scene: &RenderScene) -> SceneSignature {
@@ -883,9 +1309,24 @@ fn scene_signature(scene: &RenderScene) -> SceneSignature {
                     index_count: chunk.indices.len(),
                     alpha_test_bits: chunk.alpha_test.map(|_| alpha_test_value(chunk).to_bits()),
                     color_bits: [red.to_bits(), green.to_bits(), blue.to_bits()],
+                    translucent: chunk.translucent,
+                    water: chunk.surface == SurfaceKind::Water,
                 }
             })
             .collect(),
+        sky_faces: sky_faces_signature(scene.sky.as_ref()),
+    }
+}
+
+/// The sky face indices that drive the sky bind group, or `None` when
+/// there is no sky / no face set (an all-`None` sky draws nothing, so
+/// it must not force a cache rebuild by itself).
+fn sky_faces_signature(sky: Option<&SkyDesc>) -> Option<[Option<u32>; 6]> {
+    let sky = sky?;
+    if sky.faces.iter().any(Option::is_some) {
+        Some(sky.faces)
+    } else {
+        None
     }
 }
 
@@ -1045,6 +1486,10 @@ struct SceneCache {
     /// Keyed by `(texture index, lightmap page index)`; `None` page =
     /// the dummy white page (sampled but ignored via `lm_enabled = 0`).
     texture_bind_groups: HashMap<(usize, Option<usize>), wgpu::BindGroup>,
+    /// Sky bind group (6 faces + clamp sampler), `Some` only when the
+    /// cached scene has a sky whose six faces are all in range and
+    /// uploaded successfully.
+    sky_bind_group: Option<wgpu::BindGroup>,
     /// Per-chunk GPU geometry, parallel to the cached scene's chunks.
     geometry: Vec<Option<ChunkBuffers>>,
     dummy_lightmap: UploadedTexture,
@@ -1070,6 +1515,7 @@ impl SceneCache {
             textures: Vec::new(),
             lightmap_pages: Vec::new(),
             texture_bind_groups: HashMap::new(),
+            sky_bind_group: None,
             geometry: Vec::new(),
             dummy_lightmap,
             stats: CacheStats::default(),
@@ -1087,6 +1533,7 @@ impl SceneCache {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         texture_bind_group_layout: &wgpu::BindGroupLayout,
+        sky_bind_group_layout: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
         lightmap_sampler: &wgpu::Sampler,
     ) {
@@ -1157,6 +1604,17 @@ impl SceneCache {
             self.texture_bind_groups.insert(key, bind_group);
         }
 
+        // Sky bind group: only when all six faces are in range and
+        // uploaded (any missing/malformed face skips the sky entirely,
+        // leaving the clear colour — never a panic).
+        self.sky_bind_group = make_sky_bind_group(
+            device,
+            sky_bind_group_layout,
+            lightmap_sampler,
+            &self.textures,
+            scene.sky.as_ref(),
+        );
+
         // Per-chunk GPU geometry, built once per rebuild (after the
         // texture/page uploads it depends on for textured/colour and
         // lightmap-enabled baking) and reused every frame. One slot
@@ -1210,6 +1668,7 @@ impl SceneCache {
 fn draw_chunks(
     pass: &mut wgpu::RenderPass<'_>,
     scene: &RenderScene,
+    camera: &Camera,
     uniforms: &UniformCache,
     pipelines: &BuiltPipelines,
     cache: &SceneCache,
@@ -1217,33 +1676,121 @@ fn draw_chunks(
     // `zip` pairs each chunk with its cached buffers; the lengths
     // match whenever `ensure` ran against this scene (both render
     // entry points guarantee that before drawing).
-    for (chunk, buffers) in scene.chunks.iter().zip(cache.geometry.iter()) {
-        let Some(buffers) = buffers else {
+    // Pass order (M7, one render pass): opaque chunks first (depth
+    // writing), then the 2D sky cube (`LessEqual` at the far plane,
+    // so it only paints untouched pixels and is itself never fogged),
+    // then translucent + water back-to-front by chunk-centroid
+    // distance (cheapest correct-enough painter's sort for overlays
+    // and glass). Water chunks take the water pipelines regardless of
+    // their `translucent` flag.
+    let mut translucent: Vec<(usize, f32)> = Vec::new();
+    for (index, (chunk, buffers)) in scene.chunks.iter().zip(cache.geometry.iter()).enumerate() {
+        if buffers.is_none() {
+            continue;
+        }
+        if chunk.translucent || chunk.surface == SurfaceKind::Water {
+            translucent.push((index, chunk_centroid_distance2(chunk, camera.eye)));
+        } else {
+            draw_one_chunk(
+                pass,
+                chunk,
+                buffers.as_ref(),
+                uniforms,
+                pipelines,
+                cache,
+                false,
+            );
+        }
+    }
+
+    if let Some(sky_bind_group) = &cache.sky_bind_group {
+        pass.set_bind_group(0, &uniforms.bind_group, &[]);
+        pass.set_pipeline(&pipelines.sky_pipeline);
+        pass.set_bind_group(1, sky_bind_group, &[]);
+        pass.set_vertex_buffer(0, pipelines.sky_vertex_buffer.slice(..));
+        pass.draw(0..36, 0..1);
+    }
+
+    translucent.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for (index, _) in translucent {
+        let chunk = &scene.chunks[index];
+        let Some(buffers) = cache.geometry[index].as_ref() else {
             continue;
         };
+        draw_one_chunk(pass, chunk, Some(buffers), uniforms, pipelines, cache, true);
+    }
+}
 
-        // The cache prebuilt one bind group per (texture, page) pair; a
-        // missing entry (cannot happen while the signature matches) is
-        // a flat fallback, never a panic.
-        let texture_bind_group = texture_key_for_chunk(
-            chunk,
-            &cache.textures,
-            &cache.lightmap_pages,
-            &cache.texture_bind_groups,
-        )
-        .and_then(|key| cache.texture_bind_groups.get(&key));
+/// Squared distance from `eye` to the chunk's vertex centroid (the
+/// cheap translucent sort key). Empty chunks never reach the sort
+/// (no cached geometry), but return a finite 0 rather than NaN.
+fn chunk_centroid_distance2(chunk: &MeshChunk, eye: glam::Vec3) -> f32 {
+    if chunk.positions.is_empty() {
+        return 0.0;
+    }
+    let mut sum = glam::Vec3::ZERO;
+    for position in &chunk.positions {
+        sum += glam::Vec3::new(position[0], position[1], position[2]);
+    }
+    let centroid = sum / chunk.positions.len() as f32;
+    let delta = centroid - eye;
+    delta.length_squared()
+}
 
-        pass.set_bind_group(0, &uniforms.bind_group, &[]);
-        if let Some(bind_group) = texture_bind_group {
+/// Draw one chunk with the pipeline variant for its pass class. In the
+/// translucent pass (`translucent_pass = true`), water surface wins
+/// over the plain translucent flag; outside it the chunk is opaque.
+fn draw_one_chunk(
+    pass: &mut wgpu::RenderPass<'_>,
+    chunk: &MeshChunk,
+    buffers: Option<&ChunkBuffers>,
+    uniforms: &UniformCache,
+    pipelines: &BuiltPipelines,
+    cache: &SceneCache,
+    translucent_pass: bool,
+) {
+    let Some(buffers) = buffers else {
+        return;
+    };
+    // The cache prebuilt one bind group per (texture, page) pair; a
+    // missing entry (cannot happen while the signature matches) is
+    // a flat fallback, never a panic.
+    let texture_bind_group = texture_key_for_chunk(
+        chunk,
+        &cache.textures,
+        &cache.lightmap_pages,
+        &cache.texture_bind_groups,
+    )
+    .and_then(|key| cache.texture_bind_groups.get(&key));
+
+    let water = chunk.surface == SurfaceKind::Water;
+    pass.set_bind_group(0, &uniforms.bind_group, &[]);
+    match (water, translucent_pass, texture_bind_group) {
+        (true, _, Some(bind_group)) => {
+            pass.set_pipeline(&pipelines.water_pipeline);
+            pass.set_bind_group(1, bind_group, &[]);
+        }
+        (true, _, None) => {
+            pass.set_pipeline(&pipelines.flat_water_pipeline);
+        }
+        (false, true, Some(bind_group)) => {
+            pass.set_pipeline(&pipelines.textured_translucent_pipeline);
+            pass.set_bind_group(1, bind_group, &[]);
+        }
+        (false, true, None) => {
+            pass.set_pipeline(&pipelines.flat_translucent_pipeline);
+        }
+        (false, false, Some(bind_group)) => {
             pass.set_pipeline(&pipelines.textured_pipeline);
             pass.set_bind_group(1, bind_group, &[]);
-        } else {
+        }
+        (false, false, None) => {
             pass.set_pipeline(&pipelines.flat_pipeline);
         }
-        pass.set_vertex_buffer(0, buffers.vertex.slice(..));
-        pass.set_index_buffer(buffers.index.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..buffers.index_count, 0, 0..1);
     }
+    pass.set_vertex_buffer(0, buffers.vertex.slice(..));
+    pass.set_index_buffer(buffers.index.slice(..), wgpu::IndexFormat::Uint32);
+    pass.draw_indexed(0..buffers.index_count, 0, 0..1);
 }
 
 impl Renderer {
@@ -1367,10 +1914,23 @@ impl Renderer {
             .expect("pipelines for the target format are built at construction")
             .texture_bind_group_layout
             .clone();
+        let sky_layout = self
+            .pipelines
+            .get(self.color_format)
+            .expect("pipelines for the target format are built at construction")
+            .sky_bind_group_layout
+            .clone();
         let sampler = self.sampler.clone();
         let lightmap_sampler = self.lightmap_sampler.clone();
-        self.cache
-            .ensure(scene, &device, &queue, &layout, &sampler, &lightmap_sampler);
+        self.cache.ensure(
+            scene,
+            &device,
+            &queue,
+            &layout,
+            &sky_layout,
+            &sampler,
+            &lightmap_sampler,
+        );
     }
 
     /// Render `scene` at `width`x`height` and return tightly packed RGBA8.
@@ -1412,8 +1972,13 @@ impl Renderer {
         // changed; the cache (and its GPU resources) outlives this call.
         self.ensure_scene_cache(scene);
         // Refresh only the uniform contents; buffer/bind group cached.
-        self.uniforms
-            .update(&self.queue, camera, self.lightmap_scale, self.lighting_mode);
+        self.uniforms.update(
+            &self.queue,
+            camera,
+            self.lightmap_scale,
+            self.lighting_mode,
+            scene.fog.as_ref(),
+        );
 
         let mut encoder = self
             .device
@@ -1453,6 +2018,7 @@ impl Renderer {
             draw_chunks(
                 &mut pass,
                 scene,
+                camera,
                 &self.uniforms,
                 built_pipelines,
                 &self.cache,
@@ -1741,10 +2307,23 @@ impl WindowRenderer {
             .expect("pipelines for the target format are built at construction")
             .texture_bind_group_layout
             .clone();
+        let sky_layout = self
+            .pipelines
+            .get(self.color_format)
+            .expect("pipelines for the target format are built at construction")
+            .sky_bind_group_layout
+            .clone();
         let sampler = self.sampler.clone();
         let lightmap_sampler = self.lightmap_sampler.clone();
-        self.cache
-            .ensure(scene, &device, &queue, &layout, &sampler, &lightmap_sampler);
+        self.cache.ensure(
+            scene,
+            &device,
+            &queue,
+            &layout,
+            &sky_layout,
+            &sampler,
+            &lightmap_sampler,
+        );
     }
 
     /// Current swap-chain size `(width, height)`.
@@ -1847,8 +2426,13 @@ impl WindowRenderer {
         // changed; the cache (and its GPU resources) outlives this call.
         self.ensure_scene_cache(scene);
         // Refresh only the uniform contents; buffer/bind group cached.
-        self.uniforms
-            .update(&self.queue, camera, self.lightmap_scale, self.lighting_mode);
+        self.uniforms.update(
+            &self.queue,
+            camera,
+            self.lightmap_scale,
+            self.lighting_mode,
+            scene.fog.as_ref(),
+        );
 
         let mut encoder = self
             .device
@@ -1888,6 +2472,7 @@ impl WindowRenderer {
             draw_chunks(
                 &mut pass,
                 scene,
+                camera,
                 &self.uniforms,
                 built_pipelines,
                 &self.cache,
@@ -1910,15 +2495,48 @@ impl WindowRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_core::scene::{Camera, LightmapPage, MeshChunk, RenderScene, TextureData};
+    use engine_core::scene::{
+        Camera, FogParams, LightmapPage, MeshChunk, RenderScene, SkyDesc, SurfaceKind, TextureData,
+    };
     use glam::Vec3;
 
     const SIZE: u32 = 64;
 
     /// GPU-less CI has no adapter: skip (pass) instead of failing.
-    fn try_renderer() -> Option<Renderer> {
+    ///
+    /// GPU tests are **serialized**: creating many wgpu devices in parallel
+    /// livelocks on at least one Windows driver (the process spins instead of
+    /// progressing). The guard is held for the lifetime of the returned
+    /// renderer, so each GPU test runs alone while CPU-only tests stay parallel.
+    struct GpuRenderer {
+        inner: Renderer,
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl std::ops::Deref for GpuRenderer {
+        type Target = Renderer;
+        fn deref(&self) -> &Renderer {
+            &self.inner
+        }
+    }
+
+    impl std::ops::DerefMut for GpuRenderer {
+        fn deref_mut(&mut self) -> &mut Renderer {
+            &mut self.inner
+        }
+    }
+
+    fn try_renderer() -> Option<GpuRenderer> {
+        static GPU_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let guard = GPU_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         match Renderer::new_headless() {
-            Ok(renderer) => Some(renderer),
+            Ok(inner) => Some(GpuRenderer {
+                inner,
+                _guard: guard,
+            }),
             Err(RenderError::NoAdapter) => {
                 println!("SKIP: no GPU adapter available");
                 None
@@ -2022,6 +2640,75 @@ mod tests {
             width: 1,
             height: 1,
             rgba8: vec![value, value, value, 255],
+        }
+    }
+
+    /// 1x1 solid-colour base texture (any alpha).
+    fn solid_color_texture(name: &str, rgba: [u8; 4]) -> TextureData {
+        TextureData {
+            name: name.to_string(),
+            width: 1,
+            height: 1,
+            rgba8: rgba.to_vec(),
+        }
+    }
+
+    fn camera_with(forward: Vec3, up: Vec3) -> Camera {
+        Camera {
+            eye: Vec3::ZERO,
+            forward,
+            up,
+            fov_y_deg: 60.0,
+            aspect: 1.0,
+            znear: 0.1,
+            zfar: 1000.0,
+        }
+    }
+
+    fn fog_params(enabled: bool, color: [f32; 3], start: f32, end: f32) -> FogParams {
+        FogParams {
+            enabled,
+            color,
+            start,
+            end,
+            max_density: 1.0,
+        }
+    }
+
+    fn sky_with_faces(faces: [Option<u32>; 6]) -> SkyDesc {
+        SkyDesc {
+            material_base: "test-sky".to_string(),
+            faces,
+            scale: 0.0,
+            camera: [0.0; 3],
+            chunks: Vec::new(),
+        }
+    }
+
+    /// 4x4 labelled texture: TL red, TR green, BL blue, BR white
+    /// (2x2 texel blocks per quadrant, rows top-to-bottom).
+    fn labelled_texture(name: &str) -> TextureData {
+        let red = [255, 0, 0, 255];
+        let green = [0, 255, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let white = [255, 255, 255, 255];
+        let mut rgba8 = Vec::with_capacity(64);
+        for row in 0..4 {
+            for col in 0..4 {
+                let texel = match (row < 2, col < 2) {
+                    (true, true) => red,
+                    (true, false) => green,
+                    (false, true) => blue,
+                    (false, false) => white,
+                };
+                rgba8.extend_from_slice(&texel);
+            }
+        }
+        TextureData {
+            name: name.to_string(),
+            width: 4,
+            height: 4,
+            rgba8,
         }
     }
 
@@ -2708,6 +3395,9 @@ mod tests {
             "fresh renderer must default to the overbright scale"
         );
         assert_eq!(DEFAULT_LIGHTMAP_SCALE, 2.0);
+        // Release the GPU guard before the closure below creates fresh
+        // renderers; the guard is not reentrant.
+        drop(renderer);
 
         let camera = camera_looking_plus_x();
         // Each case uses a fresh renderer: swapping page *contents* at
@@ -2969,6 +3659,9 @@ mod tests {
         // Monotonicity in lightmap_scale at L = 0.2 (page byte 51) on a
         // fresh renderer (same-length page content swaps are outside
         // the upload-cache signature, per its documented contract).
+        // Release the first renderer's GPU guard before creating another;
+        // shadowing would otherwise keep it alive until scope end.
+        drop(renderer);
         let Some(mut renderer) = try_renderer() else {
             return;
         };
@@ -3145,5 +3838,473 @@ mod tests {
         );
         assert_eq!(renderer.geometry_rebuilds(), 1);
         assert_eq!(renderer.geometry_uploads(), 600, "300 chunks x 2 buffers");
+    }
+
+    // ---------- M7: fog / sky / translucent / water ----------
+
+    /// Pure-CPU: the fog factor mirror matches the shader formula,
+    /// including the disabled and degenerate-range guards, and the
+    /// uniform sanitizer encodes disabled fog as density 0.
+    #[test]
+    fn fog_factor_and_uniforms_sanitize_like_the_shader() {
+        assert_eq!(fog_factor(5.0, 10.0, 20.0, 1.0), 0.0, "before start");
+        assert_eq!(fog_factor(15.0, 10.0, 20.0, 1.0), 0.5, "midway");
+        assert_eq!(fog_factor(30.0, 10.0, 20.0, 0.8), 0.8, "past end, scaled");
+        assert_eq!(fog_factor(30.0, 10.0, 20.0, 0.0), 0.0, "density 0 disables");
+        assert_eq!(
+            fog_factor(9.0, 10.0, 10.0, 1.0),
+            0.0,
+            "degenerate range, near"
+        );
+        assert_eq!(
+            fog_factor(10.0, 10.0, 10.0, 1.0),
+            1.0,
+            "degenerate range, at end"
+        );
+
+        assert_eq!(size_of::<Uniforms>(), 112, "WGSL uniform struct size");
+
+        let camera = camera_looking_plus_x();
+        let disabled = uniforms_for(
+            &camera,
+            2.0,
+            LightingMode::GammaSpace,
+            Some(&fog_params(false, [0.0, 0.0, 0.0], 0.0, 10.0)),
+        );
+        assert_eq!(
+            disabled.fog_color_max_density[3], 0.0,
+            "disabled -> density 0"
+        );
+        let enabled = uniforms_for(
+            &camera,
+            2.0,
+            LightingMode::GammaSpace,
+            Some(&FogParams {
+                enabled: true,
+                color: [2.0, -1.0, f32::NAN],
+                start: 10.0,
+                end: 110.0,
+                max_density: 2.0,
+            }),
+        );
+        assert_eq!(enabled.fog_color_max_density, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(enabled.fog_start, 10.0);
+        assert_eq!(enabled.fog_end, 110.0);
+        assert_eq!(enabled.camera_eye_zfar, [0.0, 0.0, 0.0, 1000.0]);
+        let none = uniforms_for(&camera, 2.0, LightingMode::GammaSpace, None);
+        assert_eq!(none.fog_color_max_density[3], 0.0, "no fog -> density 0");
+    }
+
+    /// Pure-CPU: translucent/water flags and sky face indices join the
+    /// signature; fog values do not (uniform-only, no geometry rebuild).
+    #[test]
+    fn m7_signature_tracks_pass_flags_and_sky_faces_but_not_fog() {
+        let base = RenderScene {
+            chunks: vec![triangle_at(10.0, 3.0, [1.0, 0.0, 0.0])],
+            textures: vec![solid_texture("test-m7-sig", 255)],
+            ..Default::default()
+        };
+        let signature = scene_signature(&base);
+
+        let mut fogged = base.clone();
+        fogged.fog = Some(fog_params(true, [0.0, 0.0, 0.0], 0.0, 10.0));
+        assert_eq!(
+            signature,
+            scene_signature(&fogged),
+            "fog values must not enter the signature (no geometry rebuild)"
+        );
+
+        let mut translucent = base.clone();
+        translucent.chunks[0].translucent = true;
+        assert_ne!(signature, scene_signature(&translucent), "translucent flag");
+
+        let mut water = base.clone();
+        water.chunks[0].surface = SurfaceKind::Water;
+        assert_ne!(signature, scene_signature(&water), "water surface");
+
+        let mut sky = base.clone();
+        sky.sky = Some(sky_with_faces([Some(0), None, None, None, None, None]));
+        assert_ne!(signature, scene_signature(&sky), "sky faces");
+
+        let mut empty_sky = base.clone();
+        empty_sky.sky = Some(sky_with_faces([None; 6]));
+        assert_eq!(
+            signature,
+            scene_signature(&empty_sky),
+            "an all-None sky draws nothing and must not invalidate"
+        );
+    }
+
+    #[test]
+    fn fog_darkens_distant_flat_and_textured_chunks_and_disabled_is_unchanged() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        // Flat white quad centred 100 units from the eye.
+        let flat_scene = |fog: Option<FogParams>| RenderScene {
+            chunks: vec![quad_at(100.0, 60.0, [1.0, 1.0, 1.0], Vec::new(), None)],
+            fog,
+            ..Default::default()
+        };
+
+        let image = renderer
+            .render_rgba(&flat_scene(None), &camera, SIZE, SIZE)
+            .expect("unfogged render should succeed");
+        let clear = center(&image);
+        assert!(
+            clear.iter().take(3).all(|&v| v > 200),
+            "unfogged flat white should stay bright, got {clear:?}"
+        );
+        assert_eq!(renderer.geometry_rebuilds(), 1);
+
+        // Fog start 10 / end 110 at distance 100: factor 0.9 toward black.
+        let image = renderer
+            .render_rgba(
+                &flat_scene(Some(fog_params(true, [0.0, 0.0, 0.0], 10.0, 110.0))),
+                &camera,
+                SIZE,
+                SIZE,
+            )
+            .expect("fogged render should succeed");
+        let fogged = center(&image);
+        assert!(
+            fogged.iter().take(3).all(|&v| v < 80),
+            "distant flat white should darken toward black fog, got {fogged:?}"
+        );
+        assert_eq!(
+            renderer.geometry_rebuilds(),
+            1,
+            "fog-only change must not rebuild geometry"
+        );
+
+        // Fog whose range starts beyond the quad: unchanged.
+        let image = renderer
+            .render_rgba(
+                &flat_scene(Some(fog_params(true, [0.0, 0.0, 0.0], 200.0, 300.0))),
+                &camera,
+                SIZE,
+                SIZE,
+            )
+            .expect("near-fog render should succeed");
+        let near = center(&image);
+        assert!(
+            near.iter().take(3).all(|&v| v > 200),
+            "fog starting past the surface should leave it unchanged, got {near:?}"
+        );
+
+        // Same black fog, disabled: exactly the unfogged look.
+        let image = renderer
+            .render_rgba(
+                &flat_scene(Some(fog_params(false, [0.0, 0.0, 0.0], 0.0, 10.0))),
+                &camera,
+                SIZE,
+                SIZE,
+            )
+            .expect("disabled-fog render should succeed");
+        assert_eq!(center(&image), clear, "disabled fog must be unchanged");
+
+        // Textured chunk fogs too (solid white texture, dist 100).
+        let textured = RenderScene {
+            chunks: vec![quad_at(100.0, 60.0, [1.0, 1.0, 1.0], quad_uvs(), Some(0))],
+            textures: vec![solid_color_texture("test-fog-tex", [255, 255, 255, 255])],
+            fog: Some(fog_params(true, [0.0, 0.0, 0.0], 10.0, 110.0)),
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&textured, &camera, SIZE, SIZE)
+            .expect("textured fog render should succeed");
+        let px = center(&image);
+        assert!(
+            px.iter().take(3).all(|&v| v < 80),
+            "distant textured white should darken toward fog, got {px:?}"
+        );
+    }
+
+    #[test]
+    fn sky_faces_show_solid_colours_by_direction_and_opaque_occludes() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        // rt red, lf green, bk blue, ft yellow, up magenta, dn cyan.
+        let faces: [Option<u32>; 6] = [Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)];
+        let textures = vec![
+            solid_color_texture("sky-rt", [255, 0, 0, 255]),
+            solid_color_texture("sky-lf", [0, 255, 0, 255]),
+            solid_color_texture("sky-bk", [0, 0, 255, 255]),
+            solid_color_texture("sky-ft", [255, 255, 0, 255]),
+            solid_color_texture("sky-up", [255, 0, 255, 255]),
+            solid_color_texture("sky-dn", [0, 255, 255, 255]),
+        ];
+        let scene = RenderScene {
+            textures: textures.clone(),
+            sky: Some(sky_with_faces(faces)),
+            ..Default::default()
+        };
+        let cases: [(Vec3, Vec3, [u8; 3], &str); 6] = [
+            (Vec3::X, Vec3::Z, [255, 0, 0], "+X should show rt (red)"),
+            (
+                Vec3::NEG_X,
+                Vec3::Z,
+                [0, 255, 0],
+                "-X should show lf (green)",
+            ),
+            (Vec3::Y, Vec3::Z, [0, 0, 255], "+Y should show bk (blue)"),
+            (
+                Vec3::NEG_Y,
+                Vec3::Z,
+                [255, 255, 0],
+                "-Y should show ft (yellow)",
+            ),
+            (
+                Vec3::Z,
+                Vec3::Y,
+                [255, 0, 255],
+                "+Z should show up (magenta)",
+            ),
+            (
+                Vec3::NEG_Z,
+                Vec3::Y,
+                [0, 255, 255],
+                "-Z should show dn (cyan)",
+            ),
+        ];
+        for (forward, up, expected, label) in cases {
+            let image = renderer
+                .render_rgba(&scene, &camera_with(forward, up), SIZE, SIZE)
+                .expect("sky render should succeed");
+            let px = center(&image);
+            for channel in 0..3 {
+                if expected[channel] > 0 {
+                    assert!(
+                        px[channel] > 180,
+                        "{label}: channel {channel} should be >180, got {px:?}"
+                    );
+                } else {
+                    assert!(
+                        px[channel] < 80,
+                        "{label}: channel {channel} should be <80, got {px:?}"
+                    );
+                }
+            }
+        }
+
+        // No depth leakage: an opaque black quad in front of the +X
+        // face stays black at the centre while corners show sky red.
+        let occluded = RenderScene {
+            chunks: vec![triangle_at(10.0, 3.0, [0.0, 0.0, 0.0])],
+            textures,
+            sky: Some(sky_with_faces(faces)),
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&occluded, &camera_looking_plus_x(), SIZE, SIZE)
+            .expect("occluded sky render should succeed");
+        let centre = center(&image);
+        assert!(
+            centre.iter().take(3).all(|&v| v < 40),
+            "opaque geometry must occlude the sky, centre = {centre:?}"
+        );
+        assert_dominant(pixel(&image, 0, 0), 0, "corner should stay sky rt (red)");
+    }
+
+    #[test]
+    fn sky_labelled_faces_are_not_mirrored() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        // Same labelled texture on rt/lf/up; other faces reuse it too
+        // (only the looked-at face is sampled here).
+        let textures: Vec<TextureData> = (0..6)
+            .map(|i| labelled_texture(&format!("sky-label-{i}")))
+            .collect();
+        let scene = RenderScene {
+            textures,
+            sky: Some(sky_with_faces([
+                Some(0),
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(5),
+            ])),
+            ..Default::default()
+        };
+        // Sample inside each quadrant (NDC about +/-0.5).
+        let (lo, hi) = (16, 48);
+        let check = |renderer: &mut Renderer, forward: Vec3, up: Vec3, label: &str| {
+            let image = renderer
+                .render_rgba(&scene, &camera_with(forward, up), SIZE, SIZE)
+                .unwrap_or_else(|e| panic!("{label}: render should succeed, got {e:?}"));
+            let tl = pixel(&image, lo, lo);
+            assert!(
+                tl[0] > 180 && tl[1] < 80 && tl[2] < 80,
+                "{label}: screen top-left should be texture TL (red), got {tl:?}"
+            );
+            let tr = pixel(&image, hi, lo);
+            assert!(
+                tr[1] > 180 && tr[0] < 80 && tr[2] < 80,
+                "{label}: screen top-right should be texture TR (green), got {tr:?}"
+            );
+            let bl = pixel(&image, lo, hi);
+            assert!(
+                bl[2] > 180 && bl[0] < 80 && bl[1] < 80,
+                "{label}: screen bottom-left should be texture BL (blue), got {bl:?}"
+            );
+            let br = pixel(&image, hi, hi);
+            assert!(
+                br.iter().take(3).all(|&v| v > 180),
+                "{label}: screen bottom-right should be texture BR (white), got {br:?}"
+            );
+        };
+        check(&mut renderer, Vec3::X, Vec3::Z, "rt (+X, up +Z)");
+        check(&mut renderer, Vec3::NEG_X, Vec3::Z, "lf (-X, up +Z)");
+        check(&mut renderer, Vec3::Z, Vec3::Y, "up (+Z, up +Y)");
+    }
+
+    #[test]
+    fn translucent_blends_sorts_back_to_front_and_respects_depth_and_alpha_test() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+
+        // White alpha-128 panel over a blue backdrop: centre is a
+        // blend (not opaque white, not blue).
+        let mut panel = quad_at(10.0, 5.0, [1.0, 1.0, 1.0], quad_uvs(), Some(0));
+        panel.translucent = true;
+        let scene = RenderScene {
+            chunks: vec![
+                quad_at(20.0, 10.0, [0.0, 0.0, 1.0], Vec::new(), None),
+                panel,
+            ],
+            textures: vec![solid_color_texture("trans-panel", [255, 255, 255, 128])],
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("translucent render should succeed");
+        let px = center(&image);
+        assert!(
+            (150..=230).contains(&px[0]) && px[2] > 200,
+            "alpha-128 white over blue should blend to light blue, got {px:?}"
+        );
+
+        // Alpha test still discards in the translucent pass: a fully
+        // transparent texel with a threshold shows the backdrop pure.
+        let mut cutout_panel = quad_at(10.0, 5.0, [1.0, 0.0, 0.0], quad_uvs(), Some(0));
+        cutout_panel.translucent = true;
+        cutout_panel.alpha_test = Some(0.5);
+        let scene = RenderScene {
+            chunks: vec![
+                quad_at(20.0, 10.0, [0.0, 0.0, 1.0], Vec::new(), None),
+                cutout_panel,
+            ],
+            textures: vec![solid_color_texture("trans-cutout", [255, 0, 0, 0])],
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("translucent alpha-test render should succeed");
+        let px = center(&image);
+        assert!(
+            px[2] > 200 && px[0] < 80,
+            "alpha-tested translucent texel should discard to blue backdrop, got {px:?}"
+        );
+
+        // Back-to-front sort: scene lists the near (green) panel
+        // first, but the far (red) panel must blend first, giving
+        // G > R at the centre (the reverse order gives R > G).
+        let mut near = quad_at(10.0, 5.0, [1.0, 1.0, 1.0], quad_uvs(), Some(1));
+        near.translucent = true;
+        let mut far = quad_at(20.0, 10.0, [1.0, 1.0, 1.0], quad_uvs(), Some(0));
+        far.translucent = true;
+        let scene = RenderScene {
+            chunks: vec![
+                quad_at(30.0, 15.0, [1.0, 1.0, 1.0], Vec::new(), None),
+                near,
+                far,
+            ],
+            textures: vec![
+                solid_color_texture("trans-far-red", [255, 0, 0, 128]),
+                solid_color_texture("trans-near-green", [0, 255, 0, 128]),
+            ],
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("sorted translucent render should succeed");
+        let px = center(&image);
+        assert!(
+            i32::from(px[1]) > i32::from(px[0]) + 10,
+            "far-to-near blending over white should give G > R, got {px:?}"
+        );
+
+        // An opaque chunk in front still occludes the translucent pass.
+        let mut behind = quad_at(10.0, 5.0, [1.0, 1.0, 1.0], quad_uvs(), Some(0));
+        behind.translucent = true;
+        let scene = RenderScene {
+            chunks: vec![behind, quad_at(5.0, 2.5, [0.0, 0.0, 0.0], Vec::new(), None)],
+            textures: vec![solid_color_texture("trans-panel", [255, 255, 255, 128])],
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("occluded translucent render should succeed");
+        let px = center(&image);
+        assert!(
+            px.iter().take(3).all(|&v| v < 40),
+            "opaque front quad must occlude translucent behind it, got {px:?}"
+        );
+    }
+
+    #[test]
+    fn water_renders_in_alpha_band_and_tolerates_missing_sky_faces() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+
+        // Textured water (surface=Water, translucent flag left false)
+        // over a blue backdrop, with a sky whose faces are all None:
+        // must render (no panic) at alpha ~0.65 facing the camera.
+        let mut water = quad_at(10.0, 5.0, [1.0, 1.0, 1.0], quad_uvs(), Some(0));
+        water.surface = SurfaceKind::Water;
+        let scene = RenderScene {
+            chunks: vec![
+                quad_at(20.0, 10.0, [0.0, 0.0, 1.0], Vec::new(), None),
+                water,
+            ],
+            textures: vec![solid_color_texture("water-tex", [255, 255, 255, 255])],
+            sky: Some(sky_with_faces([None; 6])),
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("water render should succeed");
+        let px = center(&image);
+        assert!(
+            (170..=240).contains(&px[0]) && px[2] > 200,
+            "facing water should blend ~0.65 white over blue (not opaque, not invisible), got {px:?}"
+        );
+
+        // Flat water (no texture) takes the same alpha band.
+        let mut flat_water = quad_at(10.0, 5.0, [1.0, 1.0, 1.0], Vec::new(), None);
+        flat_water.surface = SurfaceKind::Water;
+        let scene = RenderScene {
+            chunks: vec![
+                quad_at(20.0, 10.0, [0.0, 0.0, 1.0], Vec::new(), None),
+                flat_water,
+            ],
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("flat water render should succeed");
+        let px = center(&image);
+        assert!(
+            (170..=240).contains(&px[0]) && px[2] > 200,
+            "flat facing water should blend ~0.65 white over blue, got {px:?}"
+        );
     }
 }
