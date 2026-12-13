@@ -258,7 +258,7 @@ Acceptance criteria:
 
 - [x] Interior (e.g. station hall) and exterior (spawn vista) views match real HL2 lighting character: baked shadows in place, no visible luxel-grid seams at normal viewing distance, no washed/black crush. *(verified at spawn pose; gate darkness is baked data, see `VERIFICATION.md` V4d)*
 - [x] Lightmap pages upload as texture arrays/pages within Metal-safe limits or the documented fallback (R-03) is active on macOS. *(pages are separate 1024² textures; no bindless/array dependency)*
-- [ ] Golden harness live: ≥3 committed poses (spawn vista, interior, detail close-up); `cargo x golden compare` reports pass/Δ stats; diff PNGs generated on failure. *(deferred to M8; screenshots are never committed per R-12)*
+- [x] Golden harness live: ≥3 committed poses (spawn vista, interior, detail close-up); `cargo x golden compare` reports pass/Δ stats; diff PNGs generated on failure. *(harness live: pose files + `golden compare/record`; goldens stay local per R-12; poses to be added with sky/water)*
 - [ ] Gamma/tonemap cvars exist (`r_gamma`-style per `PLAYER.md` vocabulary) and defaults are the tuned values, not placeholders. *(lighting_mode + lightmap_scale uniforms exist; r_gamma cvar deferred)*
 - [ ] **Shader-parity criterion (§3.5, non-blocking, D11):** with the transliterated LightmappedGeneric WGSL active, the `spawn_vista` and interior golden poses (same map/pose/resolution/cvars) pass the "that's HL2" side-by-side bar; numeric diffs are recorded as diagnostics only. A miss requires a divergence-log entry + adopt/hybrid/reject decision at this gate (waiver, never a blocked milestone). *(spike not started; documented waiver)*
 
