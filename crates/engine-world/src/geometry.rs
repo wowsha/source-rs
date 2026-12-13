@@ -278,6 +278,12 @@ pub struct WorldStats {
     /// material ([`is_tool_material`]); sky-shell skips count in
     /// `skipped` instead. Neither emits triangles.
     pub tool_faces_skipped: usize,
+    /// Referenced faces skipped during overlay generation
+    /// (tool/sky faces via [`face_never_drawn`], whole overlays
+    /// whose own material is never-drawn or whose UV rect is
+    /// degenerate/absurd — counted per referenced face). Overlay
+    /// faces skipped for clipping/malformed reasons do not count.
+    pub overlay_faces_skipped: usize,
 }
 
 /// Deterministic flat colour for a material name, each channel in
@@ -355,6 +361,23 @@ fn is_tool_material(material: &str) -> bool {
     TOOL_MATERIALS_NEVER_DRAWN
         .iter()
         .any(|tool| material.eq_ignore_ascii_case(tool))
+}
+
+/// `SURF_SKY` texinfo flag bit (SDK `bspflags.h`).
+const SURF_SKY_FLAG: i32 = 0x4;
+
+/// Sky-shell face: `SURF_SKY` flag or the `tools/toolsskybox`
+/// material. Never world geometry (see the main face loop).
+fn is_sky_shell(material: &str, flags: i32) -> bool {
+    flags & SURF_SKY_FLAG != 0 || material.eq_ignore_ascii_case("tools/toolsskybox")
+}
+
+/// The one never-drawn predicate shared by every face consumer
+/// (main face loop, overlay generation): editor tool materials
+/// and sky shells alike. Consumers keep their own counters; this
+/// only decides drawability.
+fn face_never_drawn(material: &str, flags: i32) -> bool {
+    is_sky_shell(material, flags) || is_tool_material(material)
 }
 
 /// Chunk-map key component for the surface kind (the scene's
@@ -1341,6 +1364,21 @@ fn overlay_basis(overlay: &DOVerlay) -> Option<OverlayBasis> {
     if pu_span == 0.0 || pv_span == 0.0 {
         return None;
     }
+    // Sanity bound: shipped overlay rects are at most a few
+    // hundred units across; a corrupt record spanning thousands
+    // of units would decal the whole sky/ground. Physical extent
+    // = span along a basis axis times that axis' length (bases
+    // are unit in shipped files, so this is normally the span).
+    const OVERLAY_MAX_RECT_UNITS: f32 = 4096.0;
+    let width = pu_span.abs() * basis_u.length();
+    let height = pv_span.abs() * basis_v.length();
+    if !width.is_finite()
+        || !height.is_finite()
+        || width > OVERLAY_MAX_RECT_UNITS
+        || height > OVERLAY_MAX_RECT_UNITS
+    {
+        return None;
+    }
     Some(OverlayBasis {
         origin,
         basis_u,
@@ -1462,8 +1500,13 @@ fn overlay_face_polygon(
 /// one chunk per (overlay, material) — normally one per overlay,
 /// since its texinfo names the material; faces of an overlay whose
 /// texinfo index is out of range fall back to each face's own
-/// material. Updates `stats.overlays` (overlays emitting >= 1
-/// triangle) / `stats.overlay_tris` / `stats.triangles`.
+/// material. Referenced faces that are never drawn (tool/sky,
+/// [`face_never_drawn`]), overlays whose own material is
+/// never-drawn, and overlays with degenerate/absurd UV rects
+/// (see [`overlay_basis`]) are skipped and counted in
+/// `stats.overlay_faces_skipped`. Updates `stats.overlays`
+/// (overlays emitting >= 1 triangle) / `stats.overlay_tris` /
+/// `stats.triangles`.
 #[allow(clippy::too_many_arguments)]
 fn emit_overlays(
     overlays: &[DOVerlay],
@@ -1481,12 +1524,23 @@ fn emit_overlays(
             continue;
         }
         let Some(basis) = overlay_basis(overlay) else {
+            // Degenerate/non-finite/absurd UV rect: skip the whole
+            // overlay, counted per referenced face.
+            stats.overlay_faces_skipped += overlay.referenced_faces().len();
             continue;
         };
-        let overlay_material = usize::try_from(overlay.texinfo)
+        let overlay_resolved = usize::try_from(overlay.texinfo)
             .ok()
-            .and_then(|i| resolved_texinfos.get(i))
-            .map(|r| r.material.clone());
+            .and_then(|i| resolved_texinfos.get(i));
+        let overlay_material = overlay_resolved.map(|r| r.material.clone());
+        // An overlay whose own material is never drawn (tool/sky)
+        // would emit a tool-textured decal: skip it whole.
+        if let Some(r) = overlay_resolved {
+            if face_never_drawn(&r.material, r.flags) {
+                stats.overlay_faces_skipped += overlay.referenced_faces().len();
+                continue;
+            }
+        }
         let mut local: BTreeMap<String, MeshChunk> = BTreeMap::new();
         let mut overlay_tris = 0usize;
         for &face_ref in overlay.referenced_faces() {
@@ -1496,6 +1550,21 @@ fn emit_overlays(
             let Some(face) = faces.get(face_index) else {
                 continue; // out-of-range reference: skip this face
             };
+            // Never-drawn faces (tool/sky) must not host decals
+            // either: the overlay path walks faces independently
+            // of the chunk builders, so without this check a
+            // trigger-brush face becomes a giant tool decal.
+            let face_resolved = usize::try_from(i32::from(face.texinfo))
+                .ok()
+                .and_then(|i| resolved_texinfos.get(i));
+            let face_material = face_resolved.map_or_else(
+                || fallback_material_name(i32::from(face.texinfo)),
+                |r| r.material.clone(),
+            );
+            if face_never_drawn(&face_material, face_resolved.map_or(0, |r| r.flags)) {
+                stats.overlay_faces_skipped += 1;
+                continue;
+            }
             let Some(polygon) = overlay_face_polygon(face, vertices, edges, surfedges) else {
                 continue;
             };
@@ -1830,9 +1899,7 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
         // Sky shell faces are not world geometry (see the brush-entity loop):
         // Source hides SURF_SKY / tools/toolsskybox faces; drawing them with
         // normal UV sampling tiles a sky texture across the whole sky.
-        if material.eq_ignore_ascii_case("tools/toolsskybox")
-            || resolved.is_some_and(|r| r.flags & 0x4 != 0)
-        {
+        if is_sky_shell(&material, resolved.map_or(0, |r| r.flags)) {
             stats.skipped += 1;
             continue;
         }
@@ -2441,7 +2508,8 @@ mod tests {
                 water_triangles: 0,
                 overlays: 0,
                 overlay_tris: 0,
-                tool_faces_skipped: 0
+                tool_faces_skipped: 0,
+                overlay_faces_skipped: 0
             }
         );
         assert_eq!(scene.chunks.len(), 1);
@@ -2678,7 +2746,8 @@ mod tests {
                 water_triangles: 0,
                 overlays: 0,
                 overlay_tris: 0,
-                tool_faces_skipped: 0
+                tool_faces_skipped: 0,
+                overlay_faces_skipped: 0
             }
         );
         assert_eq!(scene.chunks.len(), 1);
@@ -3873,6 +3942,97 @@ mod tests {
             "{\n\"classname\" \"worldspawn\"\n}\n",
             overlays,
         )
+    }
+
+    #[test]
+    fn overlay_on_tool_face_or_absurd_rect_is_skipped() {
+        // texinfo 0: dev/default, 1: tools/toolstrigger,
+        // 2: decals/poster01 (the overlay's own material).
+        let texinfos: Vec<Vec<u8>> = (0..3)
+            .map(|td| texinfo_record([0.25, 0.0, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0], 0, td))
+            .collect();
+        let texdatas: Vec<Vec<u8>> = (0..3).map(|n| texdata_record(n, 64, 64)).collect();
+        let names = ["DEV/DEFAULT", "TOOLS/TOOLSTRIGGER", "DECALS/POSTER01"];
+        let worldspawn = "{\n\"classname\" \"worldspawn\"\n}\n";
+        let good_uv = [
+            [0.0, 0.0, 1.0],
+            [0.0, 64.0, 0.0],
+            [64.0, 64.0, 0.0],
+            [64.0, 0.0, 0.0],
+        ];
+
+        // Case A: overlay references a trigger-material face. The
+        // main loop skips the face (tool_faces_skipped) and the
+        // overlay path must skip it too — no orange decal chunk.
+        let overlay = overlay_record(
+            2,
+            &[0],
+            [0.0, 1.0],
+            [0.0, 1.0],
+            good_uv,
+            [32.0, 32.0, 0.0],
+            [0.0, 0.0, 1.0],
+        );
+        let bytes = m7_test_bsp(
+            &[(0, 4, 1)],
+            &[(0, 1)],
+            &texinfos,
+            &texdatas,
+            &names,
+            worldspawn,
+            &[overlay],
+        );
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("tool overlay builds");
+        assert_eq!(stats.tool_faces_skipped, 1, "main loop skips the tool face");
+        assert_eq!(stats.overlay_faces_skipped, 1, "overlay path skips it too");
+        assert_eq!(stats.overlays, 0);
+        assert_eq!(stats.overlay_tris, 0);
+        assert_eq!(stats.triangles, 0);
+        assert!(
+            scene.chunks.iter().all(|c| !c.translucent),
+            "no translucent tool decal emitted"
+        );
+        assert!(
+            scene.chunks.iter().all(|c| !c
+                .material
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("tools/toolstrigger"))),
+            "no toolstrigger material anywhere"
+        );
+
+        // Case B: sane dev face, absurd 8192-unit overlay rect:
+        // the face still draws, the overlay is skipped whole.
+        let huge = overlay_record(
+            2,
+            &[0],
+            [0.0, 1.0],
+            [0.0, 1.0],
+            [
+                [0.0, 0.0, 1.0],
+                [0.0, 8192.0, 0.0],
+                [8192.0, 8192.0, 0.0],
+                [8192.0, 0.0, 0.0],
+            ],
+            [32.0, 32.0, 0.0],
+            [0.0, 0.0, 1.0],
+        );
+        let bytes = m7_test_bsp(
+            &[(0, 4, 0)],
+            &[(0, 1)],
+            &texinfos,
+            &texdatas,
+            &names,
+            worldspawn,
+            &[huge],
+        );
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("huge overlay builds");
+        assert_eq!(
+            stats.overlay_faces_skipped, 1,
+            "absurd rect counted per face"
+        );
+        assert_eq!(stats.overlays, 0);
+        assert_eq!(stats.triangles, 2, "the dev face itself still draws");
+        assert!(scene.chunks.iter().all(|c| !c.translucent));
     }
 
     #[test]
@@ -5097,7 +5257,14 @@ mod tests {
             sky.map_or(0, |s| s.chunks.len()),
         );
         assert_eq!(lump_overlays, 22, "verified lump-45 census");
-        assert!(stats.overlays > 0, "overlays emitted: {}", stats.overlays);
+        assert_eq!(
+            stats.overlays, 22,
+            "all trainstation overlays still emit after tool/sky overlay skips"
+        );
+        eprintln!(
+            "trainstation overlay_faces_skipped={}",
+            stats.overlay_faces_skipped
+        );
         assert!(
             stats.overlay_tris > 0,
             "overlay tris: {}",
@@ -5247,15 +5414,23 @@ mod tests {
         let bytes = std::fs::read(&path).expect("read coast");
         let (scene, stats) = build_scene_with_stats(&bytes).expect("coast builds");
         eprintln!(
-            "coast tools: tool_faces_skipped={} sky_skipped={} triangles={} chunks={}",
+            "coast tools: tool_faces_skipped={} sky_skipped={} triangles={} chunks={} \
+             overlays={} overlay_tris={} overlay_faces_skipped={}",
             stats.tool_faces_skipped,
             stats.skipped,
             stats.triangles,
-            scene.chunks.len()
+            scene.chunks.len(),
+            stats.overlays,
+            stats.overlay_tris,
+            stats.overlay_faces_skipped
         );
         for chunk in &scene.chunks {
             assert_eq!(chunk.uv.len(), chunk.positions.len(), "coast invariant");
             let material = chunk.material.as_deref().expect("material set");
+            assert!(
+                !material.eq_ignore_ascii_case("tools/toolstrigger"),
+                "no TOOLS/TOOLSTRIGGER chunk may be drawn (incl. overlays): {material}"
+            );
             assert!(
                 !is_tool_material(material),
                 "tool material chunk must never be drawn: {material}"
