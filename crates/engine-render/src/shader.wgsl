@@ -1,13 +1,19 @@
 // Flat-colour pipeline: world position, uv (carried but unused by the
 // fragment shader, so all pipelines share one vertex layout),
-// per-vertex colour (expanded from the per-chunk colour on the CPU)
-// and the M3 lightmap / alpha-test attributes (likewise carried and
+// per-vertex colour (location 2: `tint.unwrap_or(color)` baked on the
+// CPU for flat chunks — flat water excepted, it keeps the chunk
+// colour) times per-vertex lighting (location 7: matching
+// `vertex_light`, else white; see `baked_light` in `lib.rs`) and the
+// M3 lightmap / alpha-test attributes (likewise carried and
 // unused here — flat chunks are the unlit/debug fallback, never
 // sample a lightmap), through the shared camera uniform. M7 adds
 // linear fog (below), a translucent entry point (`fs_translucent`,
 // constant alpha 0.5 — flat chunks carry no texture alpha) and a
 // flat-water entry point (`fs_water`, fresnel toward the fog/sky
-// colour, alpha 0.65..0.8). Original shader written for this project.
+// colour, alpha 0.65..0.8; `light` is carried but ignored there —
+// water is unaffected by chunk tint/vertex light and keeps using the
+// chunk colour, exactly as before). Original shader written for
+// this project.
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
@@ -53,6 +59,9 @@ struct VertexInput {
     // M7b terrain blend weight: carried for the shared vertex layout,
     // ignored here (flat chunks have no textures to mix).
     @location(6) blend: f32,
+    // Per-vertex lighting multiplier (location 7): matching
+    // `vertex_light`, else white (flat tint already lives in `color`).
+    @location(7) light: vec3<f32>,
 };
 
 struct VertexOutput {
@@ -67,6 +76,7 @@ struct VertexOutput {
     // Screen-space UV into the framebuffer copies (M7b water): NDC
     // mapped to [0,1] with y flipped (framebuffer row 0 is the top).
     @location(7) screen_uv: vec2<f32>,
+    @location(8) light: vec3<f32>,
 };
 
 @vertex
@@ -82,6 +92,7 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     output.alpha_test = input.alpha_test;
     output.world_pos = input.position;
     output.blend = input.blend;
+    output.light = input.light;
     return output;
 }
 
@@ -167,15 +178,20 @@ fn load_scene_depth(uv: vec2<f32>) -> f32 {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    // Surface colour (`color`, already `tint.unwrap_or(color)` from
+    // the CPU bake) times per-vertex lighting (`light`: matching
+    // `vertex_light`, else white — world chunks unchanged).
+    let surface = input.color * max(input.light, vec3<f32>(0.0));
     // M7b exposure: after fog, before the sRGB encode (1.0 = no-op).
-    return vec4<f32>(apply_fog(input.color, input.world_pos) * uniforms.exposure, 1.0);
+    return vec4<f32>(apply_fog(surface, input.world_pos) * uniforms.exposure, 1.0);
 }
 
 // Translucent flat chunks (overlays/glass without a texture): no
 // texture alpha exists to blend by, so use a constant panel alpha.
 @fragment
 fn fs_translucent(input: VertexOutput) -> @location(0) vec4<f32> {
-    return vec4<f32>(apply_fog(input.color, input.world_pos) * uniforms.exposure, 0.5);
+    let surface = input.color * max(input.light, vec3<f32>(0.0));
+    return vec4<f32>(apply_fog(surface, input.world_pos) * uniforms.exposure, 0.5);
 }
 
 // Flat water (M7b refraction): sample the scene-colour copy at the

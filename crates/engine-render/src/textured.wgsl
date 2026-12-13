@@ -12,16 +12,21 @@
 // Lightmap modes (`uniforms.lighting_mode`, see `LightingMode` in
 // `lib.rs` for the believed Source DX9 formula and reasoning):
 //   0 Linear:        out = A_lin * clamp(L_lin * scale, 0, 1)
-//   1 GammaSpace:    out = pow(pow(A_lin, 1/2.2)
-//                              * clamp(pow(L_lin, 1/2.2) * scale, 0, 1), 2.2)
+//   1 GammaSpace:    out = clamp(pow(pow(A_lin, 1/2.2)
+//                              * pow(L_lin, 1/2.2) * scale, 2.2), 0, 1)
 //   2 GammaLightmap: out = A_lin * clamp(pow(L_lin, 1/2.2) * scale, 0, 1)
-// where A includes the per-vertex tint (white for textured chunks).
-// Modes 1/2 gamma-encode the *lightmap* as well as the albedo: Source's
-// luxel byte was a gamma-space value, and omitting that step (applying
-// pow(..., 2.2) to a product that contains the linear light) double-
-// gamma darkens shadows. In every mode the light factor is clamped to
-// [0, 1] before multiplying, so output never exceeds the authored
-// texture: fully lit beams/skylights stay at their texel values.
+// where A = texel * colour * light: `light` (location 7) is the
+// per-vertex lighting multiplier baked on the CPU — matching
+// `vertex_light` per-vertex, else the chunk tint, else white (see
+// `baked_light` in `lib.rs`; world chunks carry white, so their
+// shading is unchanged). Modes 1/2 gamma-encode the *lightmap* as
+// well as the albedo: Source's luxel byte was a gamma-space value,
+// and omitting that step (applying pow(..., 2.2) to a product that
+// contains the linear light) double-gamma darkens shadows. Modes
+// 0/2 clamp the light factor to [0, 1] before multiplying. Mode 1
+// deliberately does not (P2): clamping `pow(L, 1/2.2) * scale` made
+// every `L >= ~0.217` (at scale 2) display at full albedo, erasing
+// bright lightmap gradients; only the final colour is clamped now.
 //
 // Fallback: chunks with no usable lightmap (page index out of range,
 // page failed to upload, or empty `lm_uv`) carry `lm_enabled = 0` and
@@ -88,6 +93,7 @@ struct VertexInput {
     @location(4) lm_enabled: f32,
     @location(5) alpha_test: f32,
     @location(6) blend: f32,
+    @location(7) light: vec3<f32>,
 };
 
 struct VertexOutput {
@@ -99,6 +105,7 @@ struct VertexOutput {
     @location(4) alpha_test: f32,
     @location(5) world_pos: vec3<f32>,
     @location(6) blend: f32,
+    @location(7) light: vec3<f32>,
 };
 
 @vertex
@@ -112,6 +119,7 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     output.alpha_test = input.alpha_test;
     output.world_pos = input.position;
     output.blend = input.blend;
+    output.light = input.light;
     return output;
 }
 
@@ -159,8 +167,13 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     if (input.alpha_test > 0.0 && texel.a < input.alpha_test) {
         discard;
     }
-    // Linear albedo (hardware-decoded) times the per-vertex tint.
-    let albedo = texel.rgb * input.color;
+    // Linear albedo (hardware-decoded) times the (white, for textured
+    // chunks) colour times the per-vertex lighting multiplier:
+    // matching `vertex_light`, else the chunk tint, else white —
+    // baked on the CPU (`baked_light`), white for world chunks, so
+    // this is a no-op there. Unlit chunks (no usable lightmap) keep
+    // exactly this product, which is what darkens props/sprites.
+    let albedo = texel.rgb * input.color * max(input.light, vec3<f32>(0.0));
     var out_linear = albedo;
     if input.lm_enabled > 0.5 {
         let lm = textureSample(lightmap_texture, lightmap_sampler, input.lm_uv);
@@ -174,14 +187,18 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
             out_linear = albedo * light;
         } else if uniforms.lighting_mode == 1u {
             // GammaSpace: gamma-space product (Source DX9 form), converted
-            // back to linear for the sRGB target's hardware encode.
+            // back to linear for the sRGB target's hardware encode. The
+            // light term is NOT clamped (P2 plateau fix — clamping it
+            // saturated every L >= ~0.217 at scale 2 to full albedo);
+            // only the final colour is clamped to [0, 1].
             let albedo_gamma = pow(max(albedo, vec3<f32>(0.0)), vec3<f32>(0.45454545));
-            let light_gamma = clamp(
-                pow(max(lm.rgb, vec3<f32>(0.0)), vec3<f32>(0.45454545)) * uniforms.lightmap_scale,
+            let light_gamma =
+                pow(max(lm.rgb, vec3<f32>(0.0)), vec3<f32>(0.45454545)) * uniforms.lightmap_scale;
+            out_linear = clamp(
+                pow(albedo_gamma * light_gamma, vec3<f32>(2.2)),
                 vec3<f32>(0.0),
                 vec3<f32>(1.0),
             );
-            out_linear = pow(albedo_gamma * light_gamma, vec3<f32>(2.2));
         } else {
             // Linear (mode 0 and any unknown code): plain linear multiply.
             let light = clamp(lm.rgb * uniforms.lightmap_scale, vec3<f32>(0.0), vec3<f32>(1.0));

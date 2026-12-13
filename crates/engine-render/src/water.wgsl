@@ -15,9 +15,12 @@
 //   color   = refract + water_fog * pow(1 - dot(N, V), 3) * 0.5
 //             (additive reflection term, geometric normal N)
 //   out     = apply_fog(color) * exposure     alpha = 0.85
-// Alpha testing, when set, still discards first. `tint` is the
-// textured/lightmapped albedo weakened to a 0.3 mix toward white, so
-// the water texture/lightmap modulate the refraction without hiding
+// Alpha testing, when set, still discards first. The shared-layout
+// `light` attribute (location 7) is carried but ignored here: water
+// is unaffected by chunk tint/vertex light (see `lib.rs`). `tint` is
+// the textured/lightmapped albedo weakened to a 0.3 mix toward
+// white, so the water texture/lightmap modulate the refraction
+// without hiding
 // the backdrop. Simplifications vs Source/noclip (documented):
 // no normal map (two sine ripple taps from world position/time
 // instead), no planar reflection render (flat sky/fog tint instead
@@ -75,6 +78,7 @@ struct VertexInput {
     @location(4) lm_enabled: f32,
     @location(5) alpha_test: f32,
     @location(6) blend: f32,
+    @location(7) light: vec3<f32>,
 };
 
 struct VertexOutput {
@@ -87,6 +91,7 @@ struct VertexOutput {
     @location(5) world_pos: vec3<f32>,
     @location(6) blend: f32,
     @location(7) screen_uv: vec2<f32>,
+    @location(8) light: vec3<f32>,
 };
 
 @vertex
@@ -102,6 +107,7 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     output.alpha_test = input.alpha_test;
     output.world_pos = input.position;
     output.blend = input.blend;
+    output.light = input.light;
     return output;
 }
 
@@ -189,13 +195,16 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
             );
             base = albedo * light;
         } else if (uniforms.lighting_mode == 1u) {
+            // Same P2 plateau fix as `textured.wgsl`: the GammaSpace
+            // light term is unclamped, only the final colour is.
             let albedo_gamma = pow(max(albedo, vec3<f32>(0.0)), vec3<f32>(0.45454545));
-            let light_gamma = clamp(
-                pow(max(lm.rgb, vec3<f32>(0.0)), vec3<f32>(0.45454545)) * uniforms.lightmap_scale,
+            let light_gamma =
+                pow(max(lm.rgb, vec3<f32>(0.0)), vec3<f32>(0.45454545)) * uniforms.lightmap_scale;
+            base = clamp(
+                pow(albedo_gamma * light_gamma, vec3<f32>(2.2)),
                 vec3<f32>(0.0),
                 vec3<f32>(1.0),
             );
-            base = pow(albedo_gamma * light_gamma, vec3<f32>(2.2));
         } else {
             let light = clamp(lm.rgb * uniforms.lightmap_scale, vec3<f32>(0.0), vec3<f32>(1.0));
             base = albedo * light;

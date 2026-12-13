@@ -63,10 +63,12 @@ pub enum RenderError {
 ///
 /// Source's LDR path multiplies baked lighting by ~2 before the final
 /// gamma encode. In this renderer the final encode is the hardware
-/// linear→sRGB conversion of the `*UnormSrgb` target, and the scaled
-/// light term is clamped to `[0, 1]` per channel in the fragment shader
-/// (see `textured.wgsl`), so the default lifts dark luxels without
-/// brightening fully lit ones past white. Chunks with no usable
+/// linear→sRGB conversion of the `*UnormSrgb` target. The Linear and
+/// GammaLightmap modes clamp the scaled light term to `[0, 1]` per
+/// channel in the fragment shader (see `textured.wgsl`); GammaSpace
+/// (the default) no longer does — it clamps only the final colour, so
+/// bright luxels keep their gradient instead of plateauing at the
+/// albedo (P2 fix). Chunks with no usable
 /// lightmap ignore the scale entirely (their light term is exactly
 /// white), which keeps the M2 unlit/textured look unchanged.
 ///
@@ -106,11 +108,15 @@ pub enum LightingMode {
     /// dark against HL2 because Source never linearized for LDR.
     Linear,
     /// Option B (corrected): Source DX9 gamma-space emulation,
-    /// `pow(pow(A_lin, 1/2.2) * clamp(pow(L_lin, 1/2.2) * scale, 0, 1), 2.2)`
+    /// `clamp(pow(pow(A_lin, 1/2.2) * pow(L_lin, 1/2.2) * scale, 2.2), 0, 1)`
     /// written to the sRGB target, whose hardware encode reproduces the
-    /// gamma product on display. Never brighter than the authored
-    /// texture (both gamma factors ≤ 1 when the tint is), so fully lit
-    /// beams cannot clip past their texel values.
+    /// gamma product on display. P2 fix: the *light* term is no longer
+    /// clamped to `[0, 1]` — only the final colour is. The old
+    /// `clamp(pow(L, 1/2.2) * scale, 0, 1)` saturated at scale 2 for
+    /// every `L ≥ (1/2)^2.2 ≈ 0.217`, mapping all bright luxels to full
+    /// albedo and erasing lightmap gradients there; now L = 0.5 (byte
+    /// 128 page) brightens a mid-grey texel well past its authored
+    /// value and only genuinely white-out ranges reach the final clamp.
     #[default]
     GammaSpace,
     /// Option C: gamma-encode only the lightmap
@@ -184,9 +190,16 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// uv (location 1), colour (location 2), lightmap uv (location 3), a
 /// per-chunk 0/1 lightmap-enable flag (location 4, replicated per
 /// vertex), a per-chunk alpha-test threshold (location 5, replicated
-/// per vertex; 0 = disabled) and a per-vertex terrain blend weight
+/// per vertex; 0 = disabled), a per-vertex terrain blend weight
 /// (location 6; 0 = base texture, 1 = second texture; missing/short
-/// `blend` data defaults to 0). Flat chunks carry the
+/// `blend` data defaults to 0), and a per-vertex lighting multiplier
+/// (location 7; see [`baked_light`]). The chunk lighting tint has no
+/// location of its own — the simplest correct design reuses the two
+/// existing attributes, baked on the CPU in `build_chunk_buffers`:
+/// textured chunks carry white in location 2 and their effective
+/// lighting (per-vertex light, else tint, else white) in location 7,
+/// while flat chunks carry `tint.unwrap_or(color)` in location 2 and
+/// per-vertex light (else white) in location 7. Flat chunks carry the
 /// uv/lm/alpha-test/blend attributes for layout compatibility only;
 /// the flat fragment shader ignores them. A per-vertex attribute (not
 /// a uniform + per-draw bind group) is cheapest here under wgpu 31:
@@ -203,6 +216,7 @@ struct Vertex {
     lm_enabled: f32,
     alpha_test: f32,
     blend: f32,
+    light: [f32; 3],
 }
 
 /// `std140`-style uniform block (192 bytes, 16-byte aligned): a
@@ -1056,6 +1070,19 @@ fn make_pipeline(
                     + size_of::<f32>()) as wgpu::BufferAddress,
                 shader_location: 6,
             },
+            // Per-vertex lighting multiplier (location 7); see
+            // `Vertex::light` / `baked_light`.
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: (size_of::<[f32; 3]>()
+                    + size_of::<[f32; 2]>()
+                    + size_of::<[f32; 3]>()
+                    + size_of::<[f32; 2]>()
+                    + size_of::<f32>()
+                    + size_of::<f32>()
+                    + size_of::<f32>()) as wgpu::BufferAddress,
+                shader_location: 7,
+            },
         ],
     };
 
@@ -1719,6 +1746,11 @@ fn make_sky_bind_group(
 /// geometry exactly like the O(1) colour/threshold scalars do; the
 /// digest keeps that O(verts) time, O(1) memory, with no per-frame
 /// allocation).
+/// Lighting-tint additions: the flat tint bits (`None` vs `Some`
+/// matters: `None` = white for textured chunks / chunk colour for flat
+/// ones) and a per-chunk vertex-light length plus FNV-1a digest of its
+/// bits, since both are baked into cached vertex buffers
+/// (`Vertex::color`/`Vertex::light`) exactly like the blend weights.
 /// Fog is deliberately absent: it is uniform-only data rewritten per
 /// frame, so fog-value changes update pixels without rebuilding any
 /// cached texture/geometry (M7 requirement). The M7b sun and tonemap
@@ -1773,6 +1805,14 @@ struct ChunkRouting {
     /// M7b: FNV-1a digest of the blend weight bits (see
     /// [`blend_digest`]); changes whenever any weight changes.
     blend_digest: u64,
+    /// Lighting tint bits (`chunk.tint`, raw `f32` bits; `None` = no
+    /// tint). Baked into vertex data, so any change rebuilds geometry.
+    tint_bits: Option<[u32; 3]>,
+    /// Per-vertex lighting count (`vertex_light.len()`; 0 = none).
+    vertex_light_len: usize,
+    /// FNV-1a digest of the vertex-light bits (see
+    /// [`vertex_light_digest`]); changes whenever any entry changes.
+    vertex_light_digest: u64,
 }
 
 fn scene_signature(scene: &RenderScene) -> SceneSignature {
@@ -1806,6 +1846,9 @@ fn scene_signature(scene: &RenderScene) -> SceneSignature {
                     water: chunk.surface == SurfaceKind::Water,
                     blend_len: chunk.blend.len(),
                     blend_digest: blend_digest(&chunk.blend),
+                    tint_bits: chunk.tint.map(|tint| tint.map(f32::to_bits)),
+                    vertex_light_len: chunk.vertex_light.len(),
+                    vertex_light_digest: vertex_light_digest(&chunk.vertex_light),
                 }
             })
             .collect(),
@@ -1859,6 +1902,87 @@ fn blend_digest(blend: &[f32]) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+/// FNV-1a digest of per-vertex light bits, for the scene signature:
+/// empty input yields the offset basis, and any changed entry (even
+/// at equal length) changes the digest, forcing a geometry rebuild
+/// of the baked `Vertex::light` attribute (see [`ChunkRouting`]).
+fn vertex_light_digest(vertex_light: &[[f32; 3]]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for entry in vertex_light {
+        for &value in entry {
+            hash ^= u64::from(value.to_bits());
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// One sanitized lighting channel (tint / vertex light): finite values
+/// floor at 0 (negative light is meaningless) with no upper clamp
+/// (overbright producers and the sRGB target's final clamp own that);
+/// non-finite values fall back to the neutral white 1.0 rather than
+/// punching a black/NaN hole in the surface.
+fn sanitize_light_channel(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        1.0
+    }
+}
+
+fn sanitize_light(value: [f32; 3]) -> [f32; 3] {
+    value.map(sanitize_light_channel)
+}
+
+/// The chunk's sanitized flat lighting tint, if it carries one.
+fn chunk_tint(chunk: &MeshChunk) -> Option<[f32; 3]> {
+    chunk.tint.map(sanitize_light)
+}
+
+/// Whether `chunk.vertex_light` is usable per-vertex lighting: present
+/// and parallel to `positions`. Anything else (empty, short, long)
+/// falls back to the flat tint / white rules in [`baked_light`].
+fn vertex_light_matches(chunk: &MeshChunk) -> bool {
+    !chunk.vertex_light.is_empty() && chunk.vertex_light.len() == chunk.positions.len()
+}
+
+/// Per-vertex colour baked into `Vertex::color` (location 2):
+/// textured chunks are white (their texel is multiplied by `light`
+/// instead), flat chunks use `tint.unwrap_or(color)` as the surface
+/// colour — except flat water, which is unaffected by tint and keeps
+/// the chunk colour its shader already uses as a weak refraction tint.
+fn baked_color(chunk: &MeshChunk, textured: bool) -> [f32; 3] {
+    if textured {
+        [1.0, 1.0, 1.0]
+    } else if chunk.surface == SurfaceKind::Water {
+        chunk.color
+    } else {
+        chunk_tint(chunk).unwrap_or(chunk.color)
+    }
+}
+
+/// Per-vertex lighting baked into `Vertex::light` (location 7):
+/// matching `vertex_light` wins per-vertex in both paths; otherwise
+/// textured chunks fall back to `tint.unwrap_or(white)` (tint *is*
+/// their lighting), while flat chunks fall back to white (their tint
+/// already replaced the surface colour in [`baked_color`], so it must
+/// not multiply twice). Missing/short producer data can never panic
+/// here: `index` is only dereferenced when the lengths match.
+fn baked_light(chunk: &MeshChunk, index: usize, textured: bool) -> [f32; 3] {
+    if vertex_light_matches(chunk) {
+        return chunk
+            .vertex_light
+            .get(index)
+            .map(|&value| sanitize_light(value))
+            .unwrap_or([1.0, 1.0, 1.0]);
+    }
+    if textured {
+        chunk_tint(chunk).unwrap_or([1.0, 1.0, 1.0])
+    } else {
+        [1.0, 1.0, 1.0]
+    }
 }
 
 /// CPU mirror of the fragment discard (`textured.wgsl`), for tests:
@@ -1943,10 +2067,12 @@ fn texture_key_for_chunk(
 /// Build the cached GPU geometry for one chunk, or `None` when the
 /// chunk is not drawable (empty positions/indices, index count does
 /// not fit `u32`, or any index out of bounds — a producer bug must
-/// not become a GPU out-of-bounds read). Vertex contents are exactly
-/// what the old per-frame rebuild produced: white tint for textured
-/// chunks, debug colour otherwise, `lm_enabled` from page validity,
-/// sanitized alpha-test threshold, missing uv/lm_uv entries as 0.
+/// not become a GPU out-of-bounds read). Vertex contents: white
+/// location-2 colour for textured chunks and `tint.unwrap_or(color)`
+/// for flat ones (see [`baked_color`]), per-vertex lighting in
+/// `Vertex::light` (see [`baked_light`]), `lm_enabled` from page
+/// validity, sanitized alpha-test threshold, missing uv/lm_uv
+/// entries as 0.
 fn build_chunk_buffers(
     device: &wgpu::Device,
     chunk: &MeshChunk,
@@ -1968,11 +2094,7 @@ fn build_chunk_buffers(
 
     let textured =
         texture_key_for_chunk(chunk, textures, lightmap_pages, texture_bind_groups).is_some();
-    let color = if textured {
-        [1.0, 1.0, 1.0]
-    } else {
-        chunk.color
-    };
+    let color = baked_color(chunk, textured);
     let lm_enabled = if valid_lightmap_page(chunk, lightmap_pages).is_some() {
         1.0
     } else {
@@ -1992,6 +2114,7 @@ fn build_chunk_buffers(
             lm_enabled,
             alpha_test,
             blend: blend_value(chunk, index),
+            light: baked_light(chunk, index, textured),
         })
         .collect();
     let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -4180,10 +4303,14 @@ mod tests {
         let Some(mut renderer) = try_renderer() else {
             return;
         };
-        // Mid-grey base (not white) so the test distinguishes clamping
-        // the scaled *light* term (white page stays white) from
-        // clamping only the final output (which would brighten the
-        // grey base under the default scale of 2.0).
+        // Mid-grey base (not white). Pinned to unit scale (P2): with
+        // the GammaSpace light term now unclamped, a white page at
+        // the default scale 2.0 *does* brighten the grey base (light
+        // gamma 2.0, final colour clamped near white — see
+        // `gamma_space_plateau_removed_bright_gradients_survive`).
+        // At scale 1.0 the white page's gamma factor is exactly 1, so
+        // the surface must be unchanged in every mode.
+        renderer.set_lightmap_scale(1.0);
         let grey_base = || solid_texture("test-lm-white-base", 128);
         let unlit = RenderScene {
             chunks: vec![lightmapped_quad(None, false)],
@@ -4503,9 +4630,11 @@ mod tests {
     /// the 2.2 exponents are the DX9 gamma approximations):
     ///
     /// - T = sRGB 128 (A_lin ≈ 0.2159, A_g ≈ 0.4977), L = 0.502 linear
-    ///   (page byte 128; L_g ≈ 0.731), scale 2.0: light saturates to 1,
-    ///   display = A_g = 0.4977 → byte ≈ 128. Band ±6 for the
-    ///   2.2-vs-sRGB curve mismatch and filtering.
+    ///   (page byte 128; L_g ≈ 0.731), scale 2.0: P2 values — the
+    ///   light term is no longer clamped (was saturating to 1, byte
+    ///   ≈ 128), so light_g = 0.731 × 2.0 ≈ 1.462, display gamma
+    ///   ≈ 0.498 × 1.462 ≈ 0.728 → linear ≈ 0.494 → byte ≈ 187.
+    ///   Band ±7 for the 2.2-vs-sRGB curve mismatch and filtering.
     /// - Unlit (no lightmap) at any mode/scale: byte 128 (full
     ///   brightness, no gamma maths applied).
     /// - T = 128, L = 0.2 (page byte 51, L_g ≈ 0.4809): scales
@@ -4539,7 +4668,10 @@ mod tests {
             .expect("unlit render should succeed");
         assert_centre_in(&image, 122, 134, "unlit mid-grey at default mode");
 
-        // L = 0.5 (page byte 128) at the default scale 2.0: saturates.
+        // L = 0.5 (page byte 128) at the default scale 2.0. P2: no
+        // longer saturated to full albedo (byte ≈ 128) — the
+        // unclamped light term (1.462) brightens past the texel to
+        // byte ≈ 187 (see doc comment for the arithmetic).
         let half_lit = RenderScene {
             chunks: vec![lightmapped_quad(Some(0), true)],
             textures: vec![solid_texture("test-gammaspace-base", 128)],
@@ -4549,7 +4681,7 @@ mod tests {
         let image = renderer
             .render_rgba(&half_lit, &camera, SIZE, SIZE)
             .expect("half-lit render should succeed");
-        assert_centre_in(&image, 122, 134, "L=0.5 gamma-space at scale 2.0");
+        assert_centre_in(&image, 180, 194, "L=0.5 gamma-space at scale 2.0");
 
         // Monotonicity in lightmap_scale at L = 0.2 (page byte 51) on a
         // fresh renderer (same-length page content swaps are outside
@@ -4580,6 +4712,464 @@ mod tests {
             );
             previous = value;
         }
+    }
+
+    /// Pure-CPU: the tint/vertex-light baking rules (`baked_color` /
+    /// `baked_light`) and their cache-signature fields. Textured:
+    /// matching `vertex_light` wins per-vertex, else tint, else white.
+    /// Flat: tint replaces the surface colour and lighting falls back
+    /// to white (no double-apply); flat water keeps the chunk colour.
+    #[test]
+    fn baked_light_and_color_follow_tint_and_vertex_light_rules() {
+        let mut world = quad_at(10.0, 5.0, [1.0, 0.0, 0.0], quad_uvs(), Some(0));
+        // World chunk (tint None, no vertex light): unchanged.
+        assert_eq!(baked_color(&world, true), [1.0, 1.0, 1.0]);
+        assert_eq!(baked_light(&world, 0, true), [1.0, 1.0, 1.0]);
+        assert_eq!(baked_color(&world, false), [1.0, 0.0, 0.0]);
+        assert_eq!(baked_light(&world, 0, false), [1.0, 1.0, 1.0]);
+
+        // Flat tint replaces the surface colour; no double-apply.
+        world.tint = Some([0.2, 0.4, 0.6]);
+        assert_eq!(baked_color(&world, false), [0.2, 0.4, 0.6]);
+        assert_eq!(baked_light(&world, 0, false), [1.0, 1.0, 1.0]);
+        // Textured tint is the lighting; colour stays white.
+        assert_eq!(baked_color(&world, true), [1.0, 1.0, 1.0]);
+        assert_eq!(baked_light(&world, 0, true), [0.2, 0.4, 0.6]);
+
+        // Matching vertex_light wins per-vertex (both paths), over tint.
+        world.vertex_light = vec![
+            [0.1, 0.2, 0.3],
+            [0.4, 0.5, 0.6],
+            [0.7, 0.8, 0.9],
+            [1.0, 1.0, 1.0],
+        ];
+        assert!(vertex_light_matches(&world));
+        assert_eq!(baked_light(&world, 2, true), [0.7, 0.8, 0.9]);
+        assert_eq!(baked_light(&world, 3, false), [1.0, 1.0, 1.0]);
+
+        // Short vertex_light does not match: tint/white fallbacks apply.
+        world.vertex_light = vec![[0.2, 0.2, 0.2]; 2];
+        assert!(!vertex_light_matches(&world));
+        assert_eq!(baked_light(&world, 0, true), [0.2, 0.4, 0.6]);
+        assert_eq!(baked_light(&world, 0, false), [1.0, 1.0, 1.0]);
+
+        // Sanitization: negative floors to 0, non-finite becomes white,
+        // values above 1 pass through (final clamp owns overbright).
+        world.tint = Some([f32::NAN, -1.0, 2.0]);
+        assert_eq!(chunk_tint(&world), Some([1.0, 0.0, 2.0]));
+
+        // Flat water keeps the chunk colour even with a tint.
+        world.surface = SurfaceKind::Water;
+        assert_eq!(baked_color(&world, false), [1.0, 0.0, 0.0]);
+
+        // Signature: tint bits and vertex-light length+digest all count.
+        let base = RenderScene {
+            chunks: vec![quad_at(10.0, 5.0, [1.0, 1.0, 1.0], quad_uvs(), Some(0))],
+            textures: vec![solid_texture("test-tint-sig", 255)],
+            ..Default::default()
+        };
+        let base_sig = scene_signature(&base);
+        let mut tinted = base.clone();
+        tinted.chunks[0].tint = Some([0.2, 0.2, 0.2]);
+        assert_ne!(base_sig, scene_signature(&tinted), "tint must invalidate");
+        let mut lit = base.clone();
+        lit.chunks[0].vertex_light = vec![[1.0, 1.0, 1.0]; 4];
+        assert_ne!(
+            base_sig,
+            scene_signature(&lit),
+            "vertex_light presence must invalidate"
+        );
+        let mut lit_changed = lit.clone();
+        lit_changed.chunks[0].vertex_light[1] = [0.5, 1.0, 1.0];
+        assert_ne!(
+            scene_signature(&lit),
+            scene_signature(&lit_changed),
+            "one vertex_light entry change must invalidate (digest)"
+        );
+        assert_eq!(
+            lit_changed.chunks[0].vertex_light.len(),
+            base.chunks[0].positions.len()
+        );
+    }
+
+    /// GPU: a prop-like textured chunk (no lightmap) darkens by its
+    /// per-vertex light or flat tint. 0.2 renders ~5x darker (linear)
+    /// than 1.0; a short `vertex_light` is ignored (array must match
+    /// `positions`), and matching vertex light beats the tint.
+    #[test]
+    fn textured_vertex_light_and_tint_darken_prop_quad() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let scene_with = |mutate: &dyn Fn(&mut MeshChunk)| RenderScene {
+            chunks: {
+                let mut chunk = quad_at(10.0, 5.0, [1.0, 0.0, 0.0], quad_uvs(), Some(0));
+                mutate(&mut chunk);
+                vec![chunk]
+            },
+            textures: vec![solid_texture("test-prop-light-base", 255)],
+            ..Default::default()
+        };
+        let render_linear = |renderer: &mut Renderer, scene: &RenderScene| {
+            let image = renderer
+                .render_rgba(scene, &camera, SIZE, SIZE)
+                .expect("prop render should succeed");
+            centre_linear(&image)
+        };
+
+        // Baseline: white texture, no tint/light -> full brightness.
+        let bright = render_linear(
+            &mut renderer,
+            &scene_with(&|c: &mut MeshChunk| c.vertex_light = vec![[1.0, 1.0, 1.0]; 4]),
+        );
+        assert!(
+            bright > 0.9,
+            "baseline prop quad should be ~1.0 linear, got {bright}"
+        );
+
+        // Per-vertex light 0.2 -> ~0.2 linear (5x darker).
+        let dark = render_linear(
+            &mut renderer,
+            &scene_with(&|c: &mut MeshChunk| c.vertex_light = vec![[0.2, 0.2, 0.2]; 4]),
+        );
+        let ratio = dark / bright;
+        println!(
+            "prop darkening evidence: vertex_light 1.0 -> {bright:.3}, 0.2 -> {dark:.3} (ratio {ratio:.3})"
+        );
+        assert!(
+            (0.12..=0.32).contains(&ratio),
+            "vertex_light 0.2 should render ~5x darker than 1.0, got ratio {ratio} (dark {dark}, bright {bright})"
+        );
+
+        // Short vertex_light (2 of 4) must not match: falls back to
+        // tint.unwrap_or(white) = white here, so full brightness.
+        let short = render_linear(
+            &mut renderer,
+            &scene_with(&|c: &mut MeshChunk| c.vertex_light = vec![[0.2, 0.2, 0.2]; 2]),
+        );
+        assert!(
+            short > 0.9,
+            "short vertex_light must be ignored (fallback white), got {short}"
+        );
+
+        // Flat tint 0.2 (no vertex light) darkens the same way.
+        let tinted = render_linear(
+            &mut renderer,
+            &scene_with(&|c: &mut MeshChunk| c.tint = Some([0.2, 0.2, 0.2])),
+        );
+        let ratio = tinted / bright;
+        assert!(
+            (0.12..=0.32).contains(&ratio),
+            "tint 0.2 should render ~5x darker than white, got ratio {ratio} (tinted {tinted})"
+        );
+
+        // Matching vertex_light takes priority over the tint.
+        let priority = render_linear(
+            &mut renderer,
+            &scene_with(&|c: &mut MeshChunk| {
+                c.tint = Some([1.0, 1.0, 1.0]);
+                c.vertex_light = vec![[0.2, 0.2, 0.2]; 4];
+            }),
+        );
+        assert!(
+            (0.12..=0.32).contains(&(priority / bright)),
+            "matching vertex_light must win over tint, got {priority} vs bright {bright}"
+        );
+    }
+
+    /// GPU: flat chunks use `tint.unwrap_or(color)` as the surface
+    /// colour (tint *replaces* colour); a world chunk with
+    /// `tint = None` and empty vertex light is unchanged.
+    #[test]
+    fn flat_tint_replaces_colour_and_world_none_is_unchanged() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let flat_scene = |color: [f32; 3], tint: Option<[f32; 3]>| RenderScene {
+            chunks: {
+                let mut chunk = quad_at(10.0, 5.0, color, Vec::new(), None);
+                chunk.tint = tint;
+                vec![chunk]
+            },
+            ..Default::default()
+        };
+
+        // World flat white, tint None: unchanged (full white).
+        let image = renderer
+            .render_rgba(&flat_scene([1.0, 1.0, 1.0], None), &camera, SIZE, SIZE)
+            .expect("flat white render should succeed");
+        let plain = center(&image);
+        assert!(
+            plain.iter().take(3).all(|&v| v > 250),
+            "flat white with tint None should stay white, got {plain:?}"
+        );
+        let plain_linear = centre_linear(&image);
+
+        // Flat white with tint 0.2: ~0.2 linear (about 5x darker).
+        let image = renderer
+            .render_rgba(
+                &flat_scene([1.0, 1.0, 1.0], Some([0.2, 0.2, 0.2])),
+                &camera,
+                SIZE,
+                SIZE,
+            )
+            .expect("flat tint render should succeed");
+        let ratio = centre_linear(&image) / plain_linear;
+        assert!(
+            (0.12..=0.32).contains(&ratio),
+            "flat tint 0.2 should be ~0.2x the untinted white, got ratio {ratio}"
+        );
+
+        // Tint replaces colour: red flat chunk tinted grey reads grey
+        // (channels equal), not red*darkened.
+        let image = renderer
+            .render_rgba(
+                &flat_scene([1.0, 0.0, 0.0], Some([0.2, 0.2, 0.2])),
+                &camera,
+                SIZE,
+                SIZE,
+            )
+            .expect("flat red tint render should succeed");
+        let px = center(&image);
+        let spread =
+            i32::from(px[0].max(px[1]).max(px[2])) - i32::from(px[0].min(px[1]).min(px[2]));
+        assert!(
+            spread <= 3 && (90..=160).contains(&px[0]),
+            "flat tint must replace the red surface colour with grey ~0.2, got {px:?}"
+        );
+
+        // World textured chunk (tint None, empty vertex_light, red
+        // debug colour): unchanged white texel at full brightness.
+        let textured = RenderScene {
+            chunks: vec![quad_at(10.0, 5.0, [1.0, 0.0, 0.0], quad_uvs(), Some(0))],
+            textures: vec![solid_texture("test-world-none-base", 255)],
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&textured, &camera, SIZE, SIZE)
+            .expect("world textured render should succeed");
+        assert!(
+            center(&image).iter().take(3).all(|&v| v > 250),
+            "world chunk with tint None must stay at full authored brightness, got {:?}",
+            center(&image)
+        );
+    }
+
+    /// GPU: per-vertex light interpolates across a quad — the
+    /// screen-left edge at 0.5 shades about half as bright (linear)
+    /// as the screen-right edge at 1.0.
+    #[test]
+    fn per_vertex_light_interpolates_across_quad() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        // quad_at order: 0 = screen bottom-right, 1 = bottom-left,
+        // 2 = top-left, 3 = top-right (world -Y = screen-right).
+        let mut chunk = quad_at(10.0, 5.0, [0.0, 0.0, 0.0], quad_uvs(), Some(0));
+        chunk.vertex_light = vec![
+            [1.0, 1.0, 1.0],
+            [0.5, 0.5, 0.5],
+            [0.5, 0.5, 0.5],
+            [1.0, 1.0, 1.0],
+        ];
+        let scene = RenderScene {
+            chunks: vec![chunk],
+            textures: vec![solid_texture("test-vl-gradient-base", 255)],
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&scene, &camera_looking_plus_x(), SIZE, SIZE)
+            .expect("gradient render should succeed");
+        let mean_linear = |x: u32, y: u32| {
+            let px = pixel(&image, x, y);
+            (srgb_to_linear(px[0]) + srgb_to_linear(px[1]) + srgb_to_linear(px[2])) / 3.0
+        };
+        // Near the quad edges (x = 6 / 57 of 64) the affine per-vertex
+        // light is ~0.52 / ~0.98, ratio ~1.9.
+        let left = mean_linear(6, SIZE / 2);
+        let right = mean_linear(57, SIZE / 2);
+        assert!(
+            (0.40..=0.65).contains(&left),
+            "screen-left (light 0.5 edge) should be ~0.52 linear, got {left}"
+        );
+        assert!(
+            (0.85..=1.0).contains(&right),
+            "screen-right (light 1.0 edge) should be ~0.98 linear, got {right}"
+        );
+        let ratio = right / left;
+        assert!(
+            (1.55..=2.3).contains(&ratio),
+            "per-vertex variation should roughly double shading across the quad, got ratio {ratio} (left {left}, right {right})"
+        );
+    }
+
+    /// GPU (P2): the GammaSpace plateau is gone. At the default scale
+    /// 2.0 a byte-128 page (L = 0.502) previously saturated to full
+    /// albedo (byte ≈ 128 on a 128 texel); now the unclamped light
+    /// term (1.462) displays at byte ≈ 187, and a white page (L = 1,
+    /// light term 2.0) displays near white — bright gradients survive
+    /// instead of collapsing to one value. New pinned values; see the
+    /// `gamma_space_mode_pins...` doc for the arithmetic.
+    #[test]
+    fn gamma_space_plateau_removed_bright_gradients_survive() {
+        let camera = camera_looking_plus_x();
+        // Fresh renderer per page: same-length page swaps are outside
+        // the cache signature (see `scene_signature`).
+        let render_with_page = |page_value: u8| -> Option<u8> {
+            let mut fresh = try_renderer()?;
+            assert_eq!(fresh.lighting_mode(), LightingMode::GammaSpace);
+            assert_eq!(fresh.lightmap_scale(), DEFAULT_LIGHTMAP_SCALE);
+            let scene = RenderScene {
+                chunks: vec![lightmapped_quad(Some(0), true)],
+                textures: vec![solid_texture("test-plateau-base", 128)],
+                lightmap_pages: vec![solid_lightmap_page(page_value)],
+                ..Default::default()
+            };
+            let image = fresh
+                .render_rgba(&scene, &camera, SIZE, SIZE)
+                .expect("plateau render should succeed");
+            Some(center(&image)[0])
+        };
+        let Some(half) = render_with_page(128) else {
+            return;
+        };
+        let Some(full) = render_with_page(255) else {
+            return;
+        };
+        assert!(
+            (180..=194).contains(&half),
+            "L=0.5 at scale 2.0 should now display ~187 (was plateau 128), got {half}"
+        );
+        assert!(
+            full > 240,
+            "L=1.0 at scale 2.0 should display near white, got {full}"
+        );
+        println!("plateau evidence: L=0.5 byte {half}, L=1.0 byte {full} (old curve: both 128)");
+        assert!(
+            full > half + 40,
+            "bright lightmap gradient must survive: L=1.0 ({full}) vs L=0.5 ({half})"
+        );
+    }
+
+    /// GPU: tint and vertex-light changes rebuild cached geometry
+    /// (and re-upload the scene texture, per the one-signature
+    /// rebuild), while identical re-renders reuse it.
+    #[test]
+    fn cache_rebuilds_on_tint_and_vertex_light_change() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let scene_with = |mutate: &dyn Fn(&mut MeshChunk)| RenderScene {
+            chunks: {
+                let mut chunk = quad_at(10.0, 5.0, [1.0, 0.0, 0.0], quad_uvs(), Some(0));
+                mutate(&mut chunk);
+                vec![chunk]
+            },
+            textures: vec![solid_texture("test-tint-cache-base", 255)],
+            ..Default::default()
+        };
+
+        let image = renderer
+            .render_rgba(&scene_with(&|_| {}), &camera, SIZE, SIZE)
+            .expect("first render should succeed");
+        assert!(centre_linear(&image) > 0.9, "untinted baseline ~1.0");
+        assert_eq!(renderer.cache_rebuilds(), 1);
+        assert_eq!(renderer.geometry_rebuilds(), 1);
+        assert_eq!(renderer.geometry_uploads(), 2);
+        assert_eq!(renderer.uploads(), 1);
+
+        renderer
+            .render_rgba(&scene_with(&|_| {}), &camera, SIZE, SIZE)
+            .expect("identical re-render should succeed");
+        assert_eq!(
+            renderer.geometry_rebuilds(),
+            1,
+            "identical scene must not rebuild"
+        );
+
+        // Tint change (same lengths): rebuilds, renders at 0.5.
+        let image = renderer
+            .render_rgba(
+                &scene_with(&|c: &mut MeshChunk| c.tint = Some([0.5, 0.5, 0.5])),
+                &camera,
+                SIZE,
+                SIZE,
+            )
+            .expect("tint render should succeed");
+        assert_eq!(
+            renderer.geometry_rebuilds(),
+            2,
+            "tint change must rebuild geometry"
+        );
+        assert_eq!(renderer.geometry_uploads(), 4);
+        assert_eq!(
+            renderer.uploads(),
+            2,
+            "one-signature rebuild re-uploads the texture"
+        );
+        let tinted = centre_linear(&image);
+        assert!(
+            (0.38..=0.62).contains(&tinted),
+            "tint 0.5 should render ~0.5 linear, got {tinted}"
+        );
+
+        // Vertex-light change at equal length (digest): rebuilds again
+        // and vertex light (0.25) wins over the tint (0.5).
+        let image = renderer
+            .render_rgba(
+                &scene_with(&|c: &mut MeshChunk| {
+                    c.tint = Some([0.5, 0.5, 0.5]);
+                    c.vertex_light = vec![[0.25, 0.25, 0.25]; 4];
+                }),
+                &camera,
+                SIZE,
+                SIZE,
+            )
+            .expect("vertex-light render should succeed");
+        assert_eq!(
+            renderer.geometry_rebuilds(),
+            3,
+            "vertex_light change must rebuild geometry"
+        );
+        assert_eq!(renderer.geometry_uploads(), 6);
+        let lit = centre_linear(&image);
+        assert!(
+            (0.15..=0.38).contains(&lit),
+            "vertex_light 0.25 should win over tint 0.5 (~0.25 linear), got {lit}"
+        );
+
+        // Any further vertex-light value change rebuilds by digest.
+        renderer
+            .render_rgba(
+                &scene_with(&|c: &mut MeshChunk| {
+                    c.tint = Some([0.5, 0.5, 0.5]);
+                    c.vertex_light = vec![[0.2, 0.2, 0.2]; 4];
+                }),
+                &camera,
+                SIZE,
+                SIZE,
+            )
+            .expect("second vertex-light render should succeed");
+        assert_eq!(
+            renderer.geometry_rebuilds(),
+            4,
+            "equal-length vertex_light change must rebuild by digest"
+        );
+        renderer
+            .render_rgba(
+                &scene_with(&|c: &mut MeshChunk| {
+                    c.tint = Some([0.5, 0.5, 0.5]);
+                    c.vertex_light = vec![[0.2, 0.2, 0.2]; 4];
+                }),
+                &camera,
+                SIZE,
+                SIZE,
+            )
+            .expect("identical vertex-light re-render should succeed");
+        assert_eq!(renderer.geometry_rebuilds(), 4, "then it caches again");
     }
 
     /// 50-chunk synthetic scene: geometry (and texture) uploads happen
