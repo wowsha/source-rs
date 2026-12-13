@@ -85,6 +85,11 @@ pub struct MeshChunk {
     pub translucent: bool,
     /// Water surfaces are drawn in a later pass (M7).
     pub surface: SurfaceKind,
+    /// Per-vertex terrain blend weight (0 = `texture`, 1 = `texture2`), used
+    /// by `WorldVertexTransition`/displacement multiblend. Empty = no blend.
+    pub blend: Vec<f32>,
+    /// Second base texture index (blend target); resolved by the asset layer.
+    pub texture2: Option<u32>,
 }
 
 /// What kind of pass a chunk belongs to.

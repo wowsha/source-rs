@@ -1484,6 +1484,8 @@ where
                 alpha_test: None,
                 translucent: false,
                 surface: engine_core::scene::SurfaceKind::Opaque,
+                blend: Vec::new(),
+                texture2: None,
             });
         }
         stats.spawned += 1;
