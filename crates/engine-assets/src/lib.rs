@@ -21,20 +21,23 @@
 //! an earlier mount's. In this 20th-anniversary install `episodic/` and
 //! `ep2/` contain only `save/` loose files and mount harmlessly.
 //!
-//! Within one mount the precedence is:
+//! Within one mount the precedence follows the shipped
+//! `hl2/gameinfo.txt` first-hit-wins search order (verified against the
+//! file; see `docs/FORMATS.md` §8.3):
 //!
-//! 1. Loose files under the mount directory win over every VPK in that
-//!    mount for the same normalized path. (Note: shipped
-//!    `hl2/gameinfo.txt`, `docs/FORMATS.md` §8.3, lists VPKs before loose
-//!    folders; this M2 API deliberately inverts that within a mount so a
-//!    loose/custom copy shadows packaged content. See R-16 in
-//!    `docs/RISKS.md`: precedence lives in exactly one place — here.)
-//! 2. Among the mount's `*_dir.vpk` files, later in the ascending VPK
-//!    priority order wins. The order mirrors reverse `gameinfo.txt`
-//!    search order for the shipped HL2 packs (`hl2_misc` lowest …
-//!    `hl2_pak`, `hl2_sound_vo_english`, `hl2_lv` highest), with a
-//!    suffix-based fallback for other packs (`*_textures` > `*_misc`,
-//!    `*_pak` above both). See `vpk_priority`.
+//! 1. The mount's `*_dir.vpk` files are searched before loose files;
+//!    loose files are the fallback. E.g. in `hl2`: `hl2_lv` ->
+//!    `hl2_sound_vo_english` -> `hl2_pak` -> `hl2_textures` ->
+//!    `hl2_sound_misc` -> `hl2_misc` -> loose `hl2\`; in `platform`:
+//!    `platform_misc` -> loose `platform\`.
+//! 2. Among the mount's VPKs, earlier in that `gameinfo.txt` order wins.
+//!    Here that is descending order of the ascending ranks in
+//!    `vpk_priority` (`hl2_misc` lowest … `hl2_lv`/`platform_misc`
+//!    highest), with a suffix-based fallback for other packs
+//!    (`*_textures` > `*_misc`, `*_pak` above both).
+//!
+//! (Precedence lives in exactly one place — here; see R-16 in
+//! `docs/RISKS.md`.)
 //!
 //! BSP-embedded PAKFILEs (lump 40) are out of scope for this layer; the
 //! caller resolves map-local content. `hl2/custom/*` user mounts from
@@ -299,6 +302,44 @@ fn map_asset_path(map: &str) -> Option<String> {
     normalize_asset_name(map, "maps/", "bsp")
 }
 
+/// Whether `name` is a synthetic cubemap-probe TEXDATA name of the form
+/// `maps/<map>/<base>_<x>_<y>_<z>` (e.g.
+/// `maps/d1_trainstation_01/brick/brickwall034d_-6656_-1536_448`, one per
+/// cubemap sample position; see `docs/FORMATS.md` §12). Such names have
+/// no shipped `.vmt` of their own — the base material is `<base>` — so
+/// the world/app layer should resolve `<base>` instead of looking the
+/// synthetic name up. Matching is case-insensitive and accepts `\` or
+/// `/` separators, like other name handling in this crate.
+pub fn is_synthetic_cubemap_name(name: &str) -> bool {
+    let Some(normalized) = normalize_path(name) else {
+        return false;
+    };
+    let Some(rest) = normalized.strip_prefix("maps/") else {
+        return false;
+    };
+    // maps/<map>/<base>_<x>_<y>_<z>: a map segment, then a tail carrying
+    // the base material name plus an _<i32>_<i32>_<i32> coordinate suffix.
+    let Some((_, tail)) = rest.split_once('/') else {
+        return false;
+    };
+    let Some((head, z)) = tail.rsplit_once('_') else {
+        return false;
+    };
+    if z.parse::<i32>().is_err() {
+        return false;
+    }
+    let Some((head, y)) = head.rsplit_once('_') else {
+        return false;
+    };
+    if y.parse::<i32>().is_err() {
+        return false;
+    }
+    let Some((base, x)) = head.rsplit_once('_') else {
+        return false;
+    };
+    !base.is_empty() && x.parse::<i32>().is_ok()
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -401,7 +442,9 @@ impl AssetDb {
     }
 
     /// Raw lookup shared by all APIs: normalize, then search mounts from
-    /// highest to lowest priority (loose before VPK within a mount).
+    /// highest to lowest priority. Within a mount, VPKs (highest rank
+    /// first, per `gameinfo.txt`) are searched before loose files, which
+    /// are the fallback — see the crate docs.
     /// `Ok(None)` when absent everywhere (including invalid/`..` paths);
     /// IO/VPK errors from a present-but-unreadable asset propagate.
     fn read_optional(&self, path: &str) -> Result<Option<Vec<u8>>, AssetError> {
@@ -409,13 +452,13 @@ impl AssetDb {
             return Ok(None);
         };
         for mount in self.mounts.iter().rev() {
-            if let Some(disk_path) = mount.loose.get(&normalized) {
-                return Ok(Some(fs::read(disk_path)?));
-            }
             for vpk in mount.vpks.iter().rev() {
                 if let Some(entry) = vpk.find(&normalized) {
                     return Ok(Some(vpk.read(entry)?));
                 }
+            }
+            if let Some(disk_path) = mount.loose.get(&normalized) {
+                return Ok(Some(fs::read(disk_path)?));
             }
         }
         Ok(None)
@@ -741,30 +784,93 @@ mod tests {
     }
 
     #[test]
-    fn loose_beats_vpk_within_a_mount() {
-        let tmp = TempDir::new("loosevpk");
-        let hl2 = tmp.join("hl2/materials");
-        fs::create_dir_all(&hl2).expect("create hl2/materials");
-        tmp.write("hl2/materials/duel.txt", b"from-loose");
+    fn vpk_beats_loose_within_a_mount() {
+        // Per hl2/gameinfo.txt (docs/FORMATS.md §8.3): within a mount,
+        // VPKs are searched before loose files; loose is the fallback.
+        //
+        // Two mounts, each with a loose duel.txt and a VPK duel.txt: the
+        // later mount (platform) wins overall, and its VPK copy wins
+        // within that mount. A loose-only file in the earlier mount
+        // still resolves (loose fallback after both mounts' VPKs miss).
+        let tmp = TempDir::new("vpkloose");
+        tmp.write("hl2/materials/duel.txt", b"hl2-loose");
+        tmp.write("hl2/materials/only_loose.txt", b"hl2-loose-only");
         write_preload_vpk(
             &tmp.join("hl2"),
+            "sample_dir.vpk",
+            &[("materials/duel.txt", b"hl2-vpk")],
+        );
+        tmp.write("platform/materials/duel.txt", b"platform-loose");
+        write_preload_vpk(
+            &tmp.join("platform"),
+            "platform_misc_dir.vpk",
+            &[("materials/duel.txt", b"platform-vpk")],
+        );
+        let db = AssetDb::open(&tmp.path).expect("open two-mount duel");
+        assert_eq!(
+            db.read("materials/duel.txt").expect("read duel"),
+            b"platform-vpk",
+            "later mount wins, and its VPK beats its loose copy"
+        );
+        assert_eq!(
+            db.read("materials/only_loose.txt")
+                .expect("read loose only"),
+            b"hl2-loose-only",
+            "loose-only file still resolves as the fallback"
+        );
+
+        // Single mount: VPK copy beats the loose copy directly.
+        let tmp2 = TempDir::new("vpkloose2");
+        tmp2.write("hl2/materials/duel.txt", b"from-loose");
+        tmp2.write("hl2/materials/loose_only.txt", b"loose-only-body");
+        write_preload_vpk(
+            &tmp2.join("hl2"),
             "sample_dir.vpk",
             &[
                 ("materials/duel.txt", b"from-vpk"),
                 ("materials/vpk_only.txt", b"vpk-only-body"),
             ],
         );
-        let db = AssetDb::open(&tmp.path).expect("open loose+vpk");
+        let db2 = AssetDb::open(&tmp2.path).expect("open single-mount duel");
         assert_eq!(
-            db.read("materials/duel.txt").expect("read duel"),
-            b"from-loose",
-            "loose file beats VPK within a mount"
+            db2.read("materials/duel.txt").expect("read duel2"),
+            b"from-vpk",
+            "VPK beats loose within a mount (gameinfo.txt order)"
         );
         assert_eq!(
-            db.read("materials/vpk_only.txt").expect("read vpk only"),
+            db2.read("materials/loose_only.txt")
+                .expect("read loose only2"),
+            b"loose-only-body",
+            "file only in loose still resolves"
+        );
+        assert_eq!(
+            db2.read("materials/vpk_only.txt").expect("read vpk only2"),
             b"vpk-only-body",
             "VPK-only path still resolves"
         );
+    }
+
+    #[test]
+    fn synthetic_cubemap_name_detection() {
+        for name in [
+            "maps/d1_trainstation_01/brick/brickwall034d_-6656_-1536_448",
+            "MAPS/D1_Trainstation_01/Brick/Brickwall034d_-6656_-1536_448",
+            "maps\\d1_trainstation_01\\vehicle\\metaltrain001a_-5104_-2056_36",
+            "maps/d1_canals_01/concrete/concretefloor039a_0_0_0",
+        ] {
+            assert!(is_synthetic_cubemap_name(name), "synthetic: {name}");
+        }
+        for name in [
+            "brick/brickwall034d",
+            "materials/brick/brickwall034d.vmt",
+            "maps/d1_trainstation_01/brick/brickwall034d",
+            "maps/d1_trainstation_01/brick/brickwall034d_-6656_-1536",
+            "maps/d1_trainstation_01",
+            "maps/d1_trainstation_01/brick/wall_1_2_x",
+            "",
+        ] {
+            assert!(!is_synthetic_cubemap_name(name), "not synthetic: {name}");
+        }
     }
 
     #[test]

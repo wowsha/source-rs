@@ -135,6 +135,18 @@ log it here when measured.
 Consequence: dropping `+ w` corrupts almost every texture; treating width/height as u16
 misreads the struct by 8 bytes.
 
+## V4c. Asset search precedence
+
+| Fact | Value | Evidence |
+|---|---|---|
+| Intra-mount order | VPKs are searched **before** loose files; loose is the fallback | `hl2/gameinfo.txt` `SearchPaths` block; `FORMATS.md` §8.3 |
+| Pack order | `hl2_lv` → `hl2_sound_vo_english` → `hl2_pak` → `hl2_textures` → `hl2_sound_misc` → `hl2_misc` → `platform_misc` → loose `hl2`, loose `platform` | same |
+| Cross-mount | later mounts win (`hl2` < `platform` < `episodic` < `ep2` < `lostcoast`) | implementation choice, documented in `engine-assets` |
+| BSP PAKFILE | wins over everything for that map | `FORMATS.md` §13 |
+
+`engine-assets` has a regression test for the VPK-beats-loose rule; the earlier draft had it
+inverted (my brief, not the docs).
+
 ## V5. The 2D sky is never fogged
 
 | Fact | Value | Evidence |
