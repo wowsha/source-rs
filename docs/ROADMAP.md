@@ -424,5 +424,5 @@ cargo test          # synthetic suite green on all three OSes in CI
 | D1 | macOS texture-array strategy (R-03 fallback) | M3 | Assume fallback path (per-page textures / capped array) is needed on Metal until proven otherwise. |
 | D2 | Water reflection approach (cubemap vs. planar) | M7 design | Cubemap/sky-reflection approximation; planar only if M7 effort allows. |
 | D3 | Detail-prop placement fidelity vs. `WORLD.md` | M6 | Consume the baked `prpd` per-leaf placements; sprite orientation/shape details from `FORMATS.md` §6A.3 |
-| D4 | Binary name/branding | M8 | Placeholder `source-viewer` (CRATE_MAP Q6). |
+| D4 | Binary name/branding | M8 | **Resolved (D15): `source-rs`**. |
 | D5 | Whether `naga_oil` shader composition is adopted | M2 | Plain WGSL until a composition need is demonstrated. |

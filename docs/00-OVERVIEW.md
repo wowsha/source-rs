@@ -37,6 +37,9 @@ Valve's DLLs or toolchain.
 | D12 | Physics engine (post-v1) | **Rapier**, behind a trait so it can be swapped; Havok is legacy, Jolt is the fallback if Rapier stalls. | 2026-12-13 |
 | D13 | UI (v1.5+) | Own **VGUI-like** retained widget system (panels, `.res` layouts, scheme), not a debug-only egui overlay. egui is allowed for dev tools only. | 2026-12-13 |
 | D14 | Distribution | Eventual **public release**; repo ships no Valve assets, fonts, schemes or UI skins. | 2026-12-13 |
+| D15 | Name | **`source-rs`** (binary + crates prefix stays `asset-*`/`engine-*`) | 2026-12-13 |
+| D16 | Repo visibility | **Private until the human says release.** No public README/packaging push before that. | 2026-12-13 |
+| D17 | Audio fidelity (post-v1) | "A little bit accurate": HL2-like mixing, attenuation and footsteps; not bit-exact DSP emulation. | 2026-12-13 |
 
 ### Content location
 
@@ -239,6 +242,6 @@ player movement/physics, so it is not useful for `PLAYER.md`.
 
 ### Remaining small questions (non-blocking)
 
-1. **Repo name / binary name** — currently `source-viewer`; rename before first public push.
-2. **Public repo or private-until-v1?** — affects whether the disclaimer and README land now.
-3. **Audio scope when it arrives** — HL2-accurate DSP/footsteps, or "just sounds right"?
+None blocking. Name (`source-rs`), visibility (private until release) and audio fidelity
+("a little bit accurate") are decided in D15–D17. Rename the repo/product only on a
+deliberate rebrand, not per milestone.

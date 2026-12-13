@@ -1,0 +1,18 @@
+[package]
+name = "source-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "source-rs"
+path = "src/main.rs"
+
+[dependencies]
+engine-core.workspace = true
+asset-bsp.workspace = true
+asset-vpk.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
