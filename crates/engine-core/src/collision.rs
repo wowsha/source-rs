@@ -59,6 +59,14 @@ impl Trace {
 /// Implemented by `engine-world`'s collision structure.
 pub trait CollisionQuery {
     fn sweep(&self, hull: Hull, start: Vec3, end: Vec3) -> Trace;
+
+    /// Highest walkable displacement-terrain surface height (world Z)
+    /// at `(x, y)`, if any. Used by the player controller as a
+    /// heightfield safety net against falling through displacement
+    /// terrain at cliff edges. Default: no terrain.
+    fn terrain_height(&self, _x: f32, _y: f32) -> Option<f32> {
+        None
+    }
 }
 
 /// A `CollisionQuery` that never blocks (used by tests and noclip).

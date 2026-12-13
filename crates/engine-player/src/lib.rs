@@ -371,6 +371,22 @@ impl PlayerController {
             vel.z = 0.0;
         }
 
+        // --- Terrain heightfield safety net ----------------------------
+        // Sweep collision against displacement terrain has holes at
+        // cliff edges; if the feet ended below the walkable surface at
+        // this XY, clamp up onto it. Guards: finite height, and the
+        // surface at most 200u above the feet (further than that is a
+        // tunnel/overhead surface, not the ground being stood on).
+        if let Some(h) = world.terrain_height(pos.x, pos.y) {
+            if h.is_finite() && h - pos.z < 200.0 && pos.z < h - 0.05 {
+                pos.z = h;
+                if vel.z < 0.0 {
+                    vel.z = 0.0;
+                }
+                on_ground = true;
+            }
+        }
+
         // --- Post-move validation --------------------------------------
         // Never accept an embedded end position (e.g. a move that slips
         // into a thin fence): restore the last good position instead.
@@ -754,13 +770,19 @@ mod tests {
     /// least-penetration outward normal.
     struct BoxWorld {
         boxes: Vec<(Vec3, Vec3)>, // (mins, maxs)
+        terrain: Option<f32>,     // flat terrain height override (all XY)
     }
 
     impl BoxWorld {
         fn new(boxes: &[(Vec3, Vec3)]) -> Self {
             Self {
                 boxes: boxes.to_vec(),
+                terrain: None,
             }
+        }
+        fn with_terrain_height(mut self, h: f32) -> Self {
+            self.terrain = Some(h);
+            self
         }
         fn against(&self, hull: CoreHull, start: Vec3, end: Vec3) -> CoreTrace {
             let d = end - start;
@@ -791,6 +813,9 @@ mod tests {
     impl CollisionQuery for BoxWorld {
         fn sweep(&self, hull: CoreHull, start: Vec3, end: Vec3) -> CoreTrace {
             self.against(hull, start, end)
+        }
+        fn terrain_height(&self, _x: f32, _y: f32) -> Option<f32> {
+            self.terrain
         }
     }
 
@@ -1503,5 +1528,56 @@ mod tests {
             "velocity must be zeroed on restore"
         );
         assert!(!is_embedded(&world, hull_for(false), player.state.position));
+    }
+
+    /// Terrain safety net: feet slightly below a flat terrain surface
+    /// (sweep collision missed it) snap up onto it, grounded, vz zeroed.
+    #[test]
+    fn terrain_clamp_snaps_up_from_slightly_below() {
+        let world = BoxWorld::new(&[]).with_terrain_height(100.0);
+        let mut player = PlayerController::new(Vec3::new(0.0, 0.0, 99.0));
+        player.step(&MoveInput::default(), DT, &world);
+        assert_eq!(player.state.position.z, 100.0, "must snap to terrain");
+        assert!(player.state.on_ground, "clamp must ground the player");
+        assert_eq!(player.state.velocity.z, 0.0, "downward vz must be zeroed");
+    }
+
+    /// Terrain guard: a surface 500u above the feet is an overhang or
+    /// tunnel ceiling, not ground — no teleport. A NaN height is also
+    /// ignored.
+    #[test]
+    fn terrain_clamp_guard_far_below_and_nan() {
+        let world = BoxWorld::new(&[]).with_terrain_height(600.0);
+        let mut player = PlayerController::new(Vec3::new(0.0, 0.0, 100.0));
+        run(&mut player, &MoveInput::default(), 3, &world);
+        assert!(
+            player.state.position.z < 101.0,
+            "500u-below player must not teleport: {:?}",
+            player.state.position
+        );
+        assert!(!player.state.on_ground);
+        let nan_world = BoxWorld::new(&[]).with_terrain_height(f32::NAN);
+        let mut nan_player = PlayerController::new(Vec3::new(0.0, 0.0, 100.0));
+        nan_player.step(&MoveInput::default(), DT, &nan_world);
+        assert!(
+            nan_player.state.position.z < 101.0 && nan_player.state.position.z.is_finite(),
+            "NaN terrain height must be ignored: {:?}",
+            nan_player.state.position
+        );
+    }
+
+    /// Terrain clamp only lifts: a player above the surface is
+    /// unaffected (keeps falling, not grounded by the clamp).
+    #[test]
+    fn terrain_clamp_ignores_player_above() {
+        let world = BoxWorld::new(&[]).with_terrain_height(100.0);
+        let mut player = PlayerController::new(Vec3::new(0.0, 0.0, 150.0));
+        player.step(&MoveInput::default(), DT, &world);
+        assert!(
+            player.state.position.z > 100.0,
+            "player above terrain must not snap down: {:?}",
+            player.state.position
+        );
+        assert!(!player.state.on_ground);
     }
 }

@@ -9,3 +9,7 @@ license.workspace = true
 engine-core.workspace = true
 glam.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+engine-world.workspace = true
+asset-bsp.workspace = true

@@ -1217,6 +1217,10 @@ impl CollisionWorld {
 }
 
 impl CollisionQuery for CollisionWorld {
+    fn terrain_height(&self, x: f32, y: f32) -> Option<f32> {
+        self.terrain_height_at(x, y)
+    }
+
     fn sweep(&self, hull: Hull, start: Vec3, end: Vec3) -> Trace {
         let hull_mins = hull.mins.min(hull.maxs);
         let hull_maxs = hull.mins.max(hull.maxs);
