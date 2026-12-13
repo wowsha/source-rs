@@ -30,6 +30,9 @@ struct VertexInput {
     @location(3) lm_uv: vec2<f32>,
     @location(4) lm_enabled: f32,
     @location(5) alpha_test: f32,
+    // M7b terrain blend weight: carried for the shared vertex layout,
+    // ignored here (flat chunks have no textures to mix).
+    @location(6) blend: f32,
 };
 
 struct VertexOutput {
@@ -40,6 +43,7 @@ struct VertexOutput {
     @location(3) lm_enabled: f32,
     @location(4) alpha_test: f32,
     @location(5) world_pos: vec3<f32>,
+    @location(6) blend: f32,
 };
 
 @vertex
@@ -52,6 +56,7 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     output.lm_enabled = input.lm_enabled;
     output.alpha_test = input.alpha_test;
     output.world_pos = input.position;
+    output.blend = input.blend;
     return output;
 }
 

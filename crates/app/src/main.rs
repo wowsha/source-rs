@@ -752,6 +752,16 @@ struct MaterialStats {
     /// Chunks with `translucent == true` after wiring (world-set flags
     /// preserved, material translucent flags applied on top).
     translucent_flagged_chunks: usize,
+    /// Chunks carrying per-vertex terrain blend weights
+    /// (`blend` non-empty; displacement multiblend chunks).
+    blend_chunks: usize,
+    /// Total blend weights across those chunks (`blend.len()` sum).
+    blend_vertices: usize,
+    /// Chunks whose material resolved a `$basetexture2`
+    /// (`chunk.texture2.is_some()` after wiring).
+    texture2_resolved_chunks: usize,
+    /// Distinct resolved materials with a `$basetexture2` texture.
+    texture2_materials: usize,
     no_textures: bool,
     /// Static props spawned by `load_map` before wiring (0 in pure
     /// `wire_textures` tests, which never see props).
@@ -772,7 +782,8 @@ impl MaterialStats {
              textures: {} ({:.1} MB); textured chunks: {}/{}; \
              alpha-tested chunks: {} ({} materials); \
              sprite-alpha chunks: {}; \
-             translucent materials: {} ({} chunks); translucent chunks: {}; load+trace: {:.1}ms",
+             translucent materials: {} ({} chunks); translucent chunks: {}; \
+             blend chunks: {} ({} verts); texture2 resolved: {} ({} materials); load+trace: {:.1}ms",
             self.resolved,
             self.missing,
             self.synthetic_retargeted,
@@ -787,6 +798,10 @@ impl MaterialStats {
             self.translucent_materials,
             self.translucent_chunks,
             self.translucent_flagged_chunks,
+            self.blend_chunks,
+            self.blend_vertices,
+            self.texture2_resolved_chunks,
+            self.texture2_materials,
             load_trace_elapsed.as_secs_f64() * 1000.0,
         );
         line.push_str(&format!("; props: {} spawned", self.props_spawned));
@@ -868,6 +883,11 @@ fn alpha_test_from_flags(is_alpha_tested: bool, reference: Option<f32>) -> Optio
 #[derive(Debug, Default)]
 struct MaterialResolution {
     texture: Option<TextureData>,
+    /// Resolved `$basetexture2` (blend-target) texture, for
+    /// `WorldVertexTransition` materials. `None` when the VMT has no
+    /// `$basetexture2` or it does not resolve; chunks then keep
+    /// `texture2 = None` and render their base texture unchanged.
+    texture2: Option<TextureData>,
     /// VMT `$alphatest` threshold; `Some(r)` = discard texels with
     /// `a < r`. `None` means the VMT does not set one, so each chunk
     /// keeps whatever `alpha_test` the world already gave it (e.g.
@@ -885,6 +905,8 @@ struct MaterialResolution {
 #[derive(Debug, Clone, Copy)]
 struct CachedMaterial {
     texture_index: Option<u32>,
+    /// Deduped `scene.textures` index of the resolved `$basetexture2`.
+    texture2_index: Option<u32>,
     /// VMT-explicit alpha threshold; `None` = preserve per-chunk value.
     alpha_test: Option<f32>,
     translucent: bool,
@@ -900,7 +922,12 @@ struct CachedMaterial {
 ///   per-material entry as the texture index.
 /// - Resolved textures are deduped by texture name into
 ///   `scene.textures`; chunks whose materials share a `$basetexture`
-///   point at the same index.
+///   point at the same index. Resolved `$basetexture2` textures dedupe
+///   into the same pool (a texture2 equal to some material's base
+///   shares its index) and land in `chunk.texture2`; materials without
+///   one leave `texture2 = None`. `chunk.texture2` is cleared first,
+///   like `texture`, so re-wiring is idempotent, while the per-vertex
+///   `blend` weights are producer data and are never touched.
 /// - Synthetic cubemap pseudo-materials are retargeted to their base
 ///   material and resolved (texture + flags) under the base name; ones
 ///   without a base, and chunks without a material, stay `None` (flat
@@ -924,6 +951,7 @@ where
     scene.textures.clear();
     for chunk in &mut scene.chunks {
         chunk.texture = None;
+        chunk.texture2 = None;
         // `alpha_test`/`translucent` deliberately not cleared: world-set
         // values (sprite cutout, overlays) are preserved unless the
         // resolved VMT explicitly overrides them below.
@@ -996,8 +1024,32 @@ where
                         stats.missing_names.push(material.clone());
                     }
                 }
+                // Second texture dedupes into the same pool as bases:
+                // a `$basetexture2` naming another material's base
+                // shares that entry instead of uploading twice.
+                let texture2_index = resolution.texture2.map(|tex| {
+                    let texture_key = if tex.name.is_empty() {
+                        format!("{key}#texture2")
+                    } else {
+                        normalize_name_key(&tex.name)
+                    };
+                    match index_by_texture_name.get(&texture_key) {
+                        Some(&existing) => existing,
+                        None => {
+                            let new_index = u32::try_from(scene.textures.len())
+                                .expect("texture count fits u32");
+                            index_by_texture_name.insert(texture_key, new_index);
+                            scene.textures.push(tex);
+                            new_index
+                        }
+                    }
+                });
+                if texture2_index.is_some() {
+                    stats.texture2_materials += 1;
+                }
                 let cached = CachedMaterial {
                     texture_index,
+                    texture2_index,
                     alpha_test: resolution.alpha_test,
                     translucent: resolution.translucent,
                     material_present: resolution.material_present,
@@ -1007,6 +1059,10 @@ where
             }
         };
         chunk.texture = cached.texture_index;
+        chunk.texture2 = cached.texture2_index;
+        if cached.texture2_index.is_some() {
+            stats.texture2_resolved_chunks += 1;
+        }
         if cached.material_present {
             // VMT-explicit `$alphatest` wins; without one the chunk
             // keeps its world-set threshold (detail-sprite cutout).
@@ -1032,9 +1088,68 @@ where
     }
 
     stats.translucent_flagged_chunks = scene.chunks.iter().filter(|c| c.translucent).count();
+    stats.blend_chunks = scene.chunks.iter().filter(|c| !c.blend.is_empty()).count();
+    stats.blend_vertices = scene.chunks.iter().map(|c| c.blend.len()).sum();
     stats.textures = scene.textures.len();
     stats.texture_bytes = scene.textures.iter().map(|tex| tex.rgba8.len()).sum();
     stats
+}
+
+/// Mip 0 of a decoded VTF as upload-ready [`TextureData`] named
+/// `texture_path` — the same conversion `engine-assets` applies for
+/// `$basetexture` (Rgba8 as-is; HDR f32 clamped/rounded to 8-bit), used
+/// here for `$basetexture2` values that name a bare texture with no
+/// companion `.vmt` (e.g. coast's `nature/sandfloor009a`, where
+/// `texture_data` on the name finds no material but the `.vtf` exists).
+fn texture_data_from_vtf_image(texture_path: &str, image: &asset_vtf::VtfImage) -> TextureData {
+    let name = texture_path.to_string();
+    let Some(mip) = image.mips.first() else {
+        return TextureData {
+            name,
+            width: image.width,
+            height: image.height,
+            rgba8: Vec::new(),
+        };
+    };
+    let rgba8 = match &mip.data {
+        asset_vtf::MipData::Rgba8(bytes) => bytes.clone(),
+        asset_vtf::MipData::Rgba32F(values) => values
+            .iter()
+            .map(|&value| {
+                let clamped = if value.is_nan() {
+                    0.0
+                } else {
+                    value.clamp(0.0, 1.0)
+                };
+                (clamped * 255.0).round() as u8
+            })
+            .collect(),
+    };
+    TextureData {
+        name,
+        width: mip.width,
+        height: mip.height,
+        rgba8,
+    }
+}
+
+/// Resolve a `$basetexture2` value to upload-ready texture data:
+/// `$basetexture2` names a *texture*, so decode its `.vtf` directly
+/// (via the material's normalized `$basetexture2` path); fall back to
+/// `texture_data(base2)` for the materials whose same-named `.vmt`
+/// carries that texture as its `$basetexture`. `None` when neither
+/// resolves (chunks then keep `texture2 = None` and show the base).
+fn texture2_texture_data(
+    db: &AssetDb,
+    base_texture2: &str,
+    texture_path: Option<&str>,
+) -> Option<TextureData> {
+    if let Some(path) = texture_path {
+        if let Some(image) = db.texture(path).ok().flatten() {
+            return Some(texture_data_from_vtf_image(path, &image));
+        }
+    }
+    db.texture_data(base_texture2).ok().flatten()
 }
 
 /// Wire textures from an opened content database, or force the M1 flat
@@ -1051,10 +1166,17 @@ fn wire_textures(
         scene.textures.clear();
         for chunk in &mut scene.chunks {
             chunk.texture = None;
+            chunk.texture2 = None;
             chunk.alpha_test = None;
         }
+        // Blend weights are producer data, not texture wiring: the
+        // counts still describe the scene even in the flat look.
+        let blend_chunks = scene.chunks.iter().filter(|c| !c.blend.is_empty()).count();
+        let blend_vertices = scene.chunks.iter().map(|c| c.blend.len()).sum();
         return MaterialStats {
             total_chunks: scene.chunks.len(),
+            blend_chunks,
+            blend_vertices,
             no_textures: true,
             ..MaterialStats::default()
         };
@@ -1071,8 +1193,16 @@ fn wire_textures(
             // the Water/Refract shader kinds.
             let texture = db.texture_data(name).ok().flatten();
             let material = db.material(name).ok().flatten();
+            // Blend target: the (cached) VMT's `$basetexture2`, resolved
+            // once per distinct material like everything else here.
+            let texture2 = material.as_ref().and_then(|material| {
+                let base_texture2 = material.base_texture2()?;
+                let texture_path = material.texture_path("$basetexture2");
+                texture2_texture_data(db, base_texture2, texture_path.as_deref())
+            });
             MaterialResolution {
                 texture,
+                texture2,
                 alpha_test: material.as_ref().and_then(|material| {
                     alpha_test_from_flags(
                         material.is_alpha_tested(),
@@ -1345,10 +1475,6 @@ fn scene_stats_line(
 // Static props (M5c): `prps` baked props -> separate MeshChunks
 // ---------------------------------------------------------------------------
 
-/// Neutral debug colour for prop chunks (when no texture resolves, or
-/// with `--no-textures`, props render in this flat colour).
-const PROP_DEBUG_COLOR: [f32; 3] = [0.6, 0.6, 0.6];
-
 /// Outcome of spawning one map's baked static props.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct PropStats {
@@ -1431,14 +1557,16 @@ fn load_prop_model(db: &AssetDb, model: &str) -> Option<Vec<asset_mdl::ModelMesh
 /// log line. Props stay in their own chunks (never merged into world
 /// chunks) so texture wiring and future per-prop culling see them
 /// separately.
-fn spawn_static_props_with<F>(
+fn spawn_static_props_with<F, T>(
     scene: &mut RenderScene,
     mut collision: Option<&mut CollisionWorld>,
     prps: &asset_bsp::StaticProps,
     mut load_model: F,
+    tint: T,
 ) -> PropStats
 where
     F: FnMut(&str) -> Option<Vec<asset_mdl::ModelMesh>>,
+    T: Fn([f32; 3]) -> [f32; 3],
 {
     let mut stats = PropStats::default();
     let mut cache: HashMap<String, Option<Vec<asset_mdl::ModelMesh>>> = HashMap::new();
@@ -1471,6 +1599,14 @@ where
         };
         let rotation = engine_world::entity_angle_matrix(prop.angles);
         let origin = Vec3::from_array(prop.origin);
+        // Leaf ambient at the baked lighting origin (flag 0x02) or the prop
+        // origin. Source lights static props from the leaf's ambient cube.
+        let light_origin = if prop.flags & 0x02 != 0 {
+            prop.lighting_origin
+        } else {
+            prop.origin
+        };
+        let prop_color = tint(light_origin);
         for mesh in meshes {
             // TODO(M5d): leaf ambient/baked prop lightmap — props render
             // with the unlit/white fallback (empty `lm_uv`, no page) until
@@ -1502,7 +1638,7 @@ where
                 lm_uv: Vec::new(),
                 lightmap_page: None,
                 indices: mesh.indices.clone(),
-                color: PROP_DEBUG_COLOR,
+                color: prop_color,
                 material: Some(mesh.material.clone()),
                 texture: None,
                 alpha_test: None,
@@ -1527,17 +1663,28 @@ fn spawn_static_props(
     bytes: &[u8],
     db: Option<&AssetDb>,
 ) -> PropStats {
-    let parsed = BspFile::parse(bytes).and_then(|bsp| bsp.static_props());
-    match parsed {
-        Ok(Some(prps)) => spawn_static_props_with(scene, collision, &prps, |model| {
-            db.and_then(|db| load_prop_model(db, model))
-        }),
-        Ok(None) => PropStats::default(),
+    let bsp = match BspFile::parse(bytes) {
+        Ok(bsp) => bsp,
         Err(e) => {
-            eprintln!("warning: failed to parse prps static props ({e}); skipping static props");
-            PropStats::default()
+            eprintln!("warning: failed to parse BSP for static props ({e}); skipping");
+            return PropStats::default();
         }
-    }
+    };
+    let prps = match bsp.static_props() {
+        Ok(Some(prps)) => prps,
+        Ok(None) => return PropStats::default(),
+        Err(e) => {
+            eprintln!("warning: failed to parse prps static props ({e}); skipping");
+            return PropStats::default();
+        }
+    };
+    spawn_static_props_with(
+        scene,
+        collision,
+        &prps,
+        |model| db.and_then(|db| load_prop_model(db, model)),
+        |origin| engine_world::lighting::prop_tint(&bsp, origin),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2597,6 +2744,7 @@ mod tests {
                     alpha_test: alpha_test_from_flags(true, Some(0.25)),
                     translucent: false,
                     material_present: true,
+                    ..Default::default()
                 },
                 "brick/wall" => MaterialResolution {
                     texture: Some(shared_texture()),
@@ -2767,6 +2915,99 @@ mod tests {
         let line = stats.log_line(Duration::ZERO);
         assert!(line.contains("sprite-alpha chunks: 1"), "log line: {line}");
         assert!(line.contains("translucent chunks: 2"), "log line: {line}");
+    }
+
+    /// `$basetexture2` wiring (M7b): a `WorldVertexTransition`
+    /// material's resolved second texture dedupes into
+    /// `scene.textures` (shared across materials naming it, and with
+    /// base textures of the same name), lands in `chunk.texture2` for
+    /// every chunk of that material, and is cleared on re-wire.
+    /// Materials without one keep `None`; blend counts describe the
+    /// producer weights regardless of texture resolution.
+    #[test]
+    fn wire_textures_resolves_texture2_and_counts_blend_chunks() {
+        fn second_texture() -> TextureData {
+            TextureData {
+                name: "materials/second/tex.vtf".to_string(),
+                width: 1,
+                height: 1,
+                rgba8: vec![40, 50, 60, 255],
+            }
+        }
+        let mut blended = fake_chunk(Some("nature/blendterrain"));
+        blended.blend = vec![0.0, 0.5, 1.0, 1.0];
+        // Stale index from a previous wiring must not survive.
+        blended.texture2 = Some(99);
+        let mut blended_same = fake_chunk(Some("nature/blendterrain"));
+        blended_same.blend = vec![0.25];
+        let mut other_blend = fake_chunk(Some("nature/blendother"));
+        other_blend.blend = vec![1.0, 1.0];
+        let mut plain = fake_chunk(Some("brick/wall"));
+        plain.texture2 = Some(99);
+        let mut missing_blended = fake_chunk(Some("missing/mat"));
+        missing_blended.blend = vec![0.5, 0.5, 0.5];
+        let mut scene = RenderScene {
+            chunks: vec![
+                blended,
+                blended_same,
+                other_blend,
+                plain,
+                missing_blended,
+                fake_chunk(None),
+            ],
+            ..Default::default()
+        };
+        let stats = wire_textures_with(&mut scene, |name| match name {
+            "nature/blendterrain" => MaterialResolution {
+                texture: Some(shared_texture()),
+                texture2: Some(second_texture()),
+                material_present: true,
+                ..Default::default()
+            },
+            "nature/blendother" => MaterialResolution {
+                // Texture2 shares the blendterrain base's name: one
+                // pool entry (index 0), no second upload.
+                texture: Some(second_texture()),
+                texture2: Some(shared_texture()),
+                material_present: true,
+                ..Default::default()
+            },
+            "brick/wall" => MaterialResolution {
+                texture: Some(shared_texture()),
+                material_present: true,
+                ..Default::default()
+            },
+            "missing/mat" => MaterialResolution::default(),
+            other => panic!("resolver must not be called for {other:?}"),
+        });
+
+        // Base shared texture = 0, second texture = 1, deduped both ways.
+        assert_eq!(
+            scene.textures.len(),
+            2,
+            "textures: {:?}",
+            scene.textures.iter().map(|t| &t.name).collect::<Vec<_>>()
+        );
+        let texture2s: Vec<Option<u32>> = scene.chunks.iter().map(|c| c.texture2).collect();
+        assert_eq!(
+            texture2s,
+            vec![Some(1), Some(1), Some(0), None, None, None],
+            "blendterrain chunks get the second texture; blendother's \
+             texture2 is the shared base texture; plain/missing/material-less stay None"
+        );
+        assert_eq!(stats.blend_chunks, 4);
+        assert_eq!(stats.blend_vertices, 4 + 1 + 2 + 3);
+        assert_eq!(stats.texture2_resolved_chunks, 3);
+        assert_eq!(stats.texture2_materials, 2);
+        let line = stats.log_line(Duration::ZERO);
+        assert!(
+            line.contains("blend chunks: 4 (10 verts)"),
+            "log line: {line}"
+        );
+        assert!(
+            line.contains("texture2 resolved: 3 (2 materials)"),
+            "log line: {line}"
+        );
     }
 
     fn sky_texture(name: &str) -> TextureData {
@@ -3502,9 +3743,13 @@ mod tests {
             props: vec![fake_static_prop(0, [10.0, 20.0, 30.0], [0.0, 90.0, 0.0])],
         };
         let mut scene = RenderScene::default();
-        let stats = spawn_static_props_with(&mut scene, None, &prps, |_| {
-            Some(vec![fake_model_mesh("models/props_test/tri")])
-        });
+        let stats = spawn_static_props_with(
+            &mut scene,
+            None,
+            &prps,
+            |_| Some(vec![fake_model_mesh("models/props_test/tri")]),
+            |_| [0.6, 0.6, 0.6],
+        );
         assert_eq!(
             stats,
             PropStats {
@@ -3535,7 +3780,7 @@ mod tests {
         assert_eq!(chunk.texture, None);
         assert_eq!(chunk.lightmap_page, None);
         assert!(chunk.lm_uv.is_empty());
-        assert_eq!(chunk.color, PROP_DEBUG_COLOR);
+        assert_eq!(chunk.color, [0.6, 0.6, 0.6]);
         let line = stats.log_line(Duration::ZERO);
         assert!(
             line.starts_with(
@@ -3567,14 +3812,20 @@ mod tests {
         };
         let mut scene = RenderScene::default();
         let calls = std::cell::Cell::new(0usize);
-        let stats = spawn_static_props_with(&mut scene, None, &prps, |model| {
-            calls.set(calls.get() + 1);
-            match model {
-                "models/missing.mdl" => None,
-                "models/present.mdl" => Some(vec![fake_model_mesh("models/present")]),
-                other => panic!("loader must not be called for {other:?}"),
-            }
-        });
+        let stats = spawn_static_props_with(
+            &mut scene,
+            None,
+            &prps,
+            |model| {
+                calls.set(calls.get() + 1);
+                match model {
+                    "models/missing.mdl" => None,
+                    "models/present.mdl" => Some(vec![fake_model_mesh("models/present")]),
+                    other => panic!("loader must not be called for {other:?}"),
+                }
+            },
+            |_| [0.6, 0.6, 0.6],
+        );
         assert_eq!(stats.spawned, 1);
         assert_eq!(stats.missing, 4);
         assert_eq!(stats.distinct_models, 1);
@@ -3596,10 +3847,16 @@ mod tests {
         };
         let mut scene = RenderScene::default();
         let calls = std::cell::Cell::new(0usize);
-        let stats = spawn_static_props_with(&mut scene, None, &prps, |_| {
-            calls.set(calls.get() + 1);
-            Some(vec![fake_model_mesh("models/shared")])
-        });
+        let stats = spawn_static_props_with(
+            &mut scene,
+            None,
+            &prps,
+            |_| {
+                calls.set(calls.get() + 1);
+                Some(vec![fake_model_mesh("models/shared")])
+            },
+            |_| [0.6, 0.6, 0.6],
+        );
         assert_eq!(calls.get(), 1, "shared model must load exactly once");
         assert_eq!(stats.spawned, 2);
         assert_eq!(stats.missing, 0);
@@ -3629,11 +3886,17 @@ mod tests {
         };
         let mut scene = RenderScene::default();
         let mut world = CollisionWorld::empty();
-        let stats = spawn_static_props_with(&mut scene, Some(&mut world), &prps, |_| {
-            let mut empty_mesh = fake_model_mesh("models/props_test/tri");
-            empty_mesh.indices = Vec::new();
-            Some(vec![fake_model_mesh("models/props_test/tri"), empty_mesh])
-        });
+        let stats = spawn_static_props_with(
+            &mut scene,
+            Some(&mut world),
+            &prps,
+            |_| {
+                let mut empty_mesh = fake_model_mesh("models/props_test/tri");
+                empty_mesh.indices = Vec::new();
+                Some(vec![fake_model_mesh("models/props_test/tri"), empty_mesh])
+            },
+            |_| [0.6, 0.6, 0.6],
+        );
         assert_eq!(stats.spawned, 1);
         assert_eq!(stats.collision_meshes, 1, "only the non-empty chunk counts");
         assert_eq!(stats.collision_triangles, 1);

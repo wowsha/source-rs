@@ -28,6 +28,11 @@
 // skip all lightmap maths: `out = A_lin` at full brightness in every
 // mode and at any scale (emissive/unlit surfaces are unaffected).
 //
+// Terrain blend (M7b): `blend` is a per-vertex weight (location 6)
+// mixing the base texel toward `$basetexture2` at the same UVs
+// (`texture2` binding 4; the base view itself when absent, so the mix
+// is a no-op). Blend 0 skips the second sample.
+//
 // Alpha test (cutout): `alpha_test` is a per-chunk threshold replicated
 // per vertex (0 = disabled). When enabled, texels with `a < alpha_test`
 // are discarded before shading, so perforated materials (e.g. the
@@ -57,6 +62,11 @@ struct Uniforms {
 @group(1) @binding(1) var base_sampler: sampler;
 @group(1) @binding(2) var lightmap_texture: texture_2d<f32>;
 @group(1) @binding(3) var lightmap_sampler: sampler;
+// Blend-target second texture (WorldVertexTransition `$basetexture2`),
+// sampled with the base sampler at the same UVs. When the chunk has no
+// usable texture2 the host binds the base view here, so the mix below
+// is a no-op.
+@group(1) @binding(4) var base_texture2: texture_2d<f32>;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -65,6 +75,7 @@ struct VertexInput {
     @location(3) lm_uv: vec2<f32>,
     @location(4) lm_enabled: f32,
     @location(5) alpha_test: f32,
+    @location(6) blend: f32,
 };
 
 struct VertexOutput {
@@ -75,6 +86,7 @@ struct VertexOutput {
     @location(3) lm_enabled: f32,
     @location(4) alpha_test: f32,
     @location(5) world_pos: vec3<f32>,
+    @location(6) blend: f32,
 };
 
 @vertex
@@ -87,6 +99,7 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     output.lm_enabled = input.lm_enabled;
     output.alpha_test = input.alpha_test;
     output.world_pos = input.position;
+    output.blend = input.blend;
     return output;
 }
 
@@ -113,9 +126,24 @@ fn apply_fog(color: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let texel = textureSample(base_texture, base_sampler, input.uv);
+    let base_texel = textureSample(base_texture, base_sampler, input.uv);
+    // Terrain blend (M7b, WorldVertexTransition): mix toward the
+    // second texture by the per-vertex weight. Blend 0 (the common
+    // case, including empty producer data baked as 0) skips the
+    // second sample entirely; with no usable texture2 the host bound
+    // the base view in that slot, so any weight is a no-op. Base
+    // textures are mip-0 only, so sampling texture2 under this
+    // varying branch loses nothing.
+    let blend = clamp(input.blend, 0.0, 1.0);
+    var texel = base_texel;
+    if (blend > 0.0) {
+        let texel2 = textureSample(base_texture2, base_sampler, input.uv);
+        texel = mix(base_texel, texel2, blend);
+    }
     // Alpha-test cutout, before any shading: discard preserves whatever
-    // was drawn behind this fragment (and writes no depth).
+    // was drawn behind this fragment (and writes no depth). Tested on
+    // the *mixed* texel, so a blend of opaque+transparent texels
+    // discards exactly like the blended surface reads.
     if (input.alpha_test > 0.0 && texel.a < input.alpha_test) {
         discard;
     }

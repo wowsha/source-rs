@@ -30,6 +30,11 @@ struct Uniforms {
 @group(1) @binding(1) var base_sampler: sampler;
 @group(1) @binding(2) var lightmap_texture: texture_2d<f32>;
 @group(1) @binding(3) var lightmap_sampler: sampler;
+// Blend-target second texture, same slot as `textured.wgsl` (the base
+// view itself when the chunk has no usable texture2). Water chunks
+// carry blend 0 in practice, so this is declared for the shared bind
+// group layout and mixed exactly like the textured path when set.
+@group(1) @binding(4) var base_texture2: texture_2d<f32>;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -38,6 +43,7 @@ struct VertexInput {
     @location(3) lm_uv: vec2<f32>,
     @location(4) lm_enabled: f32,
     @location(5) alpha_test: f32,
+    @location(6) blend: f32,
 };
 
 struct VertexOutput {
@@ -48,6 +54,7 @@ struct VertexOutput {
     @location(3) lm_enabled: f32,
     @location(4) alpha_test: f32,
     @location(5) world_pos: vec3<f32>,
+    @location(6) blend: f32,
 };
 
 @vertex
@@ -60,6 +67,7 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     output.lm_enabled = input.lm_enabled;
     output.alpha_test = input.alpha_test;
     output.world_pos = input.position;
+    output.blend = input.blend;
     return output;
 }
 
@@ -96,7 +104,15 @@ fn geometric_normal(v: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let texel = textureSample(base_texture, base_sampler, input.uv);
+    let base_texel = textureSample(base_texture, base_sampler, input.uv);
+    // Same terrain-blend mix as `textured.wgsl` (blend 0 = base only;
+    // absent texture2 is bound as the base view, a no-op mix).
+    let blend = clamp(input.blend, 0.0, 1.0);
+    var texel = base_texel;
+    if (blend > 0.0) {
+        let texel2 = textureSample(base_texture2, base_sampler, input.uv);
+        texel = mix(base_texel, texel2, blend);
+    }
     if (input.alpha_test > 0.0 && texel.a < input.alpha_test) {
         discard;
     }

@@ -178,14 +178,16 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Interleaved vertex shared by both pipelines: position (location 0),
 /// uv (location 1), colour (location 2), lightmap uv (location 3), a
 /// per-chunk 0/1 lightmap-enable flag (location 4, replicated per
-/// vertex) and a per-chunk alpha-test threshold (location 5, replicated
-/// per vertex; 0 = disabled). Flat chunks carry the uv/lm/alpha-test
-/// attributes for layout compatibility only; the flat fragment shader
-/// ignores them. A per-vertex attribute (not a uniform + per-draw bind
-/// group) is cheapest here under wgpu 31: the value is baked into the
-/// cached per-chunk vertex buffer at geometry-build time, the
-/// threshold is constant per chunk, so interpolation is exact and no
-/// extra bind group/buffer is needed.
+/// vertex), a per-chunk alpha-test threshold (location 5, replicated
+/// per vertex; 0 = disabled) and a per-vertex terrain blend weight
+/// (location 6; 0 = base texture, 1 = second texture; missing/short
+/// `blend` data defaults to 0). Flat chunks carry the
+/// uv/lm/alpha-test/blend attributes for layout compatibility only;
+/// the flat fragment shader ignores them. A per-vertex attribute (not
+/// a uniform + per-draw bind group) is cheapest here under wgpu 31:
+/// the value is baked into the cached per-chunk vertex buffer at
+/// geometry-build time, the threshold is constant per chunk, so
+/// interpolation is exact and no extra bind group/buffer is needed.
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct Vertex {
@@ -195,6 +197,7 @@ struct Vertex {
     lm_uv: [f32; 2],
     lm_enabled: f32,
     alpha_test: f32,
+    blend: f32,
 }
 
 /// `std140`-style uniform block (112 bytes, 16-byte aligned): a
@@ -442,7 +445,10 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
     });
 
     // Group 1 (per textured draw, cached per texture/page pair): base
-    // texture + repeat sampler, lightmap page + clamp sampler.
+    // texture + repeat sampler, lightmap page + clamp sampler, and
+    // the blend-target second texture (binding 4, sampled with the
+    // base repeat sampler; bound to the base view itself when the
+    // chunk has no usable texture2, so blending is a no-op).
     let texture_bind_group_layout =
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("engine-render:texture-layout"),
@@ -477,6 +483,16 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
                     binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -755,6 +771,16 @@ fn make_pipeline(
                     + size_of::<[f32; 2]>()
                     + size_of::<f32>()) as wgpu::BufferAddress,
                 shader_location: 5,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32,
+                offset: (size_of::<[f32; 3]>()
+                    + size_of::<[f32; 2]>()
+                    + size_of::<[f32; 3]>()
+                    + size_of::<[f32; 2]>()
+                    + size_of::<f32>()
+                    + size_of::<f32>()) as wgpu::BufferAddress,
+                shader_location: 6,
             },
         ],
     };
@@ -1154,8 +1180,11 @@ fn upload_rgba8(
 }
 
 /// Per-draw texture bind group (group 1: base texture + repeat sampler,
-/// lightmap page + clamp sampler). Created once per (texture, page)
-/// pair by [`SceneCache`] and reused every frame thereafter.
+/// lightmap page + clamp sampler, blend-target texture2). Created once
+/// per (texture, page, texture2) triple by [`SceneCache`] and reused
+/// every frame thereafter. When the chunk has no usable texture2 the
+/// caller passes the base view as `texture2_view`, making the shader's
+/// `mix(base, texture2, blend)` a no-op at any blend weight.
 fn make_texture_bind_group(
     device: &wgpu::Device,
     texture_bind_group_layout: &wgpu::BindGroupLayout,
@@ -1163,6 +1192,7 @@ fn make_texture_bind_group(
     lightmap_sampler: &wgpu::Sampler,
     base_view: &wgpu::TextureView,
     lightmap_view: &wgpu::TextureView,
+    texture2_view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("engine-render:texture"),
@@ -1183,6 +1213,10 @@ fn make_texture_bind_group(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: wgpu::BindingResource::Sampler(lightmap_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(texture2_view),
             },
         ],
     })
@@ -1238,6 +1272,13 @@ fn make_sky_bind_group(
 /// M7 additions: per-chunk translucent/water pass flags (they select
 /// the pipeline variant per draw) and the 2D sky face texture indices
 /// (they select the sky bind group, just like chunk texture indices).
+/// M7b additions: the per-chunk blend-target texture2 index (it selects
+/// the texture2 bind-group slot) and the blend weights' length plus a
+/// 64-bit FNV-1a digest of their bits (blend values are baked into
+/// cached vertex buffers, so an in-place value change must invalidate
+/// geometry exactly like the O(1) colour/threshold scalars do; the
+/// digest keeps that O(verts) time, O(1) memory, with no per-frame
+/// allocation).
 /// Fog is deliberately absent: it is uniform-only data rewritten per
 /// frame, so fog-value changes update pixels without rebuilding any
 /// cached texture/geometry (M7 requirement). The 3D-sky fields of
@@ -1267,6 +1308,9 @@ type PageIdentity = (u32, u32, usize);
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChunkRouting {
     texture: Option<u32>,
+    /// M7b: blend-target second texture index (`texture2` slot of the
+    /// bind group; `None` binds the base view, so mixing is a no-op).
+    texture2: Option<u32>,
     lightmap_page: Option<u32>,
     uv_len: usize,
     lm_uv_len: usize,
@@ -1281,6 +1325,11 @@ struct ChunkRouting {
     translucent: bool,
     /// M7: drawn as a water surface in the translucent pass.
     water: bool,
+    /// M7b: blend-weight count (`blend.len()`; 0 = no blend).
+    blend_len: usize,
+    /// M7b: FNV-1a digest of the blend weight bits (see
+    /// [`blend_digest`]); changes whenever any weight changes.
+    blend_digest: u64,
 }
 
 fn scene_signature(scene: &RenderScene) -> SceneSignature {
@@ -1302,6 +1351,7 @@ fn scene_signature(scene: &RenderScene) -> SceneSignature {
                 let [red, green, blue] = chunk.color;
                 ChunkRouting {
                     texture: chunk.texture,
+                    texture2: chunk.texture2,
                     lightmap_page: chunk.lightmap_page,
                     uv_len: chunk.uv.len(),
                     lm_uv_len: chunk.lm_uv.len(),
@@ -1311,6 +1361,8 @@ fn scene_signature(scene: &RenderScene) -> SceneSignature {
                     color_bits: [red.to_bits(), green.to_bits(), blue.to_bits()],
                     translucent: chunk.translucent,
                     water: chunk.surface == SurfaceKind::Water,
+                    blend_len: chunk.blend.len(),
+                    blend_digest: blend_digest(&chunk.blend),
                 }
             })
             .collect(),
@@ -1340,6 +1392,30 @@ fn alpha_test_value(chunk: &MeshChunk) -> f32 {
         Some(reference) if reference.is_finite() => reference.clamp(0.0, 1.0),
         _ => 0.0,
     }
+}
+
+/// Per-vertex terrain blend weight for vertex `index`: 0 (base
+/// texture) when the chunk's `blend` is empty, shorter than
+/// `positions`, or the entry is non-finite; otherwise clamped to
+/// `[0, 1]`. Missing/short producer data can never panic here.
+fn blend_value(chunk: &MeshChunk, index: usize) -> f32 {
+    match chunk.blend.get(index) {
+        Some(value) if value.is_finite() => value.clamp(0.0, 1.0),
+        _ => 0.0,
+    }
+}
+
+/// FNV-1a digest of blend-weight bits, for the scene signature:
+/// empty input yields the offset basis, and any changed weight (even
+/// at equal length) changes the digest, forcing a geometry rebuild
+/// of the baked per-vertex attribute (see [`ChunkRouting`]).
+fn blend_digest(blend: &[f32]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &value in blend {
+        hash ^= u64::from(value.to_bits());
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// CPU mirror of the fragment discard (`textured.wgsl`), for tests:
@@ -1379,28 +1455,46 @@ struct ChunkBuffers {
     index_count: u32,
 }
 
-/// The `(texture index, lightmap page index)` bind-group key for a
-/// chunk, or `None` when the chunk takes the flat pipeline (texture
-/// index missing/out of range/failed to upload, or no bind group was
-/// built for the pair). `page` is `None` exactly when the chunk must
-/// sample the dummy white page (see [`valid_lightmap_page`]).
+/// The blend-target texture2 index a chunk actually samples: `Some`
+/// only when `chunk.texture2` names an uploaded texture. Missing,
+/// out-of-range or failed uploads yield `None`, and the bind group
+/// then binds the base view in the texture2 slot (mixing a texel with
+/// itself is a no-op, so the base texture renders unchanged).
+fn valid_texture2_index(chunk: &MeshChunk, textures: &[Option<UploadedTexture>]) -> Option<usize> {
+    chunk
+        .texture2
+        .and_then(|index| usize::try_from(index).ok())
+        .filter(|&index| textures.get(index).is_some_and(Option::is_some))
+}
+
+/// Bind-group cache key type: `(texture, lightmap page, texture2)`.
+type TextureBindGroupKey = (usize, Option<usize>, Option<usize>);
+
+/// The `(texture index, lightmap page index, texture2 index)`
+/// bind-group key for a chunk, or `None` when the chunk takes the flat
+/// pipeline (texture index missing/out of range/failed to upload, or
+/// no bind group was built for the triple). `page` is `None` exactly
+/// when the chunk must sample the dummy white page (see
+/// [`valid_lightmap_page`]); `texture2` is `None` exactly when the
+/// texture2 slot binds the base view (see [`valid_texture2_index`]).
 fn texture_key_for_chunk(
     chunk: &MeshChunk,
     textures: &[Option<UploadedTexture>],
     lightmap_pages: &[Option<UploadedTexture>],
-    texture_bind_groups: &HashMap<(usize, Option<usize>), wgpu::BindGroup>,
-) -> Option<(usize, Option<usize>)> {
+    texture_bind_groups: &HashMap<TextureBindGroupKey, wgpu::BindGroup>,
+) -> Option<TextureBindGroupKey> {
     let texture_index = chunk
         .texture
         .and_then(|index| usize::try_from(index).ok())
         .filter(|&index| textures.get(index).is_some_and(Option::is_some))?;
     let page_index = valid_lightmap_page(chunk, lightmap_pages);
-    // The cache prebuilds one bind group per used pair; a missing
+    let texture2_index = valid_texture2_index(chunk, textures);
+    // The cache prebuilds one bind group per used triple; a missing
     // entry cannot happen when called from the draw loop against the
     // matching cache, and is a flat fallback, never a panic.
     texture_bind_groups
-        .get(&(texture_index, page_index))
-        .map(|_| (texture_index, page_index))
+        .get(&(texture_index, page_index, texture2_index))
+        .map(|_| (texture_index, page_index, texture2_index))
 }
 
 /// Build the cached GPU geometry for one chunk, or `None` when the
@@ -1415,7 +1509,7 @@ fn build_chunk_buffers(
     chunk: &MeshChunk,
     textures: &[Option<UploadedTexture>],
     lightmap_pages: &[Option<UploadedTexture>],
-    texture_bind_groups: &HashMap<(usize, Option<usize>), wgpu::BindGroup>,
+    texture_bind_groups: &HashMap<TextureBindGroupKey, wgpu::BindGroup>,
 ) -> Option<ChunkBuffers> {
     if chunk.positions.is_empty() || chunk.indices.is_empty() {
         return None;
@@ -1454,6 +1548,7 @@ fn build_chunk_buffers(
             lm_uv: chunk.lm_uv.get(index).copied().unwrap_or([0.0, 0.0]),
             lm_enabled,
             alpha_test,
+            blend: blend_value(chunk, index),
         })
         .collect();
     let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1483,9 +1578,11 @@ struct SceneCache {
     signature: Option<SceneSignature>,
     textures: Vec<Option<UploadedTexture>>,
     lightmap_pages: Vec<Option<UploadedTexture>>,
-    /// Keyed by `(texture index, lightmap page index)`; `None` page =
-    /// the dummy white page (sampled but ignored via `lm_enabled = 0`).
-    texture_bind_groups: HashMap<(usize, Option<usize>), wgpu::BindGroup>,
+    /// Keyed by `(texture index, lightmap page index, texture2 index)`;
+    /// `None` page = the dummy white page (sampled but ignored via
+    /// `lm_enabled = 0`), `None` texture2 = the base view bound again
+    /// in the texture2 slot (blend mixing is then a no-op).
+    texture_bind_groups: HashMap<TextureBindGroupKey, wgpu::BindGroup>,
     /// Sky bind group (6 faces + clamp sampler), `Some` only when the
     /// cached scene has a sky whose six faces are all in range and
     /// uploaded successfully.
@@ -1565,7 +1662,8 @@ impl SceneCache {
         }
         self.lightmap_pages = pages;
 
-        // One bind group per (texture, page) pair the chunks use.
+        // One bind group per (texture, page, texture2) triple the
+        // chunks use.
         self.texture_bind_groups.clear();
         for chunk in &scene.chunks {
             let texture_index = chunk
@@ -1576,7 +1674,8 @@ impl SceneCache {
                 continue;
             };
             let page_index = valid_lightmap_page(chunk, &self.lightmap_pages);
-            let key = (texture_index, page_index);
+            let texture2_index = valid_texture2_index(chunk, &self.textures);
+            let key = (texture_index, page_index, texture2_index);
             if self.texture_bind_groups.contains_key(&key) {
                 continue;
             }
@@ -1593,6 +1692,18 @@ impl SceneCache {
                     .clone(),
                 None => self.dummy_lightmap.view.clone(),
             };
+            // No usable texture2: bind the base view in the texture2
+            // slot, so `mix(base, base, blend)` is exactly the base
+            // texel at any blend weight (never a white/transparent
+            // dummy showing through).
+            let texture2_view = match texture2_index {
+                Some(index) => self.textures[index]
+                    .as_ref()
+                    .expect("valid_texture2_index: texture2 has an upload")
+                    .view
+                    .clone(),
+                None => base_view.clone(),
+            };
             let bind_group = make_texture_bind_group(
                 device,
                 texture_bind_group_layout,
@@ -1600,6 +1711,7 @@ impl SceneCache {
                 lightmap_sampler,
                 &base_view,
                 &lightmap_view,
+                &texture2_view,
             );
             self.texture_bind_groups.insert(key, bind_group);
         }
@@ -2650,6 +2762,38 @@ mod tests {
             width: 1,
             height: 1,
             rgba8: rgba.to_vec(),
+        }
+    }
+
+    /// 2x2 texture with every texel the same colour (any alpha).
+    fn solid_color_texture_2x2(name: &str, rgba: [u8; 4]) -> TextureData {
+        TextureData {
+            name: name.to_string(),
+            width: 2,
+            height: 2,
+            rgba8: rgba.repeat(4).to_vec(),
+        }
+    }
+
+    /// Textured quad (base texture 0) with a uniform terrain blend:
+    /// `blend = Some(w)` fills the per-vertex weights, `None` leaves
+    /// them empty (the no-blend producer case).
+    fn blended_quad(blend: Option<f32>, texture2: Option<u32>) -> MeshChunk {
+        let mut chunk = quad_at(10.0, 5.0, [0.0, 0.0, 0.0], quad_uvs(), Some(0));
+        chunk.texture2 = texture2;
+        chunk.blend = blend.map(|w| vec![w; 4]).unwrap_or_default();
+        chunk
+    }
+
+    /// Red base (texture 0) + blue texture2 (texture 1) blend scene.
+    fn blend_scene(chunk: MeshChunk) -> RenderScene {
+        RenderScene {
+            chunks: vec![chunk],
+            textures: vec![
+                solid_color_texture_2x2("test-blend-base", [255, 0, 0, 255]),
+                solid_color_texture_2x2("test-blend-second", [0, 0, 255, 255]),
+            ],
+            ..Default::default()
         }
     }
 
@@ -4306,5 +4450,150 @@ mod tests {
             (170..=240).contains(&px[0]) && px[2] > 200,
             "flat facing water should blend ~0.65 white over blue, got {px:?}"
         );
+    }
+
+    // ---------- M7b: terrain blend (WorldVertexTransition) ----------
+
+    /// Pure-CPU: blend sanitizing defaults missing/short/non-finite
+    /// weights to 0 and clamps the rest, like the shader-side clamp;
+    /// the signature tracks texture2 routing and blend
+    /// length/values (so changing either rebuilds geometry/bind
+    /// groups per task 4).
+    #[test]
+    fn blend_value_sanitizes_and_signature_tracks_blend_and_texture2() {
+        let chunk = MeshChunk {
+            blend: vec![0.5, 2.0, f32::NAN, -1.0],
+            ..Default::default()
+        };
+        assert_eq!(blend_value(&chunk, 0), 0.5);
+        assert_eq!(blend_value(&chunk, 1), 1.0, "clamped to 1");
+        assert_eq!(blend_value(&chunk, 2), 0.0, "NaN -> 0");
+        assert_eq!(blend_value(&chunk, 3), 0.0, "clamped to 0");
+        assert_eq!(blend_value(&chunk, 4), 0.0, "short blend -> 0");
+
+        let base = RenderScene {
+            chunks: vec![blended_quad(None, None)],
+            textures: vec![
+                solid_color_texture_2x2("test-blend-sig-base", [255, 0, 0, 255]),
+                solid_color_texture_2x2("test-blend-sig-second", [0, 0, 255, 255]),
+            ],
+            ..Default::default()
+        };
+        let signature = scene_signature(&base);
+
+        let mut routed = base.clone();
+        routed.chunks[0].texture2 = Some(1);
+        assert_ne!(signature, scene_signature(&routed), "texture2 routing");
+
+        let mut weighted = base.clone();
+        weighted.chunks[0].blend = vec![0.25];
+        assert_ne!(signature, scene_signature(&weighted), "blend present");
+
+        let weighted_signature = scene_signature(&weighted);
+        let mut reweighted = weighted.clone();
+        reweighted.chunks[0].blend[0] = 0.75;
+        assert_ne!(
+            weighted_signature,
+            scene_signature(&reweighted),
+            "blend value change at equal length"
+        );
+
+        let mut shortened = weighted.clone();
+        shortened.chunks[0].blend.clear();
+        assert_ne!(
+            weighted_signature,
+            scene_signature(&shortened),
+            "blend length"
+        );
+    }
+
+    /// GPU: 2x2 red base + 2x2 blue texture2 — blend 0 is red, blend 1
+    /// is blue, blend 0.5 is the linear half-mix (≈188 per channel in
+    /// sRGB for the mixed 0.5). Sequential renders on one renderer
+    /// also prove the blend/texture2 signature rebuilds between them.
+    #[test]
+    fn terrain_blend_mixes_base_toward_texture2() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+
+        let image = renderer
+            .render_rgba(
+                &blend_scene(blended_quad(Some(0.0), Some(1))),
+                &camera,
+                SIZE,
+                SIZE,
+            )
+            .expect("blend-0 render should succeed");
+        let px = center(&image);
+        assert!(
+            px[0] > 180 && px[1] < 80 && px[2] < 80,
+            "blend 0 should show the red base, got {px:?}"
+        );
+        assert_eq!(renderer.geometry_rebuilds(), 1);
+
+        let image = renderer
+            .render_rgba(
+                &blend_scene(blended_quad(Some(1.0), Some(1))),
+                &camera,
+                SIZE,
+                SIZE,
+            )
+            .expect("blend-1 render should succeed");
+        let px = center(&image);
+        assert!(
+            px[2] > 180 && px[0] < 80 && px[1] < 80,
+            "blend 1 should show the blue texture2, got {px:?}"
+        );
+        assert_eq!(
+            renderer.geometry_rebuilds(),
+            2,
+            "blend value change must rebuild the baked attribute"
+        );
+
+        let image = renderer
+            .render_rgba(
+                &blend_scene(blended_quad(Some(0.5), Some(1))),
+                &camera,
+                SIZE,
+                SIZE,
+            )
+            .expect("blend-0.5 render should succeed");
+        let px = center(&image);
+        assert!(
+            (140..=220).contains(&px[0]) && (140..=220).contains(&px[2]) && px[1] < 80,
+            "blend 0.5 should be roughly half red / half blue, got {px:?}"
+        );
+        assert_eq!(renderer.geometry_rebuilds(), 3);
+    }
+
+    /// GPU: with no usable texture2 (absent or out of range) or empty
+    /// blend weights, the base texture renders unchanged — the
+    /// texture2 slot binds the base view and blend 0 never samples it.
+    #[test]
+    fn blend_without_texture2_or_empty_blend_shows_base() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let cases: [(&str, MeshChunk); 3] = [
+            ("blend 1, texture2 absent", blended_quad(Some(1.0), None)),
+            (
+                "blend 1, texture2 out of range",
+                blended_quad(Some(1.0), Some(99)),
+            ),
+            ("empty blend, texture2 present", blended_quad(None, Some(1))),
+        ];
+        for (label, chunk) in cases {
+            let image = renderer
+                .render_rgba(&blend_scene(chunk), &camera, SIZE, SIZE)
+                .unwrap_or_else(|e| panic!("{label}: render should succeed, got {e:?}"));
+            let px = center(&image);
+            assert!(
+                px[0] > 180 && px[1] < 80 && px[2] < 80,
+                "{label}: should show the red base unchanged, got {px:?}"
+            );
+        }
     }
 }

@@ -1898,6 +1898,7 @@ dependencies = [
  "asset-bsp",
  "asset-mdl",
  "asset-vpk",
+ "asset-vtf",
  "clap",
  "engine-assets",
  "engine-core",
