@@ -1600,6 +1600,7 @@ fn model_local_bounds(meshes: &[asset_mdl::ModelMesh]) -> Option<(Vec3, Vec3)> {
 /// `vertex_light` stays empty.
 /// Spawn props with leaf-ambient lighting only (no direct sun), for tests
 /// and callers that do not have an `env_sun`.
+#[cfg(test)]
 fn spawn_static_props_with<F, T>(
     scene: &mut RenderScene,
     collision: Option<&mut CollisionWorld>,
