@@ -325,6 +325,7 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
             indices: Vec::new(),
             color: color_for_material(&material),
             material: Some(material),
+            texture: None,
         });
         let base = u32::try_from(chunk.positions.len()).map_err(|_| {
             geometry_error(format!(
@@ -354,6 +355,7 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
     stats.materials = chunks.len();
     let scene = RenderScene {
         chunks: chunks.into_values().collect(),
+        ..Default::default()
     };
     Ok((scene, stats))
 }

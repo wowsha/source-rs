@@ -864,6 +864,7 @@ mod tests {
         };
         let scene = RenderScene {
             chunks: vec![triangle_at(10.0, 3.0, [1.0, 0.0, 0.0])],
+            ..Default::default()
         };
         let image = renderer
             .render_rgba(&scene, &camera_looking_plus_x(), SIZE, SIZE)
@@ -899,6 +900,7 @@ mod tests {
                 triangle_at(5.0, 3.0, [1.0, 0.0, 0.0]),
                 triangle_at(10.0, 6.0, [0.0, 0.0, 1.0]),
             ],
+            ..Default::default()
         };
         let image = renderer
             .render_rgba(&scene, &camera_looking_plus_x(), SIZE, SIZE)
@@ -947,6 +949,7 @@ mod tests {
         }
         let scene = RenderScene {
             chunks: vec![plus_x, minus_x],
+            ..Default::default()
         };
 
         let image = renderer
