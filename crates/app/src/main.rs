@@ -32,6 +32,7 @@ use engine_core::scene::{Camera, FogParams, MeshChunk, RenderScene, SurfaceKind,
 use engine_player::{MoveInput, PlayerController};
 use engine_render::{Renderer, WindowRenderer};
 use engine_world::CollisionWorld;
+use engine_world::collision::CollisionSource;
 use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -1360,6 +1361,11 @@ struct PropStats {
     distinct_models: usize,
     /// Triangles appended by spawned props.
     triangles: usize,
+    /// Prop chunks whose triangles were added to the collision
+    /// world (empty/degenerate chunks excluded).
+    collision_meshes: usize,
+    /// Prop triangles added to the collision world.
+    collision_triangles: usize,
     /// Props carrying nonzero `flags` or fade distances (logged only:
     /// fade/shadow flag handling is not implemented).
     flagged: usize,
@@ -1416,7 +1422,9 @@ fn load_prop_model(db: &AssetDb, model: &str) -> Option<Vec<asset_mdl::ModelMesh
 
 /// Append one `MeshChunk` per mesh per `prps` prop, transformed into
 /// world space (`R(angles) * local + origin`, `R` from
-/// [`engine_world::entity_angle_matrix`]). Parsed meshes are cached by
+/// [`engine_world::entity_angle_matrix`]), and — when `collision`
+/// is given — append the same world-space triangles to the
+/// collision world tagged `Prop(prop_index)`. Parsed meshes are cached by
 /// normalized model path — `load_model` runs at most once per distinct
 /// model (failures cached too) — and cloned per instance. Skin is
 /// ignored for now; `flags`/fade distances are only counted for the
@@ -1425,6 +1433,7 @@ fn load_prop_model(db: &AssetDb, model: &str) -> Option<Vec<asset_mdl::ModelMesh
 /// separately.
 fn spawn_static_props_with<F>(
     scene: &mut RenderScene,
+    mut collision: Option<&mut CollisionWorld>,
     prps: &asset_bsp::StaticProps,
     mut load_model: F,
 ) -> PropStats
@@ -1433,7 +1442,7 @@ where
 {
     let mut stats = PropStats::default();
     let mut cache: HashMap<String, Option<Vec<asset_mdl::ModelMesh>>> = HashMap::new();
-    for prop in &prps.props {
+    for (prop_index, prop) in prps.props.iter().enumerate() {
         if prop.flags != 0 || prop.fade_min_dist != 0.0 || prop.fade_max_dist != 0.0 {
             stats.flagged += 1;
         }
@@ -1466,12 +1475,27 @@ where
             // TODO(M5d): leaf ambient/baked prop lightmap — props render
             // with the unlit/white fallback (empty `lm_uv`, no page) until
             // then; `first_leaf`/`leaf_count` are for that later work.
-            let positions = mesh
+            let positions: Vec<[f32; 3]> = mesh
                 .positions
                 .iter()
                 .map(|p| (rotation.transform_point3(Vec3::from_array(*p)) + origin).to_array())
                 .collect();
             stats.triangles += mesh.indices.len() / 3;
+            // Player collision for this prop instance: the chunk's
+            // positions are already world-space. Added per instance
+            // (identical model instances are not deduped — different
+            // transforms); empty/degenerate chunks add zero triangles.
+            if let Some(world) = collision.as_deref_mut() {
+                let added = world.add_collision_mesh(
+                    &positions,
+                    &mesh.indices,
+                    CollisionSource::Prop(u32::try_from(prop_index).unwrap_or(u32::MAX)),
+                );
+                if added > 0 {
+                    stats.collision_meshes += 1;
+                    stats.collision_triangles += added;
+                }
+            }
             scene.chunks.push(MeshChunk {
                 positions,
                 uv: mesh.uv.clone(),
@@ -1497,10 +1521,15 @@ where
 /// Spawn a map's baked static props (`bsp.static_props()`) into the
 /// scene. A missing/unparseable `prps` lump (or no content database)
 /// yields zero spawned props with a warning, never a failed load.
-fn spawn_static_props(scene: &mut RenderScene, bytes: &[u8], db: Option<&AssetDb>) -> PropStats {
+fn spawn_static_props(
+    scene: &mut RenderScene,
+    collision: Option<&mut CollisionWorld>,
+    bytes: &[u8],
+    db: Option<&AssetDb>,
+) -> PropStats {
     let parsed = BspFile::parse(bytes).and_then(|bsp| bsp.static_props());
     match parsed {
-        Ok(Some(prps)) => spawn_static_props_with(scene, &prps, |model| {
+        Ok(Some(prps)) => spawn_static_props_with(scene, collision, &prps, |model| {
             db.and_then(|db| load_prop_model(db, model))
         }),
         Ok(None) => PropStats::default(),
@@ -1575,38 +1604,13 @@ fn load_map(
         }
     };
 
-    // Baked static props (`prps`) go in as their own chunks *before*
-    // texture wiring, so their materials resolve like world chunks.
-    // Missing model files skip individual props; they never abort the map.
-    let world_chunks = scene.chunks.len();
-    let props_start = Instant::now();
-    let prop_stats = spawn_static_props(&mut scene, &bytes, db.as_ref());
-    eprintln!("{}", prop_stats.log_line(props_start.elapsed()));
-
-    eprintln!(
-        "loaded {}: BSP version {}, {} triangles ({} prop triangles), {} chunks, {} faces ({} skipped), {} props spawned in {:.1}ms",
-        path.display(),
-        version,
-        stats.triangles,
-        prop_stats.triangles,
-        world_chunks,
-        stats.faces,
-        stats.skipped,
-        prop_stats.spawned,
-        elapsed.as_secs_f64() * 1000.0,
-    );
-    if stats.triangles == 0 {
-        eprintln!(
-            "warning: {} produced no triangles; the view will be the clear colour",
-            path.display()
-        );
-    }
-
-    // Collision world from the same bytes (analytic brush sweeps; a
-    // malformed brush lump degrades to an empty world with a warning
-    // rather than failing a map that rendered fine).
+    // Collision world first (brushes + displacement terrain from
+    // the same bytes; a malformed brush lump degrades to an empty
+    // world with a warning rather than failing a map that rendered
+    // fine), so static-prop triangles below can be added to it
+    // before the spatial grid is finalized.
     let collision_start = Instant::now();
-    let collision = match CollisionWorld::from_bytes(&bytes) {
+    let mut collision = match CollisionWorld::from_bytes(&bytes) {
         Ok(world) => {
             let cstats = world.stats();
             eprintln!(
@@ -1629,6 +1633,47 @@ fn load_map(
             CollisionWorld::empty()
         }
     };
+
+    // Baked static props (`prps`) go in as their own chunks *before*
+    // texture wiring, so their materials resolve like world chunks.
+    // Missing model files skip individual props; they never abort the map.
+    // Each spawned chunk's world-space triangles also join the
+    // collision world (tagged with the prop instance index).
+    let world_chunks = scene.chunks.len();
+    let props_start = Instant::now();
+    let prop_stats = spawn_static_props(&mut scene, Some(&mut collision), &bytes, db.as_ref());
+    eprintln!("{}", prop_stats.log_line(props_start.elapsed()));
+
+    // Build the triangle spatial grid once, now that terrain and
+    // every prop mesh are in.
+    let grid_start = Instant::now();
+    let grid_cells = collision.finalize();
+    eprintln!(
+        "collision: +{} prop triangles, {} meshes, grid cells {}, build {:.1}ms",
+        prop_stats.collision_triangles,
+        prop_stats.collision_meshes,
+        grid_cells,
+        grid_start.elapsed().as_secs_f64() * 1000.0,
+    );
+
+    eprintln!(
+        "loaded {}: BSP version {}, {} triangles ({} prop triangles), {} chunks, {} faces ({} skipped), {} props spawned in {:.1}ms",
+        path.display(),
+        version,
+        stats.triangles,
+        prop_stats.triangles,
+        world_chunks,
+        stats.faces,
+        stats.skipped,
+        prop_stats.spawned,
+        elapsed.as_secs_f64() * 1000.0,
+    );
+    if stats.triangles == 0 {
+        eprintln!(
+            "warning: {} produced no triangles; the view will be the clear colour",
+            path.display()
+        );
+    }
 
     // Resolve each distinct material at most once (AssetDb caches too,
     // but we also dedupe the calls and the resulting textures by name in
@@ -3457,7 +3502,7 @@ mod tests {
             props: vec![fake_static_prop(0, [10.0, 20.0, 30.0], [0.0, 90.0, 0.0])],
         };
         let mut scene = RenderScene::default();
-        let stats = spawn_static_props_with(&mut scene, &prps, |_| {
+        let stats = spawn_static_props_with(&mut scene, None, &prps, |_| {
             Some(vec![fake_model_mesh("models/props_test/tri")])
         });
         assert_eq!(
@@ -3467,6 +3512,8 @@ mod tests {
                 missing: 0,
                 distinct_models: 1,
                 triangles: 1,
+                collision_meshes: 0,
+                collision_triangles: 0,
                 flagged: 0,
             }
         );
@@ -3520,7 +3567,7 @@ mod tests {
         };
         let mut scene = RenderScene::default();
         let calls = std::cell::Cell::new(0usize);
-        let stats = spawn_static_props_with(&mut scene, &prps, |model| {
+        let stats = spawn_static_props_with(&mut scene, None, &prps, |model| {
             calls.set(calls.get() + 1);
             match model {
                 "models/missing.mdl" => None,
@@ -3549,7 +3596,7 @@ mod tests {
         };
         let mut scene = RenderScene::default();
         let calls = std::cell::Cell::new(0usize);
-        let stats = spawn_static_props_with(&mut scene, &prps, |_| {
+        let stats = spawn_static_props_with(&mut scene, None, &prps, |_| {
             calls.set(calls.get() + 1);
             Some(vec![fake_model_mesh("models/shared")])
         });
@@ -3566,6 +3613,50 @@ mod tests {
                 && approx(scene.chunks[1].positions[0][2], 0.0),
             "second instance origin: {:?}",
             scene.chunks[1].positions[0]
+        );
+    }
+
+    /// With a collision world supplied, each spawned prop chunk's
+    /// world-space triangles join it (tagged by prop index), empty
+    /// chunks contribute none, and the height query sees them.
+    #[test]
+    fn prop_spawn_adds_collision_triangles_per_chunk() {
+        let prps = asset_bsp::StaticProps {
+            version: 6,
+            dict: vec!["models/props_test/tri.mdl".to_string()],
+            leaves: vec![],
+            props: vec![fake_static_prop(0, [0.0, 0.0, 0.0], [0.0; 3])],
+        };
+        let mut scene = RenderScene::default();
+        let mut world = CollisionWorld::empty();
+        let stats = spawn_static_props_with(&mut scene, Some(&mut world), &prps, |_| {
+            let mut empty_mesh = fake_model_mesh("models/props_test/tri");
+            empty_mesh.indices = Vec::new();
+            Some(vec![fake_model_mesh("models/props_test/tri"), empty_mesh])
+        });
+        assert_eq!(stats.spawned, 1);
+        assert_eq!(stats.collision_meshes, 1, "only the non-empty chunk counts");
+        assert_eq!(stats.collision_triangles, 1);
+        assert_eq!(world.prop_triangle_count(), 1);
+        assert!(world.finalize() > 0);
+        assert_eq!(world.grid_cell_count(), world.finalize());
+        // fake tri: (1,0,0),(0,1,0),(0,0,1) on plane x+y+z=1, so
+        // z(0.2, 0.2) = 0.6; off the tri there is no surface.
+        let height = world.terrain_height_at(0.2, 0.2);
+        assert!(
+            height.is_some_and(|z| (z - 0.6).abs() < 1e-5),
+            "prop tri height: {height:?}"
+        );
+        assert_eq!(world.terrain_height_at(5.0, 5.0), None);
+        let hits = world.debug_hits(
+            Hull::POINT,
+            Vec3::new(0.2, 0.2, 5.0),
+            Vec3::new(0.2, 0.2, -5.0),
+        );
+        assert!(
+            hits.iter().any(|h| h.source == CollisionSource::Prop(0)
+                && h.model_index == engine_world::collision::TERRAIN_MODEL_INDEX),
+            "prop debug hit: {hits:?}"
         );
     }
 
@@ -3699,6 +3790,256 @@ mod tests {
         assert!(
             image.chunks_exact(4).any(|px| px != first),
             "640x360 trainstation render must not be a single flat colour"
+        );
+    }
+
+    /// HL2_DIR-gated: `d2_coast_01` static props must collide. The
+    /// F2 position (-5893.76, -2745.81, 513.33) is terrain inside a
+    /// sunken ship hull (prop 50) the player used to walk through:
+    /// at ship-covered points nearby the height is the ship surface
+    /// (not the terrain below), a drop from 200u above lands on a
+    /// prop triangle, and a mid-hull horizontal sweep blocks on the
+    /// ship. A rock prop (28; coast has no crate prps) must also
+    /// block a horizontal sweep through its origin, and grid build
+    /// + 100 sweeps must stay cheap.
+    #[test]
+    fn hl2_coast_prop_collision_ship_f2_and_rock() {
+        let Some(hl2_dir) = std::env::var_os("HL2_DIR") else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let content = PathBuf::from(hl2_dir);
+        let path =
+            resolve_map(Some(&content), "d2_coast_01").expect("d2_coast_01 resolves under HL2_DIR");
+        let loaded = load_map(&path, Some(&content), true, false, false, false)
+            .expect("coast loads with prop collision");
+        let collision = &loaded.collision;
+        println!(
+            "coast prop collision: spawned {} props, +{} prop triangles ({} meshes), \
+             {} terrain triangles, grid cells {}",
+            loaded.prop_stats.spawned,
+            collision.prop_triangle_count(),
+            loaded.prop_stats.collision_meshes,
+            collision.terrain_triangle_count(),
+            collision.grid_cell_count(),
+        );
+        assert!(
+            collision.prop_triangle_count() > 20_000,
+            "coast props must add > 20k collision triangles, got {}",
+            collision.prop_triangle_count()
+        );
+        assert_eq!(
+            collision.prop_triangle_count(),
+            loaded.prop_stats.collision_triangles
+        );
+        assert!(
+            collision.grid_cell_count() > 0,
+            "spatial grid must be finalized"
+        );
+
+        // F2 ship point: terrain-only height vs with-props height.
+        let terrain_only = CollisionWorld::from_bytes(&loaded.bytes).expect("terrain-only world");
+        let (fx, fy, fz) = (-5893.76f32, -2745.81f32, 513.33f32);
+        let before = terrain_only.terrain_height_at(fx, fy);
+        let after = collision.terrain_height_at(fx, fy);
+        println!(
+            "coast F2 ship point ({fx}, {fy}, {fz}): terrain height {before:?}, with props {after:?}"
+        );
+        let before = before.expect("terrain covers the F2 point");
+        let after = after.expect("prop/terrain surface covers the F2 point");
+        // The exact F2 centre point is inside the ship hull interior:
+        // no prop triangle covers its XY (verified by brute force over
+        // the spawned chunks), so its height is still the terrain the
+        // player stood on. Ship coverage is asserted below at covered
+        // points within the same hull (prop 50).
+        assert!(
+            (after - before).abs() < 0.01,
+            "exact F2 centre has no covering prop triangle: terrain {before}, with props {after}"
+        );
+
+        // Drop from 200u above the exact F2 position: hits a triangle
+        // (the terrain under the hull interior, fraction ~1/3).
+        let start = Vec3::new(fx, fy, fz + 200.0);
+        let end = Vec3::new(fx, fy, fz - 400.0);
+        let trace = collision.sweep(FEET_HULL_STANDING, start, end);
+        let hits = collision.debug_hits(FEET_HULL_STANDING, start, end);
+        let tri_hit = hits
+            .iter()
+            .filter(|h| h.model_index == engine_world::collision::TERRAIN_MODEL_INDEX)
+            .min_by(|a, b| a.fraction.total_cmp(&b.fraction));
+        println!(
+            "coast F2 drop: fraction {:.4} end {:?} normal {:?} startsolid {}; earliest triangle hit {:?}",
+            trace.fraction, trace.end, trace.normal, trace.startsolid, tri_hit
+        );
+        assert!(trace.fraction < 1.0, "drop from above must land: {trace:?}");
+        assert!(!trace.startsolid, "drop starts in air: {trace:?}");
+        assert!(
+            (trace.end.z - before).abs() < 1.0,
+            "exact-centre drop lands on the terrain beneath the hull ({}), got {}",
+            before,
+            trace.end.z
+        );
+
+        // Ship-covered point 64u east of F2 (same hull, prop 50): the
+        // height differs from terrain-only by ~339u, and a drop from
+        // 200u above that surface lands on the prop (via the
+        // heightfield safety net, with a prop triangle hit at the
+        // same fraction within tolerance).
+        let (sx, sy) = (fx + 64.0, fy);
+        let ship_before = terrain_only
+            .terrain_height_at(sx, sy)
+            .expect("terrain covers the ship point");
+        let ship_after = collision
+            .terrain_height_at(sx, sy)
+            .expect("ship surface covers the ship point");
+        println!(
+            "coast ship point ({sx}, {sy}): terrain height {ship_before}, with props {ship_after}"
+        );
+        assert!(
+            ship_after > ship_before + 100.0,
+            "ship surface {ship_after} must differ from terrain beneath ({ship_before})"
+        );
+        let ship_start = Vec3::new(sx, sy, ship_after + 200.0);
+        let ship_end = Vec3::new(sx, sy, ship_after - 400.0);
+        let ship_trace = collision.sweep(FEET_HULL_STANDING, ship_start, ship_end);
+        let ship_hits = collision.debug_hits(FEET_HULL_STANDING, ship_start, ship_end);
+        let ship_prop_hit = ship_hits
+            .iter()
+            .filter(|h| matches!(h.source, CollisionSource::Prop(_)))
+            .min_by(|a, b| a.fraction.total_cmp(&b.fraction));
+        println!(
+            "coast ship drop: fraction {:.4} end {:?} normal {:?} startsolid {}; prop hit {:?}",
+            ship_trace.fraction,
+            ship_trace.end,
+            ship_trace.normal,
+            ship_trace.startsolid,
+            ship_prop_hit
+        );
+        assert!(
+            ship_trace.fraction < 1.0 && !ship_trace.startsolid,
+            "ship drop must land from air: {ship_trace:?}"
+        );
+        assert!(
+            (ship_trace.end.z - ship_after).abs() < 0.5,
+            "ship drop must land on the ship surface ({ship_after}), got {}",
+            ship_trace.end.z
+        );
+        let ship_prop_hit = ship_prop_hit.expect("ship drop must hit a prop triangle");
+        assert_eq!(ship_prop_hit.source, CollisionSource::Prop(50));
+        assert!(
+            (ship_prop_hit.fraction - ship_trace.fraction).abs() < 0.02,
+            "prop hit {} must bracket the sweep fraction {}",
+            ship_prop_hit.fraction,
+            ship_trace.fraction
+        );
+
+        // From the F2 position at mid-hull height, walking +Y now
+        // blocks on the ship (prop 50) where terrain-only is clear.
+        let mid_from = Vec3::new(fx, fy, fz + 64.0);
+        let mid_to = mid_from + Vec3::Y * 200.0;
+        let mid_trace = collision.sweep(FEET_HULL_STANDING, mid_from, mid_to);
+        let mid_clear = terrain_only.sweep(FEET_HULL_STANDING, mid_from, mid_to);
+        let mid_hits = collision.debug_hits(FEET_HULL_STANDING, mid_from, mid_to);
+        let mid_prop = mid_hits
+            .iter()
+            .filter(|h| matches!(h.source, CollisionSource::Prop(_)))
+            .min_by(|a, b| a.fraction.total_cmp(&b.fraction));
+        println!(
+            "coast F2 mid-hull +Y: fraction {:.4} (terrain-only {:.4}) end {:?}; prop hit {:?}",
+            mid_trace.fraction, mid_clear.fraction, mid_trace.end, mid_prop
+        );
+        assert_eq!(
+            mid_clear.fraction, 1.0,
+            "terrain-only must be clear: {mid_clear:?}"
+        );
+        assert!(
+            mid_trace.fraction < 1.0 && !mid_trace.startsolid,
+            "ship must block the mid-hull sweep: {mid_trace:?}"
+        );
+        let mid_prop = mid_prop.expect("mid-hull sweep must hit a prop triangle");
+        assert_eq!(mid_prop.source, CollisionSource::Prop(50));
+        assert!(
+            (mid_prop.fraction - mid_trace.fraction).abs() < 1e-3,
+            "earliest hit must be the ship prop (hit {}, sweep {})",
+            mid_prop.fraction,
+            mid_trace.fraction
+        );
+
+        // A known rock prop blocks a horizontal sweep through its
+        // origin. (Coast `prps` has no crate model -- its 49 dict
+        // models are ships/rocks/docks/foliage -- so prop 28, a
+        // rockcliff cluster, is the pinned blocker here: a +X sweep
+        // at origin+24u whose earliest hit is Prop(28).)
+        let bsp = BspFile::parse(&loaded.bytes).expect("parse coast");
+        let prps = bsp
+            .static_props()
+            .expect("prps parses")
+            .expect("coast has prps");
+        let rock = prps.props.get(28).expect("coast prop 28");
+        let rock_model = prps
+            .dict
+            .get(usize::from(rock.prop_type))
+            .expect("prop 28 model in dict");
+        assert!(
+            rock_model
+                .to_ascii_lowercase()
+                .contains("rockcliff_cluster03a"),
+            "prop 28 model: {rock_model}"
+        );
+        let rock_origin = Vec3::from_array(rock.origin);
+        let rock_from = rock_origin + Vec3::new(-200.0, 0.0, 24.0);
+        let rock_to = rock_origin + Vec3::new(200.0, 0.0, 24.0);
+        let rock_sweep = collision.sweep(FEET_HULL_STANDING, rock_from, rock_to);
+        let rock_hits = collision.debug_hits(FEET_HULL_STANDING, rock_from, rock_to);
+        let rock_prop_hit = rock_hits
+            .iter()
+            .filter(|h| matches!(h.source, CollisionSource::Prop(_)))
+            .min_by(|a, b| a.fraction.total_cmp(&b.fraction));
+        println!(
+            "coast rock blocker: prop 28 ({rock_model}) origin {rock_origin:?}: sweep fraction {:.4} end {:?} startsolid {}; prop hit {:?}",
+            rock_sweep.fraction, rock_sweep.end, rock_sweep.startsolid, rock_prop_hit
+        );
+        assert!(
+            rock_sweep.fraction < 1.0 && !rock_sweep.startsolid,
+            "rock prop must block the horizontal sweep at its origin: {rock_sweep:?}"
+        );
+        let rock_prop_hit = rock_prop_hit.expect("sweep must hit the rock prop");
+        assert_eq!(rock_prop_hit.source, CollisionSource::Prop(28));
+        assert!(
+            (rock_prop_hit.fraction - rock_sweep.fraction).abs() < 1e-3,
+            "earliest hit must be the rock prop (hit {}, sweep {})",
+            rock_prop_hit.fraction,
+            rock_sweep.fraction
+        );
+
+        // Performance: grid (re)build and 100 sweeps.
+        let mut timed_world = collision.clone();
+        let build_start = Instant::now();
+        let cells = timed_world.finalize();
+        let build = build_start.elapsed();
+        let sweep_start = Instant::now();
+        for i in 0..100 {
+            if i % 2 == 0 {
+                let _ = collision.sweep(FEET_HULL_STANDING, start, end);
+            } else {
+                let _ = collision.sweep(FEET_HULL_STANDING, rock_from, rock_to);
+            }
+        }
+        let per_sweep = sweep_start.elapsed() / 100;
+        println!(
+            "coast prop collision perf: grid build {:?} over {} cells ({} triangles); 100-sweep mean {:?}",
+            build,
+            cells,
+            collision.triangle_count(),
+            per_sweep
+        );
+        assert!(
+            build < Duration::from_secs(2),
+            "grid build must stay under 2s in debug, took {build:?}"
+        );
+        assert!(
+            per_sweep < Duration::from_millis(10),
+            "100-sweep mean must stay under 10ms, took {per_sweep:?}"
         );
     }
 

@@ -52,14 +52,24 @@
 //! triangle list alongside the brushes, because Source terrain
 //! collision comes from the displaced surface, not the flat
 //! brush underneath it (which otherwise lets the player sink
-//! into / fall through slopes). See [`sweep_terrain_tri`] for
+//! into / fall through slopes). See [`sweep_triangle`] for
 //! the two tests (footprint rays + expanded-plane crossing)
 //! and their conservatism. Terrain triangles are world-space
 //! (brush-model placements applied), with per-triangle AABBs.
 //!
-//! Broadphase is a linear scan over solid brushes' and terrain
-//! triangles' AABBs against the swept hull AABB (correctness
-//! over speed; measured in the HL2-gated tests). Malformed
+//! Static-prop meshes (world-space triangles appended via
+//! [`CollisionWorld::add_collision_mesh`]) trace through the same
+//! triangle path, tagged [`CollisionSource::Prop`]. Triangle
+//! broadphase is a uniform XY spatial grid ([`GRID_CELL_SIZE`]
+//! units): each triangle is indexed into every cell its XY AABB
+//! overlaps, the grid is built by [`CollisionWorld::finalize`]
+//! (once, after terrain construction and after all prop meshes
+//! are added; `from_bsp` finalizes internally), and queries only
+//! visit cells overlapped by the swept hull / query point —
+//! ~117k terrain+prop triangles would otherwise make every
+//! sweep a linear scan. Unfinalized worlds (synthetic tests)
+//! fall back to the linear scan. Brush broadphase remains a
+//! linear scan over solid-brush AABBs. Malformed
 //! brushes (bad side/plane ranges, degenerate normals) are
 //! skipped and counted in [`CollisionStats::brushes_skipped`];
 //! malformed displacement faces are skipped and counted in
@@ -113,6 +123,11 @@ pub struct CollisionStats {
     /// Displacement faces dropped as malformed (bad polygon walk,
     /// dispinfo range, or grid tessellation error).
     pub terrain_faces_skipped: usize,
+    /// Static-prop triangles added via `add_collision_mesh`.
+    pub prop_triangles: usize,
+    /// `add_collision_mesh` calls (prop-sourced) that added at
+    /// least one triangle.
+    pub prop_meshes: usize,
 }
 
 /// Returns a reason when a brush entity must not contribute player collision.
@@ -168,27 +183,49 @@ struct SolidBrush {
     contents: i32,
 }
 
-/// `DebugHit::model_index` sentinel for displacement-terrain hits:
-/// terrain triangles belong to no brush model, so they report this
-/// index and carry the terrain triangle index in
-/// `DebugHit::brush_index`.
+/// `DebugHit::model_index` sentinel for triangle hits (displacement
+/// terrain and static props): triangles belong to no brush model, so
+/// they report this index and carry the triangle index in
+/// `DebugHit::brush_index`, with [`DebugHit::source`] distinguishing
+/// terrain from prop triangles.
 pub const TERRAIN_MODEL_INDEX: u32 = u32::MAX;
 
-/// One displacement terrain triangle in world space. `normal` is
-/// the unit geometric normal oriented to the outward (visible)
-/// side of the parent face plane; the solid side is `-normal`.
+/// XY cell size (Hammer units) of the triangle spatial grid.
+pub const GRID_CELL_SIZE: f32 = 128.0;
+
+/// Provenance of a collision triangle (or, for brush hits, a brush).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CollisionSource {
+    /// Displacement terrain triangle from the BSP.
+    #[default]
+    Terrain,
+    /// Static-prop triangle; the payload is the prop instance index
+    /// in the map's `prps` list (as passed to `add_collision_mesh`).
+    Prop(u32),
+    /// Analytic brush hit (no triangle involved).
+    Brush,
+}
+
+/// One world-space collision triangle (displacement terrain or a
+/// static-prop mesh face). `normal` is the unit geometric normal
+/// oriented to the outward (visible) side; the solid side is
+/// `-normal`. For prop meshes the normal comes from the mesh
+/// winding as rendered.
 #[derive(Debug, Clone, PartialEq)]
-struct TerrainTri {
+struct CollisionTri {
     verts: [Vec3; 3],
     normal: Vec3,
     mins: Vec3,
     maxs: Vec3,
+    source: CollisionSource,
 }
 
 /// One brush that a diagnostic sweep touched (used by tests/tools to map an
-/// invisible blocker back to its owning entity). For terrain hits
+/// invisible blocker back to its owning entity). For triangle hits
 /// `model_index == TERRAIN_MODEL_INDEX` and `brush_index` is the
-/// terrain triangle index (see [`TERRAIN_MODEL_INDEX`]).
+/// triangle index (see [`TERRAIN_MODEL_INDEX`]); `source` is
+/// [`CollisionSource::Terrain`] or `Prop(index)` there and
+/// [`CollisionSource::Brush`] for brush hits.
 #[derive(Debug, Clone, Copy)]
 pub struct DebugHit {
     pub brush_index: u32,
@@ -197,13 +234,106 @@ pub struct DebugHit {
     pub normal: Vec3,
     pub mins: Vec3,
     pub maxs: Vec3,
+    pub source: CollisionSource,
+}
+
+/// Uniform XY spatial grid over collision triangles: cell ->
+/// triangle indices (ascending; a triangle appears in every cell
+/// its XY AABB overlaps). Built once by
+/// [`CollisionWorld::finalize`]; `add_collision_mesh` extends a
+/// live grid incrementally so it stays valid between finalizes.
+#[derive(Debug, Clone, Default)]
+struct TriangleGrid {
+    cells: HashMap<(i32, i32), Vec<u32>>,
+}
+
+fn grid_cell_coord(value: f32) -> i32 {
+    (value / GRID_CELL_SIZE).floor() as i32
+}
+
+/// Inclusive cell range overlapped by an XY box.
+fn grid_cell_range(mins: Vec3, maxs: Vec3) -> ((i32, i32), (i32, i32)) {
+    (
+        (grid_cell_coord(mins.x), grid_cell_coord(mins.y)),
+        (grid_cell_coord(maxs.x), grid_cell_coord(maxs.y)),
+    )
+}
+
+impl TriangleGrid {
+    fn build(tris: &[CollisionTri]) -> Self {
+        let mut grid = TriangleGrid::default();
+        for (index, tri) in tris.iter().enumerate() {
+            grid.insert(index as u32, tri);
+        }
+        grid
+    }
+
+    fn insert(&mut self, index: u32, tri: &CollisionTri) {
+        let ((x0, y0), (x1, y1)) = grid_cell_range(tri.mins, tri.maxs);
+        // Triangle AABBs come from finite vertex checks upstream,
+        // so cell counts stay sane; saturating i64 math keeps the
+        // loop overflow-free even on absurd coordinates.
+        let nx = i64::from(x1) - i64::from(x0) + 1;
+        let ny = i64::from(y1) - i64::from(y0) + 1;
+        if nx <= 0 || ny <= 0 || nx.saturating_mul(ny) > 1_000_000 {
+            return;
+        }
+        for cy in y0..=y1 {
+            for cx in x0..=x1 {
+                self.cells.entry((cx, cy)).or_default().push(index);
+            }
+        }
+    }
+
+    /// Cell holding an XY point (empty when the grid has no entry).
+    fn at(&self, x: f32, y: f32) -> &[u32] {
+        self.cells
+            .get(&(grid_cell_coord(x), grid_cell_coord(y)))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Sorted, deduplicated triangle indices in cells overlapped
+    /// by the box's XY extent (ascending = insertion order, which
+    /// queries rely on for first-covering / tie-break semantics).
+    fn candidates(&self, mins: Vec3, maxs: Vec3) -> Vec<u32> {
+        let ((x0, y0), (x1, y1)) = grid_cell_range(mins, maxs);
+        let mut out: Vec<u32> = Vec::new();
+        let nx = i64::from(x1) - i64::from(x0) + 1;
+        let ny = i64::from(y1) - i64::from(y0) + 1;
+        if nx > 0 && ny > 0 && nx.saturating_mul(ny) <= 16_384 {
+            for cy in y0..=y1 {
+                for cx in x0..=x1 {
+                    if let Some(idxs) = self.cells.get(&(cx, cy)) {
+                        out.extend_from_slice(idxs);
+                    }
+                }
+            }
+        } else {
+            // Enormous query box: walk occupied cells instead of
+            // the (mostly empty) cell range.
+            for (&(cx, cy), idxs) in &self.cells {
+                if cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1 {
+                    out.extend_from_slice(idxs);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
 }
 
 /// Player-solid collision world built from BSP brushes.
 #[derive(Debug, Clone, Default)]
 pub struct CollisionWorld {
     brushes: Vec<SolidBrush>,
-    terrain: Vec<TerrainTri>,
+    /// Displacement terrain triangles first, then prop triangles
+    /// (see [`CollisionSource`]); indices into this vec are the
+    /// `brush_index` reported for triangle debug hits.
+    triangles: Vec<CollisionTri>,
+    /// Spatial grid over `triangles`; `None` until `finalize`
+    /// (queries then fall back to a linear scan).
+    grid: Option<TriangleGrid>,
     stats: CollisionStats,
 }
 
@@ -482,7 +612,7 @@ fn ray_triangle(origin: Vec3, dir: Vec3, verts: [Vec3; 3]) -> Option<f32> {
 /// Signed distance from `p` to the triangle plane plus the
 /// barycentric coordinates of `p` projected onto the plane
 /// (inside iff every component is in `[0, 1]`).
-fn plane_signed_and_barycentric(p: Vec3, tri: &TerrainTri) -> (f32, [f32; 3]) {
+fn plane_signed_and_barycentric(p: Vec3, tri: &CollisionTri) -> (f32, [f32; 3]) {
     let signed = tri.normal.dot(p - tri.verts[0]);
     let proj = p - tri.normal * signed;
     let (a, b, c) = (tri.verts[0], tri.verts[1], tri.verts[2]);
@@ -545,8 +675,9 @@ fn box_triangle_overlap(verts: [Vec3; 3], box_mins: Vec3, box_maxs: Vec3) -> boo
     true
 }
 
-/// Sweep one terrain triangle; returns the earliest
-/// `(fraction, normal)` hit, normal flipped to oppose `delta`.
+/// Sweep one collision triangle (terrain or prop); returns the
+/// earliest `(fraction, normal)` hit, normal flipped to oppose
+/// `delta`.
 ///
 /// Two complementary tests (terrain solid = half-space behind
 /// the outward normal):
@@ -571,8 +702,8 @@ fn box_triangle_overlap(verts: [Vec3; 3], box_mins: Vec3, box_maxs: Vec3) -> boo
 ///   displacement cover those in shipped maps), and the
 ///   reported fraction backs off `EPS` along the plane
 ///   normal like the brush trace.
-fn sweep_terrain_tri(
-    tri: &TerrainTri,
+fn sweep_triangle(
+    tri: &CollisionTri,
     hull_mins: Vec3,
     hull_maxs: Vec3,
     offsets: &[Vec3; 9],
@@ -644,19 +775,30 @@ fn sweep_terrain_tri(
 }
 
 /// True iff every hull-bottom footprint sample at `reference` is
-/// covered by a terrain triangle and strictly below its plane —
+/// covered by a *terrain* triangle and strictly below its plane —
 /// the hull is fully below the surface (terrain startsolid).
-/// The first covering triangle decides per sample (overlapping
-/// projected triangles at folds/layered terrain are resolved
-/// conservatively: a sample over a surface it is not below
-/// defeats startsolid).
-fn terrain_fully_below(tris: &[TerrainTri], offsets: &[Vec3; 9], reference: Vec3) -> bool {
-    if tris.is_empty() {
-        return false;
-    }
+/// The first covering terrain triangle decides per sample
+/// (overlapping projected triangles at folds/layered terrain are
+/// resolved conservatively: a sample over a surface it is not
+/// below defeats startsolid). Prop triangles are excluded: they
+/// are thin shells / closed volumes, so being below a deck face
+/// is not being inside the prop (a hull standing on terrain
+/// beneath a ship must not read as startsolid).
+fn terrain_fully_below(
+    tris: &[CollisionTri],
+    candidates: &[u32],
+    offsets: &[Vec3; 9],
+    reference: Vec3,
+) -> bool {
     'samples: for offset in offsets {
         let sample = reference + *offset;
-        for tri in tris {
+        for &index in candidates {
+            let Some(tri) = tris.get(index as usize) else {
+                continue;
+            };
+            if tri.source != CollisionSource::Terrain {
+                continue;
+            }
             // XY containment only: the surface a sample is below
             // can be far above the hull box (e.g. tunneled under
             // a hill), so a 3D box overlap test would miss it.
@@ -718,7 +860,7 @@ fn build_terrain_triangles(
     bsp: &BspFile,
     models: &[asset_bsp::DModel],
     entities: &[EntityEntry],
-) -> Result<(Vec<TerrainTri>, usize), WorldError> {
+) -> Result<(Vec<CollisionTri>, usize), WorldError> {
     let faces = bsp.faces()?;
     let vertices = bsp.vertices()?;
     let edges = bsp.edges()?;
@@ -728,7 +870,7 @@ fn build_terrain_triangles(
     let disp_verts = bsp.disp_verts()?;
     let disp_tris = bsp.disp_tris()?;
     let mut skipped = 0usize;
-    let mut tris: Vec<TerrainTri> = Vec::new();
+    let mut tris: Vec<CollisionTri> = Vec::new();
     if faces.is_empty() || models.is_empty() {
         return Ok((tris, skipped));
     }
@@ -828,11 +970,12 @@ fn build_terrain_triangles(
                     mins = mins.min(*v);
                     maxs = maxs.max(*v);
                 }
-                tris.push(TerrainTri {
+                tris.push(CollisionTri {
                     verts,
                     normal,
                     mins,
                     maxs,
+                    source: CollisionSource::Terrain,
                 });
             }
         }
@@ -847,7 +990,7 @@ impl CollisionWorld {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.brushes.is_empty() && self.terrain.is_empty()
+        self.brushes.is_empty() && self.triangles.is_empty()
     }
 
     /// Number of solid brushes kept for tracing.
@@ -855,24 +998,156 @@ impl CollisionWorld {
         self.brushes.len()
     }
 
-    /// Number of displacement terrain triangles kept for tracing.
+    /// Number of displacement terrain triangles kept for tracing
+    /// (prop triangles excluded; see [`Self::prop_triangle_count`]).
     pub fn terrain_triangle_count(&self) -> usize {
-        self.terrain.len()
+        self.triangles
+            .iter()
+            .filter(|tri| tri.source == CollisionSource::Terrain)
+            .count()
     }
 
-    /// Highest displacement-terrain surface height at `(x, y)`:
-    /// every terrain triangle whose XY bounding box contains the
-    /// point contributes its barycentric height (XY-projected
+    /// Number of static-prop triangles added via
+    /// [`Self::add_collision_mesh`] with a `Prop` source.
+    pub fn prop_triangle_count(&self) -> usize {
+        self.triangles
+            .iter()
+            .filter(|tri| matches!(tri.source, CollisionSource::Prop(_)))
+            .count()
+    }
+
+    /// Total collision triangles (terrain + props).
+    pub fn triangle_count(&self) -> usize {
+        self.triangles.len()
+    }
+
+    /// Number of XY grid cells in the finalized spatial grid
+    /// (0 when unfinalized).
+    pub fn grid_cell_count(&self) -> usize {
+        self.grid.as_ref().map_or(0, |grid| grid.cells.len())
+    }
+
+    /// Append a world-space triangle mesh (e.g. one static-prop
+    /// chunk, already transformed into world space) to the
+    /// triangle collision set and return how many triangles were
+    /// added. Triangles with out-of-range/non-finite vertices or
+    /// degenerate (zero-area) winding are skipped. Normals come
+    /// from the winding. When the grid is live it is extended
+    /// incrementally; call [`Self::finalize`] to (re)build it
+    /// once after all meshes are added.
+    pub fn add_collision_mesh(
+        &mut self,
+        positions: &[[f32; 3]],
+        indices: &[u32],
+        source: CollisionSource,
+    ) -> usize {
+        let mut added = 0usize;
+        for chunk in indices.chunks_exact(3) {
+            let mut verts = [Vec3::ZERO; 3];
+            let mut bad = false;
+            for (slot, &vertex_index) in verts.iter_mut().zip(chunk.iter()) {
+                let Some(&position) = positions.get(vertex_index as usize) else {
+                    bad = true;
+                    break;
+                };
+                let vertex = Vec3::from_array(position);
+                if !vertex.is_finite() {
+                    bad = true;
+                    break;
+                }
+                *slot = vertex;
+            }
+            if bad {
+                continue;
+            }
+            let winding = (verts[1] - verts[0]).cross(verts[2] - verts[0]);
+            let length = winding.length();
+            if length < 1e-9 {
+                continue; // degenerate triangle: no surface to trace
+            }
+            let mut mins = verts[0];
+            let mut maxs = verts[0];
+            for vertex in &verts[1..] {
+                mins = mins.min(*vertex);
+                maxs = maxs.max(*vertex);
+            }
+            let tri = CollisionTri {
+                verts,
+                normal: winding / length,
+                mins,
+                maxs,
+                source,
+            };
+            let index = self.triangles.len() as u32;
+            self.triangles.push(tri);
+            if let Some(grid) = &mut self.grid {
+                grid.insert(index, &self.triangles[index as usize]);
+            }
+            added += 1;
+        }
+        match source {
+            CollisionSource::Prop(_) => {
+                self.stats.prop_triangles += added;
+                if added > 0 {
+                    self.stats.prop_meshes += 1;
+                }
+            }
+            CollisionSource::Terrain => {
+                self.stats.terrain_triangles += added;
+            }
+            CollisionSource::Brush => {}
+        }
+        added
+    }
+
+    /// (Re)build the triangle XY spatial grid over every triangle
+    /// currently stored and return the occupied cell count.
+    /// `from_bsp` calls this internally; callers appending prop
+    /// meshes should call it once afterwards so queries inspect
+    /// only cells overlapped by the swept hull / query point.
+    pub fn finalize(&mut self) -> usize {
+        self.grid = Some(TriangleGrid::build(&self.triangles));
+        self.grid_cell_count()
+    }
+
+    /// Triangle indices to test for a query box: grid candidates
+    /// when finalized, otherwise every triangle (linear fallback
+    /// for unfinalized, synthetic worlds).
+    fn triangle_candidates(&self, mins: Vec3, maxs: Vec3) -> Vec<u32> {
+        match &self.grid {
+            Some(grid) => grid.candidates(mins, maxs),
+            None => (0..self.triangles.len() as u32).collect(),
+        }
+    }
+
+    /// Highest walkable surface height at `(x, y)` across *all*
+    /// collision triangles (displacement terrain and static
+    /// props — standing on a ship deck or crate top counts):
+    /// every triangle whose XY bounding box contains the point
+    /// contributes its barycentric height (XY-projected
     /// barycentrics, so vertical-ish triangles with a near-zero XY
     /// determinant are skipped), and the maximum wins — layered
-    /// or folded terrain reports its top surface. `None` when no
-    /// terrain covers the point (or the point is non-finite).
+    /// or folded surfaces report their top. `None` when no
+    /// triangle covers the point (or the point is non-finite).
     pub fn terrain_height_at(&self, x: f32, y: f32) -> Option<f32> {
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
+        // Finalized worlds consult only the point's grid cell;
+        // unfinalized worlds scan every triangle.
+        let owned: Vec<u32>;
+        let indices: &[u32] = match &self.grid {
+            Some(grid) => grid.at(x, y),
+            None => {
+                owned = (0..self.triangles.len() as u32).collect();
+                &owned
+            }
+        };
         let mut best: Option<f32> = None;
-        for tri in &self.terrain {
+        for &index in indices {
+            let Some(tri) = self.triangles.get(index as usize) else {
+                continue;
+            };
             if x < tri.mins.x || x > tri.maxs.x || y < tri.mins.y || y > tri.maxs.y {
                 continue;
             }
@@ -930,6 +1205,7 @@ impl CollisionWorld {
                     normal: Vec3::ZERO,
                     mins: brush.mins,
                     maxs: brush.maxs,
+                    source: CollisionSource::Brush,
                 }),
                 BrushOutcome::Hit { fraction, normal } => hits.push(DebugHit {
                     brush_index: brush.brush_index,
@@ -938,19 +1214,24 @@ impl CollisionWorld {
                     normal,
                     mins: brush.mins,
                     maxs: brush.maxs,
+                    source: CollisionSource::Brush,
                 }),
             }
         }
-        // Terrain hits after the brush hits, in triangle order,
-        // sentinel-tagged (see TERRAIN_MODEL_INDEX).
-        if !self.terrain.is_empty() {
+        // Triangle hits after the brush hits, in triangle order,
+        // sentinel-tagged (see TERRAIN_MODEL_INDEX). Candidates
+        // come from the swept box's grid cells (its XY extent
+        // contains the start footprint, so startsolid-covering
+        // triangles are included too).
+        if !self.triangles.is_empty() {
             let offsets = footprint_offsets(hull_mins, hull_maxs);
             let delta = end - start;
-            let terrain_start_solid = terrain_fully_below(&self.terrain, &offsets, start);
-            for (index, tri) in self.terrain.iter().enumerate() {
-                let u32_index = match u32::try_from(index) {
-                    Ok(i) => i,
-                    Err(_) => continue,
+            let candidates = self.triangle_candidates(swept_mins, swept_maxs);
+            let terrain_start_solid =
+                terrain_fully_below(&self.triangles, &candidates, &offsets, start);
+            for &u32_index in &candidates {
+                let Some(tri) = self.triangles.get(u32_index as usize) else {
+                    continue;
                 };
                 // Broadphase: swept-hull AABB, plus (for the
                 // startsolid attribution below) triangles whose
@@ -968,9 +1249,10 @@ impl CollisionWorld {
                     continue;
                 }
                 let mut entry: Option<(f32, Vec3)> =
-                    sweep_terrain_tri(tri, hull_mins, hull_maxs, &offsets, start, end, delta);
-                if entry.is_none() && terrain_start_solid {
-                    // Attribute startsolid only to triangles that
+                    sweep_triangle(tri, hull_mins, hull_maxs, &offsets, start, end, delta);
+                if entry.is_none() && terrain_start_solid && tri.source == CollisionSource::Terrain
+                {
+                    // Attribute startsolid only to terrain triangles that
                     // actually cover a strictly-below sample.
                     let covers_below = offsets.iter().any(|offset| {
                         let sample = start + *offset;
@@ -989,6 +1271,7 @@ impl CollisionWorld {
                         normal,
                         mins: tri.mins,
                         maxs: tri.maxs,
+                        source: tri.source,
                     });
                 }
             }
@@ -1019,7 +1302,8 @@ impl CollisionWorld {
         if models.is_empty() {
             return Ok(Self {
                 brushes: Vec::new(),
-                terrain: Vec::new(),
+                triangles: Vec::new(),
+                grid: None,
                 stats,
             });
         }
@@ -1179,11 +1463,17 @@ impl CollisionWorld {
         let (terrain, terrain_faces_skipped) = build_terrain_triangles(bsp, models, &entities)?;
         stats.terrain_triangles = terrain.len();
         stats.terrain_faces_skipped = terrain_faces_skipped;
-        Ok(Self {
+        let mut world = Self {
             brushes: solid,
-            terrain,
+            triangles: terrain,
+            grid: None,
             stats,
-        })
+        };
+        // Build the spatial grid once, here, so BSP worlds are
+        // query-ready; prop meshes added later extend it and the
+        // caller re-finalizes (see `finalize`).
+        world.finalize();
+        Ok(world)
     }
 
     /// Build from whole BSP bytes.
@@ -1210,7 +1500,8 @@ impl CollisionWorld {
         };
         Self {
             brushes,
-            terrain: Vec::new(),
+            triangles: Vec::new(),
+            grid: None,
             stats,
         }
     }
@@ -1273,25 +1564,32 @@ impl CollisionQuery for CollisionWorld {
             }
         }
 
-        // Displacement terrain: earliest hit across brushes and
-        // terrain wins. Terrain startsolid only when the hull
-        // footprint is fully below the surface at `start` (and
-        // allsolid when also fully below at `end`).
-        if !self.terrain.is_empty() {
+        // Triangles (displacement terrain + static props): earliest
+        // hit across brushes and triangles wins. Terrain startsolid
+        // only when the hull footprint is fully below the terrain
+        // surface at `start` (and allsolid when also fully below
+        // at `end`); prop triangles never trigger startsolid (see
+        // `terrain_fully_below`). Candidates are the swept box's
+        // grid cells, whose XY extent contains both footprints.
+        if !self.triangles.is_empty() {
             let offsets = footprint_offsets(hull_mins, hull_maxs);
             let delta = end - start;
-            if terrain_fully_below(&self.terrain, &offsets, start) {
+            let candidates = self.triangle_candidates(swept_mins, swept_maxs);
+            if terrain_fully_below(&self.triangles, &candidates, &offsets, start) {
                 startsolid = true;
-                allsolid |= terrain_fully_below(&self.terrain, &offsets, end);
+                allsolid |= terrain_fully_below(&self.triangles, &candidates, &offsets, end);
                 best_fraction = 0.0;
                 best_normal = Vec3::ZERO;
             } else if !startsolid {
-                for tri in &self.terrain {
+                for &index in &candidates {
+                    let Some(tri) = self.triangles.get(index as usize) else {
+                        continue;
+                    };
                     if !aabb_overlap(tri.mins, tri.maxs, swept_mins, swept_maxs) {
                         continue;
                     }
                     if let Some((fraction, normal)) =
-                        sweep_terrain_tri(tri, hull_mins, hull_maxs, &offsets, start, end, delta)
+                        sweep_triangle(tri, hull_mins, hull_maxs, &offsets, start, end, delta)
                         && fraction < best_fraction
                     {
                         best_fraction = fraction;
@@ -1620,26 +1918,27 @@ mod tests {
 
     // ---------- displacement terrain (synthetic) ----------
 
-    fn terrain_tri(a: Vec3, b: Vec3, c: Vec3) -> TerrainTri {
+    fn terrain_tri(a: Vec3, b: Vec3, c: Vec3) -> CollisionTri {
         let normal = (b - a).cross(c - a).normalize();
-        TerrainTri {
+        CollisionTri {
             verts: [a, b, c],
             normal,
             mins: a.min(b).min(c),
             maxs: a.max(b).max(c),
+            source: CollisionSource::Terrain,
         }
     }
 
-    fn terrain_world(tris: Vec<TerrainTri>) -> CollisionWorld {
+    fn terrain_world(tris: Vec<CollisionTri>) -> CollisionWorld {
         let mut world = CollisionWorld::from_test_brushes(vec![]);
         world.stats.terrain_triangles = tris.len();
-        world.terrain = tris;
+        world.triangles = tris;
         world
     }
 
     /// Gentle ramp: plane `z = (x + 128)/2`, outward normal
     /// `(-0.4472, 0, 0.8944)`, triangle region `x+y <= 0` in XY.
-    fn gentle_ramp() -> TerrainTri {
+    fn gentle_ramp() -> CollisionTri {
         terrain_tri(
             Vec3::new(-128.0, -128.0, 0.0),
             Vec3::new(128.0, -128.0, 128.0),
@@ -1799,7 +2098,7 @@ mod tests {
             0,
             0,
         )]);
-        world.terrain = vec![sheet];
+        world.triangles = vec![sheet];
         world.stats.terrain_triangles = 1;
 
         // Over the sheet: terrain wins (z=32, fraction 0.34).
@@ -1829,6 +2128,137 @@ mod tests {
         );
         assert!((trace.normal - Vec3::Z).length() < 1e-6);
         assert!(trace.end.z.abs() < 0.1, "end {:?}", trace.end);
+    }
+
+    // ---------- static-prop meshes (synthetic) ----------
+
+    /// Axis-aligned box mesh (8 corners, 12 outward-wound triangles)
+    /// spanning x/y ±32, z 0..50.
+    fn prop_box_mesh() -> (Vec<[f32; 3]>, Vec<u32>) {
+        let positions = vec![
+            [-32.0, -32.0, 0.0],
+            [32.0, -32.0, 0.0],
+            [32.0, 32.0, 0.0],
+            [-32.0, 32.0, 0.0],
+            [-32.0, -32.0, 50.0],
+            [32.0, -32.0, 50.0],
+            [32.0, 32.0, 50.0],
+            [-32.0, 32.0, 50.0],
+        ];
+        let indices: Vec<u32> = vec![
+            4, 5, 6, 4, 6, 7, // top (+Z)
+            0, 3, 2, 0, 2, 1, // bottom (-Z)
+            0, 1, 5, 0, 5, 4, // south (-Y)
+            3, 7, 6, 3, 6, 2, // north (+Y)
+            0, 4, 7, 0, 7, 3, // west (-X)
+            1, 2, 6, 1, 6, 5, // east (+X)
+        ];
+        (positions, indices)
+    }
+
+    #[test]
+    fn prop_mesh_box_lands_height_and_blocks_horizontally() {
+        let (positions, indices) = prop_box_mesh();
+        let mut world = CollisionWorld::empty();
+        let added = world.add_collision_mesh(&positions, &indices, CollisionSource::Prop(7));
+        assert_eq!(added, 12);
+        assert_eq!(world.prop_triangle_count(), 12);
+        assert_eq!(world.terrain_triangle_count(), 0);
+        assert_eq!(world.stats().prop_triangles, 12);
+        assert_eq!(world.stats().prop_meshes, 1);
+        let cells = world.finalize();
+        assert!(cells > 0, "grid must have cells");
+        // Degenerate/empty meshes add nothing.
+        assert_eq!(
+            world.add_collision_mesh(&[], &[], CollisionSource::Prop(7)),
+            0
+        );
+        assert_eq!(
+            world.add_collision_mesh(&positions, &[0, 0, 0], CollisionSource::Prop(7)),
+            0
+        );
+
+        // Height: top face at z=50 over the box, nothing outside XY.
+        let height = world.terrain_height_at(0.0, 0.0);
+        assert!(
+            height.is_some_and(|z| (z - 50.0).abs() < 1e-4),
+            "box top height: {height:?}"
+        );
+        assert_eq!(
+            world.terrain_height_at(100.0, 100.0),
+            None,
+            "outside the box XY extent"
+        );
+        // Trait delegation sees prop heights too.
+        assert_eq!(
+            <CollisionWorld as CollisionQuery>::terrain_height(&world, 0.0, 0.0),
+            height
+        );
+
+        // Down sweep lands on the box top (fraction 100/200 = 0.5).
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(0.0, 0.0, 150.0),
+            Vec3::new(0.0, 0.0, -50.0),
+        );
+        assert!(
+            (trace.fraction - 0.5).abs() < 0.002,
+            "down fraction {}",
+            trace.fraction
+        );
+        assert!(
+            (trace.normal - Vec3::Z).length() < 1e-6,
+            "{:?}",
+            trace.normal
+        );
+        assert!((trace.end.z - 50.0).abs() < 0.1, "end {:?}", trace.end);
+        assert!(
+            !trace.startsolid,
+            "above the box is not inside it: {trace:?}"
+        );
+
+        // debug_hits tag the top face as a Prop(7) triangle hit.
+        let hits = world.debug_hits(
+            feet_hull(),
+            Vec3::new(0.0, 0.0, 150.0),
+            Vec3::new(0.0, 0.0, -50.0),
+        );
+        assert!(
+            hits.iter().any(|h| h.model_index == TERRAIN_MODEL_INDEX
+                && h.source == CollisionSource::Prop(7)
+                && (h.fraction - trace.fraction).abs() < 1e-4),
+            "prop debug hit missing: {hits:?}"
+        );
+
+        // Horizontal sweep into the west face at mid-height blocks:
+        // hull east face (feet.x+16) meets x=-32 at feet.x=-48.
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(-100.0, 0.0, 25.0),
+            Vec3::new(100.0, 0.0, 25.0),
+        );
+        assert!(
+            (trace.fraction - 52.0 / 200.0).abs() < 0.002,
+            "side fraction {}",
+            trace.fraction
+        );
+        assert!(
+            (trace.normal + Vec3::X).length() < 1e-6,
+            "{:?}",
+            trace.normal
+        );
+        assert!(!trace.startsolid);
+
+        // Beside the box the same drop is clear (no floor at all).
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(200.0, 0.0, 150.0),
+            Vec3::new(200.0, 0.0, -50.0),
+        );
+        assert_eq!(
+            trace.fraction, 1.0,
+            "beside the box must be clear: {trace:?}"
+        );
     }
 
     // ---------- synthetic BSP through from_bsp ----------
@@ -2121,7 +2551,8 @@ mod tests {
         // M7 regression: clearing terrain must not change these
         // spawn traces (terrain triangles are elsewhere).
         let mut brushes_only = world.clone();
-        brushes_only.terrain = Vec::new();
+        brushes_only.triangles = Vec::new();
+        brushes_only.grid = None;
         let down_brushes_only = brushes_only.sweep(hull, origin, down_end);
         let fwd_brushes_only = brushes_only.sweep(hull, origin, fwd_end);
         assert_eq!(down.fraction, down_brushes_only.fraction);
