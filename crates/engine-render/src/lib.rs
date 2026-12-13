@@ -810,6 +810,7 @@ mod tests {
             ],
             indices: vec![0, 1, 2],
             color,
+            ..Default::default()
         }
     }
 

@@ -183,9 +183,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "asset-vmt"
+version = "0.1.0"
+dependencies = [
+ "asset-kv",
+ "engine-core",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "asset-vpk"
 version = "0.1.0"
 dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "asset-vtf"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "engine-core",
  "thiserror 2.0.21",
 ]
 

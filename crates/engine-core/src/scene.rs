@@ -43,8 +43,13 @@ impl Camera {
 #[derive(Debug, Clone, Default)]
 pub struct MeshChunk {
     pub positions: Vec<[f32; 3]>,
+    /// Texture-coordinate set 0 (base texture), one per position. Empty until
+    /// M2 fills it; renderers must tolerate the empty case.
+    pub uv: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
     pub color: [f32; 3],
+    /// Resolved material name (VMT path without extension), `None` until M2.
+    pub material: Option<String>,
 }
 
 /// Everything the renderer needs for one frame.

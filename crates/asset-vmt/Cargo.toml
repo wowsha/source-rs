@@ -1,0 +1,11 @@
+[package]
+name = "asset-vmt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+asset-kv.workspace = true
+engine-core.workspace = true
+thiserror.workspace = true

@@ -179,6 +179,7 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
             positions: Vec::new(),
             indices: Vec::new(),
             color: color_for_texinfo(texinfo),
+            ..Default::default()
         });
         let base = u32::try_from(chunk.positions.len()).map_err(|_| {
             geometry_error(format!(
