@@ -1518,7 +1518,7 @@ fn emit_detail_sprites(
             lightmap_page: None,
             alpha_test: Some(0.5),
             blend: Vec::new(),
-            texture2: None,
+            texture2: None, tint: None, vertex_light: Vec::new(),
             translucent: false,
             surface: SurfaceKind::Sprite,
         });
@@ -1890,7 +1890,7 @@ fn emit_overlays(
                 texture: None,
                 alpha_test: None,
                 blend: Vec::new(),
-                texture2: None,
+                texture2: None, tint: None, vertex_light: Vec::new(),
                 translucent: true,
                 surface: SurfaceKind::Opaque,
             });
@@ -2237,7 +2237,7 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
                 lightmap_page,
                 alpha_test: None,
                 blend: Vec::new(),
-                texture2: None,
+                texture2: None, tint: None, vertex_light: Vec::new(),
                 translucent: false,
                 surface,
             });

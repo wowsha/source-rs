@@ -11,14 +11,25 @@
 //! fov <deg>             vertical FOV, finite, 0 < fov < 180
 //! size <w> <h>          screenshot size in pixels, both > 0
 //! mode walk|fly         walk = app default; fly adds app --fly
+//! exposure <value>      OPTIONAL, finite and >= 0; maps to app
+//!                       `--exposure <value>` (the app flag is not yet
+//!                       implemented; `golden record` prints it ahead of
+//!                       the app gaining it). Absent = app/map default.
+//! sun <0|1>             OPTIONAL; 0 maps to `--no-sun`, 1 = app default.
+//! sky <0|1>             OPTIONAL; 0 maps to `--no-sky`, 1 = app default.
+//! water <0|1>           OPTIONAL; 0 maps to `--no-water`, 1 = app default.
 //! ```
 //!
-//! Rules: all six fields are required exactly once; `#` starts a comment
-//! anywhere on a line (trailing comments allowed); numbers must parse as
-//! finite values. Every error carries the 1-based line number that
+//! Rules: the six core fields (`map`..`mode`) are required exactly once;
+//! the four optional fields may appear at most once each and files without
+//! them parse exactly as before (backwards compatible: a pose file with no
+//! optional lines round-trips byte-for-byte through `Display`). `#` starts
+//! a comment anywhere on a line (trailing comments allowed); numbers must
+//! parse as finite values. Every error carries the 1-based line number that
 //! caused it (missing-field errors have no line). [`PoseFile`]'s
 //! `Display` output is the normalized form: fixed field order
-//! (`map`, `pos`, `angles`, `fov`, `size`, `mode`), one field per line,
+//! (`map`, `pos`, `angles`, `fov`, `size`, `mode`, then any set optional
+//! fields in `exposure`, `sun`, `sky`, `water` order), one field per line,
 //! numbers via [`format_number`]. `parse(pose.to_string())` round-trips.
 
 use std::fmt;
@@ -83,6 +94,14 @@ pub struct PoseFile {
     pub height: u32,
     /// Walk/fly camera mode.
     pub mode: PoseMode,
+    /// Optional exposure scale (`exposure` line); `None` = app/map default.
+    pub exposure: Option<f32>,
+    /// Optional sun toggle (`sun 0|1`); `None` = app default (sun on).
+    pub sun: Option<bool>,
+    /// Optional sky toggle (`sky 0|1`); `None` = app default (sky on).
+    pub sky: Option<bool>,
+    /// Optional water toggle (`water 0|1`); `None` = app default (water on).
+    pub water: Option<bool>,
 }
 
 /// A pose-file parse failure. `line` is 1-based; `0` means the error is
@@ -148,6 +167,17 @@ fn parse_f32(token: &str, line: usize, what: &str) -> Result<f32, PoseError> {
     Ok(value)
 }
 
+fn parse_flag(token: &str, line: usize, what: &str) -> Result<bool, PoseError> {
+    match token {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(PoseError::at(
+            line,
+            format!("invalid {what} value `{token}` (expected `0` or `1`)"),
+        )),
+    }
+}
+
 fn parse_u32(token: &str, line: usize, what: &str) -> Result<u32, PoseError> {
     token.parse::<u32>().map_err(|_| {
         PoseError::at(
@@ -185,6 +215,10 @@ impl PoseFile {
         let mut fov: Option<f32> = None;
         let mut size: Option<(u32, u32)> = None;
         let mut mode: Option<PoseMode> = None;
+        let mut exposure: Option<f32> = None;
+        let mut sun: Option<bool> = None;
+        let mut sky: Option<bool> = None;
+        let mut water: Option<bool> = None;
 
         for (index, raw_line) in text.lines().enumerate() {
             let line = index + 1;
@@ -265,11 +299,46 @@ impl PoseFile {
                         err
                     })?);
                 }
+                "exposure" => {
+                    expect_len(&tokens, 1, line, key)?;
+                    if exposure.is_some() {
+                        return Err(PoseError::at(line, "duplicate `exposure` field"));
+                    }
+                    let value = parse_f32(tokens[1], line, "exposure")?;
+                    if value < 0.0 {
+                        return Err(PoseError::at(
+                            line,
+                            format!("exposure {value} out of range (need >= 0)"),
+                        ));
+                    }
+                    exposure = Some(value);
+                }
+                "sun" => {
+                    expect_len(&tokens, 1, line, key)?;
+                    if sun.is_some() {
+                        return Err(PoseError::at(line, "duplicate `sun` field"));
+                    }
+                    sun = Some(parse_flag(tokens[1], line, "sun")?);
+                }
+                "sky" => {
+                    expect_len(&tokens, 1, line, key)?;
+                    if sky.is_some() {
+                        return Err(PoseError::at(line, "duplicate `sky` field"));
+                    }
+                    sky = Some(parse_flag(tokens[1], line, "sky")?);
+                }
+                "water" => {
+                    expect_len(&tokens, 1, line, key)?;
+                    if water.is_some() {
+                        return Err(PoseError::at(line, "duplicate `water` field"));
+                    }
+                    water = Some(parse_flag(tokens[1], line, "water")?);
+                }
                 other => {
                     return Err(PoseError::at(
                         line,
                         format!(
-                            "unknown key `{other}` (expected map, pos, angles, fov, size, mode)"
+                            "unknown key `{other}` (expected map, pos, angles, fov, size, mode, exposure, sun, sky, water)"
                         ),
                     ));
                 }
@@ -311,6 +380,10 @@ impl PoseFile {
             width,
             height,
             mode: mode.expect("mode checked above"),
+            exposure,
+            sun,
+            sky,
+            water,
         })
     }
 
@@ -322,6 +395,30 @@ impl PoseFile {
             format_number(self.pos[1]),
             format_number(self.pos[2])
         )
+    }
+
+    /// App flag tokens for the optional fields, in stable order:
+    /// `--no-sky` (sky 0), `--no-sun` (sun 0), `--no-water` (water 0),
+    /// then `--exposure <v>` when set. Fields set to `1` (app default) or
+    /// absent contribute nothing. `--exposure`/`--no-sun`/`--no-water` are
+    /// printed ahead of the app implementing them (see module docs);
+    /// `--no-sky` exists in the app today.
+    pub fn app_flag_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if self.sky == Some(false) {
+            args.push("--no-sky".to_string());
+        }
+        if self.sun == Some(false) {
+            args.push("--no-sun".to_string());
+        }
+        if self.water == Some(false) {
+            args.push("--no-water".to_string());
+        }
+        if let Some(exposure) = self.exposure {
+            args.push("--exposure".to_string());
+            args.push(format_number(exposure));
+        }
+        args
     }
 
     /// `pitch,yaw` app `--angles` argument, [`format_number`] per component.
@@ -355,6 +452,18 @@ impl fmt::Display for PoseFile {
         writeln!(f, "fov {}", format_number(self.fov))?;
         writeln!(f, "size {} {}", self.width, self.height)?;
         writeln!(f, "mode {}", self.mode)?;
+        if let Some(exposure) = self.exposure {
+            writeln!(f, "exposure {}", format_number(exposure))?;
+        }
+        if let Some(sun) = self.sun {
+            writeln!(f, "sun {}", u8::from(sun))?;
+        }
+        if let Some(sky) = self.sky {
+            writeln!(f, "sky {}", u8::from(sky))?;
+        }
+        if let Some(water) = self.water {
+            writeln!(f, "water {}", u8::from(water))?;
+        }
         Ok(())
     }
 }
@@ -521,6 +630,77 @@ mode fly
         assert!("swim".parse::<PoseMode>().is_err());
         assert_eq!(PoseMode::Walk.to_string(), "walk");
         assert_eq!(PoseMode::Fly.as_str(), "fly");
+    }
+
+    #[test]
+    fn optional_fields_parse_display_and_round_trip() {
+        let mut text = SAMPLE.to_string();
+        text.push_str("water 0\nexposure 1.5\nsky 0\nsun 1\n");
+        let pose = PoseFile::parse(&text).expect("extended pose parses");
+        assert_eq!(pose.exposure, Some(1.5));
+        assert_eq!(pose.sun, Some(true));
+        assert_eq!(pose.sky, Some(false));
+        assert_eq!(pose.water, Some(false));
+        let out = pose.to_string();
+        // Normalized order after `mode`: exposure, sun, sky, water.
+        let tail = "mode fly\nexposure 1.5\nsun 1\nsky 0\nwater 0\n";
+        assert!(out.ends_with(tail), "{out}");
+        assert_eq!(PoseFile::parse(&out).expect("round-trips"), pose);
+        assert_eq!(
+            pose.app_flag_args(),
+            ["--no-sky", "--no-water", "--exposure", "1.5"]
+        );
+    }
+
+    #[test]
+    fn optional_fields_default_to_none_and_emit_nothing() {
+        // Backwards compatibility: a pre-extension file parses with all
+        // optionals unset, serializes byte-identically (no new lines), and
+        // maps to no app flags.
+        let pose = PoseFile::parse(SAMPLE).expect("old sample parses");
+        assert_eq!(pose.exposure, None);
+        assert_eq!(pose.sun, None);
+        assert_eq!(pose.sky, None);
+        assert_eq!(pose.water, None);
+        assert_eq!(pose.to_string(), NORMALIZED);
+        assert!(pose.app_flag_args().is_empty());
+    }
+
+    #[test]
+    fn optional_field_errors_carry_line_numbers() {
+        let cases: &[(&str, usize, &str)] = &[
+            ("exposure -1\n", 1, "out of range"),
+            ("exposure inf\n", 1, "not finite"),
+            ("exposure nan\n", 1, "not finite"),
+            ("exposure 1 2\n", 1, "expects 1 value(s), got 2"),
+            ("sun 2\n", 1, "invalid sun value"),
+            ("sky yes\n", 1, "invalid sky value"),
+            ("water true\n", 1, "invalid water value"),
+            ("map m\nsky 0\nsky 1\n", 3, "duplicate `sky` field"),
+            ("exposure 1\nexposure 2\n", 2, "duplicate `exposure` field"),
+        ];
+        for (text, line, needle) in cases {
+            let err = PoseFile::parse(text).expect_err("must error");
+            assert_eq!(err.line, *line, "{text:?} -> {err}");
+            assert!(err.message.contains(needle), "{text:?} -> {err}");
+        }
+        // Exposure 0 is the one allowed boundary value.
+        let pose = PoseFile::parse(&format!("{SAMPLE}exposure 0\n")).expect("zero exposure");
+        assert_eq!(pose.exposure, Some(0.0));
+        assert!(pose.to_string().contains("exposure 0\n"));
+    }
+
+    #[test]
+    fn app_flag_args_all_off_and_all_on() {
+        let off = PoseFile::parse(&format!("{SAMPLE}sun 0\nsky 0\nwater 0\nexposure 2\n"))
+            .expect("all off parses");
+        assert_eq!(
+            off.app_flag_args(),
+            ["--no-sky", "--no-sun", "--no-water", "--exposure", "2"]
+        );
+        let on =
+            PoseFile::parse(&format!("{SAMPLE}sun 1\nsky 1\nwater 1\n")).expect("all on parses");
+        assert!(on.app_flag_args().is_empty(), "1 = app default, no flags");
     }
 
     #[test]

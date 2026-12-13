@@ -1676,6 +1676,8 @@ where
                 surface: engine_core::scene::SurfaceKind::Opaque,
                 blend: Vec::new(),
                 texture2: None,
+                tint: None,
+                vertex_light: Vec::new(),
             });
         }
         stats.spawned += 1;

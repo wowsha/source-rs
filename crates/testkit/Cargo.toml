@@ -7,6 +7,14 @@ license.workspace = true
 description = "Test support: HL2_DIR gating and golden-image comparison (dev-only)"
 
 # Dev-only by convention: consume as a [dev-dependencies] entry (or from
-# `xtask`), never from the shipped binary's dependency graph. This crate
-# deliberately has no dependencies of its own.
+# `xtask`), never from the shipped binary's dependency graph.
+#
+# Image-format decision (golden `view`): PPM (P6) remains the golden
+# *storage* format (byte-identical to `app --screenshot`, R-12 local-only),
+# and PNG is a view/export format only. PNG support comes from the `png`
+# crate here so `xtask golden view` can write portable `a.png`/`b.png`/
+# `diff.png` without pulling an image codec into any shipped crate; a
+# hand-rolled decoder would need a full inflate implementation, which is
+# not worth the risk for a dev-only viewer. See `src/png.rs`.
 [dependencies]
+png = "0.18"

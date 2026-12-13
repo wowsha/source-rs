@@ -90,6 +90,12 @@ pub struct MeshChunk {
     pub blend: Vec<f32>,
     /// Second base texture index (blend target); resolved by the asset layer.
     pub texture2: Option<u32>,
+    /// Flat lighting tint (white when `None`). Applied to textured chunks
+    /// instead of the debug colour; props/sprites carry their ambient tint.
+    pub tint: Option<[f32; 3]>,
+    /// Per-vertex lighting (e.g. directional leaf ambient on props),
+    /// parallel to `positions`. Empty = fall back to `tint`/lightmap.
+    pub vertex_light: Vec<[f32; 3]>,
 }
 
 /// What kind of pass a chunk belongs to.

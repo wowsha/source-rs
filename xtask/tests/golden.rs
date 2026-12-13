@@ -1,9 +1,9 @@
-//! Black-box tests for `golden compare`, `golden record`, and
-//! `pose show`: exit codes and stdout shape of the shipped xtask
-//! binary. All inputs are synthetic (hand-built PPM bytes, text poses);
-//! nothing here needs game content. The one `HL2_DIR`-dependent check
-//! sets the variable explicitly for the child process, so it runs
-//! regardless of the ambient environment.
+//! Black-box tests for `golden compare`, `golden record`, `golden view`,
+//! `golden run`, and `pose show`: exit codes and stdout shape of the
+//! shipped xtask binary. All inputs are synthetic (hand-built PPM bytes,
+//! text poses); nothing here needs game content. The one `HL2_DIR`-
+//! dependent check sets the variable explicitly for the child process,
+//! so it runs regardless of the ambient environment.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -215,4 +215,280 @@ fn golden_record_walk_mode_omits_fly_flag() {
         )),
         "{stdout}"
     );
+}
+
+/// Hand-built 4x2 PPM, all pixels `[100,100,100]` except (when
+/// `right_changed`) the right half whose red channel is 110.
+fn ppm_4x2(right_changed: bool) -> Vec<u8> {
+    let mut bytes = b"P6\n4 2\n255\n".to_vec();
+    for _y in 0..2 {
+        for x in 0..4 {
+            if right_changed && x >= 2 {
+                bytes.extend_from_slice(&[110, 100, 100]);
+            } else {
+                bytes.extend_from_slice(&[100, 100, 100]);
+            }
+        }
+    }
+    bytes
+}
+
+#[test]
+fn golden_compare_rect_reports_region_metrics() {
+    let tmp = TempDir::new("rect");
+    let a = write(&tmp.path, "a.ppm", &ppm_4x2(false));
+    let b = write(&tmp.path, "b.ppm", &ppm_4x2(true));
+    let (success, stdout, stderr) = run_xtask(&[
+        "golden",
+        "compare",
+        a.to_str().expect("utf8"),
+        b.to_str().expect("utf8"),
+        "--threshold",
+        "8",
+        "--rect",
+        "left=0,0,2,2",
+        "--rect",
+        "right=2,0,2,2",
+    ]);
+    // Full-image verdict: pct 50% over the 2% default => FAIL/exit 1,
+    // but the region lines still isolate the clean left half.
+    assert!(!success, "full image must FAIL: {stderr} {stdout}");
+    assert!(
+        stdout.contains("region left rect=0,0,2,2 mean_abs_error: 0.000 percent_over_threshold: 0.00% result: PASS"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("region right rect=2,0,2,2 mean_abs_error: 2.500 percent_over_threshold: 100.00% result: FAIL"),
+        "{stdout}"
+    );
+    // Out-of-bounds rect: clean error, exit 1, no panic/backtrace.
+    let (success, _stdout, stderr) = run_xtask(&[
+        "golden",
+        "compare",
+        a.to_str().expect("utf8"),
+        b.to_str().expect("utf8"),
+        "--rect",
+        "sky=0,0,99,2",
+    ]);
+    assert!(!success, "out-of-bounds rect must exit 1: {stderr}");
+    assert!(stderr.contains("outside image"), "{stderr}");
+}
+
+#[test]
+fn golden_view_writes_pngs_and_report() {
+    let tmp = TempDir::new("view");
+    let a = write(&tmp.path, "golden.ppm", &ppm_4x2(false));
+    let b = write(&tmp.path, "actual.ppm", &ppm_4x2(true));
+    let out = tmp.path.join("view");
+    let (success, stdout, stderr) = run_xtask(&[
+        "golden",
+        "view",
+        a.to_str().expect("utf8"),
+        b.to_str().expect("utf8"),
+        "--out",
+        out.to_str().expect("utf8"),
+        "--threshold",
+        "8",
+        "--rect",
+        "right=2,0,2,2",
+    ]);
+    assert!(success, "view exits 0 when artifacts are written: {stderr}");
+    for name in ["a.png", "b.png", "diff.png"] {
+        let bytes = fs::read(out.join(name)).expect("artifact exists");
+        assert!(
+            bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]),
+            "{name} carries the PNG signature"
+        );
+    }
+    let report = fs::read_to_string(out.join("report.txt")).expect("report.txt");
+    assert!(report.contains("result: FAIL"), "{report}");
+    assert!(report.contains("region right rect=2,0,2,2"), "{report}");
+    assert!(report.contains("worst_rows:"), "{report}");
+    assert!(report.contains("row 0 mean_abs_error: 1.250"), "{report}");
+    assert!(
+        report.contains("column 2 mean_abs_error: 2.500"),
+        "{report}"
+    );
+    assert!(stdout.contains("wrote:"), "{stdout}");
+}
+
+#[test]
+fn golden_run_batch_exit_codes_and_not_recorded() {
+    let tmp = TempDir::new("run");
+    let poses = tmp.path.join("poses");
+    let goldens = tmp.path.join("goldens");
+    fs::create_dir_all(&poses).expect("poses dir");
+    fs::create_dir_all(&goldens).expect("goldens dir");
+    write(&poses, "alpha_pass.pose", POSE.as_bytes());
+    write(&poses, "beta_fail.pose", POSE.as_bytes());
+    write(&poses, "gamma_missing.pose", POSE.as_bytes());
+    write(
+        &goldens,
+        "alpha_pass.ppm",
+        &ppm_2x1([10, 20, 30], [40, 50, 60]),
+    );
+    write(
+        &goldens,
+        "alpha_pass.actual.ppm",
+        &ppm_2x1([10, 20, 30], [40, 50, 60]),
+    );
+    write(
+        &goldens,
+        "beta_fail.ppm",
+        &ppm_2x1([0, 0, 0], [255, 255, 255]),
+    );
+    write(
+        &goldens,
+        "beta_fail.actual.ppm",
+        &ppm_2x1([0, 0, 0], [0, 0, 0]),
+    );
+
+    let args = [
+        "golden",
+        "run",
+        "--poses",
+        poses.to_str().expect("utf8"),
+        "--goldens",
+        goldens.to_str().expect("utf8"),
+        "--threshold",
+        "8",
+    ];
+    let (success, stdout, stderr) = run_xtask(&args);
+    assert!(!success, "one FAIL must exit 1: {stderr} {stdout}");
+    assert!(
+        stdout.contains("alpha_pass") && stdout.contains("PASS 0.000 0.00%"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("beta_fail") && stdout.contains("FAIL"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("gamma_missing") && stdout.contains("not recorded"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("total: 3 pass=1 fail=1 not_recorded=1 errors=0"),
+        "{stdout}"
+    );
+
+    // Fix the failing actual: only PASS + not recorded remain => exit 0.
+    write(
+        &goldens,
+        "beta_fail.actual.ppm",
+        &ppm_2x1([0, 0, 0], [255, 255, 255]),
+    );
+    let (success, stdout, stderr) = run_xtask(&args);
+    assert!(
+        success,
+        "PASS + not recorded must exit 0: {stderr} {stdout}"
+    );
+    assert!(
+        stdout.contains("total: 3 pass=2 fail=0 not_recorded=1 errors=0"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn golden_run_manifest_override_and_bad_manifest_line() {
+    let tmp = TempDir::new("run-manifest");
+    let poses = tmp.path.join("poses");
+    let goldens = tmp.path.join("goldens");
+    fs::create_dir_all(&poses).expect("poses dir");
+    fs::create_dir_all(&goldens).expect("goldens dir");
+    write(&poses, "coast_bridge.pose", POSE.as_bytes());
+    write(
+        &goldens,
+        "coast_bridge.ppm",
+        &ppm_2x1([100, 100, 100], [100, 100, 100]),
+    );
+    write(
+        &goldens,
+        "coast_bridge.actual.ppm",
+        &ppm_2x1([200, 100, 100], [100, 100, 100]),
+    );
+    let args = [
+        "golden",
+        "run",
+        "--poses",
+        poses.to_str().expect("utf8"),
+        "--goldens",
+        goldens.to_str().expect("utf8"),
+        "--threshold",
+        "8",
+    ];
+    let (success, stdout, _stderr) = run_xtask(&args);
+    assert!(
+        !success && stdout.contains("FAIL"),
+        "strict run fails: {stdout}"
+    );
+
+    write(
+        &goldens,
+        "manifest.toml",
+        b"[poses.coast_bridge]\nsource = \"noclip\"\nmax_pct = 100.0\nmax_mean = 20.0\n",
+    );
+    let (success, stdout, stderr) = run_xtask(&args);
+    assert!(
+        success,
+        "manifest override loosens to PASS: {stderr} {stdout}"
+    );
+    assert!(stdout.contains("source=noclip"), "{stdout}");
+
+    write(
+        &goldens,
+        "manifest.toml",
+        b"[poses.coast_bridge]\nbogus = 1\n",
+    );
+    let (success, stdout, stderr) = run_xtask(&args);
+    assert!(!success, "invalid manifest must exit 1: {stdout}");
+    assert!(stderr.contains("manifest.toml"), "{stderr}");
+    assert!(stderr.contains("line 2"), "{stderr}");
+    assert!(stderr.contains("unknown key"), "{stderr}");
+}
+
+#[test]
+fn pose_extensions_show_record_and_backwards_compat() {
+    let tmp = TempDir::new("pose-ext");
+    // Legacy pose (no optional lines) still shows byte-identical output.
+    let legacy = write(&tmp.path, "legacy.pose", POSE.as_bytes());
+    let (success, stdout, stderr) = run_xtask(&["pose", "show", legacy.to_str().expect("utf8")]);
+    assert!(success, "legacy pose show: {stderr}");
+    assert_eq!(stdout, POSE);
+
+    let extended_text = format!("{POSE}exposure 1.5\nsun 0\nsky 0\nwater 1\n");
+    let extended = write(&tmp.path, "spawn.pose", extended_text.as_bytes());
+    let (success, stdout, stderr) = run_xtask(&["pose", "show", extended.to_str().expect("utf8")]);
+    assert!(success, "extended pose show: {stderr}");
+    assert!(
+        stdout.ends_with("mode fly\nexposure 1.5\nsun 0\nsky 0\nwater 1\n"),
+        "{stdout}"
+    );
+
+    let out_dir = tmp.path.join("goldens");
+    let (success, stdout, stderr) = run_xtask(&[
+        "golden",
+        "record",
+        "--pose",
+        extended.to_str().expect("utf8"),
+        "--out",
+        out_dir.to_str().expect("utf8"),
+        "--content",
+        "/hl2",
+    ]);
+    assert!(success, "record with extensions: {stderr}");
+    assert!(
+        stdout.contains("--fly --no-sky --no-sun --exposure 1.5 --position"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("--no-water"),
+        "water 1 emits nothing: {stdout}"
+    );
+
+    // Invalid optional value: line-numbered error, exit 1.
+    let bad = write(&tmp.path, "bad.pose", format!("{POSE}sky 2\n").as_bytes());
+    let (success, _stdout, stderr) = run_xtask(&["pose", "show", bad.to_str().expect("utf8")]);
+    assert!(!success, "sky 2 must exit 1: {stderr}");
+    assert!(stderr.contains("line 7"), "{stderr}");
 }
