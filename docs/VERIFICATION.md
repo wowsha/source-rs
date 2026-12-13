@@ -170,6 +170,18 @@ inverted (my brief, not the docs).
 | Air-strafe | +15.83 u/s per step at wishdir ⊥ velocity | same |
 | Determinism | 300-step script twice → bit-identical | same |
 
+## V4f. M7 world facts (measured)
+
+| Fact | Value | Evidence |
+|---|---|---|
+| Water tag | shipped water uses `SURF_WARP 0x8`, not `SURF_WATER 0x20` (zero faces set 0x20) | canals census |
+| Water geometry | canals 26 faces / 98 tris; trainstation 0 | `WorldStats` |
+| Fog | master spawnflag wins; trainstation `fog_gman` black 2000→8000; canals warm (1.0, 0.81, 0.55) 2048→30000 | entities |
+| Overlays | trainstation 22 overlays / 253 tris; canals 2 / 12 | `doverlay_t` projection |
+| Sky base | trainstation `sky_day01_01`; canals `sky_day01_04`, sky_camera scale 1/16 | worldspawn + `sky_camera` |
+| 3D sky | not identifiable from `LEAF_FLAGS_SKY` (6,899 faces; PVS of sky_camera leaf = 1 leaf) | defer to leaf-graph partition |
+| Terrain collision | coast 10,592 triangles; F2 replay from z=900 lands z≈545 vs brush 256 | displacement tessellation |
+
 ## V5. The 2D sky is never fogged
 
 | Fact | Value | Evidence |
