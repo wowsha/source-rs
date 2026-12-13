@@ -1,11 +1,15 @@
 //! wgpu renderer: a flat-shaded pipeline plus (M2) a textured pipeline,
 //! extended in M3 with baked-lightmap modulation, sharing one vertex
-//! layout and one depth buffer. M7 adds, in one render pass: fog in the
-//! shared camera uniform (gamma-space, see `apply_fog` in the shaders),
-//! a 2D sky cube after opaque geometry, then back-to-front translucent
-//! chunks and water surfaces (simple fresnel blend; refraction copies
-//! are deferred to M7b). No frame graph yet — that arrives in later
-//! milestones (`docs/RENDERER.md`).
+//! layout and one depth buffer. M7 adds fog in the shared camera
+//! uniform (gamma-space, see `apply_fog` in the shaders), a 2D sky
+//! cube after opaque geometry, then back-to-front translucent chunks.
+//! M7b adds an `env_sun` disc (additive, after the sky), exposure from
+//! `env_tonemap_controller` applied in every fragment shader after
+//! fog and before the target's sRGB encode, and a water refraction
+//! pass: opaque+sky+sun are drawn first, the colour and depth targets
+//! are copied, and water then samples the copies (noclip indirect-pass
+//! order; see `water.wgsl`). No frame graph yet — that arrives in
+//! later milestones (`docs/RENDERER.md`).
 //!
 //! Pipeline design: two render pipelines, chosen over one pipeline with
 //! a dummy-texture bind for flat chunks — the flat path keeps its exact
@@ -34,7 +38,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use engine_core::scene::{
-    Camera, FogParams, LightmapPage, MeshChunk, RenderScene, SkyDesc, SurfaceKind, TextureData,
+    Camera, FogParams, LightmapPage, MeshChunk, RenderScene, SkyDesc, SunDesc, SurfaceKind,
+    TextureData, TonemapDesc,
 };
 use thiserror::Error;
 use wgpu::util::DeviceExt;
@@ -200,18 +205,25 @@ struct Vertex {
     blend: f32,
 }
 
-/// `std140`-style uniform block (112 bytes, 16-byte aligned): a
+/// `std140`-style uniform block (192 bytes, 16-byte aligned): a
 /// `mat4x4<f32>`, the lightmap overbright scale and lighting-mode code,
-/// linear-fog parameters (M7), and the camera eye / far plane (used for
-/// fog distance, water view vectors and the sky cube). Column-major
-/// matrix, matching both `glam::Mat4` and WGSL. Every shader declares
-/// this same block (`shader.wgsl`, `textured.wgsl`, `water.wgsl`,
-/// `sky.wgsl`); fields a shader does not read are simply unused there.
+/// linear-fog parameters (M7), the camera eye / far plane, and the M7b
+/// additions (exposure, `znear`, water time, the sun disc, and the
+/// camera basis used to reconstruct view rays in the sun shader and
+/// water view depths). Column-major matrix, matching both
+/// `glam::Mat4` and WGSL. Every shader declares this same block
+/// (`shader.wgsl`, `textured.wgsl`, `water.wgsl`, `sky.wgsl`,
+/// `sun.wgsl`); fields a shader does not read are simply unused there.
 ///
 /// WGSL layout is the authority: `fog_start`/`fog_end` sit at offsets
 /// 72/76, then the `vec3` fog colour needs 16-byte alignment at 80
 /// (carried in Rust as a 4-wide array whose `w` is the fog max density,
-/// offset 92), and `vec3` camera eye at 96 with `zfar` at 108.
+/// offset 92), `vec3` camera eye at 96 with `zfar` at 108, then four
+/// scalars at 112..128 (`exposure`, `znear`, `water_time`,
+/// `sun_enabled`), `vec3` sun direction at 128 with its outer-disc
+/// cosine at 140, `vec3` sun colour at 144 with the inner-disc cosine
+/// at 156, `vec3` camera forward at 160 with `tan(fov_y/2)` at 172,
+/// and `vec3` camera right at 176 with aspect at 188.
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct Uniforms {
@@ -227,6 +239,20 @@ struct Uniforms {
     fog_color_max_density: [f32; 4],
     /// `camera_eye` (xyz, world/Hammer units) packed with `zfar` in `w`.
     camera_eye_zfar: [f32; 4],
+    /// `exposure` (M7b, 1.0 when no tonemap controller), `znear` (water
+    /// depth linearisation), `water_time` (seconds, procedural ripple),
+    /// `sun_enabled` (1.0/0.0).
+    exposure_znear_water_time_sun_enabled: [f32; 4],
+    /// `sun_direction` (xyz, unit, pointing toward the sun) packed with
+    /// `sun_cos_outer` in `w` (cosine of the disc's outer angular radius).
+    sun_direction_cos_outer: [f32; 4],
+    /// `sun_color` (rgb) packed with `sun_cos_inner` in `w` (cosine of
+    /// the soft disc's inner radius, 0.8x the outer angular radius).
+    sun_color_cos_inner: [f32; 4],
+    /// `camera_forward` (xyz, unit) packed with `tan(fov_y/2)` in `w`.
+    camera_forward_tan_half_fovy: [f32; 4],
+    /// `camera_right` (xyz, unit, `forward x up`) packed with aspect in `w`.
+    camera_right_aspect: [f32; 4],
 }
 
 /// Sky/fog colour used for the water fresnel mix when no fog is
@@ -284,6 +310,154 @@ fn fog_uniforms(fog: Option<&FogParams>) -> FogUniforms {
     }
 }
 
+/// M7b exposure from `env_tonemap_controller`: 1.0 when there is no
+/// tonemap descriptor (exact no-op in every shader) or the value is
+/// non-finite; otherwise clamped to `0.1..=10.0`. The other
+/// `TonemapDesc` fields (percent target, log-luminance band, rate)
+/// describe Source's auto-exposure *adaptation*; this renderer applies
+/// the descriptor's fixed `exposure` only (the parallel world-side
+/// selection owns any smoothing), matching the task contract. The
+/// value rides in the camera uniform, so changing it never rebuilds
+/// cached geometry — and it is deliberately absent from the scene
+/// signature.
+fn exposure_for(tonemap: Option<&TonemapDesc>) -> f32 {
+    match tonemap {
+        Some(desc) if desc.exposure.is_finite() => desc.exposure.clamp(0.1, 10.0),
+        _ => 1.0,
+    }
+}
+
+/// Sanitized sun-disc parameters as written to the camera uniform.
+/// `size` is read as the disc's angular *diameter* in degrees,
+/// clamped to `0.1..=10.0`; the shader receives cosines of the outer
+/// radius (half the diameter) and of a softer inner radius (0.8x), so
+/// its `smoothstep` produces a soft-edged disc with no per-frame trig.
+/// A zero-length or non-finite direction disables the disc; colour
+/// components are clamped to `[0, 1]` like every other display colour
+/// in the uniform block. Uniform-only data: like fog, a sun change
+/// must not rebuild cached geometry.
+struct SunUniforms {
+    enabled: f32,
+    direction_cos_outer: [f32; 4],
+    color_cos_inner: [f32; 4],
+}
+
+fn sun_uniforms(sun: Option<&SunDesc>) -> SunUniforms {
+    let Some(desc) = sun else {
+        return SunUniforms {
+            enabled: 0.0,
+            direction_cos_outer: [0.0, 0.0, 1.0, 1.0],
+            color_cos_inner: [0.0, 0.0, 0.0, 1.0],
+        };
+    };
+    let direction = glam::Vec3::new(desc.direction[0], desc.direction[1], desc.direction[2]);
+    let length = direction.length();
+    if !length.is_finite() || length <= 1e-6 {
+        return SunUniforms {
+            enabled: 0.0,
+            direction_cos_outer: [0.0, 0.0, 1.0, 1.0],
+            color_cos_inner: [0.0, 0.0, 0.0, 1.0],
+        };
+    }
+    let direction = direction / length;
+    let size_deg = if desc.size.is_finite() {
+        desc.size.clamp(0.1, 10.0)
+    } else {
+        1.0
+    };
+    let outer_radius = (size_deg * 0.5).to_radians();
+    let inner_radius = outer_radius * 0.8;
+    SunUniforms {
+        enabled: 1.0,
+        direction_cos_outer: [direction.x, direction.y, direction.z, outer_radius.cos()],
+        color_cos_inner: [
+            sanitize_unit(desc.color[0]),
+            sanitize_unit(desc.color[1]),
+            sanitize_unit(desc.color[2]),
+            inner_radius.cos(),
+        ],
+    }
+}
+
+/// Linearize a `[0, 1]` depth-buffer value to a view-plane depth
+/// (distance along the camera forward axis) for the directx-style
+/// projection [`Camera::view_proj`] builds: `d = 0` maps to `znear`,
+/// `d = 1` to `zfar`. CPU mirror of `linearize_view_depth` in
+/// `water.wgsl`/`shader.wgsl`, for tests.
+#[cfg(test)]
+fn linearize_view_depth(depth01: f32, znear: f32, zfar: f32) -> f32 {
+    let znear = if znear.is_finite() && znear > 0.0 {
+        znear.max(1e-4)
+    } else {
+        0.1
+    };
+    let zfar = if zfar.is_finite() && zfar > znear {
+        zfar
+    } else {
+        znear + 1.0
+    };
+    let depth01 = if depth01.is_finite() {
+        depth01.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let denominator = zfar - depth01 * (zfar - znear);
+    ((znear * zfar) / denominator.max(1e-6)).clamp(znear, zfar)
+}
+
+/// Sanitized camera basis for the sun shader's view-ray reconstruction
+/// and the water shader's view depths: unit forward, unit right
+/// (`forward x up`, the physical screen-right for the right-handed
+/// Z-up world — e.g. looking down +X with up +Z gives right -Y, as the
+/// textured-quad tests observe), `tan(fov_y/2)` and aspect. Degenerate
+/// inputs (zero/non-finite forward, forward parallel to up) fall back
+/// to a finite orthonormal basis instead of propagating NaNs.
+fn camera_basis(camera: &Camera) -> (glam::Vec3, glam::Vec3, f32, f32) {
+    let sanitize_component = |value: f32| if value.is_finite() { value } else { 0.0 };
+    let raw_forward = glam::Vec3::new(
+        sanitize_component(camera.forward.x),
+        sanitize_component(camera.forward.y),
+        sanitize_component(camera.forward.z),
+    );
+    let forward = if raw_forward.length_squared() > 1e-12 {
+        raw_forward.normalize()
+    } else {
+        glam::Vec3::X
+    };
+    let raw_up = glam::Vec3::new(
+        sanitize_component(camera.up.x),
+        sanitize_component(camera.up.y),
+        sanitize_component(camera.up.z),
+    );
+    let mut right = forward.cross(raw_up);
+    if right.length_squared() <= 1e-12 {
+        // Forward parallel to up (or a zero up): any perpendicular.
+        right = forward.cross(glam::Vec3::Z);
+        if right.length_squared() <= 1e-12 {
+            right = forward.cross(glam::Vec3::X);
+        }
+    }
+    let right = if right.length_squared() > 1e-12 {
+        right.normalize()
+    } else {
+        glam::Vec3::NEG_Y
+    };
+    let tan_half_fovy = {
+        let value = (camera.fov_y_deg * 0.5).to_radians().tan();
+        if value.is_finite() && value > 0.0 {
+            value
+        } else {
+            1.0
+        }
+    };
+    let aspect = if camera.aspect.is_finite() && camera.aspect > 0.0 {
+        camera.aspect
+    } else {
+        1.0
+    };
+    (forward, right, tan_half_fovy, aspect)
+}
+
 /// CPU mirror of the shader fog factor (`apply_fog` in the WGSL files),
 /// for tests: linear factor scaled by max density, 0 when disabled or
 /// the density is 0, and a step at `end` for degenerate ranges.
@@ -327,6 +501,10 @@ pub struct Renderer {
     /// `min(adapter, device)` limit for texture dimensions, so a request is
     /// rejected here with an error instead of a validation panic in wgpu.
     max_texture_dimension_2d: u32,
+    /// Construction instant; `water_time` is its elapsed seconds (the
+    /// procedural ripple phase — wall-clock based, like noclip's
+    /// global time, and amplitude-small enough that tests are stable).
+    started: Instant,
 }
 
 /// Validate a requested readback size without touching the GPU.
@@ -376,6 +554,11 @@ struct BuiltPipelines {
     bind_group_layout: wgpu::BindGroupLayout,
     texture_bind_group_layout: wgpu::BindGroupLayout,
     sky_bind_group_layout: wgpu::BindGroupLayout,
+    /// Scene-colour/depth copy layout (M7b water): binding 0 = copied
+    /// colour texture, 1 = copied depth texture, 2 = clamp sampler.
+    /// Group 1 for the flat-water pipeline, group 2 for the textured
+    /// water pipeline.
+    water_copy_bind_group_layout: wgpu::BindGroupLayout,
     flat_pipeline: wgpu::RenderPipeline,
     textured_pipeline: wgpu::RenderPipeline,
     /// Flat translucent pass: `shader.wgsl::fs_translucent`, alpha blend.
@@ -389,6 +572,9 @@ struct BuiltPipelines {
     water_pipeline: wgpu::RenderPipeline,
     /// 2D sky cube: `sky.wgsl`, no depth write + `LessEqual`.
     sky_pipeline: wgpu::RenderPipeline,
+    /// Sun disc: `sun.wgsl` fullscreen triangle, additive, no depth
+    /// write + `LessEqual` (far plane only).
+    sun_pipeline: wgpu::RenderPipeline,
     /// Unit sky-cube corners (36 non-indexed vertices, `[-1, 1]^3`).
     sky_vertex_buffer: wgpu::Buffer,
 }
@@ -523,6 +709,46 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
         entries: &sky_entries,
     });
 
+    // Scene-copy layout (M7b water refraction): the copied main colour
+    // target (binding 0, float-filterable), the copied main depth
+    // target (binding 1, depth sample type — read with `textureLoad`),
+    // and a clamp sampler (binding 2, shared with the colour sample;
+    // depth loads ignore it). One layout object serves both the flat
+    // water pipeline (group 1) and the textured water pipeline
+    // (group 2), so a single per-frame bind group works for both.
+    let water_copy_bind_group_layout =
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("engine-render:water-copy-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
     let flat_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("engine-render:flat-pipeline-layout"),
         bind_group_layouts: &[Some(&bind_group_layout)],
@@ -536,6 +762,31 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
     let sky_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("engine-render:sky-pipeline-layout"),
         bind_group_layouts: &[Some(&bind_group_layout), Some(&sky_bind_group_layout)],
+        immediate_size: 0,
+    });
+    // Flat water (M7b): uniforms + scene copy only (the flat shader has
+    // no base/lightmap textures). Textured water adds the copy as
+    // group 2 after the usual texture group 1.
+    let flat_water_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("engine-render:flat-water-pipeline-layout"),
+        bind_group_layouts: &[
+            Some(&bind_group_layout),
+            Some(&water_copy_bind_group_layout),
+        ],
+        immediate_size: 0,
+    });
+    let water_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("engine-render:water-pipeline-layout"),
+        bind_group_layouts: &[
+            Some(&bind_group_layout),
+            Some(&texture_bind_group_layout),
+            Some(&water_copy_bind_group_layout),
+        ],
+        immediate_size: 0,
+    });
+    let sun_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("engine-render:sun-pipeline-layout"),
+        bind_group_layouts: &[Some(&bind_group_layout)],
         immediate_size: 0,
     });
 
@@ -554,6 +805,10 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
     let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("engine-render:sky"),
         source: wgpu::ShaderSource::Wgsl(include_str!("sky.wgsl").into()),
+    });
+    let sun_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("engine-render:sun"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("sun.wgsl").into()),
     });
 
     let flat_pipeline = make_pipeline(
@@ -603,7 +858,7 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
     let flat_water_pipeline = make_pipeline(
         device,
         "engine-render:flat-water-pipeline",
-        &flat_layout,
+        &flat_water_layout,
         &flat_shader,
         color_format,
         "fs_water",
@@ -614,7 +869,7 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
     let water_pipeline = make_pipeline(
         device,
         "engine-render:water-pipeline",
-        &textured_layout,
+        &water_layout,
         &water_shader,
         color_format,
         "fs_main",
@@ -623,6 +878,7 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
         wgpu::CompareFunction::LessEqual,
     );
     let sky_pipeline = make_sky_pipeline(device, &sky_layout, &sky_shader, color_format);
+    let sun_pipeline = make_sun_pipeline(device, &sun_layout, &sun_shader, color_format);
     let sky_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("engine-render:sky-cube"),
         contents: bytemuck::cast_slice(&sky_cube_vertices()),
@@ -633,6 +889,7 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
         bind_group_layout,
         texture_bind_group_layout,
         sky_bind_group_layout,
+        water_copy_bind_group_layout,
         flat_pipeline,
         textured_pipeline,
         flat_translucent_pipeline,
@@ -640,6 +897,7 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
         flat_water_pipeline,
         water_pipeline,
         sky_pipeline,
+        sun_pipeline,
         sky_vertex_buffer,
     }
 }
@@ -657,6 +915,22 @@ const ALPHA_BLEND: wgpu::BlendState = wgpu::BlendState {
     alpha: wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::One,
         dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
+
+/// Additive blend for the sun disc: the fragment already carries the
+/// soft-disc falloff in its colour, so constant factors (`One/One`)
+/// add it to whatever the sky pass left. Alpha is not composited.
+const ADDITIVE_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::Zero,
         operation: wgpu::BlendOperation::Add,
     },
 };
@@ -902,6 +1176,63 @@ fn make_sky_pipeline(
     })
 }
 
+/// Build the sun pipeline: a bufferless fullscreen triangle (the
+/// vertex shader synthesizes positions from `vertex_index` and sets
+/// clip z = w, so depth is exactly 1.0), additive blending, no depth
+/// write, `LessEqual` depth test — the disc only appears where the
+/// far plane / sky left depth untouched, never fogged (the shader has
+/// no fog term), and never occluding anything drawn later.
+fn make_sun_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    color_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("engine-render:sun-pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Cw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: 1,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: Some(ADDITIVE_BLEND),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 /// Shared texture sampler: linear min/mag/mipmap, repeat addressing,
 /// anisotropy 4 (wgpu clamps internally; all filters are linear, as
 /// anisotropy > 1 requires).
@@ -964,9 +1295,83 @@ fn make_depth_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::T
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: DEPTH_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        // COPY_SRC: M7b water refraction copies this target before
+        // sampling the copy (see `encode_scene`).
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
         texture_binding_view_dimension: None,
+    })
+}
+
+/// Create the M7b scene-copy targets at the main targets' size:
+/// a colour texture in the main target's format (so
+/// `copy_texture_to_texture` is format-compatible headless and
+/// windowed alike) and a depth texture, both `COPY_DST` +
+/// `TEXTURE_BINDING` only — they are never render attachments.
+fn make_scene_copy_textures(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    color_format: wgpu::TextureFormat,
+) -> (wgpu::Texture, wgpu::Texture) {
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let color = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("engine-render:scene-color-copy"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: color_format,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let depth = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("engine-render:scene-depth-copy"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    (color, depth)
+}
+
+/// Bind group for the scene-copy layout (group 1 of flat water /
+/// group 2 of textured water): copied colour view, copied depth view,
+/// and the clamp sampler (the lightmap sampler object serves here —
+/// clamp-to-edge linear is exactly what screen-space samples need).
+fn make_scene_copy_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    color_view: &wgpu::TextureView,
+    depth_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("engine-render:scene-copy"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(color_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(depth_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
     })
 }
 
@@ -979,8 +1384,13 @@ fn uniforms_for(
     lightmap_scale: f32,
     lighting_mode: LightingMode,
     fog: Option<&FogParams>,
+    sun: Option<&SunDesc>,
+    tonemap: Option<&TonemapDesc>,
+    water_time: f32,
 ) -> Uniforms {
     let fog = fog_uniforms(fog);
+    let sun = sun_uniforms(sun);
+    let (forward, right, tan_half_fovy, aspect) = camera_basis(camera);
     let sanitize_component = |value: f32| if value.is_finite() { value } else { 0.0 };
     Uniforms {
         view_proj: camera.view_proj().to_cols_array(),
@@ -999,6 +1409,24 @@ fn uniforms_for(
                 1000.0
             },
         ],
+        exposure_znear_water_time_sun_enabled: [
+            exposure_for(tonemap),
+            if camera.znear.is_finite() && camera.znear > 0.0 {
+                camera.znear
+            } else {
+                0.1
+            },
+            if water_time.is_finite() {
+                water_time.max(0.0)
+            } else {
+                0.0
+            },
+            sun.enabled,
+        ],
+        sun_direction_cos_outer: sun.direction_cos_outer,
+        sun_color_cos_inner: sun.color_cos_inner,
+        camera_forward_tan_half_fovy: [forward.x, forward.y, forward.z, tan_half_fovy],
+        camera_right_aspect: [right.x, right.y, right.z, aspect],
     }
 }
 
@@ -1033,6 +1461,7 @@ impl UniformCache {
     }
 
     /// Refresh the uniform contents for this frame (no recreation).
+    #[allow(clippy::too_many_arguments)]
     fn update(
         &self,
         queue: &wgpu::Queue,
@@ -1040,8 +1469,19 @@ impl UniformCache {
         lightmap_scale: f32,
         lighting_mode: LightingMode,
         fog: Option<&FogParams>,
+        sun: Option<&SunDesc>,
+        tonemap: Option<&TonemapDesc>,
+        water_time: f32,
     ) {
-        let uniforms = uniforms_for(camera, lightmap_scale, lighting_mode, fog);
+        let uniforms = uniforms_for(
+            camera,
+            lightmap_scale,
+            lighting_mode,
+            fog,
+            sun,
+            tonemap,
+            water_time,
+        );
         queue.write_buffer(
             &self.buffer,
             0,
@@ -1281,7 +1721,10 @@ fn make_sky_bind_group(
 /// allocation).
 /// Fog is deliberately absent: it is uniform-only data rewritten per
 /// frame, so fog-value changes update pixels without rebuilding any
-/// cached texture/geometry (M7 requirement). The 3D-sky fields of
+/// cached texture/geometry (M7 requirement). The M7b sun and tonemap
+/// descriptors are absent for the same reason: both ride in the
+/// camera uniform block (`sun_uniforms`/`exposure_for`), so toggling
+/// or retuning them must not rebuild geometry either. The 3D-sky fields of
 /// `SkyDesc` (`scale`/`camera`/`chunks`) are not consumed by the M7
 /// renderer and stay out of the signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1777,42 +2220,201 @@ impl SceneCache {
 /// opaque chunks carry 0 = disabled and flat chunks ignore the
 /// attribute. Chunks whose cached geometry slot is `None` (empty or
 /// out-of-bounds indices at build time) are skipped.
-fn draw_chunks(
-    pass: &mut wgpu::RenderPass<'_>,
+/// The M7b scene-copy targets for one frame's water pass (see
+/// [`encode_scene`]): the destination colour/depth textures and the
+/// bind group sampling them.
+struct SceneCopyTargets<'a> {
+    color: &'a wgpu::Texture,
+    depth: &'a wgpu::Texture,
+    bind_group: &'a wgpu::BindGroup,
+}
+
+/// Encode the whole frame for both entry points: pass 1 draws opaque
+/// chunks, the sky cube and the sun disc; the colour and depth
+/// targets are then copied (only when a water chunk exists, so plain
+/// scenes pay no copy); pass 2 (`Load`) draws water back-to-front
+/// sampling the copies, then the remaining translucent chunks
+/// back-to-front. This is the pass ordering noclip's indirect pass
+/// uses (opaque resolved, then indirect/refract, then translucent),
+/// which is what keeps water from sampling itself: the copies hold
+/// only opaque+sky+sun, and translucent glass never refracts either
+/// (documented simplification — glass-over-water ordering within the
+/// translucent class is by class, then by centroid distance, not a
+/// single interleaved sort as in M7).
+///
+/// `zip` in the draw helpers pairs each chunk with its cached
+/// buffers; the lengths match whenever `ensure` ran against this
+/// scene (both render entry points guarantee that before drawing).
+/// A chunk takes the textured pipeline only when its `texture` index
+/// is in range, that texture uploaded successfully, and the cache
+/// built a bind group for its (texture, page) pair; otherwise it
+/// takes the flat pipeline with its debug colour. Lightmap/alpha-test
+/// and skip rules are as documented on [`draw_one_chunk`].
+#[allow(clippy::too_many_arguments)]
+fn encode_scene(
+    encoder: &mut wgpu::CommandEncoder,
     scene: &RenderScene,
     camera: &Camera,
     uniforms: &UniformCache,
     pipelines: &BuiltPipelines,
     cache: &SceneCache,
+    color_texture: &wgpu::Texture,
+    color_view: &wgpu::TextureView,
+    depth_texture: &wgpu::Texture,
+    depth_view: &wgpu::TextureView,
+    scene_copy: Option<SceneCopyTargets<'_>>,
 ) {
-    // `zip` pairs each chunk with its cached buffers; the lengths
-    // match whenever `ensure` ran against this scene (both render
-    // entry points guarantee that before drawing).
-    // Pass order (M7, one render pass): opaque chunks first (depth
-    // writing), then the 2D sky cube (`LessEqual` at the far plane,
-    // so it only paints untouched pixels and is itself never fogged),
-    // then translucent + water back-to-front by chunk-centroid
-    // distance (cheapest correct-enough painter's sort for overlays
-    // and glass). Water chunks take the water pipelines regardless of
-    // their `translucent` flag.
-    let mut translucent: Vec<(usize, f32)> = Vec::new();
-    for (index, (chunk, buffers)) in scene.chunks.iter().zip(cache.geometry.iter()).enumerate() {
+    let has_water = scene
+        .chunks
+        .iter()
+        .any(|chunk| chunk.surface == SurfaceKind::Water);
+    let has_translucent = scene
+        .chunks
+        .iter()
+        .any(|chunk| chunk.translucent && chunk.surface != SurfaceKind::Water);
+
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("engine-render:main"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        draw_opaque_sky_sun(&mut pass, scene, uniforms, pipelines, cache);
+    }
+
+    // Scene-colour/depth copy for water refraction. Skipped when the
+    // scene has no water (the common case) so translucent-only and
+    // opaque frames never pay the copy bandwidth.
+    let copy_bind_group = match (has_water, scene_copy) {
+        (true, Some(targets)) => {
+            let extent = targets.color.size();
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: color_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: targets.color,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                extent,
+            );
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: depth_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: targets.depth,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                extent,
+            );
+            Some(targets.bind_group)
+        }
+        _ => None,
+    };
+
+    if has_water || has_translucent {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("engine-render:translucent"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        if has_water {
+            if let Some(bind_group) = copy_bind_group {
+                draw_sorted_chunks(
+                    &mut pass,
+                    scene,
+                    camera,
+                    uniforms,
+                    pipelines,
+                    cache,
+                    true,
+                    Some(bind_group),
+                );
+            }
+        }
+        if has_translucent {
+            draw_sorted_chunks(
+                &mut pass, scene, camera, uniforms, pipelines, cache, false, None,
+            );
+        }
+    }
+}
+
+/// Pass 1: opaque chunks (depth-writing), then the 2D sky cube
+/// (`LessEqual` at the far plane, never fogged), then the sun disc
+/// (additive, far-plane depth only, never fogged) when the scene's
+/// sanitized sun is enabled.
+fn draw_opaque_sky_sun(
+    pass: &mut wgpu::RenderPass<'_>,
+    scene: &RenderScene,
+    uniforms: &UniformCache,
+    pipelines: &BuiltPipelines,
+    cache: &SceneCache,
+) {
+    for (chunk, buffers) in scene.chunks.iter().zip(cache.geometry.iter()) {
         if buffers.is_none() {
             continue;
         }
         if chunk.translucent || chunk.surface == SurfaceKind::Water {
-            translucent.push((index, chunk_centroid_distance2(chunk, camera.eye)));
-        } else {
-            draw_one_chunk(
-                pass,
-                chunk,
-                buffers.as_ref(),
-                uniforms,
-                pipelines,
-                cache,
-                false,
-            );
+            continue;
         }
+        draw_one_chunk(
+            pass,
+            chunk,
+            buffers.as_ref(),
+            uniforms,
+            pipelines,
+            cache,
+            false,
+            None,
+        );
     }
 
     if let Some(sky_bind_group) = &cache.sky_bind_group {
@@ -1823,13 +2425,63 @@ fn draw_chunks(
         pass.draw(0..36, 0..1);
     }
 
-    translucent.sort_by(|a, b| b.1.total_cmp(&a.1));
-    for (index, _) in translucent {
+    if sun_uniforms(scene.sun.as_ref()).enabled > 0.5 {
+        // Bufferless fullscreen triangle; the vertex shader derives
+        // positions from `vertex_index` at clip z = w (depth exactly
+        // 1.0), so the `LessEqual` test passes only over sky/clear.
+        pass.set_bind_group(0, &uniforms.bind_group, &[]);
+        pass.set_pipeline(&pipelines.sun_pipeline);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+/// Pass-2 helper: draw one translucent class back-to-front by
+/// chunk-centroid distance (the cheapest correct-enough painter's
+/// sort for overlays and glass). `water = true` selects water chunks
+/// (with the scene-copy bind group); `false` selects the remaining
+/// translucent chunks. Water chunks take the water pipelines
+/// regardless of their `translucent` flag.
+#[allow(clippy::too_many_arguments)]
+fn draw_sorted_chunks(
+    pass: &mut wgpu::RenderPass<'_>,
+    scene: &RenderScene,
+    camera: &Camera,
+    uniforms: &UniformCache,
+    pipelines: &BuiltPipelines,
+    cache: &SceneCache,
+    water: bool,
+    scene_copy_bind_group: Option<&wgpu::BindGroup>,
+) {
+    let mut order: Vec<(usize, f32)> = Vec::new();
+    for (index, (chunk, buffers)) in scene.chunks.iter().zip(cache.geometry.iter()).enumerate() {
+        if buffers.is_none() {
+            continue;
+        }
+        let selected = if water {
+            chunk.surface == SurfaceKind::Water
+        } else {
+            chunk.translucent && chunk.surface != SurfaceKind::Water
+        };
+        if selected {
+            order.push((index, chunk_centroid_distance2(chunk, camera.eye)));
+        }
+    }
+    order.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for (index, _) in order {
         let chunk = &scene.chunks[index];
         let Some(buffers) = cache.geometry[index].as_ref() else {
             continue;
         };
-        draw_one_chunk(pass, chunk, Some(buffers), uniforms, pipelines, cache, true);
+        draw_one_chunk(
+            pass,
+            chunk,
+            Some(buffers),
+            uniforms,
+            pipelines,
+            cache,
+            true,
+            scene_copy_bind_group,
+        );
     }
 }
 
@@ -1852,6 +2504,7 @@ fn chunk_centroid_distance2(chunk: &MeshChunk, eye: glam::Vec3) -> f32 {
 /// Draw one chunk with the pipeline variant for its pass class. In the
 /// translucent pass (`translucent_pass = true`), water surface wins
 /// over the plain translucent flag; outside it the chunk is opaque.
+#[allow(clippy::too_many_arguments)]
 fn draw_one_chunk(
     pass: &mut wgpu::RenderPass<'_>,
     chunk: &MeshChunk,
@@ -1860,6 +2513,7 @@ fn draw_one_chunk(
     pipelines: &BuiltPipelines,
     cache: &SceneCache,
     translucent_pass: bool,
+    scene_copy_bind_group: Option<&wgpu::BindGroup>,
 ) {
     let Some(buffers) = buffers else {
         return;
@@ -1881,9 +2535,15 @@ fn draw_one_chunk(
         (true, _, Some(bind_group)) => {
             pass.set_pipeline(&pipelines.water_pipeline);
             pass.set_bind_group(1, bind_group, &[]);
+            if let Some(copy) = scene_copy_bind_group {
+                pass.set_bind_group(2, copy, &[]);
+            }
         }
         (true, _, None) => {
             pass.set_pipeline(&pipelines.flat_water_pipeline);
+            if let Some(copy) = scene_copy_bind_group {
+                pass.set_bind_group(1, copy, &[]);
+            }
         }
         (false, true, Some(bind_group)) => {
             pass.set_pipeline(&pipelines.textured_translucent_pipeline);
@@ -1959,6 +2619,7 @@ impl Renderer {
             lightmap_scale: DEFAULT_LIGHTMAP_SCALE,
             lighting_mode: DEFAULT_LIGHTING_MODE,
             max_texture_dimension_2d,
+            started: Instant::now(),
         })
     }
 
@@ -2090,7 +2751,38 @@ impl Renderer {
             self.lightmap_scale,
             self.lighting_mode,
             scene.fog.as_ref(),
+            scene.sun.as_ref(),
+            scene.tonemap.as_ref(),
+            self.started.elapsed().as_secs_f32(),
         );
+
+        // M7b scene copies exist only for water scenes (the headless
+        // colour/depth targets are already recreated per call, so the
+        // copies simply join them; the bind group is per-call here).
+        let has_water = scene
+            .chunks
+            .iter()
+            .any(|chunk| chunk.surface == SurfaceKind::Water);
+        let (copy_color, copy_depth, copy_bind_group) = if has_water {
+            let (color, depth) =
+                make_scene_copy_textures(&self.device, width, height, COLOR_FORMAT);
+            let layout = self
+                .pipelines
+                .get(self.color_format)
+                .expect("pipelines for the target format are built at construction")
+                .water_copy_bind_group_layout
+                .clone();
+            let bind_group = make_scene_copy_bind_group(
+                &self.device,
+                &layout,
+                &color.create_view(&wgpu::TextureViewDescriptor::default()),
+                &depth.create_view(&wgpu::TextureViewDescriptor::default()),
+                &self.lightmap_sampler,
+            );
+            (Some(color), Some(depth), Some(bind_group))
+        } else {
+            (None, None, None)
+        };
 
         let mut encoder = self
             .device
@@ -2099,41 +2791,30 @@ impl Renderer {
             });
 
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("engine-render:main"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &color_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
+            let scene_copy = match (&copy_color, &copy_depth, &copy_bind_group) {
+                (Some(color), Some(depth), Some(bind_group)) => Some(SceneCopyTargets {
+                    color,
+                    depth,
+                    bind_group,
                 }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
+                _ => None,
+            };
             let built_pipelines = self
                 .pipelines
                 .get(self.color_format)
                 .expect("pipelines for the target format are built at construction");
-            draw_chunks(
-                &mut pass,
+            encode_scene(
+                &mut encoder,
                 scene,
                 camera,
                 &self.uniforms,
                 built_pipelines,
                 &self.cache,
+                &color_texture,
+                &color_view,
+                &depth_texture,
+                &depth_view,
+                scene_copy,
             );
         }
 
@@ -2245,6 +2926,13 @@ pub struct WindowRenderer {
     lighting_mode: LightingMode,
     config: wgpu::SurfaceConfiguration,
     depth_texture: Option<wgpu::Texture>,
+    /// M7b water scene copies at the current surface size (created on
+    /// first water frame and on resize; `None` otherwise).
+    scene_color_texture: Option<wgpu::Texture>,
+    scene_depth_texture: Option<wgpu::Texture>,
+    scene_copy_bind_group: Option<wgpu::BindGroup>,
+    /// Construction instant for the water ripple `water_time` uniform.
+    started: Instant,
 }
 
 impl WindowRenderer {
@@ -2307,7 +2995,10 @@ impl WindowRenderer {
             .unwrap_or(wgpu::CompositeAlphaMode::Auto);
 
         let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            // COPY_SRC so the M7b water pass can copy the presented
+            // target into the scene-colour copy (`encode_scene` only
+            // issues that copy when the scene has water).
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width,
@@ -2356,6 +3047,10 @@ impl WindowRenderer {
             lighting_mode: DEFAULT_LIGHTING_MODE,
             config,
             depth_texture: Some(depth_texture),
+            scene_color_texture: None,
+            scene_depth_texture: None,
+            scene_copy_bind_group: None,
+            started: Instant::now(),
         })
     }
 
@@ -2460,6 +3155,53 @@ impl WindowRenderer {
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
         self.depth_texture = Some(make_depth_texture(&self.device, width, height));
+        // Scene copies are size-keyed too; recreate them lazily on the
+        // next water frame (`ensure_scene_copy_targets`).
+        self.scene_color_texture = None;
+        self.scene_depth_texture = None;
+        self.scene_copy_bind_group = None;
+    }
+
+    /// Create the M7b scene-colour/depth copies (and their bind group)
+    /// at the current surface size if they are stale. Called only for
+    /// water scenes, so non-water frames never allocate them.
+    fn ensure_scene_copy_targets(&mut self) {
+        let stale = match (&self.scene_color_texture, &self.scene_depth_texture) {
+            (Some(color), Some(depth)) => {
+                let (cs, ds) = (color.size(), depth.size());
+                cs.width != self.config.width
+                    || cs.height != self.config.height
+                    || ds.width != self.config.width
+                    || ds.height != self.config.height
+                    || self.scene_copy_bind_group.is_none()
+            }
+            _ => true,
+        };
+        if !stale {
+            return;
+        }
+        let (color, depth) = make_scene_copy_textures(
+            &self.device,
+            self.config.width.max(1),
+            self.config.height.max(1),
+            self.color_format,
+        );
+        let layout = self
+            .pipelines
+            .get(self.color_format)
+            .expect("pipelines for the target format are built at construction")
+            .water_copy_bind_group_layout
+            .clone();
+        let bind_group = make_scene_copy_bind_group(
+            &self.device,
+            &layout,
+            &color.create_view(&wgpu::TextureViewDescriptor::default()),
+            &depth.create_view(&wgpu::TextureViewDescriptor::default()),
+            &self.lightmap_sampler,
+        );
+        self.scene_color_texture = Some(color);
+        self.scene_depth_texture = Some(depth);
+        self.scene_copy_bind_group = Some(bind_group);
     }
 
     fn ensure_depth_texture(&mut self) {
@@ -2544,7 +3286,18 @@ impl WindowRenderer {
             self.lightmap_scale,
             self.lighting_mode,
             scene.fog.as_ref(),
+            scene.sun.as_ref(),
+            scene.tonemap.as_ref(),
+            self.started.elapsed().as_secs_f32(),
         );
+
+        let has_water = scene
+            .chunks
+            .iter()
+            .any(|chunk| chunk.surface == SurfaceKind::Water);
+        if has_water {
+            self.ensure_scene_copy_targets();
+        }
 
         let mut encoder = self
             .device
@@ -2553,41 +3306,38 @@ impl WindowRenderer {
             });
 
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("engine-render:main"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &color_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
+            let scene_copy = match (
+                &self.scene_color_texture,
+                &self.scene_depth_texture,
+                &self.scene_copy_bind_group,
+            ) {
+                (Some(color), Some(depth), Some(bind_group)) if has_water => {
+                    Some(SceneCopyTargets {
+                        color,
+                        depth,
+                        bind_group,
+                    })
+                }
+                _ => None,
+            };
             let built_pipelines = self
                 .pipelines
                 .get(self.color_format)
                 .expect("pipelines for the target format are built at construction");
-            draw_chunks(
-                &mut pass,
+            encode_scene(
+                &mut encoder,
                 scene,
                 camera,
                 &self.uniforms,
                 built_pipelines,
                 &self.cache,
+                &frame.texture,
+                &color_view,
+                self.depth_texture
+                    .as_ref()
+                    .expect("depth texture ensured above"),
+                &depth_view,
+                scene_copy,
             );
         }
 
@@ -2608,7 +3358,8 @@ impl WindowRenderer {
 mod tests {
     use super::*;
     use engine_core::scene::{
-        Camera, FogParams, LightmapPage, MeshChunk, RenderScene, SkyDesc, SurfaceKind, TextureData,
+        Camera, FogParams, LightmapPage, MeshChunk, RenderScene, SkyDesc, SunDesc, SurfaceKind,
+        TextureData, TonemapDesc,
     };
     use glam::Vec3;
 
@@ -4006,7 +4757,7 @@ mod tests {
             "degenerate range, at end"
         );
 
-        assert_eq!(size_of::<Uniforms>(), 112, "WGSL uniform struct size");
+        assert_eq!(size_of::<Uniforms>(), 192, "WGSL uniform struct size");
 
         let camera = camera_looking_plus_x();
         let disabled = uniforms_for(
@@ -4014,6 +4765,9 @@ mod tests {
             2.0,
             LightingMode::GammaSpace,
             Some(&fog_params(false, [0.0, 0.0, 0.0], 0.0, 10.0)),
+            None,
+            None,
+            0.0,
         );
         assert_eq!(
             disabled.fog_color_max_density[3], 0.0,
@@ -4030,12 +4784,23 @@ mod tests {
                 end: 110.0,
                 max_density: 2.0,
             }),
+            None,
+            None,
+            0.0,
         );
         assert_eq!(enabled.fog_color_max_density, [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(enabled.fog_start, 10.0);
         assert_eq!(enabled.fog_end, 110.0);
         assert_eq!(enabled.camera_eye_zfar, [0.0, 0.0, 0.0, 1000.0]);
-        let none = uniforms_for(&camera, 2.0, LightingMode::GammaSpace, None);
+        let none = uniforms_for(
+            &camera,
+            2.0,
+            LightingMode::GammaSpace,
+            None,
+            None,
+            None,
+            0.0,
+        );
         assert_eq!(none.fog_color_max_density[3], 0.0, "no fog -> density 0");
     }
 
@@ -4303,7 +5068,15 @@ mod tests {
         };
         check(&mut renderer, Vec3::X, Vec3::Z, "rt (+X, up +Z)");
         check(&mut renderer, Vec3::NEG_X, Vec3::Z, "lf (-X, up +Z)");
-        check(&mut renderer, Vec3::Z, Vec3::Y, "up (+Z, up +Y)");
+        check(&mut renderer, Vec3::Y, Vec3::Z, "bk (+Y, up +Z)");
+        check(&mut renderer, Vec3::NEG_Y, Vec3::Z, "ft (-Y, up +Z)");
+        // M7b seam fix (noclip plane bases): the up face's screen-up is
+        // -X and the dn face's is +X, NOT the naive face-centred
+        // choices (+Y for both) the old shader used. Viewing each face
+        // with its true basis as camera up must show the label
+        // unmirrored (TL red / TR green / BL blue / BR white).
+        check(&mut renderer, Vec3::Z, Vec3::NEG_X, "up (+Z, up -X)");
+        check(&mut renderer, Vec3::NEG_Z, Vec3::X, "dn (-Z, up +X)");
     }
 
     #[test]
@@ -4403,7 +5176,7 @@ mod tests {
     }
 
     #[test]
-    fn water_renders_in_alpha_band_and_tolerates_missing_sky_faces() {
+    fn water_refracts_scene_copy_and_tolerates_missing_sky_faces() {
         let Some(mut renderer) = try_renderer() else {
             return;
         };
@@ -4411,7 +5184,10 @@ mod tests {
 
         // Textured water (surface=Water, translucent flag left false)
         // over a blue backdrop, with a sky whose faces are all None:
-        // must render (no panic) at alpha ~0.65 facing the camera.
+        // must render (no panic). M7b: the water samples the scene
+        // copy, so the blue backdrop shows through tinted at alpha
+        // 0.85 — strongly blue, NOT the old M7 white fresnel blend
+        // and NOT black.
         let mut water = quad_at(10.0, 5.0, [1.0, 1.0, 1.0], quad_uvs(), Some(0));
         water.surface = SurfaceKind::Water;
         let scene = RenderScene {
@@ -4428,11 +5204,15 @@ mod tests {
             .expect("water render should succeed");
         let px = center(&image);
         assert!(
-            (170..=240).contains(&px[0]) && px[2] > 200,
-            "facing water should blend ~0.65 white over blue (not opaque, not invisible), got {px:?}"
+            px[2] > 180 && px[0] < 100,
+            "facing water should refract the blue backdrop (visible, tinted, not black/white), got {px:?}"
+        );
+        assert!(
+            px[2] > 120,
+            "refracted backdrop must not go black, got {px:?}"
         );
 
-        // Flat water (no texture) takes the same alpha band.
+        // Flat water (no texture) refracts the same way.
         let mut flat_water = quad_at(10.0, 5.0, [1.0, 1.0, 1.0], Vec::new(), None);
         flat_water.surface = SurfaceKind::Water;
         let scene = RenderScene {
@@ -4447,8 +5227,8 @@ mod tests {
             .expect("flat water render should succeed");
         let px = center(&image);
         assert!(
-            (170..=240).contains(&px[0]) && px[2] > 200,
-            "flat facing water should blend ~0.65 white over blue, got {px:?}"
+            px[2] > 180 && px[0] < 100,
+            "flat facing water should refract the blue backdrop, got {px:?}"
         );
     }
 
@@ -4595,5 +5375,305 @@ mod tests {
                 "{label}: should show the red base unchanged, got {px:?}"
             );
         }
+    }
+
+    // ---------- M7b: sun disc / tonemap exposure / sky seam ----------
+
+    /// Pure-CPU: exposure sanitizing (None/non-finite -> 1.0, clamp
+    /// 0.1..10), sun sanitizing (direction normalized, size clamped
+    /// to a 0.1..10 degree diameter, degenerate direction disabled),
+    /// the depth linearisation endpoints, and sun/tonemap staying out
+    /// of the scene signature (uniform-only, no geometry rebuild).
+    #[test]
+    fn sun_tonemap_sanitize_and_depth_linearize_like_the_shaders() {
+        let tonemap = |exposure: f32| TonemapDesc {
+            exposure,
+            percent_target: 0.6,
+            min_log_lum: -2.0,
+            max_log_lum: 2.0,
+            rate: 1.0,
+        };
+        assert_eq!(exposure_for(None), 1.0);
+        assert_eq!(exposure_for(Some(&tonemap(2.0))), 2.0);
+        assert_eq!(exposure_for(Some(&tonemap(100.0))), 10.0, "clamped high");
+        assert_eq!(exposure_for(Some(&tonemap(0.001))), 0.1, "clamped low");
+        assert_eq!(exposure_for(Some(&tonemap(f32::NAN))), 1.0);
+        assert_eq!(exposure_for(Some(&tonemap(f32::INFINITY))), 1.0);
+
+        let sun = SunDesc {
+            direction: [2.0, 0.0, 0.0],
+            color: [1.0, 0.5, -1.0],
+            size: 4.0,
+        };
+        let uniforms = sun_uniforms(Some(&sun));
+        assert_eq!(uniforms.enabled, 1.0);
+        assert_eq!(uniforms.direction_cos_outer[0], 1.0, "direction normalized");
+        // 4-degree diameter -> 2-degree outer radius, 1.6-degree inner.
+        assert!((uniforms.direction_cos_outer[3] - 2.0f32.to_radians().cos()).abs() < 1e-6);
+        assert!((uniforms.color_cos_inner[3] - 1.6f32.to_radians().cos()).abs() < 1e-6);
+        assert_eq!(uniforms.color_cos_inner[2], 0.0, "colour clamped to [0,1]");
+
+        let huge = sun_uniforms(Some(&SunDesc { size: 90.0, ..sun }));
+        assert!(
+            (huge.direction_cos_outer[3] - 5.0f32.to_radians().cos()).abs() < 1e-6,
+            "size clamped to a 10-degree diameter"
+        );
+        assert_eq!(
+            sun_uniforms(Some(&SunDesc {
+                direction: [0.0, 0.0, 0.0],
+                ..sun
+            }))
+            .enabled,
+            0.0,
+            "zero direction disables the disc"
+        );
+        assert_eq!(sun_uniforms(None).enabled, 0.0);
+
+        // Depth linearisation: 0 -> znear, 1 -> zfar, monotone between.
+        assert!((linearize_view_depth(0.0, 0.1, 1000.0) - 0.1).abs() < 1e-5);
+        assert!((linearize_view_depth(1.0, 0.1, 1000.0) - 1000.0).abs() < 1e-3);
+        let mid = linearize_view_depth(0.5, 0.1, 1000.0);
+        assert!(mid > 0.1 && mid < 1000.0, "mid depth {mid} inside range");
+
+        // Sun/tonemap are uniform-only data: neither may enter the
+        // signature (fog-style no-rebuild guarantee).
+        let base = RenderScene {
+            chunks: vec![triangle_at(10.0, 3.0, [1.0, 0.0, 0.0])],
+            ..Default::default()
+        };
+        let signature = scene_signature(&base);
+        let mut with_sun = base.clone();
+        with_sun.sun = Some(sun);
+        with_sun.tonemap = Some(tonemap(2.0));
+        assert_eq!(
+            signature,
+            scene_signature(&with_sun),
+            "sun/tonemap changes must not rebuild the cache"
+        );
+    }
+
+    /// GPU: red sun disc centered when looking at it, absent when
+    /// looking away, offset to the expected screen position for a
+    /// tilted direction, and occluded by opaque geometry.
+    #[test]
+    fn sun_disc_visible_at_expected_position_and_absent_looking_away() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let make_scene = |direction: [f32; 3]| RenderScene {
+            sun: Some(SunDesc {
+                direction,
+                color: [1.0, 0.0, 0.0],
+                size: 10.0,
+            }),
+            ..Default::default()
+        };
+
+        // Baseline: no sun -> clear colour at the centre.
+        let baseline = renderer
+            .render_rgba(
+                &RenderScene::default(),
+                &camera_looking_plus_x(),
+                SIZE,
+                SIZE,
+            )
+            .expect("baseline render should succeed");
+        let clear = center(&baseline);
+
+        // Looking straight at the sun (+X): centre gains strong red.
+        let image = renderer
+            .render_rgba(
+                &make_scene([1.0, 0.0, 0.0]),
+                &camera_looking_plus_x(),
+                SIZE,
+                SIZE,
+            )
+            .expect("sun render should succeed");
+        let px = center(&image);
+        assert!(
+            px[0] > clear[0] + 60 && px[0] > 180,
+            "sun disc should add red at the centre, got {px:?} over clear {clear:?}"
+        );
+        assert!(
+            px[1] < 120 && px[2] < 160,
+            "red sun over blue-grey clear should stay red-dominant, got {px:?}"
+        );
+
+        // Corner stays clear (disc is ~11 px across at 10 degrees).
+        let corner = pixel(&image, 0, 0);
+        assert_eq!(corner, clear, "sun corner should stay at the clear colour");
+
+        // Looking away (-X): additive zero everywhere -> exact clear.
+        let away = renderer
+            .render_rgba(
+                &make_scene([1.0, 0.0, 0.0]),
+                &test_camera(Vec3::NEG_X),
+                SIZE,
+                SIZE,
+            )
+            .expect("looking-away render should succeed");
+        assert_eq!(center(&away), clear, "sun behind the camera must be absent");
+
+        // Tilted sun: direction (1, -0.18, 0.18) normalizes to a ray
+        // whose screen-right component is +0.18 (right is -Y when
+        // looking down +X) and screen-up +0.18, i.e. NDC about
+        // (+0.30, +0.30) -> pixel about (42, 22). That pixel should be
+        // sun-red while the centre (about 14 px from the disc centre,
+        // outside its ~5-degree radius) is not.
+        let tilted = renderer
+            .render_rgba(
+                &make_scene([1.0, -0.18, 0.18]),
+                &camera_looking_plus_x(),
+                SIZE,
+                SIZE,
+            )
+            .expect("tilted sun render should succeed");
+        let spot = pixel(&tilted, 42, 22);
+        assert!(
+            spot[0] > 160 && spot[0] > spot[2] + 40,
+            "tilted sun should be at pixel ~(42,22), got {spot:?}"
+        );
+        let centre = center(&tilted);
+        assert!(
+            centre[0] < spot[0],
+            "centre should be off-disc for the tilted sun: centre {centre:?} vs spot {spot:?}"
+        );
+
+        // Occlusion: an opaque black triangle in front hides the disc
+        // at the centre (far-plane-only depth test).
+        let mut occluded = make_scene([1.0, 0.0, 0.0]);
+        occluded.chunks = vec![triangle_at(10.0, 3.0, [0.0, 0.0, 0.0])];
+        let image = renderer
+            .render_rgba(&occluded, &camera_looking_plus_x(), SIZE, SIZE)
+            .expect("occluded sun render should succeed");
+        let px = center(&image);
+        assert!(
+            px.iter().take(3).all(|&v| v < 40),
+            "opaque geometry must occlude the sun disc, centre = {px:?}"
+        );
+    }
+
+    /// GPU: exposure 2.0 doubles linear brightness and 0.5 halves it
+    /// (mid-grey flat quad, decoded back to linear), with no geometry
+    /// rebuild between the three renders.
+    #[test]
+    fn exposure_doubles_and_halves_linear_brightness_without_rebuild() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let make_scene = |exposure: Option<f32>| RenderScene {
+            chunks: vec![quad_at(10.0, 5.0, [0.25, 0.25, 0.25], Vec::new(), None)],
+            tonemap: exposure.map(|exposure| TonemapDesc {
+                exposure,
+                percent_target: 0.6,
+                min_log_lum: 0.0,
+                max_log_lum: 0.0,
+                rate: 0.0,
+            }),
+            ..Default::default()
+        };
+
+        let base_image = renderer
+            .render_rgba(&make_scene(None), &camera, SIZE, SIZE)
+            .expect("no-tonemap render should succeed");
+        let base = centre_linear(&base_image);
+        assert!(
+            (0.20..=0.30).contains(&base),
+            "unexposed 0.25 quad should read ~0.25 linear, got {base}"
+        );
+        assert_eq!(renderer.geometry_rebuilds(), 1);
+
+        let image2x = renderer
+            .render_rgba(&make_scene(Some(2.0)), &camera, SIZE, SIZE)
+            .expect("exposure-2 render should succeed");
+        let doubled = centre_linear(&image2x);
+        let ratio2 = doubled / base;
+        assert!(
+            (1.7..=2.3).contains(&ratio2),
+            "exposure 2.0 should double linear brightness, got ratio {ratio2} (base {base}, doubled {doubled})"
+        );
+
+        let image_half = renderer
+            .render_rgba(&make_scene(Some(0.5)), &camera, SIZE, SIZE)
+            .expect("exposure-0.5 render should succeed");
+        let halved = centre_linear(&image_half);
+        let ratio_half = halved / base;
+        assert!(
+            (0.35..=0.65).contains(&ratio_half),
+            "exposure 0.5 should halve linear brightness, got ratio {ratio_half} (base {base}, halved {halved})"
+        );
+
+        assert_eq!(
+            renderer.geometry_rebuilds(),
+            1,
+            "tonemap-only changes must not rebuild geometry"
+        );
+    }
+
+    /// GPU: sky top-edge seam. Camera pitched 45 degrees up from the
+    /// back face (+Y toward +Z, up rotating +Z toward -Y) puts the
+    /// bk/up cube edge through the screen centre. Just below the edge
+    /// on the left is bk's top-left quadrant (red); just above it must
+    /// be up's top-left quadrant (also red) with the corrected bases —
+    /// the old rotated up basis sampled its top-RIGHT quadrant (green)
+    /// there, mirroring the seam. On the right, just above the edge
+    /// is up's bottom-LEFT quadrant (blue): bk's top-right corner
+    /// (1,1,1) is up's bottom-left corner, which is the corner
+    /// correspondence the old code got wrong (it showed red there).
+    #[test]
+    fn sky_top_edge_seam_lines_up_between_back_and_up_faces() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let textures: Vec<TextureData> = (0..6)
+            .map(|i| labelled_texture(&format!("sky-seam-{i}")))
+            .collect();
+        let scene = RenderScene {
+            textures,
+            sky: Some(sky_with_faces([
+                Some(0),
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(5),
+            ])),
+            ..Default::default()
+        };
+        let forward = Vec3::new(0.0, 1.0, 1.0).normalize();
+        let up = Vec3::new(0.0, -1.0, 1.0).normalize();
+        let image = renderer
+            .render_rgba(&scene, &camera_with(forward, up), SIZE, SIZE)
+            .expect("seam render should succeed");
+        // Sample at x = 16/48 (well inside each quadrant, away from the
+        // u = 0.5 texel blend at the centre column), rows 28/36
+        // straddling the centre-row edge crossing.
+
+        // Left of centre, straddling the edge (rows 28 above / 36
+        // below the centre row 32, column 16 left of centre).
+        let below_left = pixel(&image, 16, 36);
+        assert!(
+            below_left[0] > 180 && below_left[1] < 80 && below_left[2] < 80,
+            "below-left of the top edge should be bk TL (red), got {below_left:?}"
+        );
+        let above_left = pixel(&image, 16, 28);
+        assert!(
+            above_left[0] > 180 && above_left[1] < 80 && above_left[2] < 80,
+            "above-left of the top edge should continue as up TL (red), not mirror to green, got {above_left:?}"
+        );
+
+        // Right of centre straddling the edge: below is bk TR (green),
+        // above is up BL (blue) by corner correspondence.
+        let below_right = pixel(&image, 48, 36);
+        assert!(
+            below_right[1] > 180 && below_right[0] < 80 && below_right[2] < 80,
+            "below-right of the top edge should be bk TR (green), got {below_right:?}"
+        );
+        let above_right = pixel(&image, 48, 28);
+        assert!(
+            above_right[2] > 180 && above_right[0] < 80 && above_right[1] < 80,
+            "above-right of the top edge should be up BL (blue) by corner correspondence, got {above_right:?}"
+        );
     }
 }

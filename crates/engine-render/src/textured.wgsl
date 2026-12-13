@@ -54,6 +54,18 @@ struct Uniforms {
     fog_max_density: f32,
     camera_eye: vec3<f32>,
     zfar: f32,
+    exposure: f32,
+    znear: f32,
+    water_time: f32,
+    sun_enabled: f32,
+    sun_direction: vec3<f32>,
+    sun_cos_outer: f32,
+    sun_color: vec3<f32>,
+    sun_cos_inner: f32,
+    cam_forward: vec3<f32>,
+    cam_tan_half_fovy: f32,
+    cam_right: vec3<f32>,
+    cam_aspect: f32,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -176,5 +188,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
             out_linear = albedo * light;
         }
     }
-    return vec4<f32>(apply_fog(out_linear, input.world_pos), texel.a);
+    // M7b tonemap exposure: applied after fog (gamma-space lighting modes
+    // above are untouched), before the target's hardware sRGB encode.
+    // exposure == 1.0 when no tonemap controller is present.
+    return vec4<f32>(apply_fog(out_linear, input.world_pos) * uniforms.exposure, texel.a);
 }
