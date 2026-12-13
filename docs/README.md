@@ -25,6 +25,7 @@ decisions are stated as open.
 - **Shaders aim for "that's HL2", not 1:1** (D11); diffs are diagnostics.
 - **Post-v1:** Rapier physics (D12), VGUI-like UI (D13), eventual public release (D14).
 - **Every milestone is demoable**, or it is not done.
+- **Milestones advance automatically** (V9): when one is met, the next starts; polish becomes backlog, not a blocker.
 
 ## Reference checkouts (optional, local only)
 
