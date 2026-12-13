@@ -15,6 +15,7 @@ engine-world.workspace = true
 engine-render.workspace = true
 asset-bsp.workspace = true
 asset-vpk.workspace = true
+glam.workspace = true
 winit.workspace = true
 pollster.workspace = true
 anyhow.workspace = true

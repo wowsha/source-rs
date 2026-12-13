@@ -4,8 +4,11 @@
 //!
 //! Two entry points are mandatory:
 //! - [`Renderer::new_headless`] + [`Renderer::render_rgba`] for tests (no
-//!   window, no surface). The windowed path is M1b: `app` will own winit and
-//!   present through a surface instead of reading back RGBA8.
+//!   window, no surface).
+//! - [`WindowRenderer::new`] + [`WindowRenderer::render`] for the viewer:
+//!   `app` owns winit, this crate owns the `wgpu` surface, and frames are
+//!   presented without any readback. Both paths share the WGSL, pipeline
+//!   construction and chunk-draw loop below.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -114,7 +117,10 @@ fn validate_dimensions(
     Ok((padded_row_u32, total))
 }
 
-fn build_pipeline(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
+fn build_pipeline(
+    device: &wgpu::Device,
+    color_format: wgpu::TextureFormat,
+) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
     let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("engine-render:uniforms-layout"),
         entries: &[wgpu::BindGroupLayoutEntry {
@@ -169,9 +175,14 @@ fn build_pipeline(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Render
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
             strip_index_format: None,
-            front_face: wgpu::FrontFace::Ccw,
+            // Source faces are wound CW from the visible side
+            // (`docs/FORMATS.md` §3.2, `engine-world` emits the stored
+            // surfedge order unflipped).
+            front_face: wgpu::FrontFace::Cw,
             // M1: no culling, so winding in hand-built test chunks cannot
             // accidentally cull the geometry under test.
+            // TODO(M2): enable `CullMode::Back` once winding is verified
+            // on retail maps; double-sided for now.
             cull_mode: None,
             unclipped_depth: false,
             polygon_mode: wgpu::PolygonMode::Fill,
@@ -194,13 +205,102 @@ fn build_pipeline(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Render
             module: &shader,
             entry_point: Some("fs_main"),
             compilation_options: Default::default(),
-            targets: &[Some(COLOR_FORMAT.into())],
+            targets: &[Some(color_format.into())],
         }),
         multiview_mask: None,
         cache: None,
     });
 
     (bind_group_layout, pipeline)
+}
+
+fn make_depth_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("engine-render:depth-target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
+}
+
+/// Per-frame uniform buffer + bind group for `camera`. The buffer is
+/// returned alongside the bind group so it outlives the submission.
+fn make_uniform_bind_group(
+    device: &wgpu::Device,
+    bind_group_layout: &wgpu::BindGroupLayout,
+    camera: &Camera,
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let uniforms = Uniforms {
+        view_proj: camera.view_proj().to_cols_array(),
+    };
+    let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("engine-render:uniforms"),
+        contents: bytemuck::cast_slice(&[uniforms]),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("engine-render:uniforms"),
+        layout: bind_group_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: uniform_buffer.as_entire_binding(),
+        }],
+    });
+    (uniform_buffer, bind_group)
+}
+
+/// Draw every chunk of `scene` into an already-begun render pass whose
+/// pipeline and bind group have been set. Shared by the headless and
+/// windowed paths so both present identical geometry.
+///
+/// TODO(M1): buffers are recreated per call (and per chunk). Cache them
+/// keyed by scene/chunk identity once per-frame uploads are profiled.
+fn draw_chunks(pass: &mut wgpu::RenderPass<'_>, device: &wgpu::Device, scene: &RenderScene) {
+    for chunk in &scene.chunks {
+        if chunk.positions.is_empty() || chunk.indices.is_empty() {
+            continue;
+        }
+        // A producer bug must not become a GPU out-of-bounds read.
+        if chunk
+            .indices
+            .iter()
+            .any(|&i| i as usize >= chunk.positions.len())
+        {
+            continue;
+        }
+
+        let vertices: Vec<Vertex> = chunk
+            .positions
+            .iter()
+            .map(|&position| Vertex {
+                position,
+                color: chunk.color,
+            })
+            .collect();
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("engine-render:vertices"),
+            contents: bytemuck::cast_slice(&vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("engine-render:indices"),
+            contents: bytemuck::cast_slice(&chunk.indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+
+        pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+        pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..chunk.indices.len() as u32, 0, 0..1);
+    }
 }
 
 impl Renderer {
@@ -232,7 +332,7 @@ impl Renderer {
         let max_texture_dimension_2d =
             adapter_max_texture_dimension_2d.min(device.limits().max_texture_dimension_2d);
 
-        let (bind_group_layout, pipeline) = build_pipeline(&device);
+        let (bind_group_layout, pipeline) = build_pipeline(&device, COLOR_FORMAT);
 
         Ok(Self {
             instance,
@@ -276,41 +376,11 @@ impl Renderer {
         });
         let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let depth_texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("engine-render:depth-target"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
+        let depth_texture = make_depth_texture(&self.device, width, height);
         let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let uniforms = Uniforms {
-            view_proj: camera.view_proj().to_cols_array(),
-        };
-        let uniform_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("engine-render:uniforms"),
-                contents: bytemuck::cast_slice(&[uniforms]),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("engine-render:uniforms"),
-            layout: &self.bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            }],
-        });
+        let (_uniform_buffer, bind_group) =
+            make_uniform_bind_group(&self.device, &self.bind_group_layout, camera);
 
         let mut encoder = self
             .device
@@ -345,50 +415,7 @@ impl Renderer {
 
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
-
-            // TODO(M1): buffers are recreated per call (and per chunk). Cache
-            // them keyed by scene/chunk identity once the windowed path
-            // needs per-frame uploads.
-            for chunk in &scene.chunks {
-                if chunk.positions.is_empty() || chunk.indices.is_empty() {
-                    continue;
-                }
-                // A producer bug must not become a GPU out-of-bounds read.
-                if chunk
-                    .indices
-                    .iter()
-                    .any(|&i| i as usize >= chunk.positions.len())
-                {
-                    continue;
-                }
-
-                let vertices: Vec<Vertex> = chunk
-                    .positions
-                    .iter()
-                    .map(|&position| Vertex {
-                        position,
-                        color: chunk.color,
-                    })
-                    .collect();
-                let vertex_buffer =
-                    self.device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("engine-render:vertices"),
-                            contents: bytemuck::cast_slice(&vertices),
-                            usage: wgpu::BufferUsages::VERTEX,
-                        });
-                let index_buffer =
-                    self.device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("engine-render:indices"),
-                            contents: bytemuck::cast_slice(&chunk.indices),
-                            usage: wgpu::BufferUsages::INDEX,
-                        });
-
-                pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-                pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..chunk.indices.len() as u32, 0, 0..1);
-            }
+            draw_chunks(&mut pass, &self.device, scene);
         }
 
         let readback_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -472,6 +499,266 @@ impl Renderer {
         readback_buffer.unmap();
 
         Ok(output)
+    }
+}
+
+/// Windowed renderer: presents the same flat-shaded pipeline to a winit
+/// window surface, with no readback. `app` owns the event loop; this type
+/// owns the instance, surface, device and queue.
+pub struct WindowRenderer {
+    // Held so the instance (and its backends) outlives the device/surface.
+    #[allow(dead_code)]
+    instance: wgpu::Instance,
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    config: wgpu::SurfaceConfiguration,
+    depth_texture: Option<wgpu::Texture>,
+}
+
+impl WindowRenderer {
+    /// Create a surface renderer for `window`.
+    ///
+    /// The initial swap-chain size comes from `window.inner_size()`
+    /// (clamped to at least 1x1); call [`Self::resize`] on every winit
+    /// `Resized` event afterwards.
+    pub fn new(window: std::sync::Arc<winit::window::Window>) -> Result<Self, RenderError> {
+        let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        instance_desc.backends = wgpu::Backends::all().with_env();
+        let instance = wgpu::Instance::new(instance_desc);
+
+        let surface = instance
+            .create_surface(window.clone())
+            .map_err(|e| RenderError::Surface(format!("create_surface failed: {e}")))?;
+
+        let size = window.inner_size();
+        let width = size.width.max(1);
+        let height = size.height.max(1);
+
+        let adapter_options = wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::default(),
+            force_fallback_adapter: false,
+            compatible_surface: Some(&surface),
+            apply_limit_buckets: false,
+        };
+        let adapter = pollster::block_on(instance.request_adapter(&adapter_options))
+            .map_err(|_| RenderError::NoAdapter)?;
+
+        let caps = surface.get_capabilities(&adapter);
+        // Prefer an sRGB format (wgpu 31: `has_srgb_suffix()`); fall back
+        // to the surface's first choice.
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| f.has_srgb_suffix())
+            .or_else(|| caps.formats.first().copied())
+            .ok_or_else(|| {
+                RenderError::Surface(
+                    "surface reports no supported formats for this adapter".to_string(),
+                )
+            })?;
+        // Fifo (vsync) is the only guaranteed present mode; use it when
+        // the surface offers it.
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
+            wgpu::PresentMode::Fifo
+        } else {
+            *caps.present_modes.first().ok_or_else(|| {
+                RenderError::Surface(
+                    "surface reports no supported present modes for this adapter".to_string(),
+                )
+            })?
+        };
+        let alpha_mode = caps
+            .alpha_modes
+            .first()
+            .copied()
+            .unwrap_or(wgpu::CompositeAlphaMode::Auto);
+
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width,
+            height,
+            present_mode,
+            desired_maximum_frame_latency: 2,
+            alpha_mode,
+            view_formats: vec![],
+        };
+
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("engine-render windowed"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        }))
+        .map_err(|e| RenderError::Device(format!("{e:?}")))?;
+
+        surface.configure(&device, &config);
+
+        let (bind_group_layout, pipeline) = build_pipeline(&device, format);
+        let depth_texture = make_depth_texture(&device, width, height);
+
+        Ok(Self {
+            instance,
+            surface,
+            device,
+            queue,
+            pipeline,
+            bind_group_layout,
+            config,
+            depth_texture: Some(depth_texture),
+        })
+    }
+
+    /// Current swap-chain size `(width, height)`.
+    pub fn size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    /// Reconfigure the surface (and recreate the depth texture) for a new
+    /// window size. Zero-sized requests (e.g. a minimised window) are
+    /// ignored.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        if width == self.config.width
+            && height == self.config.height
+            && self.depth_texture.is_some()
+        {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(&self.device, &self.config);
+        self.depth_texture = Some(make_depth_texture(&self.device, width, height));
+    }
+
+    fn ensure_depth_texture(&mut self) {
+        let stale = match &self.depth_texture {
+            Some(tex) => {
+                let s = tex.size();
+                s.width != self.config.width || s.height != self.config.height
+            }
+            None => true,
+        };
+        if stale {
+            self.depth_texture = Some(make_depth_texture(
+                &self.device,
+                self.config.width.max(1),
+                self.config.height.max(1),
+            ));
+        }
+    }
+
+    /// Render `scene` from `camera` into the next surface texture and
+    /// present it. Does not read back.
+    ///
+    /// `Lost`/`Outdated` surfaces are reconfigured once and the acquire
+    /// retried once. `Timeout`/`Occluded` (minimised window) skip the
+    /// frame and return `Ok(())`.
+    pub fn render(&mut self, scene: &RenderScene, camera: &Camera) -> Result<(), RenderError> {
+        if self.config.width == 0 || self.config.height == 0 {
+            return Err(RenderError::InvalidDimensions(format!(
+                "{}x{}: surface is not configured with a non-zero size",
+                self.config.width, self.config.height
+            )));
+        }
+        self.ensure_depth_texture();
+
+        // wgpu 31: `get_current_texture` returns `CurrentSurfaceTexture`,
+        // not `Result<SurfaceTexture, SurfaceError>`.
+        let (frame, suboptimal) = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => (frame, true),
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                // Reconfigure once and retry the acquire once.
+                self.surface.configure(&self.device, &self.config);
+                match self.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
+                    wgpu::CurrentSurfaceTexture::Suboptimal(frame) => (frame, true),
+                    wgpu::CurrentSurfaceTexture::Timeout
+                    | wgpu::CurrentSurfaceTexture::Occluded => return Ok(()),
+                    other => {
+                        return Err(RenderError::Surface(format!(
+                            "surface acquire failed after reconfigure: {other:?}"
+                        )));
+                    }
+                }
+            }
+            other => {
+                return Err(RenderError::Surface(format!(
+                    "surface acquire failed: {other:?}"
+                )));
+            }
+        };
+
+        let color_view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        // `ensure_depth_texture` above guarantees this exists; a missing
+        // texture here is a surface-size mismatch, reported not panicked.
+        let depth_texture = self.depth_texture.as_ref().ok_or_else(|| {
+            RenderError::Surface("depth texture missing after resize handling".to_string())
+        })?;
+        let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let (_uniform_buffer, bind_group) =
+            make_uniform_bind_group(&self.device, &self.bind_group_layout, camera);
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("engine-render:encoder"),
+            });
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("engine-render:main"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            draw_chunks(&mut pass, &self.device, scene);
+        }
+
+        let _submission_index = self.queue.submit(std::iter::once(encoder.finish()));
+        // wgpu 31: presenting is `Queue::present(SurfaceTexture)`.
+        self.queue.present(frame);
+
+        if suboptimal {
+            // The texture rendered was slightly off-spec; reconfigure so
+            // the next acquire matches the window exactly.
+            self.surface.configure(&self.device, &self.config);
+        }
+        Ok(())
     }
 }
 

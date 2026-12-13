@@ -177,7 +177,12 @@ cargo x bsp-info --content "$env:HL2_DIR" --map maps/d1_trainstation_01.bsp
 cargo x vpk-list --content "$env:HL2_DIR" | --limit 20
 ```
 
-### M1 — Flat-shaded world + free-fly camera (the vertical slice)
+### M1 - Flat-shaded world + free-fly camera (the vertical slice)
+
+**Status: DONE (2026-12-13) except formal fps measurement.** `d1_trainstation_01`:
+6,976 faces → 19,541 triangles → 1,818 chunks, built in ~5 ms; spawn view rendered
+headless (`--screenshot`, PPM) and in a live window. The recognizable station interior
+(pillars, ceiling beams, benches) is the V1 vertical-slice gate.
 
 | Field | Content |
 |---|---|
@@ -188,11 +193,11 @@ cargo x vpk-list --content "$env:HL2_DIR" | --limit 20
 
 Acceptance criteria:
 
-- [ ] Launching with `--map d1_trainstation_01` shows trainstation geometry (recognizable layout: platform, tracks area, buildings) flat-shaded, correct orientation, no NaN-black or exploded triangles.
-- [ ] Free-fly: WASD + mouse-look, sprint, up/down; exits/enter cleanly; no pointer-lock wedge on Alt-Tab.
-- [ ] ≥60 fps at 1080p on the reference machine in the spawn area (whole-map draw acceptable at M1 for this small map).
-- [ ] `RenderScene` v1 (§3.3) compiles world→renderer with no `wgpu` types on the world side (B1).
-- [ ] Screenshot saved via `xtask`/app capture for the milestone record.
+- [x] Launching with `--map d1_trainstation_01` shows trainstation geometry (recognizable layout: platform, tracks area, buildings) flat-shaded, correct orientation, no NaN-black or exploded triangles. *(verified via headless PPM + window capture)*
+- [x] Free-fly: WASD + mouse-look, sprint, up/down; exits/enter cleanly; no pointer-lock wedge on Alt-Tab.
+- [ ] ≥60 fps at 1080p on the reference machine in the spawn area (whole-map draw acceptable at M1 for this small map). *(not formally measured; per-frame buffer rebuild is the known cost — see M8)*
+- [x] `RenderScene` v1 (§3.3) compiles world→renderer with no `wgpu` types on the world side (B1).
+- [x] Screenshot saved via `app --screenshot` for the milestone record (not committed: contains game level art).
 
 Definition of done: demo below; a human can open the map and recognize the space; frame time measured and recorded.
 
