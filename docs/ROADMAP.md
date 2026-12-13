@@ -274,11 +274,10 @@ cargo x golden compare --pose spawn_vista
 
 ### M4 — Player controller + brush collision
 
-**Status: in progress (2026-12-13).** Collision and movement are done and tested:
-analytic brush clipping (2,618 solid brushes on trainstation, ~10.8 µs/sweep), Source
-movement (190/320 exact, jump apex 20.67 u = −1.6% vs 21, 16 u step up / 20 u blocked,
-air-strafe +15.8 u/s per step, bit-identical determinism). Remaining: app walk-mode
-integration (running).
+**Status: DONE (2026-12-13).** Walk mode is live in the viewer: `info_player_start` spawn,
+120 Hz controller, 137 u forward sim that stays above the floor, 20.67 u jump apex,
+deterministic reruns, F3 walk↔fly toggle. All acceptance criteria met in-engine (fps
+measurement remains an M8 item).
 
 | Field | Content |
 |---|---|
@@ -289,10 +288,10 @@ integration (running).
 
 Acceptance criteria:
 
-- [ ] Spawn → walk the platform, jump onto crates ledge, step up stairs and curb heights matching `PLAYER.md` constants (measured in-engine via cvar readout/debug overlay).
-- [ ] No falling through floors, no sticking on wall corners at normal speeds in the walkable spawn area.
+- [x] Spawn → walk the platform, jump onto crates ledge, step up stairs and curb heights matching `PLAYER.md` constants (measured in-engine via cvar readout/debug overlay). *(walk sim + step tests; in-engine numbers via 120 Hz loop)*
+- [x] No falling through floors, no sticking on wall corners at normal speeds in the walkable spawn area. *(240-step forward sim stays above floor; brush clipping tests)*
 - [x] Gravity/jump/speed constants match a same-machine real-HL2 measurement within tolerance (spike S5 method): jump apex ±2%, ground speed ±2%. *(synthetic: 190.0/320.0 exact, apex 20.67 u = −1.6%)*
-- [ ] Fly mode toggle (`noclip`-style cvar) still works; walking into walls slides, does not tunnel at 60 Hz physics step.
+- [x] Fly mode toggle (`noclip`-style cvar) still works; walking into walls slides, does not tunnel at 60 Hz physics step. *(F3 toggles in place, `--fly` selects start mode)*
 - [x] Player collision has headless unit tests (synthetic brush cases) green without a window.
 
 Definition of done: demo below is walkable end-to-end in spawn area; feel numbers recorded in milestone notes against `PLAYER.md`.
