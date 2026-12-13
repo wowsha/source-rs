@@ -1175,6 +1175,8 @@ where
                 material: Some(mesh.material.clone()),
                 texture: None,
                 alpha_test: None,
+                translucent: false,
+                surface: engine_core::scene::SurfaceKind::Opaque,
             });
         }
         stats.spawned += 1;

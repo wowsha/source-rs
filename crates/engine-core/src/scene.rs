@@ -81,6 +81,43 @@ pub struct MeshChunk {
     /// `a < reference` before shading (Source `$alphatest` /
     /// `$alphatestreference`). Ignored by flat chunks.
     pub alpha_test: Option<f32>,
+    /// Draw in the blended pass (overlays, glass) instead of opaque.
+    pub translucent: bool,
+    /// Water surfaces are drawn in a later pass (M7).
+    pub surface: SurfaceKind,
+}
+
+/// What kind of pass a chunk belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SurfaceKind {
+    #[default]
+    Opaque,
+    /// Water surface (refraction/reflection pass in M7).
+    Water,
+}
+
+/// Per-frame fog parameters (from `env_fog_controller`).
+#[derive(Debug, Clone, Copy)]
+pub struct FogParams {
+    pub enabled: bool,
+    pub color: [f32; 3],
+    pub start: f32,
+    pub end: f32,
+    pub max_density: f32,
+}
+
+/// 2D skybox plus optional 3D sky geometry.
+#[derive(Debug, Clone, Default)]
+pub struct SkyDesc {
+    /// Base name from `worldspawn.skyname`, e.g. `sky_day01_01`.
+    pub material_base: String,
+    /// Texture indices in `RenderScene::textures` for rt/lf/bk/ft/up/dn,
+    /// filled by the asset layer (world sets `None`).
+    pub faces: [Option<u32>; 6],
+    /// 3D skybox geometry is drawn scaled by this factor around `camera`.
+    pub scale: f32,
+    pub camera: [f32; 3],
+    pub chunks: Vec<MeshChunk>,
 }
 
 /// Everything the renderer needs for one frame.
@@ -89,6 +126,8 @@ pub struct RenderScene {
     pub chunks: Vec<MeshChunk>,
     pub textures: Vec<TextureData>,
     pub lightmap_pages: Vec<LightmapPage>,
+    pub fog: Option<FogParams>,
+    pub sky: Option<SkyDesc>,
 }
 
 impl RenderScene {

@@ -111,7 +111,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use asset_bsp::{BspFile, CDispTri, CDispVert, DDispInfo, DFace, DModel, DetailProps, EntityEntry};
-use engine_core::scene::{MeshChunk, RenderScene};
+use engine_core::scene::{MeshChunk, RenderScene, SurfaceKind};
 use glam::{Mat4, Vec3};
 
 use crate::WorldError;
@@ -647,6 +647,8 @@ fn emit_detail_sprites(
         lm_uv: Vec::new(),
         lightmap_page: None,
         alpha_test: Some(0.5),
+        translucent: false,
+        surface: SurfaceKind::Opaque,
     };
     let mut sprites = 0usize;
     for prop in &detail_props.props {
@@ -988,6 +990,8 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
                 lm_uv: Vec::new(),
                 lightmap_page,
                 alpha_test: None,
+                translucent: false,
+                surface: SurfaceKind::Opaque,
             });
         let base = u32::try_from(chunk.positions.len()).map_err(|_| {
             geometry_error(format!(
