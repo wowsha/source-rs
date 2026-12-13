@@ -110,6 +110,12 @@ pub struct PlayerController {
     /// waits a couple of frames so momentary contact at takeoff/landing on
     /// inclusive test worlds is not mistaken for being stuck.
     stuck_frames: u8,
+    /// Last accepted feet position that was neither embedded nor
+    /// startsolid, with the ducked state it was tracked under. Restored
+    /// when no unstuck probe finds a free spot (or when a move would
+    /// otherwise end embedded), so the player can never hang forever.
+    last_good: Vec3,
+    last_good_ducked: bool,
 }
 
 impl PlayerController {
@@ -124,6 +130,8 @@ impl PlayerController {
             pitch: 0.0,
             prev_jump: false,
             stuck_frames: 0,
+            last_good: position,
+            last_good_ducked: false,
         }
     }
 
@@ -171,27 +179,44 @@ impl PlayerController {
         // --- Unstuck (Source CheckStuck equivalent) -------------------
         // A jump into a tall brush (fence/wall) can leave the hull embedded;
         // every later sweep then reports startsolid and the player hangs in
-        // mid-air with gravity half-applied. Only run while airborne: a hull
-        // resting on a floor legitimately touches it.
+        // mid-air with gravity half-applied. Detection is a full-hull test,
+        // not a point test at the hull centre: a 1-2 u fence can overlap the
+        // hull edge while the centre is outside, which a point test misses
+        // forever. Embedded = full-hull zero sweep startsolid AND a
+        // full-hull sweep up 1 u also startsolid (resting on a floor has
+        // "up free": contact, not embedded). Stuck recovery only runs while
+        // airborne: a hull resting on a floor legitimately touches it.
+        let hull_start = hull_for(ducked);
+        let start_solid = startsolid_at(world, hull_start, pos);
+        let embedded_at_start = is_embedded(world, hull_start, pos);
+        if !embedded_at_start && !start_solid {
+            self.last_good = pos;
+            self.last_good_ducked = ducked;
+        }
         if !on_ground {
-            let center = pos + Vec3::Z * if ducked { 18.0 } else { 36.0 };
-            let embedded = world
-                .sweep(engine_core::collision::Hull::POINT, center, center)
-                .startsolid;
-            if embedded {
+            if embedded_at_start {
                 self.stuck_frames = self.stuck_frames.saturating_add(1);
             } else {
                 self.stuck_frames = 0;
             }
             if self.stuck_frames >= 2 {
-                if let Some(freed) = unstick(hull_for(ducked), pos, world) {
-                    pos = freed;
-                    vel = Vec3::ZERO;
-                    self.state.position = pos;
-                    self.state.velocity = vel;
-                    self.state.on_ground = false;
-                    on_ground = false;
-                    self.stuck_frames = 0;
+                match unstick(hull_start, pos, world) {
+                    Some(freed) => {
+                        pos = freed;
+                        vel = Vec3::ZERO;
+                        on_ground = false;
+                        self.stuck_frames = 0;
+                        self.last_good = pos;
+                        self.last_good_ducked = ducked;
+                    }
+                    None => {
+                        // No probe found a free spot: never hang embedded.
+                        pos = self.last_good;
+                        ducked = self.last_good_ducked;
+                        vel = Vec3::ZERO;
+                        on_ground = false;
+                        self.stuck_frames = 0;
+                    }
                 }
             }
         } else {
@@ -346,6 +371,23 @@ impl PlayerController {
             vel.z = 0.0;
         }
 
+        // --- Post-move validation --------------------------------------
+        // Never accept an embedded end position (e.g. a move that slips
+        // into a thin fence): restore the last good position instead.
+        // `stuck_frames` is deliberately preserved so a player spawned
+        // already embedded (last_good == spawn) still reaches the
+        // start-of-step unstuck probes on the next step.
+        let end_solid = startsolid_at(world, hull, pos);
+        if is_embedded(world, hull, pos) {
+            pos = self.last_good;
+            ducked = self.last_good_ducked;
+            vel = Vec3::ZERO;
+            on_ground = false;
+        } else if !end_solid {
+            self.last_good = pos;
+            self.last_good_ducked = ducked;
+        }
+
         self.state.position = pos;
         self.state.velocity = vel;
         self.state.on_ground = on_ground;
@@ -368,18 +410,25 @@ impl PlayerController {
     }
 }
 
-/// Source `CheckStuck` equivalent: if the hull is embedded in solid, try
-/// lifting it out first (up to 128 units), then eight lateral directions at
-/// increasing radii. Returns the first free position, if any.
+/// Full-hull zero-length sweep at a feet origin reports startsolid.
+fn startsolid_at<W: CollisionQuery>(world: &W, hull: Hull, pos: Vec3) -> bool {
+    sweep_feet(world, hull, pos, pos).startsolid
+}
+
+/// Embedded test: full-hull zero sweep startsolid AND a full-hull sweep
+/// up 1 unit also startsolid. Resting on a floor has "up free" (contact,
+/// not embedded); inside a vertical wall the up sweep is still solid.
+fn is_embedded<W: CollisionQuery>(world: &W, hull: Hull, pos: Vec3) -> bool {
+    startsolid_at(world, hull, pos) && sweep_feet(world, hull, pos, pos + Vec3::Z).startsolid
+}
+
+/// Source `CheckStuck` equivalent: probes lateral first (radius
+/// 1,2,4,8,16,32,64 x 8 directions), then up (1,2,4,8,16,32,64,128).
+/// Smallest displacement wins; returns the first candidate whose
+/// full-hull zero sweep is free, if any.
 fn unstick<W: CollisionQuery>(hull: Hull, pos: Vec3, world: &W) -> Option<Vec3> {
-    if !world.sweep(hull, pos, pos).startsolid {
+    if !startsolid_at(world, hull, pos) {
         return None;
-    }
-    for dz in [1.0f32, 2.0, 4.0, 8.0, 16.0] {
-        let candidate = pos + Vec3::Z * dz;
-        if !world.sweep(hull, candidate, candidate).startsolid {
-            return Some(candidate);
-        }
     }
     const DIRS: [(f32, f32); 8] = [
         (1.0, 0.0),
@@ -391,17 +440,17 @@ fn unstick<W: CollisionQuery>(hull: Hull, pos: Vec3, world: &W) -> Option<Vec3> 
         (FRAC_1_SQRT_2, -FRAC_1_SQRT_2),
         (-FRAC_1_SQRT_2, -FRAC_1_SQRT_2),
     ];
-    for radius in [4.0f32, 8.0, 16.0, 32.0, 64.0] {
+    for radius in [1.0f32, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0] {
         for (dx, dy) in DIRS {
             let candidate = pos + Vec3::new(dx, dy, 0.0) * radius;
-            if !world.sweep(hull, candidate, candidate).startsolid {
+            if !startsolid_at(world, hull, candidate) {
                 return Some(candidate);
             }
         }
     }
-    for dz in [32.0f32, 64.0, 128.0] {
+    for dz in [1.0f32, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0] {
         let candidate = pos + Vec3::Z * dz;
-        if !world.sweep(hull, candidate, candidate).startsolid {
+        if !startsolid_at(world, hull, candidate) {
             return Some(candidate);
         }
     }
@@ -1284,6 +1333,8 @@ mod tests {
 
     /// Regression: jumping into a tall solid (fence/wall) must not leave the
     /// player permanently embedded. The controller pushes out instead.
+    /// Probe order is lateral-first, so the escape is sideways (+X here),
+    /// not a lift.
     #[test]
     fn embedded_player_is_pushed_out() {
         let floor_min = Vec3::new(-200.0, -200.0, -64.0);
@@ -1294,23 +1345,163 @@ mod tests {
         let inside = Vec3::new(0.0, 10.0, 12.0);
         let hull = hull_for(false);
         assert!(
-            world.sweep(hull, inside, inside).startsolid,
+            startsolid_at(&world, hull, inside),
             "test setup: player must start embedded"
         );
+        assert!(is_embedded(&world, hull, inside), "setup: embedded test");
         let mut player = PlayerController::new(inside);
         player.state.on_ground = false;
         for _ in 0..4 {
-            let _ = player.step(&MoveInput::default(), 1.0 / 120.0, &world);
+            let _ = player.step(&MoveInput::default(), DT, &world);
         }
         let after = player.state.position;
         assert_ne!(after, inside, "controller must move the player");
         assert!(
-            !world.sweep(hull, after, after).startsolid,
+            !startsolid_at(&world, hull, after),
             "player still embedded after unstuck: {after:?}"
         );
         assert!(
-            after.z > inside.z,
-            "unstuck should lift the player out: {after:?}"
+            after.x > inside.x + 16.0 && (after.y - inside.y).abs() < 0.01,
+            "unstuck should push laterally out: {after:?} from {inside:?}"
         );
+    }
+
+    /// Regression (thin fence): a 2 u wall overlaps only the hull edge --
+    /// the hull centre is outside the brush, so the old point test never
+    /// fired and every full-hull sweep reported startsolid forever.
+    /// The full-hull embedded test must free the player laterally, and
+    /// forward movement must work again afterwards.
+    #[test]
+    fn thin_wall_edge_overlap_is_freed_laterally() {
+        let world = BoxWorld::new(&[
+            (
+                Vec3::new(-1000.0, -1000.0, -100.0),
+                Vec3::new(1000.0, 1000.0, 0.0),
+            ),
+            // 2 u thick, tall fence along Y at x = -1..1.
+            (Vec3::new(-1.0, -500.0, 0.0), Vec3::new(1.0, 500.0, 500.0)),
+        ]);
+        let hull = hull_for(false);
+        // Centre x=10 is outside the brush (-1..1), hull spans -6..26 and
+        // overlaps it. A point sweep at the centre misses this entirely.
+        let start = Vec3::new(10.0, 0.0, 100.0);
+        let centre_point = start + Vec3::Z * 36.0;
+        assert!(
+            !world
+                .sweep(CoreHull::POINT, centre_point, centre_point)
+                .startsolid,
+            "setup: centre point must be outside the thin wall"
+        );
+        assert!(
+            startsolid_at(&world, hull, start) && is_embedded(&world, hull, start),
+            "setup: full hull must be embedded in the thin wall"
+        );
+        let mut player = PlayerController::new(start);
+        player.state.velocity = Vec3::new(0.0, 0.0, -2.5);
+        for _ in 0..4 {
+            player.step(&MoveInput::default(), DT, &world);
+        }
+        let freed = player.state.position;
+        assert!(
+            !is_embedded(&world, hull, freed) && !startsolid_at(&world, hull, freed),
+            "still embedded after <=4 steps: {freed:?}"
+        );
+        assert!(
+            freed.x > start.x + 4.0 && (freed.y - start.y).abs() < 0.01,
+            "must move laterally out of the fence: {start:?} -> {freed:?}"
+        );
+        // Forward (+X, away from the fence) 32+ units with no startsolid.
+        let mut moved = 0.0f32;
+        let mut blocked = false;
+        for _ in 0..300 {
+            let trace = player.step(
+                &MoveInput {
+                    forward: 1.0,
+                    ..Default::default()
+                },
+                DT,
+                &world,
+            );
+            blocked |= trace.startsolid;
+            moved = player.state.position.x - freed.x;
+            if moved >= 32.0 {
+                break;
+            }
+        }
+        assert!(moved >= 32.0, "forward travel only {moved} in 300 steps");
+        assert!(!blocked, "forward move reported startsolid");
+        assert!(
+            !startsolid_at(&world, hull, player.state.position),
+            "embedded again after forward move: {:?}",
+            player.state.position
+        );
+    }
+
+    /// Floor contact is not embedded: a hull resting exactly on a floor
+    /// has a free up-sweep, so a takeoff frame with `on_ground=false`
+    /// must not be treated as stuck (no teleport to `last_good`).
+    #[test]
+    fn resting_on_floor_is_not_embedded() {
+        let world = floor_world();
+        let hull = hull_for(false);
+        let pos = Vec3::ZERO; // feet exactly on the floor top (z=0)
+        assert!(
+            !sweep_feet(&world, hull, pos, pos + Vec3::Z).startsolid,
+            "setup: up-sweep from floor contact must be free"
+        );
+        assert!(
+            !is_embedded(&world, hull, pos),
+            "resting-on-floor hull must not be embedded"
+        );
+        // Takeoff frame: upward velocity makes categorize() report
+        // airborne for one step; the player must simply rise.
+        let mut player = PlayerController::new(pos);
+        player.state.velocity = Vec3::new(0.0, 0.0, 150.0);
+        player.step(&MoveInput::default(), DT, &world);
+        let after = player.state.position;
+        assert!(
+            after.z > 0.0 && after.z < 2.0 && after.x.abs() < 0.01 && after.y.abs() < 0.01,
+            "takeoff must rise in place, not teleport: {after:?}"
+        );
+    }
+
+    /// All-probes-fail: a player sealed inside a huge solid block has no
+    /// free probe (lateral 64 / up 128 all solid). The controller must
+    /// restore `last_good` (and zero velocity) instead of hanging.
+    #[test]
+    fn sealed_player_restores_last_good() {
+        let world = BoxWorld::new(&[
+            (
+                Vec3::new(-1000.0, -1000.0, -100.0),
+                Vec3::new(1000.0, 1000.0, 0.0),
+            ),
+            // Solid block large enough to swallow every probe from centre.
+            (
+                Vec3::new(-200.0, -200.0, -200.0),
+                Vec3::new(200.0, 200.0, 200.0),
+            ),
+        ]);
+        let mut player = PlayerController::new(Vec3::new(500.0, 0.0, 0.0));
+        run(&mut player, &MoveInput::default(), 3, &world);
+        assert!(player.state.on_ground, "setup: standing on the floor");
+        let good = player.last_good;
+        assert_eq!(good, player.state.position, "setup: last_good tracked");
+        // Teleport into the sealed block (camera/physics glitch equivalent).
+        player.state.position = Vec3::new(0.0, 0.0, 0.0);
+        player.state.velocity = Vec3::ZERO;
+        player.state.on_ground = false;
+        for _ in 0..4 {
+            player.step(&MoveInput::default(), DT, &world);
+        }
+        assert_eq!(
+            player.state.position, good,
+            "must restore last_good, not hang sealed in the block"
+        );
+        assert_eq!(
+            player.state.velocity,
+            Vec3::ZERO,
+            "velocity must be zeroed on restore"
+        );
+        assert!(!is_embedded(&world, hull_for(false), player.state.position));
     }
 }
