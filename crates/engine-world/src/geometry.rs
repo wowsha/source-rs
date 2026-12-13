@@ -388,6 +388,7 @@ fn face_never_drawn(material: &str, flags: i32) -> bool {
 enum ChunkSurface {
     Opaque,
     Water,
+    Sprite,
 }
 
 impl From<SurfaceKind> for ChunkSurface {
@@ -395,6 +396,7 @@ impl From<SurfaceKind> for ChunkSurface {
         match surface {
             SurfaceKind::Opaque => ChunkSurface::Opaque,
             SurfaceKind::Water => ChunkSurface::Water,
+            SurfaceKind::Sprite => ChunkSurface::Sprite,
         }
     }
 }

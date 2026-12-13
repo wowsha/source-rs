@@ -99,6 +99,26 @@ pub enum SurfaceKind {
     Opaque,
     /// Water surface (refraction/reflection pass in M7).
     Water,
+    /// Camera-facing billboard (detail sprites).
+    Sprite,
+}
+
+/// Sun billboard from `env_sun` (direction points *toward* the sun).
+#[derive(Debug, Clone, Copy)]
+pub struct SunDesc {
+    pub direction: [f32; 3],
+    pub color: [f32; 3],
+    pub size: f32,
+}
+
+/// Exposure/tonemap from `env_tonemap_controller`.
+#[derive(Debug, Clone, Copy)]
+pub struct TonemapDesc {
+    pub exposure: f32,
+    pub percent_target: f32,
+    pub min_log_lum: f32,
+    pub max_log_lum: f32,
+    pub rate: f32,
 }
 
 /// Per-frame fog parameters (from `env_fog_controller`).
@@ -133,6 +153,8 @@ pub struct RenderScene {
     pub lightmap_pages: Vec<LightmapPage>,
     pub fog: Option<FogParams>,
     pub sky: Option<SkyDesc>,
+    pub sun: Option<SunDesc>,
+    pub tonemap: Option<TonemapDesc>,
 }
 
 impl RenderScene {
