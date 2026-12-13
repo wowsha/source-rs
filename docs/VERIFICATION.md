@@ -124,6 +124,17 @@ this entry exists because the number is counter-intuitive.
 Pending in-game confirmation on the 20th-anniversary build (`cl_showpos` z-max on a jump):
 log it here when measured.
 
+## V4b. Texture coordinates: width/height types and the `w` offset
+
+| Fact | Value | Evidence |
+|---|---|---|
+| `dtexdata_t` is 32 B: `reflectivity f32[3]`, `name_index i32`, `width/height/view_width/view_height` **i32** | not u16 | FORMATS §2.6; SDK `dtexdata_t`; noclip reads at 0x10/0x14 as u32 |
+| UV needs the vector `w` term | `u = dot(pos, S.xyz) + S.w` (same for T) | FORMATS §3.4; noclip `calcTexCoord` |
+| How often `w != 0` | **2,728 of 2,873** trainstation texinfos | agent census, 2026-12-13 |
+
+Consequence: dropping `+ w` corrupts almost every texture; treating width/height as u16
+misreads the struct by 8 bytes.
+
 ## V5. The 2D sky is never fogged
 
 | Fact | Value | Evidence |
@@ -137,7 +148,6 @@ Consequence: horizon haze is authored into sky textures; the map's fog colour is
 meet the sky, not blended into it. Any "sky-fog factor" is a divergence, not parity.
 
 ## V6. Reference checkouts (pinned)
-
 | Ref | SHA | License | Local path |
 |---|---|---|---|
 | noclip.website | `2cebac2a5d1d7c44535397a14f51e764ca823767` | MIT | `ref/noclip` |

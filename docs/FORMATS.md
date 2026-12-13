@@ -708,7 +708,7 @@ KeyValues v1 (§7.1) with shipped-file quirks `[VERIFIED samples + noclip VMT.ts
 - Comments `// …` and `/* … */` (noclip also treats `#` to EOL as comment-ish — harmless to support).
 - Unquoted tokens allowed from charset `[0-9a-zA-Z$%<>=/\\_,-]`; numbers may have trailing garbage letters (noclip strips them — the `printout_sheet.vmt` "y" case). Our parser preserves the exact token text and tolerates the quirk in typed getters (`get_f32` parses a leading numeric prefix), so nothing is lost on round-trip. `#` is a normal token for us, not a comment.
 - **Duplicate keys: first wins** at material level (noclip `convertPairsToObj(..., supportsMultiple=false)`); nested `Proxies` blocks are multi-valued and special-cased. `%keywords` lines load extra cvars — ignore in v1.
-- `Patch` shader: `"include"` + `"replace"`/`"insert"` blocks (noclip implements; present in shipped files) — implement patch, it composes real materials.
+- `Patch` shader: `"include"` + `"replace"`/`"insert"` blocks (noclip implements; Valve SDK semantics in `materialpatch.cpp`). **Our install ships 0 Patch VMTs** in `hl2_misc`/`hl2_textures`/`hl2_pak` `[VERIFIED 2026-12-13]`, but support it anyway: mods and other content roots use it heavily, and it composes real materials. Resolution is relative to `materials/` with cycle detection and a depth cap.
 - Path resolution: material name `foo/bar` → `materials/foo/bar.vmt`; fallback `materials/editor/obsolete.vmt` (checker) `[VERIFIED behaviour pattern]`; also the `materials/materials/…` double-prefix fallback noclip notes.
 
 ### 10.2 Shader dispatch `[VERIFIED counts over hl2_misc .vmt survey]`
@@ -738,7 +738,7 @@ Top shipped shaders: LightmappedGeneric (2018), VertexLitGeneric (1321), UnlitGe
 | `$normalmapalphaenvmapmask` | envmap mask from bumpmap alpha |
 | `$envmap`, `$envmaptint`, `$envmapcontrast`, `$envmapsaturation` | cubemap reflection (sampled by reflect(normal)), tinted; survey: ~1200 files set `$envmap` (often literal `env_cubemap` = use nearest lump-42 sample) |
 | `$phong`, `$phongexponent`, `$phongboost`, `$phongfresnelranges` | Blinn-Phong specular from baked/dynamic lights; fresnel ranges = 3 floats "RGB at 0°,45°,90°" — v1: exponent+boost only, fresnel later |
-| `$translucent`, `$alphatest`, `$alpha`, `$selfillum` | transparency / cutout (alphatest + reference via `$alphatestreference` `[UNVERIFIED name]`) / emissive add |
+| `$translucent`, `$alphatest`, `$alpha`, `$selfillum` | transparency / cutout (alphatest + reference via `$alphatestreference`, name **verified**, 25 shipped uses) / emissive add |
 | `$vertexcolor`, `$vertexalpha` | multiply by / use vertex colour+alpha channels (BSP vertex alpha only from displacements/overlays; models from VVD) |
 | `$lightmap` (on non-LightmappedGeneric) | use baked lightmap texture named instead of BSP luxels (props) |
 | `$surfaceprop` | physics/sound material id — renderer uses it **only** to identify water (`water`) and solids; ~2400 files set it |
@@ -789,7 +789,7 @@ The install ships precompiled DX9 shader blobs under `shaders/fxc/` (366 `.vcs` 
 
 ## 12. Skybox
 
-- `worldspawn.skyname` (e.g. `sky_day01_01_hdr`) `[VERIFIED]`. Faces whose texinfo material is a sky material (shader `Sky`, or texinfo flags SKY/SKY2D) are not drawn as world geometry.
+- `worldspawn.skyname` (e.g. `sky_day01_01_hdr`) `[VERIFIED]`. Faces whose texinfo material is a sky material (shader `Sky`, or texinfo flags SKY/SKY2D) are not drawn as world geometry. Shader dispatch is case-insensitive; shipped sky VMTs use lowercase `sky` (144 uses) even though the SDK constant is `Sky`.
 - 2D sky: six single-face VTFs in hl2_textures: `materials/skybox/<skyname>rt.vtf`, `lf`, `bk`, `ft`, `up`, `dn` (plus matching `.vmt`s shipping as `Sky` materials) `[VERIFIED names]` — note suffixes are appended **without separator** (`…_hdrrt.vtf`). Cube order for rendering: rt=+x, lf=−x, bk=+y, ft=−y, up=+z, dn=−z `[UNVERIFIED sign conventions — verify against a horizon landmark]`.
 - The skybox is rendered **camera-centred**: it never translates with the viewer (only rotates). Implement as a fullscreen/background cube with view rotation only, depth = far.
 - 3D skybox: `sky_camera` entity with `scale` (typically 16). The "sky" region of the map (separate brush geometry, often in a sealed area around the camera origin) is rendered with the camera transformed: `eye_sky = (eye_world − cam.origin)/scale + cam.origin` conceptually — i.e. geometry at 1/16 scale around the sky camera origin, drawn through the main view. Leaves with LEAF_FLAGS_SKY (0x01) in PVS trigger it `[SDK]`. v1 approach: render sky-model faces (faces in leaves flagged sky, found via sky_camera's headnode subtree `[UNVERIFIED exact selection rule]`) with the scaled transform, no PVS culling, after opaque world. Fog for the sky comes from `sky_camera`'s own fog keys (surveyed mirrors of the fog controller) `[VERIFIED pattern]`.

@@ -9,3 +9,6 @@ license.workspace = true
 asset-kv.workspace = true
 engine-core.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+asset-vpk.workspace = true

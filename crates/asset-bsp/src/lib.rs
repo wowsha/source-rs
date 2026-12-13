@@ -24,6 +24,7 @@ pub const LUMP_COUNT: usize = 64;
 /// Size of the BSP header: magic + version + 64 lump entries + map revision.
 pub const HEADER_SIZE: usize = 1036;
 pub const LUMP_ENTITIES: usize = 0;
+pub const LUMP_TEXDATA: usize = 2;
 pub const LUMP_VERTEXES: usize = 3;
 pub const LUMP_TEXINFO: usize = 6;
 pub const LUMP_FACES: usize = 7;
@@ -31,6 +32,10 @@ pub const LUMP_EDGES: usize = 12;
 pub const LUMP_SURFEDGES: usize = 13;
 pub const LUMP_MODELS: usize = 14;
 pub const LUMP_GAME_LUMP: usize = 35;
+/// Concatenated NUL-terminated texture-name strings (`TEXDATA_STRING_DATA`).
+pub const LUMP_TEXDATA_STRING_DATA: usize = 43;
+/// `i32` byte offset per texture name into lump 43 (`TEXDATA_STRING_TABLE`).
+pub const LUMP_TEXDATA_STRING_TABLE: usize = 44;
 /// HDR face lump. M1 reads [`LUMP_FACES`]; in shipped v20 files the two
 /// lumps have equal lengths (see `docs/FORMATS.md` §1.2).
 pub const LUMP_FACES_HDR: usize = 58;
@@ -89,6 +94,8 @@ pub enum BspError {
     },
     #[error("unsupported {id} version {version}")]
     UnsupportedGameVersion { id: String, version: u16 },
+    #[error("invalid texture name (string-table index {index}): {message}")]
+    InvalidTextureName { index: i32, message: String },
 }
 
 impl From<asset_kv::KvError> for BspError {
@@ -288,6 +295,12 @@ pub struct TexInfo {
 }
 
 impl TexInfo {
+    /// Surface flags (`flags` field): `SKY 0x4`, `TRANS 0x10`,
+    /// `NODRAW 0x80`, `NOLIGHT 0x400`, `BUMPLIGHT 0x800`, ...
+    pub fn surface_flags(&self) -> i32 {
+        self.flags
+    }
+
     pub fn texture_s(&self) -> [f32; 4] {
         self.texture_vecs[0]
     }
@@ -304,6 +317,34 @@ impl TexInfo {
         self.lightmap_vecs[1]
     }
 }
+
+/// `dtexdata_t` (lump 2, 32 bytes; layout `docs/FORMATS.md` §2.6).
+///
+/// Field order and types verified against shipped
+/// `d1_trainstation_01.bsp` bytes, the SDK `dtexdata_t`, and noclip's
+/// reader (all agree): `reflectivity` vec3, then five `i32`s --
+/// `nameStringTableID`, `width`, `height`, `view_width`, `view_height`.
+/// (An early brief guessed `u16` dimensions; the shipped records are
+/// 32 bytes = 3*f32 + 5*i32 exactly, e.g. texdata 1 = 512x512 with the
+/// upper `u16` halves zero, and the SDK declares `int width, height`.)
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct TexData {
+    pub reflectivity: [f32; 3],
+    /// Index into the TEXDATA_STRING_TABLE lump (44), which holds a byte
+    /// offset into TEXDATA_STRING_DATA (lump 43). See
+    /// [`BspFile::texture_name`].
+    pub name_index: i32,
+    /// Source image width in pixels.
+    pub width: i32,
+    /// Source image height in pixels.
+    pub height: i32,
+    pub view_width: i32,
+    pub view_height: i32,
+}
+
+/// Alias matching the SDK/`docs/FORMATS.md` struct name.
+pub type DTexData = TexData;
 
 /// `dmodel_t` (lump 14, 48 bytes; layout `docs/FORMATS.md` §2.4).
 /// Model 0 is the worldspawn; its faces are
@@ -457,6 +498,76 @@ impl<'a> BspFile<'a> {
     /// Texture/lightmap info records (lump 6).
     pub fn tex_infos(&self) -> Result<&[TexInfo], BspError> {
         self.typed_lump_slice(LUMP_TEXINFO)
+    }
+
+    /// Texture data records (lump 2): dimensions + name-table index
+    /// per distinct texture.
+    pub fn tex_datas(&self) -> Result<&[TexData], BspError> {
+        self.typed_lump_slice(LUMP_TEXDATA)
+    }
+
+    /// Texture-name string table (lump 44): one `i32` byte offset into
+    /// lump 43 per entry, indexed by [`TexData::name_index`].
+    pub fn texdata_string_table(&self) -> Result<&[i32], BspError> {
+        self.typed_lump_slice(LUMP_TEXDATA_STRING_TABLE)
+    }
+
+    /// Texture-name string data (lump 43): concatenated NUL-terminated
+    /// names at the offsets in [`BspFile::texdata_string_table`].
+    pub fn texdata_string_data(&self) -> Result<&[u8], BspError> {
+        self.lump_bytes(LUMP_TEXDATA_STRING_DATA)
+    }
+
+    /// Texture name for a string-table index (the second step of
+    /// texinfo -> texdata -> name resolution):
+    /// `texdata_string_table[index]` is a byte offset into lump 43,
+    /// where a NUL-terminated name lives. The name is returned in its
+    /// stored case (shipped names are uppercase ASCII, e.g.
+    /// `CONCRETE/CONCRETEWALL071B`); callers lowercased it for material
+    /// lookup. Out-of-range indexes/offsets, unterminated strings and
+    /// non-UTF-8 bytes are [`BspError::InvalidTextureName`], never a
+    /// panic.
+    pub fn texture_name(&self, index: i32) -> Result<&str, BspError> {
+        let invalid = |message: String| BspError::InvalidTextureName { index, message };
+        let table = self.texdata_string_table()?;
+        let entry = usize::try_from(index)
+            .ok()
+            .and_then(|i| table.get(i))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "string-table index out of range ({} entries)",
+                    table.len()
+                ))
+            })?;
+        let offset = usize::try_from(*entry)
+            .map_err(|_| invalid(format!("string data offset {entry} is negative")))?;
+        let data = self.texdata_string_data()?;
+        let rest = data.get(offset..).ok_or_else(|| {
+            invalid(format!(
+                "string data offset {offset} out of range ({} bytes)",
+                data.len()
+            ))
+        })?;
+        let end = rest
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| invalid("unterminated texture name".to_string()))?;
+        std::str::from_utf8(&rest[..end])
+            .map_err(|e| invalid(format!("texture name is not valid UTF-8: {e}")))
+    }
+
+    /// Convenience: texture name for a texdata record index (lump 2),
+    /// resolving `texdata.name_index` through [`BspFile::texture_name`].
+    pub fn texdata_texture_name(&self, texdata_index: i32) -> Result<&str, BspError> {
+        let tex_datas = self.tex_datas()?;
+        let texdata = usize::try_from(texdata_index)
+            .ok()
+            .and_then(|i| tex_datas.get(i))
+            .ok_or_else(|| BspError::InvalidTextureName {
+                index: texdata_index,
+                message: format!("texdata index out of range ({} records)", tex_datas.len()),
+            })?;
+        self.texture_name(texdata.name_index)
     }
 
     /// Brush faces (lump 7). M1 uses the LDR faces lump; shipped v20
@@ -1910,6 +2021,169 @@ mod tests {
         ));
     }
 
+    // ---------- texdata / texture names ----------
+
+    /// BSP with 2 texdata records, 1 texinfo (flags 2048, texdata 1),
+    /// and caller-supplied string data/table (string data last so lump
+    /// offsets stay 4-aligned).
+    fn make_texdata_bsp(string_data: &[u8], string_table: &[i32]) -> Vec<u8> {
+        let mut texdata = Vec::new();
+        // record 0
+        for v in [0.25f32, 0.5, 0.75] {
+            put_f32(&mut texdata, v);
+        }
+        put_i32(&mut texdata, 0); // name_index
+        put_i32(&mut texdata, 512); // width
+        put_i32(&mut texdata, 256); // height
+        put_i32(&mut texdata, 512); // view_width
+        put_i32(&mut texdata, 256); // view_height
+        // record 1
+        for v in [1.0f32, 0.0, 0.125] {
+            put_f32(&mut texdata, v);
+        }
+        put_i32(&mut texdata, 1);
+        put_i32(&mut texdata, 64);
+        put_i32(&mut texdata, 64);
+        put_i32(&mut texdata, 32);
+        put_i32(&mut texdata, 32);
+        assert_eq!(texdata.len(), 64);
+
+        let mut texinfo = vec![0u8; 64];
+        put_i32(&mut texinfo, 2048); // flags @64
+        put_i32(&mut texinfo, 1); // texdata @68
+        assert_eq!(texinfo.len(), 72);
+
+        let mut table = Vec::new();
+        for &off in string_table {
+            put_i32(&mut table, off);
+        }
+
+        let lumps: [(usize, Vec<u8>); 4] = [
+            (LUMP_TEXDATA, texdata),
+            (LUMP_TEXINFO, texinfo),
+            (LUMP_TEXDATA_STRING_TABLE, table),
+            (LUMP_TEXDATA_STRING_DATA, string_data.to_vec()),
+        ];
+        let total: usize = lumps.iter().map(|(_, b)| b.len()).sum();
+        let mut file = vec![0u8; HEADER_SIZE + total];
+        file[0..4].copy_from_slice(b"VBSP");
+        file[4..8].copy_from_slice(&20i32.to_le_bytes());
+        let mut off = HEADER_SIZE;
+        for (idx, bytes) in &lumps {
+            assert_eq!(off % 4, 0, "lump {idx} offset must stay 4-aligned");
+            let base = 8 + idx * 16;
+            file[base..base + 4].copy_from_slice(&(off as i32).to_le_bytes());
+            file[base + 4..base + 8].copy_from_slice(&(bytes.len() as i32).to_le_bytes());
+            file[off..off + bytes.len()].copy_from_slice(bytes);
+            off += bytes.len();
+        }
+        file
+    }
+
+    #[test]
+    fn texdata_and_texture_names_round_trip() {
+        assert_eq!(std::mem::size_of::<TexData>(), 32);
+        // "DEV/DEV_MEASUREGENERIC01B" is 25 chars + NUL = offset 26 next.
+        let data = b"DEV/DEV_MEASUREGENERIC01B\0NATURE/GRAVELFLOOR004A\0";
+        let bytes = make_texdata_bsp(data, &[0, 26]);
+        let bsp = BspFile::parse(&bytes).expect("texdata bsp");
+
+        let tex_datas = bsp.tex_datas().expect("tex_datas");
+        assert_eq!(tex_datas.len(), 2);
+        let t0 = tex_datas[0];
+        assert_eq!(t0.reflectivity, [0.25, 0.5, 0.75]);
+        assert_eq!(t0.name_index, 0);
+        assert_eq!(t0.width, 512);
+        assert_eq!(t0.height, 256);
+        assert_eq!(t0.view_width, 512);
+        assert_eq!(t0.view_height, 256);
+        let t1 = tex_datas[1];
+        assert_eq!(t1.name_index, 1);
+        assert_eq!((t1.width, t1.height), (64, 64));
+        assert_eq!((t1.view_width, t1.view_height), (32, 32));
+
+        assert_eq!(bsp.texdata_string_table().expect("table"), &[0, 26]);
+        // Names come back in stored (uppercase) case; lowering is the
+        // caller's material-lookup step.
+        assert_eq!(
+            bsp.texture_name(0).expect("name 0"),
+            "DEV/DEV_MEASUREGENERIC01B"
+        );
+        assert_eq!(
+            bsp.texture_name(1).expect("name 1"),
+            "NATURE/GRAVELFLOOR004A"
+        );
+        assert_eq!(
+            bsp.texdata_texture_name(1).expect("name via texdata"),
+            "NATURE/GRAVELFLOOR004A"
+        );
+
+        let ti = bsp.tex_infos().expect("tex_infos")[0];
+        assert_eq!(ti.flags, 2048);
+        assert_eq!(ti.surface_flags(), 2048);
+        assert_eq!(ti.texdata, 1);
+    }
+
+    #[test]
+    fn texture_name_errors_are_typed_not_panics() {
+        let data = b"DEV/DEV_MEASUREGENERIC01B\0NATURE/GRAVELFLOOR004A\0";
+        let bsp_bytes = make_texdata_bsp(data, &[0, 26]);
+        let bsp = BspFile::parse(&bsp_bytes).expect("bsp");
+        for bad in [-1, 2, 99] {
+            assert!(
+                matches!(bsp.texture_name(bad), Err(BspError::InvalidTextureName { index, .. }) if index == bad),
+                "index {bad}"
+            );
+        }
+        assert!(matches!(
+            bsp.texdata_texture_name(99),
+            Err(BspError::InvalidTextureName { index: 99, .. })
+        ));
+        assert!(matches!(
+            bsp.texdata_texture_name(-1),
+            Err(BspError::InvalidTextureName { index: -1, .. })
+        ));
+
+        // Offset past the string data, negative offset.
+        let bad_off_bytes = make_texdata_bsp(data, &[10_000]);
+        let bad_off = BspFile::parse(&bad_off_bytes).expect("bsp");
+        assert!(matches!(
+            bad_off.texture_name(0),
+            Err(BspError::InvalidTextureName { .. })
+        ));
+        let neg_off_bytes = make_texdata_bsp(data, &[-4]);
+        let neg_off = BspFile::parse(&neg_off_bytes).expect("bsp");
+        assert!(matches!(
+            neg_off.texture_name(0),
+            Err(BspError::InvalidTextureName { .. })
+        ));
+        // Unterminated name (no NUL before end of lump).
+        let unterminated_bytes = make_texdata_bsp(b"NO_NUL_HERE", &[0]);
+        let unterminated = BspFile::parse(&unterminated_bytes).expect("bsp");
+        assert!(matches!(
+            unterminated.texture_name(0),
+            Err(BspError::InvalidTextureName { .. })
+        ));
+        // Non-UTF-8 name bytes.
+        let non_utf8_bytes = make_texdata_bsp(&[0xff, 0x00], &[0]);
+        let non_utf8 = BspFile::parse(&non_utf8_bytes).expect("bsp");
+        assert!(matches!(
+            non_utf8.texture_name(0),
+            Err(BspError::InvalidTextureName { .. })
+        ));
+
+        // Empty lumps view as empty; any lookup is a typed error.
+        let empty = make_empty_bsp();
+        let bsp = BspFile::parse(&empty).expect("empty bsp");
+        assert!(bsp.tex_datas().expect("tex_datas").is_empty());
+        assert!(bsp.texdata_string_table().expect("table").is_empty());
+        assert!(bsp.texdata_string_data().expect("data").is_empty());
+        assert!(matches!(
+            bsp.texture_name(0),
+            Err(BspError::InvalidTextureName { .. })
+        ));
+    }
+
     // ---------- robustness fuzz-lite ----------
 
     #[test]
@@ -2043,6 +2317,36 @@ mod tests {
         let raw = bsp.entities_raw().expect("entities");
         assert!(raw.starts_with(b"{"));
         assert!(String::from_utf8_lossy(raw).contains("worldspawn"));
+
+        // Texdata / texture names: field order verified against the
+        // shipped bytes (460 records of 32 bytes; string table[0] = 0).
+        let tex_datas = bsp.tex_datas().expect("tex_datas");
+        assert_eq!(tex_datas.len(), 460);
+        assert_eq!(bsp.texdata_string_table().expect("table").len(), 460);
+        let t0 = tex_datas[0];
+        assert_eq!(t0.name_index, 0);
+        assert_eq!((t0.width, t0.height), (128, 128));
+        assert_eq!((t0.view_width, t0.view_height), (128, 128));
+        assert_eq!(
+            bsp.texture_name(t0.name_index).expect("name 0"),
+            "DEV/DEV_MEASUREGENERIC01B"
+        );
+        assert_eq!(
+            bsp.texdata_texture_name(1).expect("name 1"),
+            "NATURE/GRAVELFLOOR004A"
+        );
+        for td in tex_datas {
+            assert!(td.width > 0 && td.height > 0, "texdata dims {:?}", td);
+            let name = bsp
+                .texture_name(td.name_index)
+                .expect("every texdata name resolves");
+            assert!(!name.is_empty());
+        }
+        let ti1 = bsp.tex_infos().expect("tex_infos")[1];
+        assert_eq!(ti1.texture_s(), [4.0, 0.0, 0.0, 0.0]);
+        assert_eq!(ti1.texture_t(), [0.0, -4.0, 0.0, 0.0]);
+        assert_eq!(ti1.surface_flags(), 2048);
+        assert_eq!(ti1.texdata, 1);
     }
 
     #[test]
