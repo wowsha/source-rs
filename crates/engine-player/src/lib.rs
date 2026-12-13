@@ -41,6 +41,7 @@ pub mod constants;
 use constants::*;
 use engine_core::collision::{CollisionQuery, Hull, Trace};
 use glam::{Vec3, Vec3Swizzles};
+use std::f32::consts::FRAC_1_SQRT_2;
 
 /// Per-step movement intent. `forward`/`side` are unit inputs in -1..=1
 /// (+forward / +right strafe), sampled by the caller each fixed step
@@ -385,10 +386,10 @@ fn unstick<W: CollisionQuery>(hull: Hull, pos: Vec3, world: &W) -> Option<Vec3> 
         (-1.0, 0.0),
         (0.0, 1.0),
         (0.0, -1.0),
-        (0.7071, 0.7071),
-        (-0.7071, 0.7071),
-        (0.7071, -0.7071),
-        (-0.7071, -0.7071),
+        (FRAC_1_SQRT_2, FRAC_1_SQRT_2),
+        (-FRAC_1_SQRT_2, FRAC_1_SQRT_2),
+        (FRAC_1_SQRT_2, -FRAC_1_SQRT_2),
+        (-FRAC_1_SQRT_2, -FRAC_1_SQRT_2),
     ];
     for radius in [4.0f32, 8.0, 16.0, 32.0, 64.0] {
         for (dx, dy) in DIRS {
