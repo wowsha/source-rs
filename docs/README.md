@@ -15,6 +15,7 @@ decisions are stated as open.
 | 7 | [`RENDERER.md`](RENDERER.md) | wgpu frame graph, bind groups, pipeline variants, Source shader transliteration |
 | 8 | [`PLAYER.md`](PLAYER.md) | Movement constants, camera, input, cvars, console, timing, parity checks |
 | 9 | [`VERIFICATION.md`](VERIFICATION.md) | Dated evidence log: game-lump layouts, jump constants, pinned reference SHAs, pending checks |
+| 10 | [`ROADMAP_PHASE2.md`](ROADMAP_PHASE2.md) | Playable-HL2 milestones P0–P8: entity runtime, physics, animation, AI, combat, audio/UI, campaign |
 
 ## Ground rules that span all docs
 
