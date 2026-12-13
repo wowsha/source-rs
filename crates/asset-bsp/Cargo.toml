@@ -10,3 +10,6 @@ engine-core.workspace = true
 asset-kv.workspace = true
 thiserror.workspace = true
 bytemuck.workspace = true
+
+[dev-dependencies]
+asset-vpk.workspace = true

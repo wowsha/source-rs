@@ -1,6 +1,6 @@
 //! BSP container: header, 64-entry lump directory, typed lump access, and
 //! the game lump (lump 35) — static props (`prps` legacy / `sprp` modern)
-//! and detail props (`prpd` / `dprp`).
+//! and detail props (`prpd` / `dprp`) — plus cubemap samples (lump 42).
 //!
 //! Layouts follow verified shipped HL2 bytes (`docs/FORMATS.md` §1/§6A,
 //! `docs/VERIFICATION.md` V2/V3). All reads are bounds-checked; malformed
@@ -110,6 +110,18 @@ pub const LUMP_DISP_MULTIBLEND: usize = 63;
 /// overlay is clipped onto; geometry construction (basis decode +
 /// UV-space clipping) lives in `engine-world`.
 pub const LUMP_OVERLAYS: usize = 45;
+/// Cubemap samples (`dcubemapsample_t`, 16 bytes; `docs/FORMATS.md`
+/// §2.11/§12, SDK `bspfile.h` `LUMP_CUBEMAPS`). This is the *only*
+/// cubemap lump: Source 1 has no HDR twin for it (the HDR lumps
+/// 51/53/54/55/58 cover leaf ambient, lighting, world lights and
+/// faces only). HDR cubemap selection is by filename suffix — see
+/// [`BspFile::cubemaps_hdr`] and [`cubemap_material_name`].
+pub const LUMP_CUBEMAPS: usize = 42;
+/// Embedded pakfile (lump 40): a ZIP archive searched *first* for
+/// per-map content (`docs/FORMATS.md` §13.1) — shipped HL2 maps store
+/// their baked cubemap VTFs here, not in the game VPKs. Raw bytes
+/// only; ZIP decoding is the caller's job.
+pub const LUMP_PAKFILE: usize = 40;
 
 /// Game-lump sub-lump ids, legacy (HL2) and modern spellings.
 pub const GAME_LUMP_STATIC_PROPS_LEGACY: [u8; 4] = *b"prps";
@@ -1030,6 +1042,111 @@ impl DOVerlay {
     }
 }
 
+/// Size code meaning "default" in [`DCubemapSample::size`]: the SDK
+/// (`bspfile.h`, `dcubemapsample_t`) documents `0` as default and any
+/// other code `n` as a face edge of `1 << (n - 1)` pixels; the default
+/// itself is code 6 (32 px), verified against the shipped pakfile VTFs
+/// (see [`DCubemapSample::pixel_size`]).
+pub const CUBEMAP_DEFAULT_SIZE_CODE: u8 = 6;
+/// Face edge length in pixels for the default size code
+/// ([`CUBEMAP_DEFAULT_SIZE_CODE`]).
+pub const CUBEMAP_DEFAULT_PIXEL_SIZE: u32 = 32;
+
+/// `dcubemapsample_t` (lump 42, 16 bytes; `docs/FORMATS.md` §2.11,
+/// SDK `bspfile.h`): one baked-cubemap capture point written by VRAD
+/// for each `env_cubemap` entity.
+///
+/// - `origin` — capture position snapped to integers (world units).
+/// - `size` — resolution *code*, not a pixel count: `0` selects the
+///   default ([`CUBEMAP_DEFAULT_SIZE_CODE`] = 6), otherwise the baked
+///   VTF face edge is `1 << (size - 1)` pixels (SDK comment verbatim).
+///   Verified on shipped bytes: every `d2_coast_01` sample carries
+///   `size == 0` and its pakfile VTFs are 32×32, while
+///   `d1_trainstation_01` samples with `size == 4` have 8×8 VTF faces
+///   (`1 << 3` — a literal reading of the byte as pixels would be 4).
+///   Use [`DCubemapSample::pixel_size`], never the raw byte.
+/// - `pad` — 3 reserved bytes (zero in every surveyed shipped sample).
+///
+/// The baked images are not in this lump: each sample names a cubemap
+/// VTF by [`cubemap_material_name`] (the same synthesis noclip's
+/// `BSPFile.ts` cubemap pass performs), and shipped HL2 stores those
+/// VTFs in the BSP pakfile (lump 40), not in the game VPKs.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct DCubemapSample {
+    pub origin: [i32; 3],
+    /// Resolution code: `0` = default (32 px), else `1 << (size - 1)`
+    /// pixels per cubemap face edge. See [`DCubemapSample::pixel_size`].
+    pub size: u8,
+    pub pad: [u8; 3],
+}
+
+impl DCubemapSample {
+    /// Baked cubemap face edge length in pixels:
+    /// `size == 0 ? 32 : 1 << (size - 1)` (SDK `dcubemapsample_t`;
+    /// default code 6 == 32 px, verified on shipped VTF headers —
+    /// see the struct docs). Codes ≥ 33 would overflow a `u32` shift;
+    /// shipped files use only 0 and 4, and such malformed codes
+    /// saturate to [`u32::MAX`] instead of panicking.
+    pub fn pixel_size(&self) -> u32 {
+        if self.size == 0 {
+            CUBEMAP_DEFAULT_PIXEL_SIZE
+        } else {
+            1u32.checked_shl(u32::from(self.size - 1))
+                .unwrap_or(u32::MAX)
+        }
+    }
+
+    /// Material name of this sample's baked cubemap; shorthand for
+    /// [`cubemap_material_name`]`(map, self.origin, hdr)`.
+    pub fn material_name(&self, map: &str, hdr: bool) -> String {
+        cubemap_material_name(map, self.origin, hdr)
+    }
+}
+
+/// Material name (no `.vtf` extension — callers append it, exactly as
+/// for texdata material names) of the baked cubemap for a lump-42
+/// sample at `origin`:
+///
+/// `materials/maps/<mapname>/c<x>_<y>_<z>`, with `.hdr` appended when
+/// `hdr` is set — so the on-disk files are `…/c<x>_<y>_<z>.vtf` and
+/// `…/c<x>_<y>_<z>.hdr.vtf` respectively. The HDR suffix is a *dot*
+/// suffix (some docs write it loosely as "`_hdr`"); the dotted form
+/// is what shipped pakfiles contain for every sample of
+/// `d1_trainstation_01` and `d2_coast_01` (verified 2026-12-13). This
+/// mirrors noclip's synthesis (`maps/${mapname}/c${x}_${y}_${z}${hdr ?
+/// '.hdr' : ''}` in `BSPFile.ts`), with the `materials/` prefix added.
+///
+/// `<mapname>` is derived from the caller-supplied `map` argument —
+/// the BSP itself does not store its own name: the last path
+/// component (splitting on `/` and `\`, trailing separators ignored)
+/// with any `.bsp` suffix stripped case-insensitively, lowercased.
+/// So `"d1_trainstation_01"`, `"d1_trainstation_01.bsp"` and
+/// `"hl2/maps/D1_Trainstation_01.BSP"` all yield
+/// `materials/maps/d1_trainstation_01/c…`. Coordinates are the raw
+/// signed integers (`-5360_-1771_26`), never zero-padded.
+pub fn cubemap_material_name(map: &str, origin: [i32; 3], hdr: bool) -> String {
+    let trimmed = map.trim_end_matches(['/', '\\']);
+    let normalized = trimmed.replace('\\', "/");
+    let last = normalized.rsplit('/').next().unwrap_or(&normalized);
+    let last_bytes = last.as_bytes();
+    let stem = if last.len() >= 4 && last_bytes[last.len() - 4..].eq_ignore_ascii_case(b".bsp") {
+        // Slicing at the '.' of an ASCII ".bsp" suffix is always a
+        // char boundary.
+        &last[..last.len() - 4]
+    } else {
+        last
+    };
+    format!(
+        "materials/maps/{}/c{}_{}_{}{}",
+        stem.to_ascii_lowercase(),
+        origin[0],
+        origin[1],
+        origin[2],
+        if hdr { ".hdr" } else { "" }
+    )
+}
+
 #[derive(Debug)]
 pub struct BspFile<'a> {
     pub version: i32,
@@ -1313,6 +1430,40 @@ impl<'a> BspFile<'a> {
     /// Empty when the map has no overlays.
     pub fn overlays(&self) -> Result<&[DOVerlay], BspError> {
         self.typed_lump_slice(LUMP_OVERLAYS)
+    }
+
+    /// Cubemap samples (lump 42, 16-byte `dcubemapsample_t` records;
+    /// `docs/FORMATS.md` §2.11). Empty when the map baked no cubemaps.
+    /// Resolve a sample to its shipped VTF with
+    /// [`cubemap_material_name`] (the caller supplies the map name —
+    /// the BSP does not store it).
+    pub fn cubemaps(&self) -> Result<&[DCubemapSample], BspError> {
+        self.typed_lump_slice(LUMP_CUBEMAPS)
+    }
+
+    /// HDR view of the cubemap samples. Source 1 has **no separate
+    /// HDR cubemap lump** — verified against the SDK lump enum
+    /// (`bspfile.h`: `LUMP_CUBEMAPS = 42` is the only cubemap lump;
+    /// the HDR twins 51/53/54/55/58 cover leaf-ambient index/lighting,
+    /// face lighting, world lights and faces, never cubemaps) and
+    /// against noclip (one `CUBEMAPS` lump, `.hdr` chosen purely by
+    /// `usingHDR`). HDR selection is therefore a filename decision:
+    /// [`cubemap_material_name`]`(map, origin, true)` appends `.hdr`
+    /// to the same samples. This accessor exists for call-site
+    /// symmetry with [`BspFile::lighting_hdr`] /
+    /// [`BspFile::world_lights`] and returns the identical lump-42
+    /// slice as [`BspFile::cubemaps`].
+    pub fn cubemaps_hdr(&self) -> Result<&[DCubemapSample], BspError> {
+        self.cubemaps()
+    }
+
+    /// Raw embedded pakfile bytes (lump 40, a ZIP archive). This is
+    /// where shipped HL2 maps keep their baked cubemap VTFs (and
+    /// other per-map content searched before the game VPKs,
+    /// `docs/FORMATS.md` §13.1); ZIP decoding is left to callers.
+    /// Empty in maps without a pakfile.
+    pub fn pakfile(&self) -> Result<&[u8], BspError> {
+        self.lump_bytes(LUMP_PAKFILE)
     }
 
     /// Checked sub-slice helper for displacement ranges: `start` +
@@ -4589,5 +4740,303 @@ mod tests {
             paths.len()
         );
         assert!(parsed_ok > 0);
+    }
+
+    // ---------- cubemap samples (lump 42) ----------
+
+    fn cubemap_record(origin: [i32; 3], size: u8, pad: [u8; 3]) -> Vec<u8> {
+        let mut rec = Vec::with_capacity(16);
+        for v in origin {
+            put_i32(&mut rec, v);
+        }
+        rec.push(size);
+        rec.extend_from_slice(&pad);
+        assert_eq!(rec.len(), 16);
+        rec
+    }
+
+    fn make_cubemap_bsp() -> Vec<u8> {
+        let mut samples = cubemap_record([-5360, -1771, 26], 4, [0, 0, 0]);
+        // Non-zero pad: the parser must preserve (not invent) it.
+        samples.extend_from_slice(&cubemap_record([512, -64, 128], 0, [7, 8, 9]));
+        assemble_versioned_lumps(&[(LUMP_CUBEMAPS, 0, samples)])
+    }
+
+    #[test]
+    fn cubemap_lump_round_trip_and_names() {
+        assert_eq!(std::mem::size_of::<DCubemapSample>(), 16);
+        let bytes = make_cubemap_bsp();
+        let bsp = BspFile::parse(&bytes).expect("cubemap bsp");
+        let samples = bsp.cubemaps().expect("cubemaps");
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].origin, [-5360, -1771, 26]);
+        assert_eq!(samples[0].size, 4);
+        assert_eq!(samples[0].pad, [0, 0, 0]);
+        // size code 4 => 1 << (4 - 1) = 8 px (SDK), not literal 4.
+        assert_eq!(samples[0].pixel_size(), 8);
+        assert_eq!(samples[1].origin, [512, -64, 128]);
+        assert_eq!(samples[1].size, 0);
+        assert_eq!(samples[1].pad, [7, 8, 9]);
+        // size 0 => default code 6 => 32 px.
+        assert_eq!(samples[1].pixel_size(), CUBEMAP_DEFAULT_PIXEL_SIZE);
+        assert_eq!(CUBEMAP_DEFAULT_PIXEL_SIZE, 32);
+        // No separate HDR lump exists: the HDR accessor is the same slice.
+        assert_eq!(bsp.cubemaps_hdr().expect("cubemaps hdr"), samples);
+
+        // LDR/HDR material names (extension appended by callers).
+        assert_eq!(
+            cubemap_material_name("d1_trainstation_01", [-5360, -1771, 26], false),
+            "materials/maps/d1_trainstation_01/c-5360_-1771_26"
+        );
+        assert_eq!(
+            cubemap_material_name("d1_trainstation_01", [-5360, -1771, 26], true),
+            "materials/maps/d1_trainstation_01/c-5360_-1771_26.hdr"
+        );
+        assert_eq!(
+            samples[1].material_name("d2_coast_01", false),
+            "materials/maps/d2_coast_01/c512_-64_128"
+        );
+        assert_eq!(
+            samples[1].material_name("d2_coast_01", true),
+            "materials/maps/d2_coast_01/c512_-64_128.hdr"
+        );
+        // Map-name normalisation: `.bsp` stripped, last component
+        // taken, lowercased (the BSP does not store its own name).
+        for map in [
+            "d1_trainstation_01.bsp",
+            "hl2/maps/D1_Trainstation_01.BSP",
+            r"hl2\maps\D1_Trainstation_01.bsp",
+            "maps/d1_trainstation_01/",
+        ] {
+            assert_eq!(
+                cubemap_material_name(map, [-5360, -1771, 26], false),
+                "materials/maps/d1_trainstation_01/c-5360_-1771_26",
+                "map argument {map:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cubemap_pixel_size_codes_and_malformed_length() {
+        let sample = |size: u8| DCubemapSample {
+            origin: [0, 0, 0],
+            size,
+            pad: [0, 0, 0],
+        };
+        assert_eq!(sample(0).pixel_size(), 32, "0 = default code 6");
+        assert_eq!(sample(1).pixel_size(), 1);
+        assert_eq!(sample(4).pixel_size(), 8);
+        assert_eq!(sample(6).pixel_size(), 32, "explicit default code");
+        assert_eq!(sample(12).pixel_size(), 2048);
+        // Malformed huge codes saturate instead of overflowing.
+        assert_eq!(sample(255).pixel_size(), u32::MAX);
+
+        // 17-byte lump: not a multiple of the 16-byte record.
+        let bytes = assemble_versioned_lumps(&[(LUMP_CUBEMAPS, 0, vec![0u8; 17])]);
+        let bsp = BspFile::parse(&bytes).expect("parseable container");
+        assert!(matches!(
+            bsp.cubemaps(),
+            Err(BspError::InvalidLumpLength {
+                lump: LUMP_CUBEMAPS,
+                length: 17,
+                record_size: 16
+            })
+        ));
+
+        // Empty lumps view as empty for both flavours.
+        let empty = make_empty_bsp();
+        let bsp = BspFile::parse(&empty).expect("empty bsp");
+        assert!(bsp.cubemaps().expect("cubemaps").is_empty());
+        assert!(bsp.cubemaps_hdr().expect("cubemaps hdr").is_empty());
+        assert!(bsp.pakfile().expect("pakfile").is_empty());
+    }
+
+    /// Entry names from a pakfile ZIP central directory (test-only;
+    /// the parser under test only exposes the raw lump-40 bytes).
+    fn pakfile_entry_names(pak: &[u8]) -> Vec<String> {
+        let tail_start = pak.len().saturating_sub(22 + 0xFFFF);
+        let rel = pak[tail_start..]
+            .windows(4)
+            .rposition(|w| w == b"PK\x05\x06")
+            .expect("pakfile has an end-of-central-directory record");
+        let eocd = tail_start + rel;
+        let u16_at = |off: usize| u16::from_le_bytes([pak[eocd + off], pak[eocd + off + 1]]);
+        let u32_at = |off: usize| {
+            u32::from_le_bytes([
+                pak[eocd + off],
+                pak[eocd + off + 1],
+                pak[eocd + off + 2],
+                pak[eocd + off + 3],
+            ])
+        };
+        let count = usize::from(u16_at(10));
+        let mut pos = u32_at(16) as usize;
+        let mut names = Vec::with_capacity(count);
+        for _ in 0..count {
+            assert_eq!(&pak[pos..pos + 4], b"PK\x01\x02", "central entry at {pos}");
+            let field =
+                |off: usize| usize::from(u16::from_le_bytes([pak[pos + off], pak[pos + off + 1]]));
+            let name_len = field(28);
+            let extra_len = field(30);
+            let comment_len = field(32);
+            names.push(
+                String::from_utf8_lossy(&pak[pos + 46..pos + 46 + name_len])
+                    .into_owned()
+                    .to_ascii_lowercase(),
+            );
+            pos += 46 + name_len + extra_len + comment_len;
+        }
+        names
+    }
+
+    /// HL2 cubemap census (P11): lump-42 samples of the two reference
+    /// maps, their synthesised names, and where the baked VTFs
+    /// actually live. Verified 2026-12-13 against this install: both
+    /// maps ship every sample's LDR *and* HDR (`.hdr.vtf`) cubemap in
+    /// the BSP pakfile (lump 40), and *no* `materials/maps/…` cubemap
+    /// exists in any shipped `hl2/*_dir.vpk` — so the pakfile, not
+    /// `hl2_textures`, is the resolve-first source for cubemaps.
+    #[test]
+    fn hl2_cubemaps_resolve_in_bsp_pakfile_not_vpk() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        // hl2_textures VPK next to the maps dir (`<root>/hl2/…`).
+        let vpk_path = [
+            maps.join("../hl2_textures_dir.vpk"),
+            maps.join("../../hl2/hl2_textures_dir.vpk"),
+        ]
+        .into_iter()
+        .find(|p| p.exists());
+        let vpk = match &vpk_path {
+            Some(path) => Some(
+                asset_vpk::VpkArchive::open(path)
+                    .unwrap_or_else(|e| panic!("open {}: {e}", path.display())),
+            ),
+            None => {
+                eprintln!("hl2_textures_dir.vpk not found; VPK census skipped");
+                None
+            }
+        };
+
+        // (file, map stem, sample count, first origin, first size
+        // code, first pixel size, first LDR name, first HDR name)
+        #[allow(clippy::type_complexity)]
+        let cases: [(&str, &str, usize, [i32; 3], u8, u32, &str, &str); 2] = [
+            (
+                "d1_trainstation_01.bsp",
+                "d1_trainstation_01",
+                79,
+                [-5360, -1771, 26],
+                4,
+                8,
+                "materials/maps/d1_trainstation_01/c-5360_-1771_26",
+                "materials/maps/d1_trainstation_01/c-5360_-1771_26.hdr",
+            ),
+            (
+                "d2_coast_01.bsp",
+                "d2_coast_01",
+                70,
+                [-12934, 522, 1608],
+                0,
+                32,
+                "materials/maps/d2_coast_01/c-12934_522_1608",
+                "materials/maps/d2_coast_01/c-12934_522_1608.hdr",
+            ),
+        ];
+        for (file, map, expected, first_origin, first_size, first_px, first_ldr, first_hdr) in cases
+        {
+            let path = maps.join(file);
+            if !path.exists() {
+                eprintln!("skipping: {} not found", path.display());
+                continue;
+            }
+            let bytes = std::fs::read(&path).expect("read map");
+            let bsp = BspFile::parse(&bytes).expect("parse map");
+            let samples = bsp.cubemaps().expect("cubemaps");
+            assert_eq!(samples.len(), expected, "{map}: cubemap count");
+            assert_eq!(
+                bsp.cubemaps_hdr().expect("cubemaps hdr").len(),
+                expected,
+                "{map}: no separate HDR lump, same samples"
+            );
+            assert_eq!(samples[0].origin, first_origin, "{map}: first origin");
+            assert_eq!(samples[0].size, first_size, "{map}: first size code");
+            assert_eq!(samples[0].pixel_size(), first_px, "{map}: first pixels");
+            assert!(
+                samples.iter().all(|s| s.pad == [0, 0, 0]),
+                "{map}: shipped pad bytes are zero"
+            );
+            assert_eq!(
+                cubemap_material_name(map, first_origin, false),
+                first_ldr,
+                "{map}: first LDR name"
+            );
+            assert_eq!(
+                cubemap_material_name(map, first_origin, true),
+                first_hdr,
+                "{map}: first HDR name"
+            );
+            for s in samples.iter().take(3) {
+                eprintln!(
+                    "{map}: origin={:?} size_code={} px={} {} / {}",
+                    s.origin,
+                    s.size,
+                    s.pixel_size(),
+                    s.material_name(map, false),
+                    s.material_name(map, true)
+                );
+            }
+
+            // Pakfile (lump 40) holds every baked cubemap, both kinds.
+            let pak_names: std::collections::HashSet<String> =
+                pakfile_entry_names(bsp.pakfile().expect("pakfile"))
+                    .into_iter()
+                    .collect();
+            let mut pak_ldr = 0usize;
+            let mut pak_hdr = 0usize;
+            let mut vpk_ldr = 0usize;
+            let mut vpk_hdr = 0usize;
+            for s in samples {
+                if pak_names.contains(&format!("{}.vtf", s.material_name(map, false))) {
+                    pak_ldr += 1;
+                }
+                if pak_names.contains(&format!("{}.vtf", s.material_name(map, true))) {
+                    pak_hdr += 1;
+                }
+                if let Some(vpk) = &vpk {
+                    if vpk
+                        .find(&format!("{}.vtf", s.material_name(map, false)))
+                        .is_some()
+                    {
+                        vpk_ldr += 1;
+                    }
+                    if vpk
+                        .find(&format!("{}.vtf", s.material_name(map, true)))
+                        .is_some()
+                    {
+                        vpk_hdr += 1;
+                    }
+                }
+            }
+            eprintln!(
+                "{map}: cubemaps={} pakfile LDR={} HDR={} \
+                 hl2_textures VPK LDR={} HDR={}",
+                samples.len(),
+                pak_ldr,
+                pak_hdr,
+                vpk_ldr,
+                vpk_hdr
+            );
+            assert_eq!(pak_ldr, samples.len(), "{map}: all LDR in pakfile");
+            assert_eq!(pak_hdr, samples.len(), "{map}: all HDR in pakfile");
+            if vpk.is_some() {
+                // Verified census: shipped hl2 VPKs contain no
+                // per-map cubemaps at all (100% live in the pakfile).
+                assert_eq!(vpk_ldr, 0, "{map}: no LDR cubemaps in hl2_textures");
+                assert_eq!(vpk_hdr, 0, "{map}: no HDR cubemaps in hl2_textures");
+            }
+        }
     }
 }
