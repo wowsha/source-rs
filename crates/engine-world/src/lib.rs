@@ -8,6 +8,7 @@ use thiserror::Error;
 
 pub mod collision;
 pub mod geometry;
+pub mod lighting;
 pub mod lightmap;
 pub mod transform;
 
