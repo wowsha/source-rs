@@ -28,7 +28,7 @@ use asset_bsp::BspFile;
 use clap::Parser;
 use engine_assets::AssetDb;
 use engine_core::collision::{CollisionQuery, Hull};
-use engine_core::scene::{Camera, MeshChunk, RenderScene, TextureData};
+use engine_core::scene::{Camera, FogParams, MeshChunk, RenderScene, SurfaceKind, TextureData};
 use engine_player::{MoveInput, PlayerController};
 use engine_render::{Renderer, WindowRenderer};
 use engine_world::CollisionWorld;
@@ -114,6 +114,16 @@ struct Args {
     /// resolution, every chunk's `texture` stays `None`.
     #[arg(long)]
     no_textures: bool,
+
+    /// Disable the 2D skybox: clear `scene.sky` before rendering
+    /// (faces are not resolved), for A/B screenshot comparison.
+    #[arg(long)]
+    no_sky: bool,
+
+    /// Disable fog: clear `scene.fog` before rendering, for A/B
+    /// screenshot comparison.
+    #[arg(long)]
+    no_fog: bool,
 
     /// Print extra stats (the distinct missing-material names) on top of
     /// the always-printed resolution counts line.
@@ -728,11 +738,19 @@ struct MaterialStats {
     /// (`chunk.alpha_test.is_some()`; the flag is only honoured on the
     /// textured pipeline, flat fallbacks ignore it).
     alpha_tested_chunks: usize,
-    /// Distinct resolved `$translucent` materials. Not honoured yet:
-    /// they are drawn opaque for now and only counted/logged.
+    /// Distinct resolved `$translucent` materials (incl. Water/Refract
+    /// shaders, via `VmtMaterial::is_translucent`).
     translucent_materials: usize,
-    /// Chunks whose resolved material is translucent (drawn opaque).
+    /// Chunks whose resolved material is translucent; wiring sets
+    /// `chunk.translucent = true` on these.
     translucent_chunks: usize,
+    /// Chunks that kept a world-set `alpha_test` because their resolved
+    /// VMT does not set `$alphatest` (e.g. `prpd` detail-sprite quads,
+    /// whose `detail/detailsprites` material has no cutout of its own).
+    sprite_alpha_chunks: usize,
+    /// Chunks with `translucent == true` after wiring (world-set flags
+    /// preserved, material translucent flags applied on top).
+    translucent_flagged_chunks: usize,
     no_textures: bool,
     /// Static props spawned by `load_map` before wiring (0 in pure
     /// `wire_textures` tests, which never see props).
@@ -752,7 +770,8 @@ impl MaterialStats {
             "materials: {} resolved, {} missing ({} synthetic retargeted, {} skipped); \
              textures: {} ({:.1} MB); textured chunks: {}/{}; \
              alpha-tested chunks: {} ({} materials); \
-             translucent materials: {} left opaque ({} chunks); load+trace: {:.1}ms",
+             sprite-alpha chunks: {}; \
+             translucent materials: {} ({} chunks); translucent chunks: {}; load+trace: {:.1}ms",
             self.resolved,
             self.missing,
             self.synthetic_retargeted,
@@ -763,8 +782,10 @@ impl MaterialStats {
             self.total_chunks,
             self.alpha_tested_chunks,
             self.alpha_tested_materials,
+            self.sprite_alpha_chunks,
             self.translucent_materials,
             self.translucent_chunks,
+            self.translucent_flagged_chunks,
             load_trace_elapsed.as_secs_f64() * 1000.0,
         );
         line.push_str(&format!("; props: {} spawned", self.props_spawned));
@@ -846,18 +867,27 @@ fn alpha_test_from_flags(is_alpha_tested: bool, reference: Option<f32>) -> Optio
 #[derive(Debug, Default)]
 struct MaterialResolution {
     texture: Option<TextureData>,
-    /// `Some(r)` = discard texels with `a < r`; `None` = opaque.
+    /// VMT `$alphatest` threshold; `Some(r)` = discard texels with
+    /// `a < r`. `None` means the VMT does not set one, so each chunk
+    /// keeps whatever `alpha_test` the world already gave it (e.g.
+    /// the `Some(0.5)` on `prpd` detail-sprite quads).
     alpha_test: Option<f32>,
-    /// `$translucent` (or equivalent): counted/logged, drawn opaque for now.
+    /// `$translucent` / `$additive` / Water|Refract shader.
     translucent: bool,
+    /// The VMT itself resolved. When false the material failed to
+    /// resolve: `texture` stays `None` and chunks keep their
+    /// world-set `alpha_test`/`translucent` flags untouched.
+    material_present: bool,
 }
 
 /// Cached per-material wiring result (texture index `None` = miss).
 #[derive(Debug, Clone, Copy)]
 struct CachedMaterial {
     texture_index: Option<u32>,
+    /// VMT-explicit alpha threshold; `None` = preserve per-chunk value.
     alpha_test: Option<f32>,
     translucent: bool,
+    material_present: bool,
 }
 
 /// Wire every chunk's material to a deduped `RenderScene.textures` entry
@@ -874,9 +904,14 @@ struct CachedMaterial {
 ///   material and resolved (texture + flags) under the base name; ones
 ///   without a base, and chunks without a material, stay `None` (flat
 ///   debug colour). Misses likewise stay `None`.
-/// - Every chunk's `texture` and `alpha_test` are cleared first, then
-///   set from its material's cached entry, so re-wiring is idempotent
-///   and stale flags never survive. UVs are kept exactly as produced.
+/// - Every chunk's `texture` is cleared first (re-wiring is
+///   idempotent), but `alpha_test`/`translucent` are never cleared:
+///   a VMT `$alphatest` threshold overwrites the chunk value, a
+///   translucent material sets `translucent = true`, and otherwise
+///   (including unresolved materials) world-set flags survive — the
+///   `Some(0.5)` cutout on `prpd` detail-sprite quads depends on it,
+///   since `detail/detailsprites` has no `$alphatest` of its own.
+///   UVs are kept exactly as produced.
 fn wire_textures_with<F>(scene: &mut RenderScene, mut resolve: F) -> MaterialStats
 where
     F: FnMut(&str) -> MaterialResolution,
@@ -888,7 +923,9 @@ where
     scene.textures.clear();
     for chunk in &mut scene.chunks {
         chunk.texture = None;
-        chunk.alpha_test = None;
+        // `alpha_test`/`translucent` deliberately not cleared: world-set
+        // values (sprite cutout, overlays) are preserved unless the
+        // resolved VMT explicitly overrides them below.
     }
 
     // Distinct material name -> cached resolution (misses cached too).
@@ -962,13 +999,26 @@ where
                     texture_index,
                     alpha_test: resolution.alpha_test,
                     translucent: resolution.translucent,
+                    material_present: resolution.material_present,
                 };
                 by_material.insert(key, cached);
                 cached
             }
         };
         chunk.texture = cached.texture_index;
-        chunk.alpha_test = cached.alpha_test;
+        if cached.material_present {
+            // VMT-explicit `$alphatest` wins; without one the chunk
+            // keeps its world-set threshold (detail-sprite cutout).
+            if let Some(reference) = cached.alpha_test {
+                chunk.alpha_test = Some(reference);
+            } else if chunk.alpha_test.is_some() {
+                stats.sprite_alpha_chunks += 1;
+            }
+            if cached.translucent {
+                chunk.translucent = true;
+            }
+        }
+        // Material failed to resolve: alpha/translucent untouched.
         if cached.texture_index.is_some() {
             stats.textured_chunks += 1;
         }
@@ -980,6 +1030,7 @@ where
         }
     }
 
+    stats.translucent_flagged_chunks = scene.chunks.iter().filter(|c| c.translucent).count();
     stats.textures = scene.textures.len();
     stats.texture_bytes = scene.textures.iter().map(|tex| tex.rgba8.len()).sum();
     stats
@@ -1014,8 +1065,9 @@ fn wire_textures(
             // caches parsed VMTs, so `material()` after `texture_data()`
             // (which parses the same VMT) does not re-read/re-parse it;
             // `wire_textures_with` additionally resolves each distinct
-            // material name exactly once, flags included. `$translucent`
-            // materials are only counted here — still drawn opaque.
+            // material name exactly once, flags included.
+            // `is_translucent()` covers `$translucent`/`$additive` and
+            // the Water/Refract shader kinds.
             let texture = db.texture_data(name).ok().flatten();
             let material = db.material(name).ok().flatten();
             MaterialResolution {
@@ -1027,10 +1079,265 @@ fn wire_textures(
                     )
                 }),
                 translucent: material.as_ref().is_some_and(|m| m.is_translucent()),
+                material_present: material.is_some(),
             }
         }),
         None => wire_textures_with(scene, |_| MaterialResolution::default()),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Sky faces, fog, and A/B flags (M7 app half)
+// ---------------------------------------------------------------------------
+
+/// 2D-sky face suffixes in `SkyDesc.faces` order (rt, lf, bk, ft, up, dn).
+/// Appended directly to the sky base name with no separator
+/// (`docs/FORMATS.md` §12: `materials/skybox/<skyname>rt.vmt`, ...).
+const SKY_FACE_SUFFIXES: [&str; 6] = ["rt", "lf", "bk", "ft", "up", "dn"];
+
+/// Outcome of resolving the six sky faces.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SkyStats {
+    /// `SkyDesc.material_base` as carried by the scene (world strips
+    /// any `_hdr` suffix; empty when there is no sky or no skyname).
+    base: String,
+    /// Faces with a resolved texture index (0..=6).
+    resolved: usize,
+}
+
+/// `base` without a trailing `_hdr` (case-insensitive); unchanged
+/// when there is no such suffix.
+fn sky_base_without_hdr(base: &str) -> &str {
+    if base.len() >= 4
+        && base
+            .get(base.len() - 4..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case("_hdr"))
+    {
+        &base[..base.len() - 4]
+    } else {
+        base
+    }
+}
+
+/// Sky base candidates in resolution order: the `_hdr`-stripped base
+/// first, then the raw base, then the base with `_hdr` appended
+/// (deduplicated). Verified against the shipped install: for
+/// `sky_day01_01` both `skybox/sky_day01_01rt.vmt` and
+/// `skybox/sky_day01_01_hdrrt.vmt` (and their VTFs) exist, as do the
+/// `sky_day02_02*` pair used by `d2_coast_01`; `docs/FORMATS.md` §12
+/// notes suffixes append without a separator (`…_hdrrt`). The world
+/// layer already strips `_hdr` into `material_base`, so the raw
+/// candidate is usually identical to the first and the appended
+/// `_hdr` candidate is the live fallback.
+fn sky_candidate_bases(base: &str) -> Vec<String> {
+    let mut normalized = base.trim().replace('\\', "/");
+    while let Some(rest) = normalized.strip_prefix('/') {
+        normalized = rest.to_string();
+    }
+    if let Some(rest) = normalized.strip_prefix("materials/") {
+        normalized = rest.to_string();
+    }
+    if let Some(rest) = normalized.strip_prefix("skybox/") {
+        normalized = rest.to_string();
+    }
+    let without_hdr = sky_base_without_hdr(&normalized).to_string();
+    let mut candidates = vec![without_hdr.clone()];
+    if normalized != without_hdr && !candidates.contains(&normalized) {
+        candidates.push(normalized);
+    }
+    let with_hdr = format!("{without_hdr}_hdr");
+    if !candidates.contains(&with_hdr) {
+        candidates.push(with_hdr);
+    }
+    candidates
+}
+
+/// Material names to try for one sky face, in order:
+/// `skybox/<candidate_base><suffix>` per [`sky_candidate_bases`].
+fn sky_face_material_candidates(base: &str, suffix: &str) -> Vec<String> {
+    sky_candidate_bases(base)
+        .into_iter()
+        .map(|candidate| format!("skybox/{candidate}{suffix}"))
+        .collect()
+}
+
+/// Resolve sky faces through `resolve(material_name) -> Option<TextureData>`:
+/// each face tries its candidates in order, resolved textures are
+/// appended to `scene.textures` deduped by (normalized) texture name
+/// against both pre-existing entries and earlier faces, and
+/// `sky.faces[i]` is set to the winning index. Faces that resolve
+/// nothing stay `None`. A missing/empty base resolves nothing.
+fn resolve_sky_faces_with<F>(scene: &mut RenderScene, mut resolve: F) -> SkyStats
+where
+    F: FnMut(&str) -> Option<TextureData>,
+{
+    let Some(mut sky) = scene.sky.take() else {
+        return SkyStats::default();
+    };
+    let base = sky.material_base.trim().to_string();
+    let mut stats = SkyStats {
+        base: base.clone(),
+        resolved: 0,
+    };
+    sky.faces = [None; 6];
+    if !base.is_empty() {
+        // Pre-existing textures (e.g. already wired by name) are shared.
+        let mut index_by_texture_name: HashMap<String, u32> = HashMap::new();
+        for (index, texture) in scene.textures.iter().enumerate() {
+            if !texture.name.is_empty() {
+                index_by_texture_name
+                    .entry(normalize_name_key(&texture.name))
+                    .or_insert_with(|| u32::try_from(index).expect("texture count fits u32"));
+            }
+        }
+        for (face, suffix) in SKY_FACE_SUFFIXES.iter().enumerate() {
+            for candidate in sky_face_material_candidates(&base, suffix) {
+                let Some(texture) = resolve(&candidate) else {
+                    continue;
+                };
+                let texture_key = if texture.name.is_empty() {
+                    normalize_name_key(&candidate)
+                } else {
+                    normalize_name_key(&texture.name)
+                };
+                let index = match index_by_texture_name.get(&texture_key) {
+                    Some(&existing) => existing,
+                    None => {
+                        let new_index =
+                            u32::try_from(scene.textures.len()).expect("texture count fits u32");
+                        index_by_texture_name.insert(texture_key, new_index);
+                        scene.textures.push(texture);
+                        new_index
+                    }
+                };
+                sky.faces[face] = Some(index);
+                stats.resolved += 1;
+                break;
+            }
+        }
+    }
+    scene.sky = Some(sky);
+    stats
+}
+
+/// Resolve sky faces from a content database. Skipped (faces stay
+/// `None`, the `SkyDesc` itself is kept) under `--no-textures`; the
+/// caller clears the whole sky under `--no-sky` via
+/// [`apply_ab_flags`]. No database resolves nothing.
+fn resolve_sky_faces(
+    scene: &mut RenderScene,
+    db: Option<&AssetDb>,
+    no_textures: bool,
+    no_sky: bool,
+) -> SkyStats {
+    let base = scene
+        .sky
+        .as_ref()
+        .map(|sky| sky.material_base.trim().to_string())
+        .unwrap_or_default();
+    if no_sky || no_textures {
+        return SkyStats { base, resolved: 0 };
+    }
+    match db {
+        Some(db) => resolve_sky_faces_with(scene, |name| db.texture_data(name).ok().flatten()),
+        None => SkyStats { base, resolved: 0 },
+    }
+}
+
+/// The `sky: <base> faces resolved K/6` line, noting `--no-sky` /
+/// `--no-textures` when resolution was skipped.
+fn sky_log_line(stats: &SkyStats, no_sky: bool, no_textures: bool) -> String {
+    if stats.base.is_empty() {
+        return if no_sky {
+            "sky: none (--no-sky)".to_string()
+        } else {
+            "sky: none".to_string()
+        };
+    }
+    let mut line = format!("sky: {} faces resolved {}/6", stats.base, stats.resolved);
+    if no_sky {
+        line.push_str(" (--no-sky)");
+    } else if no_textures {
+        line.push_str(" (--no-textures)");
+    }
+    line
+}
+
+/// The `fog: color (r,g,b) start..end density` line, or `fog: none`
+/// (absent/disabled params, or `--no-fog`).
+fn fog_log_line(fog: Option<&FogParams>, no_fog: bool) -> String {
+    if no_fog {
+        return "fog: none (--no-fog)".to_string();
+    }
+    match fog {
+        Some(params) if params.enabled => format!(
+            "fog: color ({:.3}, {:.3}, {:.3}) {:.1}..{:.1} density {:.3}",
+            params.color[0],
+            params.color[1],
+            params.color[2],
+            params.start,
+            params.end,
+            params.max_density
+        ),
+        _ => "fog: none".to_string(),
+    }
+}
+
+/// Clear `scene.sky` / `scene.fog` for the `--no-sky` / `--no-fog`
+/// A/B flags. Applied after resolution so stats/logs can still
+/// report what was disabled.
+fn apply_ab_flags(scene: &mut RenderScene, no_sky: bool, no_fog: bool) {
+    if no_sky {
+        scene.sky = None;
+    }
+    if no_fog {
+        scene.fog = None;
+    }
+}
+
+/// One-line scene summary printed after sky/fog resolution: sky
+/// faces resolved, fog on/off, water chunks (`surface == Water`),
+/// translucent chunks, and the overlay-ish subset (translucent
+/// non-water chunks — overlays are emitted as translucent chunks;
+/// water goes through the `surface` pass instead).
+fn scene_stats_line(
+    scene: &RenderScene,
+    sky_faces_resolved: usize,
+    no_sky: bool,
+    no_fog: bool,
+    no_textures: bool,
+) -> String {
+    let fog_on = scene.fog.as_ref().is_some_and(|fog| fog.enabled);
+    let water_chunks = scene
+        .chunks
+        .iter()
+        .filter(|chunk| chunk.surface == SurfaceKind::Water)
+        .count();
+    let translucent_chunks = scene
+        .chunks
+        .iter()
+        .filter(|chunk| chunk.translucent)
+        .count();
+    let overlay_ish_chunks = scene
+        .chunks
+        .iter()
+        .filter(|chunk| chunk.translucent && chunk.surface != SurfaceKind::Water)
+        .count();
+    let mut line = format!(
+        "stats: sky faces {sky_faces_resolved}/6; fog {}; water chunks: {water_chunks}; \
+         translucent chunks: {translucent_chunks}; overlay-ish translucent chunks: {overlay_ish_chunks}",
+        if fog_on { "on" } else { "off" },
+    );
+    if no_sky {
+        line.push_str("; sky disabled (--no-sky)");
+    }
+    if no_fog {
+        line.push_str("; fog disabled (--no-fog)");
+    }
+    if no_textures {
+        line.push_str("; textures disabled (--no-textures)");
+    }
+    line
 }
 
 // ---------------------------------------------------------------------------
@@ -1224,6 +1531,8 @@ fn load_map(
     path: &Path,
     content: Option<&Path>,
     no_textures: bool,
+    no_sky: bool,
+    no_fog: bool,
     detailed_stats: bool,
 ) -> anyhow::Result<LoadedMap> {
     let load_start = Instant::now();
@@ -1325,6 +1634,19 @@ fn load_map(
     let mut material_stats = wire_textures(&mut scene, db.as_ref(), no_textures);
     material_stats.props_spawned = prop_stats.spawned;
     eprintln!("{}", material_stats.log_line(load_start.elapsed()));
+
+    // Sky faces resolve after wiring (which rebuilds `scene.textures`),
+    // appending deduped face textures to it. Fog data comes from the
+    // world layer unchanged; `--no-sky`/`--no-fog` clear sky/fog after
+    // resolution so the logs below can report what was disabled.
+    let sky_stats = resolve_sky_faces(&mut scene, db.as_ref(), no_textures, no_sky);
+    apply_ab_flags(&mut scene, no_sky, no_fog);
+    eprintln!("{}", sky_log_line(&sky_stats, no_sky, no_textures));
+    eprintln!("{}", fog_log_line(scene.fog.as_ref(), no_fog));
+    eprintln!(
+        "{}",
+        scene_stats_line(&scene, sky_stats.resolved, no_sky, no_fog, no_textures)
+    );
     if detailed_stats && !material_stats.missing_names.is_empty() {
         eprintln!(
             "missing materials ({}): {}",
@@ -1830,7 +2152,14 @@ fn run() -> anyhow::Result<()> {
         });
 
     let map_path = resolve_map(content.as_deref(), &args.map).map_err(|e| anyhow::anyhow!(e))?;
-    let loaded = load_map(&map_path, content.as_deref(), args.no_textures, args.stats)?;
+    let loaded = load_map(
+        &map_path,
+        content.as_deref(),
+        args.no_textures,
+        args.no_sky,
+        args.no_fog,
+        args.stats,
+    )?;
     let triangles = loaded.scene.triangle_count();
 
     if args.screenshot.is_some() {
@@ -2173,12 +2502,12 @@ mod tests {
         assert!(line.contains("textured chunks: 6/9"), "log line: {line}");
     }
 
-    /// Alpha-test flags wire like textures: set from the resolved (base)
-    /// material, cleared everywhere else (including stale values from a
-    /// previous wiring), resolved once per distinct material, and a
-    /// synthetic cubemap name resolving its base shares that entry.
-    /// Translucent materials are counted/left opaque, never alpha-tested
-    /// unless `$alphatest` is also set.
+    /// Alpha-test/translucent wiring: a resolved VMT `$alphatest`
+    /// overwrites the chunk threshold, a translucent material sets
+    /// `translucent = true`, resolved-once per distinct material
+    /// (synthetic cubemap names share their base entry), and a
+    /// world-set threshold survives when the VMT sets none — or when
+    /// the material fails to resolve at all.
     #[test]
     fn wire_textures_sets_alpha_test_from_flags_and_dedupes() {
         // The flag helper: explicit reference wins, absent/non-finite
@@ -2202,8 +2531,9 @@ mod tests {
             fake_chunk(Some("missing/mat")),
             fake_chunk(None),
         ];
-        // Stale flags must be cleared by wiring (indices 3..: plain,
-        // missing and material-less chunks end up unflagged).
+        // World-set thresholds on indices 3.. must survive wiring
+        // where their (resolved) VMT sets no `$alphatest`, and where
+        // the material is missing/material-less entirely.
         for chunk in &mut chunks[3..] {
             chunk.alpha_test = Some(0.9);
         }
@@ -2219,14 +2549,17 @@ mod tests {
                     texture: Some(shared_texture()),
                     alpha_test: alpha_test_from_flags(true, Some(0.25)),
                     translucent: false,
+                    material_present: true,
                 },
                 "brick/wall" => MaterialResolution {
                     texture: Some(shared_texture()),
+                    material_present: true,
                     ..Default::default()
                 },
                 "glass/glow" => MaterialResolution {
                     texture: Some(shared_texture()),
                     translucent: true,
+                    material_present: true,
                     ..Default::default()
                 },
                 "missing/mat" => MaterialResolution::default(),
@@ -2237,7 +2570,21 @@ mod tests {
         let alphas: Vec<Option<f32>> = scene.chunks.iter().map(|c| c.alpha_test).collect();
         assert_eq!(
             alphas,
-            vec![Some(0.25), Some(0.25), Some(0.25), None, None, None, None]
+            vec![
+                Some(0.25),
+                Some(0.25),
+                Some(0.25),
+                Some(0.9),
+                Some(0.9),
+                Some(0.9),
+                Some(0.9)
+            ],
+            "VMT $alphatest overwrites; world-set thresholds survive otherwise"
+        );
+        let translucent: Vec<bool> = scene.chunks.iter().map(|c| c.translucent).collect();
+        assert_eq!(
+            translucent,
+            vec![false, false, false, false, true, false, false]
         );
         let calls = calls.borrow();
         assert_eq!(calls.len(), 4, "resolver calls: {calls:?}");
@@ -2249,8 +2596,13 @@ mod tests {
         drop(calls);
         assert_eq!(stats.alpha_tested_materials, 1);
         assert_eq!(stats.alpha_tested_chunks, 3);
+        assert_eq!(
+            stats.sprite_alpha_chunks, 2,
+            "brick/glass kept world thresholds"
+        );
         assert_eq!(stats.translucent_materials, 1);
         assert_eq!(stats.translucent_chunks, 1);
+        assert_eq!(stats.translucent_flagged_chunks, 1);
         assert_eq!(stats.resolved, 3);
         assert_eq!(stats.missing, 1);
         assert_eq!(stats.textured_chunks, 5);
@@ -2260,10 +2612,12 @@ mod tests {
             line.contains("alpha-tested chunks: 3 (1 materials)"),
             "log line: {line}"
         );
+        assert!(line.contains("sprite-alpha chunks: 2"), "log line: {line}");
         assert!(
-            line.contains("translucent materials: 1 left opaque (1 chunks)"),
+            line.contains("translucent materials: 1 (1 chunks)"),
             "log line: {line}"
         );
+        assert!(line.contains("translucent chunks: 1"), "log line: {line}");
     }
 
     /// `--no-textures` forces the M1 flat look: no resolution, no scene
@@ -2295,6 +2649,257 @@ mod tests {
             "log line must note the flag: {}",
             stats.log_line(Duration::ZERO)
         );
+    }
+
+    /// Follow-up regression (coast grass as opaque blocks): a chunk
+    /// with a world-set `alpha_test = Some(0.5)` and a resolved
+    /// material without `$alphatest` (detail sprites) keeps `Some(0.5)`;
+    /// a chunk with `None` + `$alphatest` material gets the reference;
+    /// a `$translucent` material sets `translucent = true`; an
+    /// unresolved material leaves both flags untouched.
+    #[test]
+    fn wire_textures_preserves_sprite_alpha_and_unresolved_flags() {
+        let mut sprite = fake_chunk(Some("detail/detailsprites"));
+        sprite.alpha_test = Some(0.5);
+        let mut missing = fake_chunk(Some("missing/mat"));
+        missing.alpha_test = Some(0.5);
+        missing.translucent = true;
+        let mut scene = RenderScene {
+            chunks: vec![
+                sprite,
+                fake_chunk(Some("props/gate")),
+                fake_chunk(Some("glass/glow")),
+                missing,
+            ],
+            ..Default::default()
+        };
+        let stats = wire_textures_with(&mut scene, |name| match name {
+            "detail/detailsprites" => MaterialResolution {
+                texture: Some(shared_texture()),
+                material_present: true,
+                ..Default::default()
+            },
+            "props/gate" => MaterialResolution {
+                texture: Some(shared_texture()),
+                alpha_test: Some(0.25),
+                material_present: true,
+                ..Default::default()
+            },
+            "glass/glow" => MaterialResolution {
+                texture: Some(shared_texture()),
+                translucent: true,
+                material_present: true,
+                ..Default::default()
+            },
+            "missing/mat" => MaterialResolution::default(),
+            other => panic!("resolver must not be called for {other:?}"),
+        });
+        assert_eq!(
+            scene.chunks[0].alpha_test,
+            Some(0.5),
+            "sprite cutout preserved"
+        );
+        assert_eq!(
+            scene.chunks[1].alpha_test,
+            Some(0.25),
+            "VMT $alphatest applied"
+        );
+        assert_eq!(scene.chunks[2].alpha_test, None);
+        assert!(scene.chunks[2].translucent, "$translucent sets the flag");
+        assert_eq!(
+            scene.chunks[3].alpha_test,
+            Some(0.5),
+            "unresolved: alpha untouched"
+        );
+        assert!(
+            scene.chunks[3].translucent,
+            "unresolved: translucent untouched"
+        );
+        assert_eq!(stats.sprite_alpha_chunks, 1);
+        assert_eq!(stats.translucent_flagged_chunks, 2);
+        let line = stats.log_line(Duration::ZERO);
+        assert!(line.contains("sprite-alpha chunks: 1"), "log line: {line}");
+        assert!(line.contains("translucent chunks: 2"), "log line: {line}");
+    }
+
+    fn sky_texture(name: &str) -> TextureData {
+        TextureData {
+            name: name.to_string(),
+            width: 1,
+            height: 1,
+            rgba8: vec![1, 2, 3, 255],
+        }
+    }
+
+    fn fake_sky_scene(base: &str) -> RenderScene {
+        RenderScene {
+            sky: Some(engine_core::scene::SkyDesc {
+                material_base: base.to_string(),
+                faces: [None; 6],
+                scale: 1.0 / 16.0,
+                camera: [0.0; 3],
+                chunks: Vec::new(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sky_base_normalization_and_candidate_order() {
+        assert_eq!(sky_base_without_hdr("sky_day01_01_hdr"), "sky_day01_01");
+        assert_eq!(sky_base_without_hdr("sky_day01_01_HDR"), "sky_day01_01");
+        assert_eq!(sky_base_without_hdr("sky_day01_01"), "sky_day01_01");
+        assert_eq!(sky_base_without_hdr("_hdr"), "");
+        assert_eq!(sky_base_without_hdr("sky_hdr_x"), "sky_hdr_x");
+        // Without-_hdr first, then the raw/_hdr forms, deduplicated
+        // (world already strips `_hdr`, so both spellings converge).
+        assert_eq!(
+            sky_candidate_bases("sky_day01_01_hdr"),
+            ["sky_day01_01", "sky_day01_01_hdr"]
+        );
+        assert_eq!(
+            sky_candidate_bases("sky_day01_01"),
+            ["sky_day01_01", "sky_day01_01_hdr"]
+        );
+        assert_eq!(
+            sky_candidate_bases("skybox/sky_day01_01"),
+            ["sky_day01_01", "sky_day01_01_hdr"]
+        );
+        // Face suffix order is rt, lf, bk, ft, up, dn, appended with
+        // no separator under `skybox/` (docs/FORMATS.md §12).
+        assert_eq!(SKY_FACE_SUFFIXES, ["rt", "lf", "bk", "ft", "up", "dn"]);
+        assert_eq!(
+            sky_face_material_candidates("sky_day01_01_hdr", "rt"),
+            ["skybox/sky_day01_01rt", "skybox/sky_day01_01_hdrrt"]
+        );
+        assert_eq!(
+            sky_face_material_candidates("sky_day01_01", "dn"),
+            ["skybox/sky_day01_01dn", "skybox/sky_day01_01_hdrdn"]
+        );
+    }
+
+    #[test]
+    fn resolve_sky_faces_dedupes_shared_and_preexisting_textures() {
+        let shared_name = "materials/skybox/sky_day01_01rt.vtf";
+        let mut scene = fake_sky_scene("sky_day01_01_hdr");
+        scene.textures.push(sky_texture(shared_name));
+        let calls = std::cell::RefCell::new(Vec::<String>::new());
+        let stats = resolve_sky_faces_with(&mut scene, |name| {
+            calls.borrow_mut().push(name.to_string());
+            match name {
+                "skybox/sky_day01_01rt" | "skybox/sky_day01_01lf" => Some(sky_texture(shared_name)),
+                "skybox/sky_day01_01bk" | "skybox/sky_day01_01ft" | "skybox/sky_day01_01up" => {
+                    Some(sky_texture(&format!("materials/{name}.vtf")))
+                }
+                // dn resolves on neither candidate.
+                _ => None,
+            }
+        });
+        let sky = scene.sky.as_ref().expect("sky kept");
+        assert_eq!(stats.base, "sky_day01_01_hdr");
+        assert_eq!(stats.resolved, 5);
+        assert_eq!(
+            sky.faces,
+            [Some(0), Some(0), Some(1), Some(2), Some(3), None],
+            "rt/lf share the pre-existing texture; dn unresolved"
+        );
+        assert_eq!(
+            scene.textures.len(),
+            4,
+            "shared/pre-existing deduped by name"
+        );
+        let calls = calls.borrow();
+        assert_eq!(
+            calls[0], "skybox/sky_day01_01rt",
+            "rt first, without-_hdr first"
+        );
+        assert_eq!(
+            &calls[calls.len() - 2..],
+            ["skybox/sky_day01_01dn", "skybox/sky_day01_01_hdrdn"],
+            "dn tried both candidates in order"
+        );
+        assert_eq!(
+            sky_log_line(&stats, false, false),
+            "sky: sky_day01_01_hdr faces resolved 5/6"
+        );
+    }
+
+    #[test]
+    fn no_sky_and_no_fog_flags_clear_faces_and_fog() {
+        let mut scene = fake_sky_scene("sky_day01_01");
+        scene.sky.as_mut().expect("sky").faces = [Some(0); 6];
+        scene.fog = Some(FogParams {
+            enabled: true,
+            color: [0.5, 0.25, 1.0],
+            start: 100.0,
+            end: 8000.0,
+            max_density: 0.75,
+        });
+        // Resolution is skipped under --no-sky (base still reported)...
+        let stats = resolve_sky_faces(&mut scene, None, false, true);
+        assert_eq!(stats.resolved, 0);
+        assert_eq!(stats.base, "sky_day01_01");
+        assert!(sky_log_line(&stats, true, false).contains("--no-sky"));
+        // ...and applying the flags clears sky (faces included) + fog.
+        apply_ab_flags(&mut scene, true, true);
+        assert!(scene.sky.is_none());
+        assert!(scene.fog.is_none());
+        // Without the flags both survive.
+        let mut scene = fake_sky_scene("sky_day01_01");
+        scene.fog = Some(FogParams {
+            enabled: true,
+            color: [0.0; 3],
+            start: 0.0,
+            end: 1.0,
+            max_density: 1.0,
+        });
+        apply_ab_flags(&mut scene, false, false);
+        assert!(scene.sky.is_some());
+        assert!(scene.fog.is_some());
+    }
+
+    #[test]
+    fn fog_and_scene_stats_lines() {
+        let fog = FogParams {
+            enabled: true,
+            color: [0.5, 0.25, 1.0],
+            start: 100.0,
+            end: 8000.0,
+            max_density: 0.75,
+        };
+        assert_eq!(
+            fog_log_line(Some(&fog), false),
+            "fog: color (0.500, 0.250, 1.000) 100.0..8000.0 density 0.750"
+        );
+        assert_eq!(fog_log_line(None, false), "fog: none");
+        assert_eq!(fog_log_line(Some(&fog), true), "fog: none (--no-fog)");
+
+        let mut water = fake_chunk(None);
+        water.surface = SurfaceKind::Water;
+        water.translucent = true;
+        let mut overlay = fake_chunk(None);
+        overlay.translucent = true;
+        let mut scene = RenderScene {
+            chunks: vec![water, overlay, fake_chunk(None)],
+            fog: Some(fog),
+            ..Default::default()
+        };
+        let line = scene_stats_line(&scene, 6, false, false, false);
+        assert!(
+            line.contains(
+                "stats: sky faces 6/6; fog on; water chunks: 1; \
+                 translucent chunks: 2; overlay-ish translucent chunks: 1"
+            ),
+            "stats line: {line}"
+        );
+        scene.fog = None;
+        let line = scene_stats_line(&scene, 0, true, true, false);
+        assert!(
+            line.contains("sky faces 0/6; fog off"),
+            "stats line: {line}"
+        );
+        assert!(line.contains("(--no-sky)"), "stats line: {line}");
+        assert!(line.contains("(--no-fog)"), "stats line: {line}");
     }
 
     /// With no usable content database, resolution attempts count as
@@ -2701,7 +3306,12 @@ mod tests {
             .iter()
             .filter(|chunk| chunk.alpha_test.is_some())
             .count();
-        assert_eq!(alpha_tested_chunks, material_stats.alpha_tested_chunks);
+        // Scene count = VMT-$alphatest chunks + preserved world-set
+        // sprite cutouts (stats.sprite_alpha_chunks).
+        assert_eq!(
+            alpha_tested_chunks,
+            material_stats.alpha_tested_chunks + material_stats.sprite_alpha_chunks
+        );
         let mut alpha_materials: Vec<String> = scene
             .chunks
             .iter()
@@ -2972,7 +3582,7 @@ mod tests {
         let path = resolve_map(Some(&content), "d1_trainstation_01")
             .expect("d1_trainstation_01 resolves under HL2_DIR");
         let started = Instant::now();
-        let loaded = load_map(&path, Some(&content), false, false)
+        let loaded = load_map(&path, Some(&content), false, false, false, false)
             .expect("trainstation loads with static props");
         println!(
             "props gated: {:?} in {:?}; scene {} triangles, {} chunks",
@@ -3028,6 +3638,157 @@ mod tests {
         assert_eq!(
             ppm.len(),
             "P6\n640 360\n255\n".len() + (width * height * 3) as usize
+        );
+    }
+
+    /// HL2_DIR-gated (M7): `d1_trainstation_01` through the full
+    /// `load_map` path resolves all 6 sky faces, fog is either absent
+    /// or parsed (logged), and the 640x360 screenshot is non-uniform.
+    #[test]
+    fn hl2_trainstation_sky_faces_fog_and_screenshot() {
+        let Some(hl2_dir) = std::env::var_os("HL2_DIR") else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let content = PathBuf::from(hl2_dir);
+        let path = resolve_map(Some(&content), "d1_trainstation_01")
+            .expect("d1_trainstation_01 resolves under HL2_DIR");
+        let loaded = load_map(&path, Some(&content), false, false, false, false)
+            .expect("trainstation loads");
+        let sky = loaded.scene.sky.as_ref().expect("trainstation has a sky");
+        let faces = sky.faces.iter().filter(|face| face.is_some()).count();
+        println!(
+            "sky gated: base {:?} faces {}/6 {:?}; {}",
+            sky.material_base,
+            faces,
+            sky.faces,
+            fog_log_line(loaded.scene.fog.as_ref(), false)
+        );
+        println!(
+            "{}",
+            scene_stats_line(&loaded.scene, faces, false, false, false)
+        );
+        assert_eq!(faces, 6, "all six sky faces resolve on trainstation");
+        let fog_line = fog_log_line(loaded.scene.fog.as_ref(), false);
+        assert!(fog_line.starts_with("fog:"), "fog line: {fog_line}");
+        if let Some(fog) = &loaded.scene.fog {
+            assert!(
+                fog.color.iter().all(|c| c.is_finite()),
+                "parsed fog colour must be finite: {:?}",
+                fog.color
+            );
+        }
+
+        let mut renderer = match Renderer::new_headless() {
+            Ok(renderer) => renderer,
+            Err(RenderError::NoAdapter) => {
+                println!("SKIP: no GPU adapter available");
+                return;
+            }
+            Err(e) => panic!("headless renderer creation failed: {e}"),
+        };
+        let (width, height) = (640u32, 360u32);
+        let aspect = width as f32 / height as f32;
+        let fly = initial_fly_camera(&loaded.scene, &loaded.bytes, None, None, 90.0, aspect);
+        let image = renderer
+            .render_rgba(&loaded.scene, &fly.to_camera(), width, height)
+            .expect("headless sky render succeeds");
+        let first = &image[0..4];
+        assert!(
+            image.chunks_exact(4).any(|px| px != first),
+            "640x360 trainstation render must not be a single flat colour"
+        );
+    }
+
+    /// HL2_DIR-gated (M7 + sprite-alpha follow-up): `d2_coast_01`
+    /// resolves its sky, has water chunks, and every
+    /// `detail/detailsprites` sprite chunk kept its world-set
+    /// alpha-test cutout through wiring; 640x360 render non-uniform.
+    #[test]
+    fn hl2_coast_sky_water_and_sprite_alpha() {
+        let Some(hl2_dir) = std::env::var_os("HL2_DIR") else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let content = PathBuf::from(hl2_dir);
+        let path =
+            resolve_map(Some(&content), "d2_coast_01").expect("d2_coast_01 resolves under HL2_DIR");
+        let loaded =
+            load_map(&path, Some(&content), false, false, false, false).expect("coast loads");
+        let sky = loaded.scene.sky.as_ref().expect("coast has a sky");
+        let faces = sky.faces.iter().filter(|face| face.is_some()).count();
+        let water_chunks = loaded
+            .scene
+            .chunks
+            .iter()
+            .filter(|chunk| chunk.surface == SurfaceKind::Water)
+            .count();
+        let sprite_chunks: Vec<_> = loaded
+            .scene
+            .chunks
+            .iter()
+            .filter(|chunk| {
+                chunk
+                    .material
+                    .as_deref()
+                    .is_some_and(|m| normalize_name_key(m) == "detail/detailsprites")
+            })
+            .collect();
+        let sprite_alpha = sprite_chunks
+            .iter()
+            .filter(|chunk| chunk.alpha_test.is_some())
+            .count();
+        println!(
+            "coast gated: sky base {:?} faces {}/6; {} water chunks; \
+             sprite chunks {sprite_alpha}/{} alpha-tested \
+             (stats sprite-alpha {}; translucent chunks {} flagged {}); {}",
+            sky.material_base,
+            faces,
+            water_chunks,
+            sprite_chunks.len(),
+            loaded.material_stats.sprite_alpha_chunks,
+            loaded.material_stats.translucent_chunks,
+            loaded.material_stats.translucent_flagged_chunks,
+            fog_log_line(loaded.scene.fog.as_ref(), false),
+        );
+        println!(
+            "{}",
+            scene_stats_line(&loaded.scene, faces, false, false, false)
+        );
+        assert_eq!(faces, 6, "all six sky faces resolve on coast");
+        assert!(water_chunks > 0, "coast must have water chunks, got 0");
+        assert!(
+            !sprite_chunks.is_empty(),
+            "coast must have detail/detailsprites sprite chunks"
+        );
+        assert_eq!(
+            sprite_alpha,
+            sprite_chunks.len(),
+            "every coast sprite chunk must keep its alpha-test cutout"
+        );
+        assert!(
+            loaded.material_stats.sprite_alpha_chunks > 0,
+            "stats must count preserved sprite-alpha chunks"
+        );
+
+        let mut renderer = match Renderer::new_headless() {
+            Ok(renderer) => renderer,
+            Err(RenderError::NoAdapter) => {
+                println!("SKIP: no GPU adapter available");
+                return;
+            }
+            Err(e) => panic!("headless renderer creation failed: {e}"),
+        };
+        let (width, height) = (640u32, 360u32);
+        let aspect = width as f32 / height as f32;
+        let fly = initial_fly_camera(&loaded.scene, &loaded.bytes, None, None, 90.0, aspect);
+        let image = renderer
+            .render_rgba(&loaded.scene, &fly.to_camera(), width, height)
+            .expect("headless coast render succeeds");
+        let first = &image[0..4];
+        assert!(
+            image.chunks_exact(4).any(|px| px != first),
+            "640x360 coast render must not be a single flat colour"
         );
     }
 }
