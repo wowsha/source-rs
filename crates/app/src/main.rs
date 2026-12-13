@@ -1500,7 +1500,7 @@ impl PropStats {
     fn log_line(&self, elapsed: Duration) -> String {
         format!(
             "props: {} spawned, {} missing models ({} distinct models loaded, {} triangles, {:.1}ms); \
-             props unlit; flags/fade ignored on {} props",
+             leaf-ambient tinted; flags/fade ignored on {} props",
             self.spawned,
             self.missing,
             self.distinct_models,
@@ -1654,8 +1654,8 @@ where
         let prop_color = tint(light_origin);
         for mesh in meshes {
             // TODO(M5d): leaf ambient/baked prop lightmap — props render
-            // with the unlit/white fallback (empty `lm_uv`, no page) until
-            // then; `first_leaf`/`leaf_count` are for that later work.
+            // per-vertex directional ambient / baked prop lightmaps remain M7b.
+
             let positions: Vec<[f32; 3]> = mesh
                 .positions
                 .iter()
@@ -3812,7 +3812,7 @@ mod tests {
         let line = stats.log_line(Duration::ZERO);
         assert!(
             line.starts_with(
-                "props: 1 spawned, 0 missing models (1 distinct models loaded, 1 triangles, 0.0ms); props unlit"
+                "props: 1 spawned, 0 missing models (1 distinct models loaded, 1 triangles, 0.0ms); leaf-ambient tinted; flags/fade ignored on 0 props"
             ),
             "log line: {line}"
         );
