@@ -374,8 +374,12 @@ fn sun_uniforms(sun: Option<&SunDesc>) -> SunUniforms {
         };
     }
     let direction = direction / length;
+    // Source's `env_sun` `size` is a sprite scale, not an angular diameter.
+    // Treat it as hundredths of a degree and clamp to a plausible solar disc
+    // (0.2..=3.0 degrees); the shader receives cosines of the outer radius
+    // (half the diameter) and a softer inner radius (0.8x).
     let size_deg = if desc.size.is_finite() {
-        desc.size.clamp(0.1, 10.0)
+        (desc.size * 0.05).clamp(0.2, 10.0)
     } else {
         1.0
     };
@@ -5999,14 +6003,14 @@ mod tests {
         assert_eq!(uniforms.enabled, 1.0);
         assert_eq!(uniforms.direction_cos_outer[0], 1.0, "direction normalized");
         // 4-degree diameter -> 2-degree outer radius, 1.6-degree inner.
-        assert!((uniforms.direction_cos_outer[3] - 2.0f32.to_radians().cos()).abs() < 1e-6);
-        assert!((uniforms.color_cos_inner[3] - 1.6f32.to_radians().cos()).abs() < 1e-6);
+        assert!((uniforms.direction_cos_outer[3] - 0.1f32.to_radians().cos()).abs() < 1e-6);
+        assert!((uniforms.color_cos_inner[3] - 0.08f32.to_radians().cos()).abs() < 1e-6);
         assert_eq!(uniforms.color_cos_inner[2], 0.0, "colour clamped to [0,1]");
 
         let huge = sun_uniforms(Some(&SunDesc { size: 90.0, ..sun }));
         assert!(
-            (huge.direction_cos_outer[3] - 5.0f32.to_radians().cos()).abs() < 1e-6,
-            "size clamped to a 10-degree diameter"
+            (huge.direction_cos_outer[3] - 2.25f32.to_radians().cos()).abs() < 1e-6,
+            "size 90 -> 4.5-degree diameter disc"
         );
         assert_eq!(
             sun_uniforms(Some(&SunDesc {
@@ -6054,7 +6058,7 @@ mod tests {
             sun: Some(SunDesc {
                 direction,
                 color: [1.0, 0.0, 0.0],
-                size: 10.0,
+                size: 200.0,
             }),
             ..Default::default()
         };
