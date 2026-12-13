@@ -1,0 +1,12 @@
+[package]
+name = "testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Test support: HL2_DIR gating and golden-image comparison (dev-only)"
+
+# Dev-only by convention: consume as a [dev-dependencies] entry (or from
+# `xtask`), never from the shipped binary's dependency graph. This crate
+# deliberately has no dependencies of its own.
+[dependencies]

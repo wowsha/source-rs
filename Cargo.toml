@@ -5,6 +5,7 @@ members = [
     "crates/asset-kv",
     "crates/asset-vpk",
     "crates/asset-bsp",
+    "crates/testkit",
     "crates/app",
     "xtask",
 ]
