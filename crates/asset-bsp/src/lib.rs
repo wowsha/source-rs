@@ -83,6 +83,19 @@ pub const LUMP_DISP_TRIS: usize = 48;
 /// [`BspFile::water_overlays`] is the SDK-accurate alias for the same
 /// lump. No multiblend record layout is defined for BSP v19/v20 HL2.
 pub const LUMP_WATEROVERLAYS: usize = 50;
+/// Displacement multiblend lump in newer branches (BSP v21+, e.g.
+/// CS:GO-era compilers): per-vertex 4-layer blend alphas for
+/// `Lightmapped_4WayBlend`-style materials. This crate accepts BSP
+/// v19/v20/v21 containers, but the v21 `ddispinfo_t` layout (which
+/// carries the multiblend start index) differs from the 176-byte HL2
+/// record parsed here, and shipped HL2 v20 maps leave lump 63 empty
+/// (verified on `d2_coast_01` / `d1_trainstation_01`), so no typed
+/// record accessor is offered for HL2 content — see
+/// [`BspFile::disp_multiblend_v21`] for the raw bytes and
+/// [`CDispMultiBlend`] for the 4-layer alpha projection. HL2 terrain
+/// blending comes from [`CDispVert::alpha`] instead (Paint Alpha;
+/// see [`CDispVert::blend_weight`]).
+pub const LUMP_DISP_MULTIBLEND: usize = 63;
 /// Overlay (decal) records (`doverlay_t`, 352 bytes; `docs/FORMATS.md`
 /// §2.12, SDK `bspfile.h`). Each record references up to 64 faces the
 /// overlay is clipped onto; geometry construction (basis decode +
@@ -770,9 +783,22 @@ pub fn disp_start_corner(corners: &[[f32; 3]; 4], start_position: [f32; 3]) -> u
 /// vector field + distance + per-vertex alpha. Final grid position
 /// is `base + vector * dist`. `alpha` is an `f32` in shipped files
 /// (not `u8` flags/alphas as the M6 brief guessed — noclip reads
-/// five floats per vert); its scale in shipped data is not clean
-/// 0..1 / 0..255, and `MeshChunk` has no per-vertex alpha/blend
-/// field yet, so v1 parsing keeps it raw and unused (M7/M8).
+/// five floats per vert).
+///
+/// `alpha` is Hammer's displacement Paint Alpha: the
+/// `WorldVertexTransition` blend weight between the face material's
+/// base texture ($\alpha = 0$) and its second texture
+/// ($\alpha = 255$). Scale verified on shipped HL2 bytes
+/// (`d2_coast_01` / `d1_trainstation_01`): values span painted
+/// gradients in `0.0..=255.0` (trainstation disps quantize to
+/// 0/32/64/.../255 steps; coast has 355 distinct values, max
+/// legitimate 255.0) — i.e. a 0..255 byte-range value stored as
+/// `f32`, NOT a 0..1 float. Nine coast verts in one displacement
+/// carry corrupt-looking values ≫ 255 (6653…13181); they clamp to
+/// 1.0 in [`CDispVert::blend_weight`]. This is HL2 v19/v20's only
+/// terrain-blend source: lump 63 (`LUMP_DISP_MULTIBLEND`, v21+) is
+/// empty/absent there and the 176-byte `ddispinfo_t` has no
+/// multiblend-offset field (see [`LUMP_DISP_MULTIBLEND`]).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct CDispVert {
@@ -792,6 +818,64 @@ impl CDispVert {
             base[1] + self.vector[1] * self.dist,
             base[2] + self.vector[2] * self.dist,
         ]
+    }
+
+    /// Terrain-blend weight for this grid vertex in `[0, 1]`
+    /// (0 = face material's base texture, 1 = its second texture):
+    /// the stored Paint Alpha is on a 0..255 scale (see struct
+    /// docs), so this is `alpha / 255` clamped to `[0, 1]`.
+    /// Non-finite alphas (never seen in shipped HL2) yield 0.0
+    /// rather than poisoning downstream interpolation.
+    pub fn blend_weight(&self) -> f32 {
+        if !self.alpha.is_finite() {
+            return 0.0;
+        }
+        (self.alpha / 255.0).clamp(0.0, 1.0)
+    }
+}
+
+/// One newer-branch (BSP v21+, lump 63 `LUMP_DISP_MULTIBLEND`)
+/// displacement multiblend record's alpha payload: four per-layer
+/// blend alphas (0..255) for a 4-way blend material.
+///
+/// HL2 v19/v20 maps never emit lump 63 (verified empty on shipped
+/// `d2_coast_01` / `d1_trainstation_01`) and HL2 terrain blending
+/// uses the single [`CDispVert::blend_weight`] instead, so this
+/// type exists only to (a) name the lump-63 concept accurately and
+/// (b) provide the 4-layer → single-scalar projection the scene
+/// contract needs (`MeshChunk.blend` carries one weight for a
+/// second texture). The full v21 record layout beyond these alpha
+/// bytes is branch-specific and deliberately not parsed here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CDispMultiBlend {
+    /// Per-layer alphas (0..255); layer 0 is the base texture.
+    pub alphas: [u8; 4],
+}
+
+impl CDispMultiBlend {
+    /// Dominant non-base layer: `(layer_index, weight)` for the
+    /// largest alpha among layers 1..=3, weight in `[0, 1]`.
+    /// Ties resolve to the lowest layer index. This is the
+    /// documented approximation when projecting 4-layer data onto
+    /// the contract's single second-texture weight: the blend
+    /// target is whichever of layers 1..3 dominates this vertex.
+    /// All-zero non-base layers yield `(1, 0.0)`.
+    pub fn dominant_second_layer(&self) -> (usize, f32) {
+        let mut best_layer = 1usize;
+        let mut best_alpha = self.alphas[1];
+        for layer in 2..self.alphas.len() {
+            if self.alphas[layer] > best_alpha {
+                best_layer = layer;
+                best_alpha = self.alphas[layer];
+            }
+        }
+        (best_layer, f32::from(best_alpha) / 255.0)
+    }
+
+    /// Single-scalar blend weight in `[0, 1]` for the second
+    /// texture (see [`CDispMultiBlend::dominant_second_layer`]).
+    pub fn second_layer_weight(&self) -> f32 {
+        self.dominant_second_layer().1
     }
 }
 
@@ -1140,9 +1224,21 @@ impl<'a> BspFile<'a> {
     /// (empty in every surveyed map) and no displacement-multiblend
     /// record layout exists for BSP v19/v20, so this returns the
     /// checked raw lump only — see [`BspFile::water_overlays`], the
-    /// SDK-accurate name for the same bytes.
+    /// SDK-accurate name for the same bytes. For the actual
+    /// newer-branch multiblend lump (63) see
+    /// [`BspFile::disp_multiblend_v21`].
     pub fn disp_multiblend(&self) -> Result<&[u8], BspError> {
         self.lump_bytes(LUMP_WATEROVERLAYS)
+    }
+
+    /// Lump 63 raw bytes (`LUMP_DISP_MULTIBLEND`, BSP v21+ only;
+    /// empty/absent in shipped HL2 v19/v20 maps). Raw only: the
+    /// v21 record layout and its `ddispinfo_t` start index are
+    /// branch-specific and not parsed for HL2 content. HL2 terrain
+    /// blending reads [`CDispVert::blend_weight`] via
+    /// [`BspFile::disp_blend_weights_for`] instead.
+    pub fn disp_multiblend_v21(&self) -> Result<&[u8], BspError> {
+        self.lump_bytes(LUMP_DISP_MULTIBLEND)
     }
 
     /// Water overlays (lump 50, SDK name for the same lump as
@@ -1260,6 +1356,20 @@ impl<'a> BspFile<'a> {
             });
         }
         Ok(&alphas[range])
+    }
+
+    /// Per-vertex terrain-blend weights for one displacement:
+    /// [`CDispVert::blend_weight`] over the displacement's grid
+    /// verts (row-major, `vert_count` long, from
+    /// [`BspFile::disp_verts_for`]). Every weight is in `[0, 1]`.
+    /// Typed error on invalid power / out-of-range vert start
+    /// (same conditions as [`BspFile::disp_verts_for`]).
+    pub fn disp_blend_weights_for(&self, info: &DDispInfo) -> Result<Vec<f32>, BspError> {
+        Ok(self
+            .disp_verts_for(info)?
+            .iter()
+            .map(CDispVert::blend_weight)
+            .collect())
     }
 
     /// Raw LDR lighting lump (lump 8): `ColorRGBExp32` luxels
@@ -1918,6 +2028,23 @@ impl StaticProps {
 }
 
 /// Sprite dictionary entry (32 bytes): local quad + atlas texcoords.
+///
+/// Layout per SDK `DetailSpriteDictLump_t` (`public/gamebspfile.h`,
+/// verified against shipped `d2_coast_01` bytes and VBSP's
+/// `detail.vbsp` sprite table): `m_UL` / `m_LR` are the quad's
+/// local (pre-scale/yaw) upper-left / lower-right corners in
+/// Hammer units — shipped `m_LR.y` is 0 and `m_UL.y` positive, so
+/// `height()` is negative as stored (callers take the magnitude;
+/// see [`SpriteDef::height`]). `m_TexUL` / `m_TexLR` are the
+/// corresponding atlas UVs in `[0, 1]` (NOT texels) in Source/DX
+/// convention: `v` grows downward in the atlas image, so
+/// `m_TexUL` is the tile's top-left (`tex_tly < tex_lry` in every
+/// shipped entry). The unit quad's top vertices sample `m_TexUL`,
+/// bottom vertices `m_TexLR` (SDK `DrawTypeSprite` / noclip
+/// `StaticDetailObject.ts` agree). All shipped detailsprites
+/// rects lie inside the 512x512 atlas (tile pitch 144px, rects
+/// inset to texel centres: `(tile + 0.5) / 512 .. (tile + 127.5) /
+/// 512`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpriteDef {
     pub tlx: f32,
@@ -1941,6 +2068,23 @@ impl SpriteDef {
 
     pub fn texcoord(&self) -> [f32; 4] {
         [self.tex_tlx, self.tex_tly, self.tex_lrx, self.tex_lry]
+    }
+
+    /// True when the atlas rect is usable as-is: all four texcoords
+    /// finite, inside `[0, 1]` (the `detail/detailsprites` atlas
+    /// bounds in UV units), and non-inverted
+    /// (`tex_tlx <= tex_lrx`, `tex_tly <= tex_lry`). Every shipped
+    /// HL2 entry satisfies this; the world builder skips (and
+    /// counts) entries that do not rather than sampling outside
+    /// the atlas.
+    pub fn atlas_rect_inside(&self) -> bool {
+        let inside = |v: f32| v.is_finite() && (0.0..=1.0).contains(&v);
+        inside(self.tex_tlx)
+            && inside(self.tex_tly)
+            && inside(self.tex_lrx)
+            && inside(self.tex_lry)
+            && self.tex_tlx <= self.tex_lrx
+            && self.tex_tly <= self.tex_lry
     }
 }
 
@@ -3865,6 +4009,241 @@ mod tests {
                 let info = &infos[face.dispinfo as usize];
                 assert_eq!(usize::from(info.map_face), index);
             }
+        }
+    }
+
+    // ---------- displacement blend weights + multiblend ----------
+
+    #[test]
+    fn cdispvert_blend_weight_scale_and_clamps() {
+        let vert = |alpha: f32| CDispVert {
+            vector: [0.0, 0.0, 1.0],
+            dist: 0.0,
+            alpha,
+        };
+        // Shipped HL2 Paint Alpha is a 0..255-scale float (verified
+        // on coast/trainstation bytes): 127.5 is the midpoint.
+        assert_eq!(vert(0.0).blend_weight(), 0.0);
+        assert_eq!(vert(255.0).blend_weight(), 1.0);
+        assert_eq!(vert(127.5).blend_weight(), 0.5);
+        assert_eq!(vert(51.0).blend_weight(), 0.2);
+        // Out-of-range shipped outliers clamp instead of leaking.
+        assert_eq!(vert(13181.5).blend_weight(), 1.0);
+        assert_eq!(vert(-10.0).blend_weight(), 0.0);
+        // Non-finite never poisons interpolation.
+        assert_eq!(vert(f32::NAN).blend_weight(), 0.0);
+        assert_eq!(vert(f32::INFINITY).blend_weight(), 0.0);
+    }
+
+    #[test]
+    fn cdispmultiblend_dominant_second_layer_projection() {
+        let mb = |alphas: [u8; 4]| CDispMultiBlend { alphas };
+        // Base-only vertex: no second-texture weight.
+        assert_eq!(mb([255, 0, 0, 0]).dominant_second_layer(), (1, 0.0));
+        assert_eq!(mb([255, 0, 0, 0]).second_layer_weight(), 0.0);
+        // Dominant non-base layer wins (documented projection).
+        assert_eq!(mb([0, 128, 255, 64]).dominant_second_layer(), (2, 1.0));
+        assert_eq!(
+            mb([0, 0, 64, 128]).dominant_second_layer(),
+            (3, 128.0 / 255.0)
+        );
+        // Ties resolve to the lowest layer index.
+        assert_eq!(
+            mb([10, 77, 77, 77]).dominant_second_layer(),
+            (1, 77.0 / 255.0)
+        );
+        assert_eq!(mb([0, 255, 0, 0]).second_layer_weight(), 1.0);
+    }
+
+    /// HL2 coast sprite-dict audit (DEFECT 1 regression): the
+    /// shipped `prpd` dict for `d2_coast_01` must resolve to
+    /// exactly the `detail.vbsp` coastline grass entries, with
+    /// indices used 0..10 and every atlas rect inside `[0, 1]`.
+    ///
+    /// How the expected entries were identified: decoded
+    /// `materials/detail/detailsprites.vtf` (512x512 DXT5 in
+    /// `hl2_textures_{000..011}.vpk`) and cropped each dict rect
+    /// as a PPM — 7 of the 8 distinct rects are grass tufts /
+    /// shrubs; the 8th, tile (288,288) at UV
+    /// (0.563477,0.563477)-(0.811523,0.811523), is a pale
+    /// seed-head/flower tuft. Cross-checked against the authored
+    /// `detail.vbsp` (in `hl2_pak_dir.vpk`): coastline_grass01/02
+    /// use tiles (288,0) 19x25, (0,0) 30x38, (144,0) 15x15,
+    /// (144,144) 18x18, (288,144) 38x38 shrub;
+    /// coastline_redgrass01 adds (144,144) 18x21, (0,0) 23x30,
+    /// (144,288) 38x38 shrub, (0,288) 23x23 and (288,288) 42x42
+    /// (amount 0.1 — the seed-head tile, genuinely compiled into
+    /// coast by VBSP, 589 placements). Tile px (x,y) maps to UV
+    /// ((x+0.5)/512, (y+0.5)/512) .. ((x+127.5)/512, (y+127.5)/512).
+    /// Conclusion of the audit: index mapping (dict index, not
+    /// record/model index), 0..1 UV units and UL/LR order all
+    /// match the SDK client, VBSP and noclip; no rect is remapped.
+    #[test]
+    fn hl2_coast_sprite_dict_matches_detail_vbsp_grass_entries() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        let path = maps.join("d2_coast_01.bsp");
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return;
+        }
+        let bytes = std::fs::read(&path).expect("read coast");
+        let bsp = BspFile::parse(&bytes).expect("parse coast");
+        let dp = bsp.detail_props().expect("detail").expect("prpd present");
+        assert_eq!(dp.models.len(), 0, "coast has no detail models");
+        assert_eq!(dp.sprites.len(), 10);
+        // (tex rect, local w, local h) per dict index, from
+        // detail.vbsp coastline sets (see doc comment above).
+        let expected: [(f32, f32, f32, f32, f32, f32); 10] = [
+            // (u0, v0, u1, v1, w, h) — tile (288,0) 19x25
+            (0.563477, 0.000977, 0.811523, 0.249023, 19.0, 25.0),
+            // tile (144,144) 18x18 (coastline_grass01 Model4)
+            (0.282227, 0.282227, 0.530273, 0.530273, 18.0, 18.0),
+            // tile (288,144) 38x38 shrub
+            (0.563477, 0.282227, 0.811523, 0.530273, 38.0, 38.0),
+            // tile (144,0) 15x15
+            (0.282227, 0.000977, 0.530273, 0.249023, 15.0, 15.0),
+            // tile (0,0) 30x38 (coastline_grass01 Model2)
+            (0.000977, 0.000977, 0.249023, 0.249023, 30.0, 38.0),
+            // tile (144,144) 18x21 (coastline_redgrass01 Model4)
+            (0.282227, 0.282227, 0.530273, 0.530273, 18.0, 21.0),
+            // tile (144,288) 38x38 shrub (redgrass Model5)
+            (0.282227, 0.563477, 0.530273, 0.811523, 38.0, 38.0),
+            // tile (288,288) 42x42 seed-heads (redgrass Model7)
+            (0.563477, 0.563477, 0.811523, 0.811523, 42.0, 42.0),
+            // tile (0,0) 23x30 (redgrass Model2; shares (0,0) rect)
+            (0.000977, 0.000977, 0.249023, 0.249023, 23.0, 30.0),
+            // tile (0,288) 23x23 (redgrass Model6)
+            (0.000977, 0.563477, 0.249023, 0.811523, 23.0, 23.0),
+        ];
+        for (i, s) in dp.sprites.iter().enumerate() {
+            let e = &expected[i];
+            let tol = 1e-5;
+            assert!(
+                (s.tex_tlx - e.0).abs() < tol
+                    && (s.tex_tly - e.1).abs() < tol
+                    && (s.tex_lrx - e.2).abs() < tol
+                    && (s.tex_lry - e.3).abs() < tol,
+                "sprite {i} tex rect {:?}",
+                s.texcoord()
+            );
+            assert!(
+                (s.half_width() * 2.0 - e.4).abs() < 0.01,
+                "sprite {i} local width {} != {}",
+                s.half_width() * 2.0,
+                e.4
+            );
+            assert!(
+                (s.height().abs() - e.5).abs() < 0.01,
+                "sprite {i} local height {} != {}",
+                s.height().abs(),
+                e.5
+            );
+            assert!(s.atlas_rect_inside(), "sprite {i} rect outside atlas");
+        }
+        // Every dict index is used by type-1 records; counts are
+        // the shipped placement census.
+        let mut counts = [0usize; 10];
+        for p in &dp.props {
+            assert_eq!(p.detail_type, 1, "coast detail props are all sprites");
+            counts[p.dict_index as usize] += 1;
+        }
+        assert_eq!(
+            counts,
+            [4224, 2131, 1050, 4053, 1015, 1282, 1198, 589, 604, 585]
+        );
+        eprintln!(
+            "coast sprite dict: 10 entries, 8 distinct atlas rects, \
+             rect (0.563477,0.563477)-(0.811523,0.811523) used {}x \
+             (detail.vbsp coastline_redgrass01 Model7 seed-head tile)",
+            counts[7]
+        );
+    }
+
+    /// HL2 displacement blend census (DEFECT 2): shipped Paint
+    /// Alpha (lump 33 `CDispVert.alpha`, 0..255 float scale) must
+    /// project to `[0, 1]` weights with real coverage on coast
+    /// (211 disps) and trainstation (3 disps). Lump 63 multiblend
+    /// and lump 32 lightmap alphas are empty in both maps, and
+    /// lump 50 is water overlays — none carry blend data here.
+    #[test]
+    fn hl2_disp_blend_weights_coast_and_trainstation() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        for (name, expected_disps_with_blend) in [
+            ("d2_coast_01.bsp", 142usize),
+            ("d1_trainstation_01.bsp", 3usize),
+        ] {
+            let path = maps.join(name);
+            if !path.exists() {
+                eprintln!("skipping: {} not found", path.display());
+                continue;
+            }
+            let bytes = std::fs::read(&path).expect("read map");
+            let bsp = BspFile::parse(&bytes).expect("parse map");
+            assert!(
+                bsp.disp_multiblend_v21().expect("lump63").is_empty(),
+                "{name}: lump 63 must be empty in HL2 v20"
+            );
+            assert!(
+                bsp.disp_lightmap_alphas().expect("lump32").is_empty(),
+                "{name}: lump 32 must be empty in shipped HL2"
+            );
+            let infos = bsp.disp_infos().expect("disp infos");
+            let mut disps_with_blend = 0usize;
+            let mut total_verts = 0usize;
+            let mut nonzero = 0usize;
+            let mut intermediate = 0usize;
+            let mut full = 0usize;
+            let mut min_w = f32::INFINITY;
+            let mut max_w = f32::NEG_INFINITY;
+            for info in infos {
+                let weights = bsp.disp_blend_weights_for(info).expect("blend weights");
+                assert_eq!(weights.len(), info.vert_count().expect("vert count"));
+                let mut disp_nonzero = false;
+                for &w in &weights {
+                    assert!(
+                        (0.0..=1.0).contains(&w),
+                        "{name}: blend weight {w} outside [0,1]"
+                    );
+                    min_w = min_w.min(w);
+                    max_w = max_w.max(w);
+                    total_verts += 1;
+                    if w > 0.0 {
+                        nonzero += 1;
+                        disp_nonzero = true;
+                    }
+                    if w > 0.0 && w < 1.0 {
+                        intermediate += 1;
+                    }
+                    if w == 1.0 {
+                        full += 1;
+                    }
+                }
+                if disp_nonzero {
+                    disps_with_blend += 1;
+                }
+            }
+            eprintln!(
+                "{name}: disps={} with_blend={} verts={} nonzero={} intermediate={} \
+                 full={} weight_range=[{min_w:.4},{max_w:.4}]",
+                infos.len(),
+                disps_with_blend,
+                total_verts,
+                nonzero,
+                intermediate,
+                full
+            );
+            assert_eq!(
+                disps_with_blend, expected_disps_with_blend,
+                "{name}: displacement blend coverage drifted"
+            );
+            assert!(nonzero > 0 && intermediate > 0, "{name}: painted gradients");
+            assert!(full > 0, "{name}: fully second-texture verts");
         }
     }
 

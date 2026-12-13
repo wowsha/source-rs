@@ -73,8 +73,21 @@
 //! fractions (`tx * stored_size + 0.5` — see
 //! `lightmap::disp_face_lm_uvs`), *not* texinfo projection of the
 //! displaced positions and *not* lump-34 sample positions; lump-32
-//! lightmap alphas are blend weights only and never affect
-//! placement (and `MeshChunk` has no per-vertex blend field yet).
+//! lightmap alphas never affect placement (they are empty in
+//! shipped HL2 anyway).
+//! Terrain blend: each grid vertex's `CDispVert.alpha` (Hammer
+//! Paint Alpha, 0..255 float scale — verified on shipped coast/
+//! trainstation bytes) becomes a `[0, 1]` weight in
+//! `MeshChunk.blend` (0 = base texture, 1 = second texture;
+//! `texture2` stays `None` here — the asset layer resolves it
+//! from the material). This is HL2 v20's only blend source:
+//! lump 50 is water overlays, lump 63 (`LUMP_DISP_MULTIBLEND`,
+//! v21+) and any `ddispinfo` multiblend-offset field do not exist
+//! in the 176-byte HL2 record (see `asset-bsp`). Displacement
+//! faces therefore emit into blend chunks split from flat-face
+//! chunks by the chunk key's `has_blend` component; flat chunks
+//! keep `blend` empty and blend chunks keep it parallel to
+//! `positions`.
 //! Triangle diagonal: lump 48 (`CDispTri`) stores tags only, no
 //! indices/diagonal, so when it is present it is used to skip
 //! REMOVE-tagged triangles in tri-walk order, and the diagonal is
@@ -82,8 +95,7 @@
 //! TL-to-BR / BL-to-TR by grid vertex index parity). Invalid power
 //! (outside 2..=4), out-of-range dispinfo/vert/tri indexes, a
 //! non-quad displacement face, or non-finite displaced positions
-//! abort with [`WorldError::Geometry`]. Displacements still stay in
-//! the same `(material, lightmap_page)` chunks as flat faces.
+//! abort with [`WorldError::Geometry`].
 //!
 //! M6 scope notes — detail sprites (`docs/FORMATS.md` §6A.3): each
 //! `prpd` sprite record becomes one upright quad in its own chunk
@@ -104,10 +116,20 @@
 //! packed lightmap at the record origin (fallback mid-grey, never
 //! forced white), with chunks split into 8-levels-per-channel
 //! tint buckets carrying the bucket-centre colour.
-//! Records with non-finite origin/scale or a bad sprite index are
+//! Records with non-finite origin/scale, a bad sprite index, or an
+//! atlas rect outside `[0, 1]` (`SpriteDef::atlas_rect_inside`) are
 //! skipped and counted; model-type records (`type == 0`) are
 //! skipped and counted in `detail_model_skipped` (MDL loading is
 //! outside this crate's geometry builder), as are shape types 2/3.
+//! Atlas-rect audit (DEFECT 1): decoding the shipped
+//! `detail/detailsprites.vtf` (512²) and cropping every coast
+//! rect confirms the dict index, 0..1 UV units and UL/LR order
+//! already match the SDK client, VBSP's `detail.vbsp` coastline
+//! sets and noclip — 7 of coast's 8 distinct rects are grass
+//! tufts/shrubs and the 8th (tile 288,288, 589 placements) is the
+//! pale seed-head tuft `coastline_redgrass01` Model7 genuinely
+//! compiles in. No remapping is applied; regression tests in
+//! `asset-bsp` and below pin the coast rect set and bounds.
 //!
 //! M7 scope notes — sky/fog/water/overlays (`docs/WORLD.md` §7–§10):
 //! - **2D sky**: `RenderScene.sky` carries the worldspawn `skyname`
@@ -592,12 +614,15 @@ pub(crate) fn brush_placements(
 /// like flat polygon positions before any brush transform):
 /// displaced positions, their pre-displacement base points (for
 /// texinfo UVs), grid fractions `(tx, ty)` per vertex (for lightmap
-/// UVs), and local triangle indices (grid space, before the chunk
-/// base offset; REMOVE-tagged triangles already filtered out).
+/// UVs), per-vertex terrain-blend weights in `[0, 1]` (Paint Alpha
+/// from `CDispVert::blend_weight`, parallel to `positions`), and
+/// local triangle indices (grid space, before the chunk base
+/// offset; REMOVE-tagged triangles already filtered out).
 pub(crate) struct DispGrid {
     pub(crate) positions: Vec<[f32; 3]>,
     pub(crate) base_positions: Vec<[f32; 3]>,
     pub(crate) fractions: Vec<[f32; 2]>,
+    pub(crate) blend: Vec<f32>,
     pub(crate) indices: Vec<[u32; 3]>,
 }
 
@@ -700,6 +725,7 @@ pub(crate) fn displacement_grid(
     let mut positions = Vec::with_capacity(vert_count);
     let mut base_positions = Vec::with_capacity(vert_count);
     let mut fractions = Vec::with_capacity(vert_count);
+    let mut blend = Vec::with_capacity(vert_count);
     for y in 0..side {
         let ty = y as f32 / subdiv as f32;
         let left = lerp3(corners4[0], corners4[1], ty);
@@ -724,6 +750,11 @@ pub(crate) fn displacement_grid(
             positions.push(pos);
             base_positions.push(base);
             fractions.push([tx, ty]);
+            // Paint Alpha -> [0,1] blend weight (asset-bsp docs
+            // verify the shipped 0..255 float scale; non-finite
+            // alphas degrade to 0.0 here rather than aborting —
+            // only vector/dist/position finiteness is fatal above).
+            blend.push(dv.blend_weight());
         }
     }
 
@@ -754,6 +785,7 @@ pub(crate) fn displacement_grid(
         positions,
         base_positions,
         fractions,
+        blend,
         indices,
     })
 }
@@ -1170,10 +1202,15 @@ fn emit_detail_sprites(
             .iter()
             .all(|c| c.is_finite())
             && sprite.texcoord().iter().all(|c| c.is_finite());
+        // Atlas-bounds guard: shipped HL2 rects are all inside
+        // [0, 1] (see SpriteDef::atlas_rect_inside); anything else
+        // would sample outside detail/detailsprites and is skipped
+        // like any other malformed record.
         if !prop.origin.iter().all(|c| c.is_finite())
             || !scale.is_finite()
             || scale <= 0.0
             || !sprite_finite
+            || !sprite.atlas_rect_inside()
             || half_width <= 0.0
             || height <= 0.0
         {
@@ -1651,8 +1688,13 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
     // carries a single page index, so lit faces of one material split
     // across pages and unlit faces (`None`) form their own chunks.
     // Key includes the surface kind (M7): water and opaque faces
-    // of one material (and one lightmap page) never merge.
-    let mut chunks: BTreeMap<(String, Option<u32>, ChunkSurface), MeshChunk> = BTreeMap::new();
+    // of one material (and one lightmap page) never merge. The
+    // trailing `has_blend` component (terrain-blend split) keeps
+    // displacement faces — whose chunks carry per-vertex Paint
+    // Alpha weights parallel to positions — out of flat-face
+    // chunks, whose `blend` stays empty.
+    let mut chunks: BTreeMap<(String, Option<u32>, ChunkSurface, bool), MeshChunk> =
+        BTreeMap::new();
     // Packed lightmap rect per emitted face, for detail-sprite
     // tint sampling at their placement points (below).
     let mut face_rects: std::collections::HashMap<usize, lightmap::PackedRect> =
@@ -1869,8 +1911,9 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
         }
 
         let surface = face_surface_kind(resolved, &material, is_water_brush);
+        let has_blend = disp_grid.is_some();
         let chunk = chunks
-            .entry((material.clone(), lightmap_page, surface.into()))
+            .entry((material.clone(), lightmap_page, surface.into(), has_blend))
             .or_insert_with(|| MeshChunk {
                 positions: Vec::new(),
                 uv: Vec::new(),
@@ -1913,10 +1956,22 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
         }
         chunk.uv.extend(uvs);
         chunk.lm_uv.extend(lm_uvs);
+        // Terrain blend: displacement grids contribute their
+        // per-vertex Paint Alpha weights (parallel to positions);
+        // flat faces contribute nothing, keeping their chunks'
+        // `blend` empty (the has_blend key split guarantees the
+        // two never mix in one chunk).
+        if let Some(grid) = &disp_grid {
+            chunk.blend.extend_from_slice(&grid.blend);
+        }
         debug_assert_eq!(
             chunk.uv.len(),
             chunk.positions.len(),
             "MeshChunk.uv must stay parallel to positions"
+        );
+        debug_assert!(
+            chunk.blend.is_empty() || chunk.blend.len() == chunk.positions.len(),
+            "MeshChunk.blend must stay parallel to positions when present"
         );
         debug_assert!(
             chunk.lightmap_page.is_none() || chunk.lm_uv.len() == chunk.positions.len(),
@@ -1959,6 +2014,10 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
 
     for chunk in chunks.values() {
         debug_assert_eq!(chunk.uv.len(), chunk.positions.len());
+        debug_assert!(
+            chunk.blend.is_empty() || chunk.blend.len() == chunk.positions.len(),
+            "MeshChunk blend invariant violated"
+        );
         debug_assert!(
             (chunk.lightmap_page.is_some() && chunk.lm_uv.len() == chunk.positions.len())
                 || (chunk.lightmap_page.is_none() && chunk.lm_uv.is_empty()),
@@ -5278,6 +5337,286 @@ mod tests {
                     }
                     None => assert!(chunk.lm_uv.is_empty(), "{name}: unlit lm_uv"),
                 }
+            }
+        }
+    }
+
+    // ---------- terrain blend (Paint Alpha) ----------
+
+    /// Disp verts with explicit per-vertex alphas (0..255 scale):
+    /// vector (0,0,1), dist = index, alpha as given.
+    fn disp_verts_bytes_alphas(alphas: &[f32]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(alphas.len() * 20);
+        for (i, &alpha) in alphas.iter().enumerate() {
+            for c in [0.0f32, 0.0, 1.0] {
+                bytes.extend_from_slice(&c.to_le_bytes());
+            }
+            bytes.extend_from_slice(&(i as f32).to_le_bytes());
+            bytes.extend_from_slice(&alpha.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// One-quad displacement BSP with custom disp-vert bytes.
+    fn disp_bsp_with_verts(verts: Vec<u8>) -> Vec<u8> {
+        let (vertices, edges, surfedges) = quad_parts();
+        make_bsp_lit(
+            &vertices,
+            &edges,
+            &surfedges,
+            &[face_record_disp(
+                0,
+                4,
+                0,
+                0,
+                [0, 255, 255, 255],
+                -1,
+                [0, 0],
+                [0, 0],
+            )],
+            &[(0, 1)],
+            &[texinfo_record(
+                [0.25, 0.0, 0.0, 0.0],
+                [0.0, 0.25, 0.0, 0.0],
+                0,
+                0,
+            )],
+            &[texdata_record(0, 64, 128)],
+            &["DEV/DEFAULT"],
+            &[
+                (
+                    asset_bsp::LUMP_DISPINFO,
+                    dispinfo_record(2, 0, 0, [0.0, 0.0, 0.0]),
+                ),
+                (asset_bsp::LUMP_DISP_VERTS, verts),
+            ],
+        )
+    }
+
+    #[test]
+    fn synthetic_displacement_paint_alpha_becomes_blend_weights() {
+        // 25 grid verts painted 0, 255/24, ..., 255 (0..255 scale):
+        // blend weights must be alpha/255 in grid order, parallel
+        // to positions/uv.
+        let alphas: Vec<f32> = (0..25).map(|i| i as f32 * 255.0 / 24.0).collect();
+        let bytes = disp_bsp_with_verts(disp_verts_bytes_alphas(&alphas));
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("disp builds");
+        assert_eq!(stats.displacement_faces, 1);
+        assert_eq!(scene.chunks.len(), 1);
+        let chunk = &scene.chunks[0];
+        assert_eq!(chunk.positions.len(), 25);
+        assert_eq!(chunk.uv.len(), 25);
+        assert_eq!(chunk.blend.len(), 25, "blend parallel to positions");
+        for (i, &w) in chunk.blend.iter().enumerate() {
+            let expected = i as f32 / 24.0;
+            assert!(
+                (w - expected).abs() < 1e-6,
+                "vert {i}: blend {w} != {expected}"
+            );
+            assert!((0.0..=1.0).contains(&w));
+        }
+        assert_eq!(chunk.blend[0], 0.0);
+        assert_eq!(chunk.blend[24], 1.0);
+    }
+
+    #[test]
+    fn synthetic_flat_and_disp_same_material_split_blend_chunks() {
+        // Same material/page: the flat face's chunk keeps `blend`
+        // empty; the displacement face gets its own chunk with
+        // parallel weights (chunk-key has_blend split).
+        let (vertices, edges, _) = quad_parts();
+        let surfedges = [1, -2, 3, -4, 1, -2, 3, -4];
+        let alphas: Vec<f32> = (0..25).map(|i| i as f32 * 255.0 / 24.0).collect();
+        let bytes = make_bsp_lit(
+            &vertices,
+            &edges,
+            &surfedges,
+            &[
+                face_record_disp(0, 4, 0, 0, [0, 255, 255, 255], -1, [0, 0], [0, 0]),
+                face_record(4, 4, 0),
+            ],
+            &[(0, 2)],
+            &[texinfo_record(
+                [0.25, 0.0, 0.0, 0.0],
+                [0.0, 0.25, 0.0, 0.0],
+                0,
+                0,
+            )],
+            &[texdata_record(0, 64, 128)],
+            &["DEV/DEFAULT"],
+            &[
+                (
+                    asset_bsp::LUMP_DISPINFO,
+                    dispinfo_record(2, 0, 0, [0.0, 0.0, 0.0]),
+                ),
+                (asset_bsp::LUMP_DISP_VERTS, disp_verts_bytes_alphas(&alphas)),
+            ],
+        );
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("mixed builds");
+        assert_eq!(stats.displacement_faces, 1);
+        assert_eq!(scene.chunks.len(), 2, "flat + blend chunks split");
+        let flat = scene
+            .chunks
+            .iter()
+            .find(|c| c.blend.is_empty())
+            .expect("flat chunk with empty blend");
+        let blended = scene
+            .chunks
+            .iter()
+            .find(|c| !c.blend.is_empty())
+            .expect("disp chunk with blend weights");
+        assert_eq!(flat.positions.len(), 4);
+        assert_eq!(blended.positions.len(), 25);
+        assert_eq!(blended.blend.len(), blended.positions.len());
+        assert_eq!(blended.uv.len(), blended.positions.len());
+        assert_eq!(blended.blend[24], 1.0);
+    }
+
+    /// HL2-gated (DEFECT 1 regression, geometry half): coast's
+    /// emitted sprite UV rects must be exactly the 8 distinct
+    /// `detail/detailsprites` rects from the shipped dict
+    /// (identified via atlas crops + `detail.vbsp` coastline sets;
+    /// see the asset-bsp audit test), inside `[0, 1]`, with the
+    /// shipped per-rect placement counts. The
+    /// (0.563477,0.563477) seed-head tile (589) is genuine shipped
+    /// `coastline_redgrass01` Model7 content, not a remapping bug.
+    #[test]
+    fn hl2_coast_sprite_rects_match_dict_and_bounds() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        let path = maps.join("d2_coast_01.bsp");
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return;
+        }
+        let bytes = std::fs::read(&path).expect("read coast");
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("coast builds");
+        assert_eq!(stats.detail_sprites, 16_731);
+        assert_eq!(stats.detail_skipped, 0);
+        let mut rects: std::collections::BTreeMap<(i64, i64, i64, i64), usize> =
+            std::collections::BTreeMap::new();
+        for chunk in &scene.chunks {
+            assert!(chunk.blend.is_empty() || chunk.blend.len() == chunk.positions.len());
+            if chunk.alpha_test != Some(0.5) {
+                continue;
+            }
+            assert_eq!(chunk.material.as_deref(), Some("detail/detailsprites"));
+            assert!(chunk.blend.is_empty(), "sprite chunks carry no blend");
+            for quad in chunk.uv.chunks_exact(4) {
+                let u0 = quad.iter().map(|q| q[0]).fold(f32::INFINITY, f32::min);
+                let u1 = quad.iter().map(|q| q[0]).fold(f32::NEG_INFINITY, f32::max);
+                let v0 = quad.iter().map(|q| q[1]).fold(f32::INFINITY, f32::min);
+                let v1 = quad.iter().map(|q| q[1]).fold(f32::NEG_INFINITY, f32::max);
+                for q in quad {
+                    assert!(
+                        (0.0..=1.0).contains(&q[0]) && (0.0..=1.0).contains(&q[1]),
+                        "sprite UV {q:?} outside atlas [0,1]"
+                    );
+                }
+                let key = (
+                    (u0 * 1e6).round() as i64,
+                    (v0 * 1e6).round() as i64,
+                    (u1 * 1e6).round() as i64,
+                    (v1 * 1e6).round() as i64,
+                );
+                *rects.entry(key).or_default() += 1;
+            }
+        }
+        let expected: [((i64, i64, i64, i64), usize); 8] = [
+            ((977, 977, 249_023, 249_023), 1619), // tile (0,0): sprites 4+8
+            ((977, 563_477, 249_023, 811_523), 585), // tile (0,288): sprite 9
+            ((282_227, 977, 530_273, 249_023), 4053), // tile (144,0): sprite 3
+            ((282_227, 282_227, 530_273, 530_273), 3413), // tile (144,144): sprites 1+5
+            ((282_227, 563_477, 530_273, 811_523), 1198), // tile (144,288): sprite 6
+            ((563_477, 977, 811_523, 249_023), 4224), // tile (288,0): sprite 0
+            ((563_477, 282_227, 811_523, 530_273), 1050), // tile (288,144): sprite 2
+            ((563_477, 563_477, 811_523, 811_523), 589), // tile (288,288): sprite 7
+        ];
+        assert_eq!(
+            rects.len(),
+            expected.len(),
+            "distinct coast rects: {rects:?}"
+        );
+        for (key, count) in expected {
+            assert_eq!(rects.get(&key), Some(&count), "rect {key:?}");
+        }
+        eprintln!(
+            "coast sprites: {} quads, {} distinct atlas rects, all inside [0,1]",
+            stats.detail_sprites,
+            rects.len()
+        );
+    }
+
+    /// HL2-gated (DEFECT 2): coast and trainstation displacement
+    /// chunks must carry non-empty Paint Alpha blend weights in
+    /// `[0, 1]`, parallel to positions; flat chunks stay empty.
+    /// Prints coverage stats.
+    #[test]
+    fn hl2_disp_blend_weights_coast_and_trainstation() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        for name in ["d2_coast_01.bsp", "d1_trainstation_01.bsp"] {
+            let path = maps.join(name);
+            if !path.exists() {
+                eprintln!("skipping: {} not found", path.display());
+                continue;
+            }
+            let bytes = std::fs::read(&path).expect("read map");
+            let (scene, stats) = build_scene_with_stats(&bytes).expect("map builds");
+            let mut blend_chunks = 0usize;
+            let mut blend_verts = 0usize;
+            let mut nonzero = 0usize;
+            let mut intermediate = 0usize;
+            let mut full = 0usize;
+            for chunk in &scene.chunks {
+                assert_eq!(chunk.uv.len(), chunk.positions.len(), "{name}");
+                assert!(
+                    chunk.blend.is_empty() || chunk.blend.len() == chunk.positions.len(),
+                    "{name}: blend/positions parallel invariant"
+                );
+                if chunk.blend.is_empty() {
+                    continue;
+                }
+                blend_chunks += 1;
+                for &w in &chunk.blend {
+                    assert!((0.0..=1.0).contains(&w), "{name}: blend {w} outside [0,1]");
+                    blend_verts += 1;
+                    if w > 0.0 {
+                        nonzero += 1;
+                    }
+                    if w > 0.0 && w < 1.0 {
+                        intermediate += 1;
+                    }
+                    if w == 1.0 {
+                        full += 1;
+                    }
+                }
+            }
+            eprintln!(
+                "{name}: disp_faces={} blend_chunks={} blend_verts={} nonzero={} \
+                 intermediate={} full={}",
+                stats.displacement_faces, blend_chunks, blend_verts, nonzero, intermediate, full
+            );
+            assert!(
+                blend_chunks > 0,
+                "{name}: some displacement chunk has blend"
+            );
+            assert!(blend_verts > 0 && nonzero > 0, "{name}: painted weights");
+            assert!(intermediate > 0, "{name}: gradient weights exist");
+            if name == "d1_trainstation_01.bsp" {
+                // 3 power-3 disps x 81 verts; shipped census:
+                // 75 nonzero Paint Alpha verts (asset-bsp audit).
+                assert_eq!(stats.displacement_faces, 3);
+                assert_eq!(blend_verts, 243, "trainstation: all 3 disp grids blended");
+                assert_eq!(nonzero, 75, "trainstation: shipped nonzero census");
+            }
+            if name == "d2_coast_01.bsp" {
+                assert_eq!(stats.displacement_faces, 211);
+                assert!(full > 0, "coast: fully second-texture verts exist");
             }
         }
     }
