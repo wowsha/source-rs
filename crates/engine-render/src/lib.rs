@@ -9,11 +9,13 @@
 //! 0 = camera uniform, 1 = base texture + lightmap page, each with its
 //! own sampler). Both share the vertex layout and vertex shader shape.
 //!
-//! Upload caching (M3): scene textures and lightmap pages are uploaded
-//! once per scene signature (see [`SceneCache`]) instead of on every
-//! frame; both entry points share that cache. Vertex/index buffers are
-//! still rebuilt per draw — only textures, pages and their bind groups
-//! are cached.
+//! Upload caching (M3, extended): scene textures, lightmap pages,
+//! their bind groups, and per-chunk vertex/index buffers (see
+//! [`SceneCache`]) are uploaded once per scene signature instead of on
+//! every frame; both entry points share that cache. The camera uniform
+//! buffer/bind group and the render pipelines are likewise created
+//! once (pipelines keyed by target format) and only their contents /
+//! bindings are refreshed per frame.
 //!
 //! Two entry points are mandatory:
 //! - [`Renderer::new_headless`] + [`Renderer::render_rgba`] for tests (no
@@ -139,12 +141,20 @@ pub const DEFAULT_LIGHTING_MODE: LightingMode = LightingMode::GammaSpace;
 /// (one per successful `queue.write_texture` of scene data; the shared
 /// 1x1 dummy lightmap created at renderer construction is not counted).
 /// `cache_rebuilds` counts how often the scene signature changed and
-/// the cache was rebuilt. Identical consecutive renders leave both
+/// the cache was rebuilt. `geometry_rebuilds` counts how often the
+/// per-chunk GPU geometry was (re)built; it moves together with
+/// `cache_rebuilds` because both are rebuilt by the one signature-
+/// driven [`SceneCache`] rebuild. `geometry_uploads` counts GPU
+/// geometry buffers created (one vertex buffer plus one index buffer
+/// per drawable chunk per rebuild; skipped empty/out-of-bounds chunks
+/// upload nothing). Identical consecutive renders leave all four
 /// unchanged after the first.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CacheStats {
     pub uploads: u64,
     pub cache_rebuilds: u64,
+    pub geometry_rebuilds: u64,
+    pub geometry_uploads: u64,
 }
 
 /// Neutral dark blue-grey clear colour (linear values written to the
@@ -166,9 +176,10 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// per vertex; 0 = disabled). Flat chunks carry the uv/lm/alpha-test
 /// attributes for layout compatibility only; the flat fragment shader
 /// ignores them. A per-vertex attribute (not a uniform + per-draw bind
-/// group) is cheapest here under wgpu 31: vertex buffers are already
-/// rebuilt per chunk draw and the threshold is constant per chunk, so
-/// interpolation is exact and no extra bind group/buffer is needed.
+/// group) is cheapest here under wgpu 31: the value is baked into the
+/// cached per-chunk vertex buffer at geometry-build time, the
+/// threshold is constant per chunk, so interpolation is exact and no
+/// extra bind group/buffer is needed.
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct Vertex {
@@ -204,13 +215,16 @@ pub struct Renderer {
     instance: wgpu::Instance,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    flat_pipeline: wgpu::RenderPipeline,
-    textured_pipeline: wgpu::RenderPipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
-    texture_bind_group_layout: wgpu::BindGroupLayout,
+    /// Target format pipelines were built for (headless: fixed).
+    color_format: wgpu::TextureFormat,
+    /// Pipelines built once per target format; never rebuilt per frame.
+    pipelines: PipelineCache,
+    /// Camera uniform buffer + bind group, created once; contents are
+    /// refreshed per frame via `queue.write_buffer`.
+    uniforms: UniformCache,
     sampler: wgpu::Sampler,
     lightmap_sampler: wgpu::Sampler,
-    /// Cached scene texture/page uploads, keyed by scene signature.
+    /// Cached scene texture/page/geometry uploads, keyed by signature.
     cache: SceneCache,
     lightmap_scale: f32,
     lighting_mode: LightingMode,
@@ -266,6 +280,36 @@ struct BuiltPipelines {
     texture_bind_group_layout: wgpu::BindGroupLayout,
     flat_pipeline: wgpu::RenderPipeline,
     textured_pipeline: wgpu::RenderPipeline,
+}
+
+/// Pipelines keyed by target format, built at most once per format.
+/// Headless rendering always targets [`COLOR_FORMAT`] and the windowed
+/// path always targets its surface format, so in practice each
+/// renderer holds exactly one entry — but keying by format (rather
+/// than storing two bare pipelines) keeps the "built once, reused
+/// every frame" invariant explicit and makes a future format change
+/// (e.g. surface reconfiguration) a cache lookup, not a rebuild.
+#[derive(Default)]
+struct PipelineCache {
+    by_format: HashMap<wgpu::TextureFormat, BuiltPipelines>,
+}
+
+impl PipelineCache {
+    /// Return the pipelines for `format`, building them on first use.
+    fn get_or_build(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> &BuiltPipelines {
+        self.by_format
+            .entry(format)
+            .or_insert_with(|| build_pipelines(device, format))
+    }
+
+    /// Return the pipelines for `format` if already built.
+    fn get(&self, format: wgpu::TextureFormat) -> Option<&BuiltPipelines> {
+        self.by_format.get(&format)
+    }
 }
 
 /// Build the flat and textured pipelines. Two pipelines (not one with a
@@ -542,35 +586,61 @@ fn make_depth_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::T
     })
 }
 
-/// Per-frame uniform buffer + bind group for `camera`. The buffer is
-/// returned alongside the bind group so it outlives the submission.
-fn make_uniform_bind_group(
-    device: &wgpu::Device,
-    bind_group_layout: &wgpu::BindGroupLayout,
-    camera: &Camera,
-    lightmap_scale: f32,
-    lighting_mode: LightingMode,
-) -> (wgpu::Buffer, wgpu::BindGroup) {
-    let uniforms = Uniforms {
+/// CPU-side uniform contents for one frame.
+fn uniforms_for(camera: &Camera, lightmap_scale: f32, lighting_mode: LightingMode) -> Uniforms {
+    Uniforms {
         view_proj: camera.view_proj().to_cols_array(),
         lightmap_scale,
         lighting_mode: lighting_mode.code(),
         _pad: [0.0; 2],
-    };
-    let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("engine-render:uniforms"),
-        contents: bytemuck::cast_slice(&[uniforms]),
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("engine-render:uniforms"),
-        layout: bind_group_layout,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: uniform_buffer.as_entire_binding(),
-        }],
-    });
-    (uniform_buffer, bind_group)
+    }
+}
+
+/// Camera uniform buffer + bind group, created once per renderer.
+/// Per frame only the contents change: [`UniformCache::update`]
+/// rewrites the small uniform block with `queue.write_buffer`
+/// instead of recreating the buffer and bind group every frame.
+struct UniformCache {
+    #[allow(dead_code)]
+    buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
+impl UniformCache {
+    fn new(device: &wgpu::Device, bind_group_layout: &wgpu::BindGroupLayout) -> Self {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("engine-render:uniforms"),
+            size: size_of::<Uniforms>() as u64,
+            // `COPY_DST` enables `queue.write_buffer` per-frame updates.
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("engine-render:uniforms"),
+            layout: bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        });
+        Self { buffer, bind_group }
+    }
+
+    /// Refresh the uniform contents for this frame (no recreation).
+    fn update(
+        &self,
+        queue: &wgpu::Queue,
+        camera: &Camera,
+        lightmap_scale: f32,
+        lighting_mode: LightingMode,
+    ) {
+        let uniforms = uniforms_for(camera, lightmap_scale, lighting_mode);
+        queue.write_buffer(
+            &self.buffer,
+            0,
+            bytemuck::cast_slice(std::slice::from_ref(&uniforms)),
+        );
+    }
 }
 
 /// One uploaded scene texture. The `Texture` is kept alongside its view
@@ -739,30 +809,52 @@ fn make_texture_bind_group(
 
 /// Cheap identity of everything the upload cache depends on: texture
 /// names/dimensions/pixel lengths, lightmap page dimensions/pixel
-/// lengths, and per-chunk routing (texture index, lightmap page index,
-/// `lm_uv`/`positions`/`indices` lengths — chunk count is implied by
-/// the routing list's length). Pixel *contents* are deliberately not
-/// hashed: replacing a texture in place must change its length, dims,
-/// name or count to invalidate, which is the producer contract the
-/// cache relies on (hashing megabytes of pixels per frame would defeat
-/// the cache's purpose).
-/// `(name, width, height, pixel length)` for one base texture.
-type TextureIdentity = (String, u32, u32, usize);
-/// `(width, height, pixel length)` for one lightmap page.
-type PageIdentity = (u32, u32, usize);
-/// `(texture index, lightmap page index, lm_uv len, positions len,
-/// indices len, alpha-test threshold bits)` for one chunk. The threshold
-/// rides in per-vertex data (rebuilt per draw), but including its
-/// sanitized bits keeps the signature honest/conservative: an
-/// alpha-test-only change rebuilds the cached uploads rather than
-/// relying on the per-draw vertex rebuild alone.
-type ChunkRouting = (Option<u32>, Option<u32>, usize, usize, usize, Option<u32>);
-
+/// lengths, and per-chunk routing/geometry shape (texture index,
+/// lightmap page index, per-chunk `uv`/`lm_uv`/`positions`/`indices`
+/// lengths, alpha-test threshold bits, flat colour bits). The chunk
+/// count is the routing list's length (`SceneSignature::chunks`), so
+/// adding/removing a chunk invalidates just as surely as changing a
+/// per-chunk vertex/index count. Pixel/vertex *contents* are
+/// deliberately not hashed: replacing a texture or a chunk's vertices
+/// in place must change a length, dims, name, count or routing field
+/// to invalidate, which is the producer contract the cache relies on
+/// (hashing megabytes of pixels/vertices per frame would defeat the
+/// cache's purpose). Colour/threshold *scalars* are included because
+/// they are O(1) per chunk and are baked into cached vertex buffers.
+/// Fields this renderer does not yet consume (`fog`/`sky` and the
+/// translucent/water pass flags) are intentionally absent; they must
+/// join this signature when M7 starts consuming them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SceneSignature {
     textures: Vec<TextureIdentity>,
     lightmap_pages: Vec<PageIdentity>,
+    /// One entry per chunk: its length is the chunk count.
     chunks: Vec<ChunkRouting>,
+}
+
+/// `(name, width, height, pixel length)` for one base texture.
+type TextureIdentity = (String, u32, u32, usize);
+/// `(width, height, pixel length)` for one lightmap page.
+type PageIdentity = (u32, u32, usize);
+
+/// Per-chunk cache identity: routing plus geometry *shape* (lengths
+/// only) plus the baked per-vertex scalars. The alpha-test threshold
+/// rides in per-vertex data, but including its sanitized bits keeps
+/// the signature honest/conservative: an alpha-test-only change
+/// rebuilds the cached geometry rather than relying on anything else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChunkRouting {
+    texture: Option<u32>,
+    lightmap_page: Option<u32>,
+    uv_len: usize,
+    lm_uv_len: usize,
+    /// Vertex count (`positions.len()`; one interleaved vertex each).
+    vertex_count: usize,
+    /// Index count (`indices.len()`).
+    index_count: usize,
+    alpha_test_bits: Option<u32>,
+    /// Flat colour bits, baked into vertex data for flat chunks.
+    color_bits: [u32; 3],
 }
 
 fn scene_signature(scene: &RenderScene) -> SceneSignature {
@@ -781,14 +873,17 @@ fn scene_signature(scene: &RenderScene) -> SceneSignature {
             .chunks
             .iter()
             .map(|chunk| {
-                (
-                    chunk.texture,
-                    chunk.lightmap_page,
-                    chunk.lm_uv.len(),
-                    chunk.positions.len(),
-                    chunk.indices.len(),
-                    chunk.alpha_test.map(|_| alpha_test_value(chunk).to_bits()),
-                )
+                let [red, green, blue] = chunk.color;
+                ChunkRouting {
+                    texture: chunk.texture,
+                    lightmap_page: chunk.lightmap_page,
+                    uv_len: chunk.uv.len(),
+                    lm_uv_len: chunk.lm_uv.len(),
+                    vertex_count: chunk.positions.len(),
+                    index_count: chunk.indices.len(),
+                    alpha_test_bits: chunk.alpha_test.map(|_| alpha_test_value(chunk).to_bits()),
+                    color_bits: [red.to_bits(), green.to_bits(), blue.to_bits()],
+                }
             })
             .collect(),
     }
@@ -832,10 +927,117 @@ fn valid_lightmap_page(chunk: &MeshChunk, pages: &[Option<UploadedTexture>]) -> 
     }
 }
 
-/// Cached GPU uploads for one scene: base textures, lightmap pages, and
+/// Per-chunk GPU geometry, built once per scene-signature rebuild and
+/// reused every frame thereafter. `index_count` is the draw range
+/// length, stored so the draw loop never re-derives it from CPU data.
+struct ChunkBuffers {
+    #[allow(dead_code)]
+    vertex: wgpu::Buffer,
+    #[allow(dead_code)]
+    index: wgpu::Buffer,
+    index_count: u32,
+}
+
+/// The `(texture index, lightmap page index)` bind-group key for a
+/// chunk, or `None` when the chunk takes the flat pipeline (texture
+/// index missing/out of range/failed to upload, or no bind group was
+/// built for the pair). `page` is `None` exactly when the chunk must
+/// sample the dummy white page (see [`valid_lightmap_page`]).
+fn texture_key_for_chunk(
+    chunk: &MeshChunk,
+    textures: &[Option<UploadedTexture>],
+    lightmap_pages: &[Option<UploadedTexture>],
+    texture_bind_groups: &HashMap<(usize, Option<usize>), wgpu::BindGroup>,
+) -> Option<(usize, Option<usize>)> {
+    let texture_index = chunk
+        .texture
+        .and_then(|index| usize::try_from(index).ok())
+        .filter(|&index| textures.get(index).is_some_and(Option::is_some))?;
+    let page_index = valid_lightmap_page(chunk, lightmap_pages);
+    // The cache prebuilds one bind group per used pair; a missing
+    // entry cannot happen when called from the draw loop against the
+    // matching cache, and is a flat fallback, never a panic.
+    texture_bind_groups
+        .get(&(texture_index, page_index))
+        .map(|_| (texture_index, page_index))
+}
+
+/// Build the cached GPU geometry for one chunk, or `None` when the
+/// chunk is not drawable (empty positions/indices, index count does
+/// not fit `u32`, or any index out of bounds — a producer bug must
+/// not become a GPU out-of-bounds read). Vertex contents are exactly
+/// what the old per-frame rebuild produced: white tint for textured
+/// chunks, debug colour otherwise, `lm_enabled` from page validity,
+/// sanitized alpha-test threshold, missing uv/lm_uv entries as 0.
+fn build_chunk_buffers(
+    device: &wgpu::Device,
+    chunk: &MeshChunk,
+    textures: &[Option<UploadedTexture>],
+    lightmap_pages: &[Option<UploadedTexture>],
+    texture_bind_groups: &HashMap<(usize, Option<usize>), wgpu::BindGroup>,
+) -> Option<ChunkBuffers> {
+    if chunk.positions.is_empty() || chunk.indices.is_empty() {
+        return None;
+    }
+    let index_count = u32::try_from(chunk.indices.len()).ok()?;
+    if chunk
+        .indices
+        .iter()
+        .any(|&i| i as usize >= chunk.positions.len())
+    {
+        return None;
+    }
+
+    let textured =
+        texture_key_for_chunk(chunk, textures, lightmap_pages, texture_bind_groups).is_some();
+    let color = if textured {
+        [1.0, 1.0, 1.0]
+    } else {
+        chunk.color
+    };
+    let lm_enabled = if valid_lightmap_page(chunk, lightmap_pages).is_some() {
+        1.0
+    } else {
+        0.0
+    };
+    let alpha_test = alpha_test_value(chunk);
+
+    let vertices: Vec<Vertex> = chunk
+        .positions
+        .iter()
+        .enumerate()
+        .map(|(index, &position)| Vertex {
+            position,
+            uv: chunk.uv.get(index).copied().unwrap_or([0.0, 0.0]),
+            color,
+            lm_uv: chunk.lm_uv.get(index).copied().unwrap_or([0.0, 0.0]),
+            lm_enabled,
+            alpha_test,
+        })
+        .collect();
+    let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("engine-render:vertices"),
+        contents: bytemuck::cast_slice(&vertices),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let index = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("engine-render:indices"),
+        contents: bytemuck::cast_slice(&chunk.indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    Some(ChunkBuffers {
+        vertex,
+        index,
+        index_count,
+    })
+}
+
+/// Cached GPU uploads for one scene: base textures, lightmap pages,
 /// one group-1 bind group per (texture, page) pair actually used by a
-/// chunk. Rebuilt only when [`scene_signature`] changes; see
-/// [`SceneCache::ensure`]. Shared by both renderers (one instance each).
+/// chunk, and one [`ChunkBuffers`] slot per chunk (parallel to
+/// `scene.chunks`; `None` = not drawable). Rebuilt only when
+/// [`scene_signature`] changes; see [`SceneCache::ensure`]. Shared by
+/// both renderers (one instance each).
 struct SceneCache {
     signature: Option<SceneSignature>,
     textures: Vec<Option<UploadedTexture>>,
@@ -843,6 +1045,8 @@ struct SceneCache {
     /// Keyed by `(texture index, lightmap page index)`; `None` page =
     /// the dummy white page (sampled but ignored via `lm_enabled = 0`).
     texture_bind_groups: HashMap<(usize, Option<usize>), wgpu::BindGroup>,
+    /// Per-chunk GPU geometry, parallel to the cached scene's chunks.
+    geometry: Vec<Option<ChunkBuffers>>,
     dummy_lightmap: UploadedTexture,
     stats: CacheStats,
 }
@@ -866,14 +1070,16 @@ impl SceneCache {
             textures: Vec::new(),
             lightmap_pages: Vec::new(),
             texture_bind_groups: HashMap::new(),
+            geometry: Vec::new(),
             dummy_lightmap,
             stats: CacheStats::default(),
         }
     }
 
-    /// Upload `scene`'s textures/pages and build their bind groups if
-    /// the scene signature differs from the cached one; otherwise keep
-    /// the existing GPU resources untouched.
+    /// Upload `scene`'s textures/pages, build their bind groups and
+    /// per-chunk GPU geometry if the scene signature differs from the
+    /// cached one; otherwise keep the existing GPU resources untouched
+    /// (no uploads, no buffer/bind-group recreation).
     #[allow(clippy::too_many_arguments)]
     fn ensure(
         &mut self,
@@ -890,6 +1096,7 @@ impl SceneCache {
         }
         self.signature = Some(signature);
         self.stats.cache_rebuilds += 1;
+        self.stats.geometry_rebuilds += 1;
 
         let mut textures = Vec::with_capacity(scene.textures.len());
         for tex in &scene.textures {
@@ -949,11 +1156,38 @@ impl SceneCache {
             );
             self.texture_bind_groups.insert(key, bind_group);
         }
+
+        // Per-chunk GPU geometry, built once per rebuild (after the
+        // texture/page uploads it depends on for textured/colour and
+        // lightmap-enabled baking) and reused every frame. One slot
+        // per chunk, parallel to `scene.chunks`; `None` = skipped.
+        let mut geometry = Vec::with_capacity(scene.chunks.len());
+        for chunk in &scene.chunks {
+            let buffers = build_chunk_buffers(
+                device,
+                chunk,
+                &self.textures,
+                &self.lightmap_pages,
+                &self.texture_bind_groups,
+            );
+            if buffers.is_some() {
+                // One vertex buffer + one index buffer per drawable chunk.
+                self.stats.geometry_uploads += 2;
+            }
+            geometry.push(buffers);
+        }
+        self.geometry = geometry;
     }
 }
 
 /// Draw every chunk of `scene` into an already-begun render pass. Shared
 /// by the headless and windowed paths so both present identical geometry.
+///
+/// All GPU resources come from caches built once per scene signature:
+/// the camera bind group from `uniforms`, pipelines from `pipelines`,
+/// and per-chunk vertex/index buffers (plus texture/page bind groups)
+/// from `cache`. This function only binds and draws — it creates no
+/// buffers or bind groups.
 ///
 /// A chunk takes the textured pipeline only when its `texture` index is
 /// in range, that texture uploaded successfully, and the cache built a
@@ -965,98 +1199,50 @@ impl SceneCache {
 ///
 /// Lightmaps: a chunk whose `lightmap_page` is in range, whose page
 /// uploaded, and whose `lm_uv` is non-empty samples that page
-/// (`lm_enabled = 1`); every other chunk samples the dummy white page
-/// with `lm_enabled = 0`, i.e. a white (1, 1, 1) light term. Flat chunks
-/// never sample a lightmap. Alpha test: a textured chunk with
-/// `alpha_test = Some(r)` (r > 0 after sanitizing) discards texels with
-/// `a < r` in the fragment shader; opaque chunks carry 0 = disabled and
-/// flat chunks ignore the attribute. Vertex/index buffers are still
-/// rebuilt per draw; only textures/pages/bind groups come from the cache.
-///
-/// TODO: cache vertex/index buffers keyed by chunk identity once
-/// per-frame buffer creation is profiled.
-#[allow(clippy::too_many_arguments)]
+/// (`lm_enabled = 1`, baked at geometry-build time); every other chunk
+/// samples the dummy white page with `lm_enabled = 0`, i.e. a white
+/// (1, 1, 1) light term. Flat chunks never sample a lightmap. Alpha
+/// test: a textured chunk with `alpha_test = Some(r)` (r > 0 after
+/// sanitizing) discards texels with `a < r` in the fragment shader;
+/// opaque chunks carry 0 = disabled and flat chunks ignore the
+/// attribute. Chunks whose cached geometry slot is `None` (empty or
+/// out-of-bounds indices at build time) are skipped.
 fn draw_chunks(
     pass: &mut wgpu::RenderPass<'_>,
-    device: &wgpu::Device,
     scene: &RenderScene,
-    uniform_bind_group: &wgpu::BindGroup,
-    flat_pipeline: &wgpu::RenderPipeline,
-    textured_pipeline: &wgpu::RenderPipeline,
+    uniforms: &UniformCache,
+    pipelines: &BuiltPipelines,
     cache: &SceneCache,
 ) {
-    for chunk in &scene.chunks {
-        if chunk.positions.is_empty() || chunk.indices.is_empty() {
+    // `zip` pairs each chunk with its cached buffers; the lengths
+    // match whenever `ensure` ran against this scene (both render
+    // entry points guarantee that before drawing).
+    for (chunk, buffers) in scene.chunks.iter().zip(cache.geometry.iter()) {
+        let Some(buffers) = buffers else {
             continue;
-        }
-        // A producer bug must not become a GPU out-of-bounds read.
-        if chunk
-            .indices
-            .iter()
-            .any(|&i| i as usize >= chunk.positions.len())
-        {
-            continue;
-        }
+        };
 
-        let texture_index = chunk
-            .texture
-            .and_then(|index| usize::try_from(index).ok())
-            .filter(|&index| cache.textures.get(index).is_some_and(Option::is_some));
-        let page_index = valid_lightmap_page(chunk, &cache.lightmap_pages);
         // The cache prebuilt one bind group per (texture, page) pair; a
         // missing entry (cannot happen while the signature matches) is
         // a flat fallback, never a panic.
-        let texture_bind_group =
-            texture_index.and_then(|index| cache.texture_bind_groups.get(&(index, page_index)));
-        let textured = texture_bind_group.is_some();
-        // Textured chunks show true texture colours (white tint); flat
-        // chunks keep their debug colour.
-        let color = if textured {
-            [1.0, 1.0, 1.0]
-        } else {
-            chunk.color
-        };
-        let lm_enabled = if page_index.is_some() { 1.0 } else { 0.0 };
-        // Per-chunk alpha-test threshold (0 = disabled); flat chunks
-        // carry it in the shared layout but their shader ignores it.
-        let alpha_test = alpha_test_value(chunk);
+        let texture_bind_group = texture_key_for_chunk(
+            chunk,
+            &cache.textures,
+            &cache.lightmap_pages,
+            &cache.texture_bind_groups,
+        )
+        .and_then(|key| cache.texture_bind_groups.get(&key));
 
-        // Missing/short uv data must not panic: absent entries become
-        // (0, 0), extra entries are ignored. Same for lightmap UVs.
-        let vertices: Vec<Vertex> = chunk
-            .positions
-            .iter()
-            .enumerate()
-            .map(|(index, &position)| Vertex {
-                position,
-                uv: chunk.uv.get(index).copied().unwrap_or([0.0, 0.0]),
-                color,
-                lm_uv: chunk.lm_uv.get(index).copied().unwrap_or([0.0, 0.0]),
-                lm_enabled,
-                alpha_test,
-            })
-            .collect();
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("engine-render:vertices"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("engine-render:indices"),
-            contents: bytemuck::cast_slice(&chunk.indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-
-        pass.set_bind_group(0, uniform_bind_group, &[]);
+        pass.set_bind_group(0, &uniforms.bind_group, &[]);
         if let Some(bind_group) = texture_bind_group {
-            pass.set_pipeline(textured_pipeline);
+            pass.set_pipeline(&pipelines.textured_pipeline);
             pass.set_bind_group(1, bind_group, &[]);
         } else {
-            pass.set_pipeline(flat_pipeline);
+            pass.set_pipeline(&pipelines.flat_pipeline);
         }
-        pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-        pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..chunk.indices.len() as u32, 0, 0..1);
+        pass.set_vertex_buffer(0, buffers.vertex.slice(..));
+        pass.set_index_buffer(buffers.index.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..buffers.index_count, 0, 0..1);
     }
 }
 
@@ -1089,7 +1275,14 @@ impl Renderer {
         let max_texture_dimension_2d =
             adapter_max_texture_dimension_2d.min(device.limits().max_texture_dimension_2d);
 
-        let pipelines = build_pipelines(&device, COLOR_FORMAT);
+        // Pipelines built once for the headless target format and
+        // cached for the renderer's lifetime (never per frame).
+        let mut pipelines = PipelineCache::default();
+        let uniform_layout = pipelines
+            .get_or_build(&device, COLOR_FORMAT)
+            .bind_group_layout
+            .clone();
+        let uniforms = UniformCache::new(&device, &uniform_layout);
         let sampler = make_sampler(&device);
         let lightmap_sampler = make_lightmap_sampler(&device);
         let cache = SceneCache::new(&device, &queue);
@@ -1098,10 +1291,9 @@ impl Renderer {
             instance,
             device,
             queue,
-            flat_pipeline: pipelines.flat_pipeline,
-            textured_pipeline: pipelines.textured_pipeline,
-            bind_group_layout: pipelines.bind_group_layout,
-            texture_bind_group_layout: pipelines.texture_bind_group_layout,
+            color_format: COLOR_FORMAT,
+            pipelines,
+            uniforms,
             sampler,
             lightmap_sampler,
             cache,
@@ -1150,11 +1342,31 @@ impl Renderer {
         self.cache.stats.cache_rebuilds
     }
 
-    /// Rebuild the upload cache iff `scene`'s signature changed.
+    /// Number of times per-chunk GPU geometry was (re)built.
+    pub fn geometry_rebuilds(&self) -> u64 {
+        self.cache.stats.geometry_rebuilds
+    }
+
+    /// Number of GPU geometry buffers created (vertex + index per
+    /// drawable chunk per rebuild; see [`CacheStats`]).
+    pub fn geometry_uploads(&self) -> u64 {
+        self.cache.stats.geometry_uploads
+    }
+
+    /// Rebuild the upload cache (textures, pages, bind groups and
+    /// per-chunk geometry) iff `scene`'s signature changed.
     fn ensure_scene_cache(&mut self, scene: &RenderScene) {
         let device = self.device.clone();
         let queue = self.queue.clone();
-        let layout = self.texture_bind_group_layout.clone();
+        // Pipelines (and thus this layout) are built once per target
+        // format in the constructor; this is a cache lookup + handle
+        // clone, never a per-frame rebuild.
+        let layout = self
+            .pipelines
+            .get(self.color_format)
+            .expect("pipelines for the target format are built at construction")
+            .texture_bind_group_layout
+            .clone();
         let sampler = self.sampler.clone();
         let lightmap_sampler = self.lightmap_sampler.clone();
         self.cache
@@ -1196,16 +1408,12 @@ impl Renderer {
         let depth_texture = make_depth_texture(&self.device, width, height);
         let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let (_uniform_buffer, bind_group) = make_uniform_bind_group(
-            &self.device,
-            &self.bind_group_layout,
-            camera,
-            self.lightmap_scale,
-            self.lighting_mode,
-        );
-        // Upload textures/pages only when the scene signature changed;
-        // the cache (and its GPU resources) outlives this call.
+        // Upload textures/pages/geometry only when the scene signature
+        // changed; the cache (and its GPU resources) outlives this call.
         self.ensure_scene_cache(scene);
+        // Refresh only the uniform contents; buffer/bind group cached.
+        self.uniforms
+            .update(&self.queue, camera, self.lightmap_scale, self.lighting_mode);
 
         let mut encoder = self
             .device
@@ -1238,13 +1446,15 @@ impl Renderer {
                 multiview_mask: None,
             });
 
+            let built_pipelines = self
+                .pipelines
+                .get(self.color_format)
+                .expect("pipelines for the target format are built at construction");
             draw_chunks(
                 &mut pass,
-                &self.device,
                 scene,
-                &bind_group,
-                &self.flat_pipeline,
-                &self.textured_pipeline,
+                &self.uniforms,
+                built_pipelines,
                 &self.cache,
             );
         }
@@ -1343,10 +1553,13 @@ pub struct WindowRenderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    flat_pipeline: wgpu::RenderPipeline,
-    textured_pipeline: wgpu::RenderPipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
-    texture_bind_group_layout: wgpu::BindGroupLayout,
+    /// Surface format pipelines were built for (fixed at construction).
+    color_format: wgpu::TextureFormat,
+    /// Pipelines built once per target format; never rebuilt per frame.
+    pipelines: PipelineCache,
+    /// Camera uniform buffer + bind group, created once; contents are
+    /// refreshed per frame via `queue.write_buffer`.
+    uniforms: UniformCache,
     sampler: wgpu::Sampler,
     lightmap_sampler: wgpu::Sampler,
     cache: SceneCache,
@@ -1437,7 +1650,14 @@ impl WindowRenderer {
 
         surface.configure(&device, &config);
 
-        let pipelines = build_pipelines(&device, format);
+        // Pipelines built once for the surface format (which may
+        // differ from the headless format) and cached thereafter.
+        let mut pipelines = PipelineCache::default();
+        let uniform_layout = pipelines
+            .get_or_build(&device, format)
+            .bind_group_layout
+            .clone();
+        let uniforms = UniformCache::new(&device, &uniform_layout);
         let sampler = make_sampler(&device);
         let lightmap_sampler = make_lightmap_sampler(&device);
         let cache = SceneCache::new(&device, &queue);
@@ -1448,10 +1668,9 @@ impl WindowRenderer {
             surface,
             device,
             queue,
-            flat_pipeline: pipelines.flat_pipeline,
-            textured_pipeline: pipelines.textured_pipeline,
-            bind_group_layout: pipelines.bind_group_layout,
-            texture_bind_group_layout: pipelines.texture_bind_group_layout,
+            color_format: format,
+            pipelines,
+            uniforms,
             sampler,
             lightmap_sampler,
             cache,
@@ -1497,11 +1716,31 @@ impl WindowRenderer {
         self.cache.stats.cache_rebuilds
     }
 
-    /// Rebuild the upload cache iff `scene`'s signature changed.
+    /// Number of times per-chunk GPU geometry was (re)built.
+    pub fn geometry_rebuilds(&self) -> u64 {
+        self.cache.stats.geometry_rebuilds
+    }
+
+    /// Number of GPU geometry buffers created (vertex + index per
+    /// drawable chunk per rebuild; see [`CacheStats`]).
+    pub fn geometry_uploads(&self) -> u64 {
+        self.cache.stats.geometry_uploads
+    }
+
+    /// Rebuild the upload cache (textures, pages, bind groups and
+    /// per-chunk geometry) iff `scene`'s signature changed.
     fn ensure_scene_cache(&mut self, scene: &RenderScene) {
         let device = self.device.clone();
         let queue = self.queue.clone();
-        let layout = self.texture_bind_group_layout.clone();
+        // Pipelines (and thus this layout) are built once per target
+        // format in the constructor; this is a cache lookup + handle
+        // clone, never a per-frame rebuild.
+        let layout = self
+            .pipelines
+            .get(self.color_format)
+            .expect("pipelines for the target format are built at construction")
+            .texture_bind_group_layout
+            .clone();
         let sampler = self.sampler.clone();
         let lightmap_sampler = self.lightmap_sampler.clone();
         self.cache
@@ -1604,16 +1843,12 @@ impl WindowRenderer {
         })?;
         let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let (_uniform_buffer, bind_group) = make_uniform_bind_group(
-            &self.device,
-            &self.bind_group_layout,
-            camera,
-            self.lightmap_scale,
-            self.lighting_mode,
-        );
-        // Upload textures/pages only when the scene signature changed;
-        // the cache (and its GPU resources) outlives this call.
+        // Upload textures/pages/geometry only when the scene signature
+        // changed; the cache (and its GPU resources) outlives this call.
         self.ensure_scene_cache(scene);
+        // Refresh only the uniform contents; buffer/bind group cached.
+        self.uniforms
+            .update(&self.queue, camera, self.lightmap_scale, self.lighting_mode);
 
         let mut encoder = self
             .device
@@ -1646,13 +1881,15 @@ impl WindowRenderer {
                 multiview_mask: None,
             });
 
+            let built_pipelines = self
+                .pipelines
+                .get(self.color_format)
+                .expect("pipelines for the target format are built at construction");
             draw_chunks(
                 &mut pass,
-                &self.device,
                 scene,
-                &bind_group,
-                &self.flat_pipeline,
-                &self.textured_pipeline,
+                &self.uniforms,
+                built_pipelines,
                 &self.cache,
             );
         }
@@ -2198,6 +2435,7 @@ mod tests {
             chunks: vec![lightmapped_quad(Some(0), true)],
             textures: vec![solid_texture("test-sig", 128)],
             lightmap_pages: vec![solid_lightmap_page(255)],
+            ..Default::default()
         };
         let signature = scene_signature(&scene);
         assert_eq!(signature, scene_signature(&scene.clone()));
@@ -2222,6 +2460,29 @@ mod tests {
         let mut mutated = scene.clone();
         mutated.chunks[0].alpha_test = Some(0.5);
         assert_ne!(signature, scene_signature(&mutated));
+
+        // Geometry shape: chunk count, per-chunk vertex/index counts
+        // and uv length all invalidate the cached geometry.
+        let mut mutated = scene.clone();
+        mutated.chunks.push(lightmapped_quad(Some(0), true));
+        assert_ne!(signature, scene_signature(&mutated), "chunk count");
+
+        let mut mutated = scene.clone();
+        mutated.chunks[0].indices.push(0);
+        assert_ne!(signature, scene_signature(&mutated), "index count");
+
+        let mut mutated = scene.clone();
+        mutated.chunks[0].positions.push([10.0, 0.0, 0.0]);
+        assert_ne!(signature, scene_signature(&mutated), "vertex count");
+
+        let mut mutated = scene.clone();
+        mutated.chunks[0].uv.pop();
+        assert_ne!(signature, scene_signature(&mutated), "uv length");
+
+        // Flat colour bits (baked into cached vertex data).
+        let mut mutated = scene.clone();
+        mutated.chunks[0].color = [0.0, 1.0, 0.0];
+        assert_ne!(signature, scene_signature(&mutated), "chunk colour");
     }
 
     /// CPU mirror of the discard: sanitizing defaults to disabled (0)
@@ -2351,6 +2612,7 @@ mod tests {
             chunks: vec![lightmapped_quad(Some(0), true)],
             textures: vec![grey_base()],
             lightmap_pages: vec![solid_lightmap_page(255)],
+            ..Default::default()
         };
         let camera = camera_looking_plus_x();
         let unlit_image = renderer
@@ -2402,6 +2664,7 @@ mod tests {
             chunks: vec![lightmapped_quad(Some(0), true)],
             textures: vec![solid_texture("test-lm-grey-base", 255)],
             lightmap_pages: vec![solid_lightmap_page(128)],
+            ..Default::default()
         };
         let unlit_image = renderer
             .render_rgba(&unlit, &camera, SIZE, SIZE)
@@ -2462,6 +2725,7 @@ mod tests {
                 chunks: vec![lightmapped_quad(Some(0), true)],
                 textures: vec![solid_texture("test-lm-overbright-base", 255)],
                 lightmap_pages: vec![solid_lightmap_page(page_value)],
+                ..Default::default()
             };
             let image = fresh_renderer
                 .render_rgba(&scene, &camera, SIZE, SIZE)
@@ -2510,6 +2774,7 @@ mod tests {
                 chunks: vec![chunk],
                 textures: vec![solid_texture("test-lm-fallback-base", 255)],
                 lightmap_pages: vec![solid_lightmap_page(0)],
+                ..Default::default()
             };
             let image = renderer
                 .render_rgba(&scene, &camera, SIZE, SIZE)
@@ -2531,20 +2796,24 @@ mod tests {
             chunks: vec![lightmapped_quad(Some(0), true)],
             textures: vec![solid_texture("test-cache", 255)],
             lightmap_pages: vec![solid_lightmap_page(255)],
+            ..Default::default()
         };
         let camera = camera_looking_plus_x();
 
         renderer
             .render_rgba(&scene, &camera, SIZE, SIZE)
             .expect("first render should succeed");
-        // One base texture + one lightmap page, uploaded once.
+        // One base texture + one lightmap page, uploaded once; the
+        // single chunk's geometry is one vertex + one index buffer.
         assert_eq!(
             renderer.cache_stats(),
             CacheStats {
                 uploads: 2,
-                cache_rebuilds: 1
+                cache_rebuilds: 1,
+                geometry_rebuilds: 1,
+                geometry_uploads: 2,
             },
-            "first render uploads each texture/page exactly once"
+            "first render uploads each texture/page and the chunk geometry exactly once"
         );
 
         renderer
@@ -2557,9 +2826,24 @@ mod tests {
         );
         assert_eq!(renderer.uploads(), 2, "identical scene must not re-upload");
         assert_eq!(
+            renderer.geometry_rebuilds(),
+            1,
+            "identical scene must not rebuild geometry"
+        );
+        assert_eq!(
+            renderer.geometry_uploads(),
+            2,
+            "identical scene must not re-upload geometry"
+        );
+        assert_eq!(
             renderer.cache_stats().uploads,
             renderer.uploads(),
             "accessor and stats struct must agree"
+        );
+        assert_eq!(
+            renderer.cache_stats().geometry_uploads,
+            renderer.geometry_uploads(),
+            "geometry accessor and stats struct must agree"
         );
 
         // Mutating a texture's pixel length changes the signature.
@@ -2578,6 +2862,16 @@ mod tests {
             3,
             "rebuild re-uploads the still-valid page (+1); the malformed texture uploads nothing"
         );
+        assert_eq!(
+            renderer.geometry_rebuilds(),
+            2,
+            "texture mutation rebuilds geometry too (textured/flat baking may change)"
+        );
+        assert_eq!(
+            renderer.geometry_uploads(),
+            4,
+            "rebuild re-creates the chunk's vertex+index buffers (+2)"
+        );
 
         // Mutating the lightmap page count changes the signature and
         // re-uploads the whole scene (1 texture + 2 pages).
@@ -2595,6 +2889,12 @@ mod tests {
             renderer.uploads(),
             6,
             "rebuild re-uploads every texture/page (1 texture + 2 pages on top of the previous 3)"
+        );
+        assert_eq!(renderer.geometry_rebuilds(), 3);
+        assert_eq!(
+            renderer.geometry_uploads(),
+            6,
+            "third rebuild re-creates the chunk's vertex+index buffers (+2)"
         );
     }
 
@@ -2659,6 +2959,7 @@ mod tests {
             chunks: vec![lightmapped_quad(Some(0), true)],
             textures: vec![solid_texture("test-gammaspace-base", 128)],
             lightmap_pages: vec![solid_lightmap_page(128)],
+            ..Default::default()
         };
         let image = renderer
             .render_rgba(&half_lit, &camera, SIZE, SIZE)
@@ -2675,6 +2976,7 @@ mod tests {
             chunks: vec![lightmapped_quad(Some(0), true)],
             textures: vec![solid_texture("test-gammaspace-base", 128)],
             lightmap_pages: vec![solid_lightmap_page(51)],
+            ..Default::default()
         };
         let mut previous: i32 = -1;
         for (scale, lo, hi) in [(0.5f32, 19u8, 30u8), (1.0, 52, 66), (2.0, 117, 129)] {
@@ -2690,5 +2992,158 @@ mod tests {
             );
             previous = value;
         }
+    }
+
+    /// 50-chunk synthetic scene: geometry (and texture) uploads happen
+    /// on the first render only; identical re-renders reuse the cached
+    /// buffers, and a chunk-shape mutation rebuilds exactly once.
+    #[test]
+    fn geometry_cache_reuses_buffers_and_rebuilds_once_on_shape_change() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        assert_eq!(renderer.geometry_rebuilds(), 0);
+        assert_eq!(renderer.geometry_uploads(), 0);
+
+        // Nearest chunk (i = 0, red) wins the depth test at the centre.
+        let scene = RenderScene {
+            chunks: (0..50)
+                .map(|i| {
+                    let color = if i % 2 == 0 {
+                        [1.0, 0.0, 0.0]
+                    } else {
+                        [0.0, 1.0, 0.0]
+                    };
+                    triangle_at(10.0 + (i as f32) * 0.01, 3.0, color)
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let camera = camera_looking_plus_x();
+
+        let image = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("first render should succeed");
+        let centre = center(&image);
+        assert!(
+            centre[0] > 180 && centre[1] < 80 && centre[2] < 80,
+            "nearest (red) chunk should win at the centre, got {centre:?}"
+        );
+        assert_eq!(renderer.geometry_rebuilds(), 1, "first render builds");
+        assert_eq!(renderer.cache_rebuilds(), 1);
+        assert_eq!(
+            renderer.geometry_uploads(),
+            100,
+            "50 drawable chunks x (vertex + index) buffers"
+        );
+        assert_eq!(renderer.uploads(), 0, "no textures in this scene");
+
+        for _ in 0..3 {
+            renderer
+                .render_rgba(&scene, &camera, SIZE, SIZE)
+                .expect("identical re-render should succeed");
+        }
+        assert_eq!(renderer.geometry_rebuilds(), 1, "re-renders reuse geometry");
+        assert_eq!(renderer.cache_rebuilds(), 1);
+        assert_eq!(
+            renderer.geometry_uploads(),
+            100,
+            "re-renders must not re-upload geometry"
+        );
+        assert_eq!(renderer.uploads(), 0);
+
+        // Index-count mutation: one extra triangle in chunk 0.
+        let mut mutated = scene.clone();
+        mutated.chunks[0].indices.extend([0, 1, 2]);
+        renderer
+            .render_rgba(&mutated, &camera, SIZE, SIZE)
+            .expect("index-mutated render should succeed");
+        assert_eq!(
+            renderer.geometry_rebuilds(),
+            2,
+            "index-count change rebuilds exactly once"
+        );
+        assert_eq!(renderer.geometry_uploads(), 200);
+        renderer
+            .render_rgba(&mutated, &camera, SIZE, SIZE)
+            .expect("mutated re-render should succeed");
+        assert_eq!(renderer.geometry_rebuilds(), 2, "mutated scene then caches");
+        assert_eq!(renderer.geometry_uploads(), 200);
+
+        // Chunk-count mutation: one more chunk.
+        let mut more = mutated.clone();
+        more.chunks.push(triangle_at(10.0, 3.0, [0.0, 0.0, 1.0]));
+        renderer
+            .render_rgba(&more, &camera, SIZE, SIZE)
+            .expect("chunk-count-mutated render should succeed");
+        assert_eq!(
+            renderer.geometry_rebuilds(),
+            3,
+            "chunk-count change rebuilds exactly once"
+        );
+        assert_eq!(
+            renderer.geometry_uploads(),
+            302,
+            "51 drawable chunks x 2 buffers on top of the previous 200"
+        );
+        renderer
+            .render_rgba(&more, &camera, SIZE, SIZE)
+            .expect("more-chunks re-render should succeed");
+        assert_eq!(renderer.geometry_rebuilds(), 3);
+        assert_eq!(renderer.geometry_uploads(), 302);
+    }
+
+    /// 300-chunk timing evidence (no threshold assertion): prints the
+    /// build-inclusive first frame against the cached-frame average.
+    /// Run with `--nocapture` to see the numbers. Before geometry
+    /// caching this scene rebuilt 600 buffers + bind groups every
+    /// frame (~9.5 ms/frame at 64x64 in a debug build); after caching
+    /// only the first frame pays the build cost.
+    #[test]
+    fn three_hundred_chunks_reuses_geometry_and_reports_timing() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let scene = RenderScene {
+            chunks: (0..300)
+                .map(|i| {
+                    let shade = (i % 2) as f32;
+                    quad_at(10.0, 5.0, [shade, 0.5, 1.0 - shade], Vec::new(), None)
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let camera = camera_looking_plus_x();
+
+        let first_start = Instant::now();
+        let image = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("first render should succeed");
+        let first_frame = first_start.elapsed();
+        assert!(
+            center(&image)[2] > 180,
+            "first-drawn (blue) quad should win at the centre, got {:?}",
+            center(&image)
+        );
+
+        let cached_start = Instant::now();
+        for _ in 0..9 {
+            renderer
+                .render_rgba(&scene, &camera, SIZE, SIZE)
+                .expect("cached render should succeed");
+        }
+        let cached_nine = cached_start.elapsed();
+
+        println!(
+            "300 chunks x10 headless: first frame (incl. geometry build) {:?}, \
+             next 9 cached frames {:?} ({:?} avg/frame), geometry_rebuilds={} geometry_uploads={}",
+            first_frame,
+            cached_nine,
+            cached_nine / 9,
+            renderer.geometry_rebuilds(),
+            renderer.geometry_uploads(),
+        );
+        assert_eq!(renderer.geometry_rebuilds(), 1);
+        assert_eq!(renderer.geometry_uploads(), 600, "300 chunks x 2 buffers");
     }
 }
