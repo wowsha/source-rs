@@ -152,6 +152,18 @@ struct SolidBrush {
     contents: i32,
 }
 
+/// One brush that a diagnostic sweep touched (used by tests/tools to map an
+/// invisible blocker back to its owning entity).
+#[derive(Debug, Clone, Copy)]
+pub struct DebugHit {
+    pub brush_index: u32,
+    pub model_index: u32,
+    pub fraction: f32,
+    pub normal: Vec3,
+    pub mins: Vec3,
+    pub maxs: Vec3,
+}
+
 /// Player-solid collision world built from BSP brushes.
 #[derive(Debug, Clone, Default)]
 pub struct CollisionWorld {
@@ -326,7 +338,11 @@ fn sweep_brush(
         let d1 = start.dot(n) - dist;
         let d2 = end.dot(n) - dist;
 
-        if d1 > EPS && d2 > EPS {
+        if d1 > 0.0 && d2 > 0.0 {
+            // Strictly outside this half-space for the whole sweep (SDK uses
+            // `> 0`, not `> EPS`): a hull resting on top of a brush must not
+            // fall through to that brush's side planes and report a phantom
+            // wall at fraction 0.
             return BrushOutcome::None;
         }
         if d1 > -EPS {
@@ -393,6 +409,48 @@ impl CollisionWorld {
 
     pub fn stats(&self) -> CollisionStats {
         self.stats
+    }
+
+    /// Diagnostic: every brush a sweep touches, with its owning model index,
+    /// so a reported blocked position can be mapped back to an entity class.
+    pub fn debug_hits(&self, hull: Hull, start: Vec3, end: Vec3) -> Vec<DebugHit> {
+        let hull_mins = hull.mins.min(hull.maxs);
+        let hull_maxs = hull.mins.max(hull.maxs);
+        let swept_mins = start.min(end) + hull_mins - Vec3::splat(EPS);
+        let swept_maxs = start.max(end) + hull_maxs + Vec3::splat(EPS);
+        let point_hull = hull_mins == Vec3::ZERO && hull_maxs == Vec3::ZERO;
+        let mut hits = Vec::new();
+        for brush in &self.brushes {
+            if brush.maxs.x < swept_mins.x
+                || brush.mins.x > swept_maxs.x
+                || brush.maxs.y < swept_mins.y
+                || brush.mins.y > swept_maxs.y
+                || brush.maxs.z < swept_mins.z
+                || brush.mins.z > swept_maxs.z
+            {
+                continue;
+            }
+            match sweep_brush(brush, hull_mins, hull_maxs, point_hull, start, end) {
+                BrushOutcome::None => {}
+                BrushOutcome::StartSolid { .. } => hits.push(DebugHit {
+                    brush_index: brush.brush_index,
+                    model_index: brush.model_index,
+                    fraction: 0.0,
+                    normal: Vec3::ZERO,
+                    mins: brush.mins,
+                    maxs: brush.maxs,
+                }),
+                BrushOutcome::Hit { fraction, normal } => hits.push(DebugHit {
+                    brush_index: brush.brush_index,
+                    model_index: brush.model_index,
+                    fraction,
+                    normal,
+                    mins: brush.mins,
+                    maxs: brush.maxs,
+                }),
+            }
+        }
+        hits
     }
 
     /// Build from parsed BSP lumps (see module docs for the
@@ -1309,6 +1367,79 @@ mod tests {
                 !t.startsolid,
                 "stuck position must not be embedded when sliding {dx},{dy}: {t:?}"
             );
+        }
+    }
+
+    /// Diagnostic for the four F2 positions where the user could not walk
+    /// forward but could jump over the blocker. Prints the owning entity class
+    /// and brush top height for each blocking direction.
+    #[test]
+    fn hl2_reported_blockers_identify_entity() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        let path = maps.join("d1_trainstation_01.bsp");
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return;
+        }
+        let bytes = std::fs::read(&path).expect("read trainstation");
+        let bsp = BspFile::parse(&bytes).expect("parse");
+        let world = CollisionWorld::from_bytes(&bytes).expect("collision");
+        let mut class_by_model = std::collections::HashMap::new();
+        for entity in bsp.entities().unwrap_or_default() {
+            if let Some(m) = entity.get_str("model") {
+                if let Some(n) = m
+                    .trim()
+                    .strip_prefix('*')
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
+                    class_by_model.insert(n, entity.classname().unwrap_or("?").to_string());
+                }
+            }
+        }
+        let positions = [
+            Vec3::new(-4826.03, -1258.94, -31.97),
+            Vec3::new(-5008.11, -1039.98, -31.97),
+            Vec3::new(-5264.03, -750.66, -31.97),
+            Vec3::new(-4880.03, -699.15, -31.97),
+        ];
+        let dirs = [
+            ("+x", Vec3::X),
+            ("-x", Vec3::NEG_X),
+            ("+y", Vec3::Y),
+            ("-y", Vec3::NEG_Y),
+        ];
+        for pos in positions {
+            for (name, d) in dirs {
+                let hits = world.debug_hits(feet_hull(), pos, pos + d * 48.0);
+                for h in hits.iter().take(3) {
+                    eprintln!(
+                        "pos ({:.1},{:.1}) dir {} -> model *{} {} brush {} frac {:.3} top {:.1} (feet {:.1}) normal {:?}",
+                        pos.x,
+                        pos.y,
+                        name,
+                        h.model_index,
+                        class_by_model
+                            .get(&h.model_index)
+                            .map(String::as_str)
+                            .unwrap_or("?"),
+                        h.brush_index,
+                        h.fraction,
+                        h.maxs.z,
+                        pos.z,
+                        h.normal
+                    );
+                    assert!(
+                        h.maxs.z > pos.z + 1.0,
+                        "phantom floor-level blocker: brush {} top {:.2} at feet {:.2} ({name})",
+                        h.brush_index,
+                        h.maxs.z,
+                        pos.z
+                    );
+                }
+            }
         }
     }
 }

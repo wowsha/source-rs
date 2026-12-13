@@ -1367,7 +1367,9 @@ impl ApplicationHandler for App {
                 self.renderer = Some(renderer);
                 self.window = Some(window);
                 self.last_frame = Instant::now();
-                self.set_grab(true);
+                // Do not grab the pointer at startup: on Windows this can
+                // freeze the cursor before the window has focus. The first
+                // left click inside the window grabs it (see MouseInput).
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
