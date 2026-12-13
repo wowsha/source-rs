@@ -71,6 +71,10 @@ struct Uniforms {
     cam_tan_half_fovy: f32,
     cam_right: vec3<f32>,
     cam_aspect: f32,
+    sky_enabled: f32,
+    _sky_pad1: f32,
+    _sky_pad2: f32,
+    _sky_pad3: f32,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;

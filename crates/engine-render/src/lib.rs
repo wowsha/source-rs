@@ -219,15 +219,18 @@ struct Vertex {
     light: [f32; 3],
 }
 
-/// `std140`-style uniform block (192 bytes, 16-byte aligned): a
+/// `std140`-style uniform block (208 bytes, 16-byte aligned): a
 /// `mat4x4<f32>`, the lightmap overbright scale and lighting-mode code,
 /// linear-fog parameters (M7), the camera eye / far plane, and the M7b
 /// additions (exposure, `znear`, water time, the sun disc, and the
 /// camera basis used to reconstruct view rays in the sun shader and
-/// water view depths). Column-major matrix, matching both
-/// `glam::Mat4` and WGSL. Every shader declares this same block
-/// (`shader.wgsl`, `textured.wgsl`, `water.wgsl`, `sky.wgsl`,
-/// `sun.wgsl`); fields a shader does not read are simply unused there.
+/// water view depths), plus the P18 water-sky flag (1.0 when the scene
+/// has a usable 2D sky cube for water reflection, else 0.0; the water
+/// shaders fall back to the fog/default sky colour then). Column-major
+/// matrix, matching both `glam::Mat4` and WGSL. Every shader declares
+/// this same block (`shader.wgsl`, `textured.wgsl`, `water.wgsl`,
+/// `sky.wgsl`, `sun.wgsl`); fields a shader does not read are simply
+/// unused there.
 ///
 /// WGSL layout is the authority: `fog_start`/`fog_end` sit at offsets
 /// 72/76, then the `vec3` fog colour needs 16-byte alignment at 80
@@ -237,7 +240,8 @@ struct Vertex {
 /// `sun_enabled`), `vec3` sun direction at 128 with its outer-disc
 /// cosine at 140, `vec3` sun colour at 144 with the inner-disc cosine
 /// at 156, `vec3` camera forward at 160 with `tan(fov_y/2)` at 172,
-/// and `vec3` camera right at 176 with aspect at 188.
+/// `vec3` camera right at 176 with aspect at 188, and the P18
+/// `sky_enabled` block at 192..208.
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct Uniforms {
@@ -267,6 +271,9 @@ struct Uniforms {
     camera_forward_tan_half_fovy: [f32; 4],
     /// `camera_right` (xyz, unit, `forward x up`) packed with aspect in `w`.
     camera_right_aspect: [f32; 4],
+    /// P18 `sky_enabled` in `x` (1.0 when a usable 2D sky cube backs
+    /// the water reflection sample, else 0.0); `yzw` reserved zero.
+    sky_enabled_pad: [f32; 4],
 }
 
 /// Sky/fog colour used for the water fresnel mix when no fog is
@@ -493,6 +500,96 @@ fn fog_factor(dist: f32, start: f32, end: f32, max_density: f32) -> f32 {
         0.0
     };
     factor * max_density
+}
+
+/// P18 water constants (CPU mirrors of the literals in `water.wgsl` /
+/// `shader.wgsl::fs_water`; keep the two in sync).
+#[cfg(test)]
+const WATER_F0: f32 = 0.02;
+#[cfg(test)]
+const WATER_FRESNEL_FLOOR: f32 = 0.1;
+#[cfg(test)]
+const WATER_LOD_NEAR: f32 = 800.0;
+#[cfg(test)]
+const WATER_LOD_FAR: f32 = 1600.0;
+
+/// CPU mirror of the P18 Schlick fresnel with its 0.1 floor:
+/// `max(F0 + (1-F0)(1-NdotV)^5, 0.1)` clamped to `[0, 1]`.
+#[cfg(test)]
+fn water_fresnel(ndv: f32) -> f32 {
+    let c = if ndv.is_finite() {
+        ndv.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let f = WATER_F0 + (1.0 - WATER_F0) * (1.0 - c).powi(5);
+    f.max(WATER_FRESNEL_FLOOR).clamp(0.0, 1.0)
+}
+
+/// CPU mirror of the P18 height-fog amount: `height_depth` is
+/// `water_world_z - scene_world_z` (reconstructed); the range is
+/// `fog.start..fog.end` scaled by `max_density` when a fog is present,
+/// else `0..200` unscaled.
+#[cfg(test)]
+fn water_height_fog_amount(
+    height_depth: f32,
+    fog_present: bool,
+    start: f32,
+    end: f32,
+    max_density: f32,
+) -> f32 {
+    let (s, e, scale) = if fog_present && end > start {
+        (start, end, max_density.clamp(0.0, 1.0))
+    } else if fog_present {
+        // Degenerate present range: step at `end`, still density-scaled.
+        let step = if height_depth >= end { 1.0 } else { 0.0 };
+        return step * max_density.clamp(0.0, 1.0);
+    } else {
+        (0.0, 200.0, 1.0)
+    };
+    ((height_depth - s) / (e - s)).clamp(0.0, 1.0) * scale
+}
+
+/// CPU mirror of the P18 water LOD factor: 1 near (full detail),
+/// 0 far (single octave), smoothstepped over 800..1600 units.
+#[cfg(test)]
+fn water_lod_factor(dist: f32) -> f32 {
+    let t = ((dist - WATER_LOD_NEAR) / (WATER_LOD_FAR - WATER_LOD_NEAR)).clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+    1.0 - smooth
+}
+
+/// CPU mirror of the P18 procedural ripple slope
+/// `(dh/dx, dh/dy)` in world XY at `world_xy` / `water_time` /
+/// eye-distance `dist` (two 64-unit waves plus one faded 23-unit
+/// wave; summed slope amplitudes normalised by their total, then
+/// scaled to a 0.38 maximum slope, gentler far away).
+#[cfg(test)]
+fn water_ripple_slope(world_xy: [f32; 2], water_time: f32, dist: f32) -> [f32; 2] {
+    let lod = water_lod_factor(dist);
+    let waves: [([f32; 2], f32, f32, f32); 3] = [
+        // (direction (unnormalised), wavelength, height amplitude, speed)
+        ([1.0, 0.35], 64.0, 1.4, 0.9),
+        ([-0.45, 1.0], 64.0, 1.0, 1.3),
+        ([0.8, -0.6], 23.0, 0.55, 2.1),
+    ];
+    let mut grad = [0.0f32; 2];
+    let mut total = 0.0f32;
+    for (i, (dir, wavelength, amp, speed)) in waves.iter().enumerate() {
+        let len = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt();
+        let d = [dir[0] / len, dir[1] / len];
+        let k = std::f32::consts::TAU / wavelength;
+        let slope_amp = amp * k;
+        total += slope_amp;
+        let octave_scale = if i == 2 { lod } else { 1.0 };
+        let phase = k * (d[0] * world_xy[0] + d[1] * world_xy[1]) - speed * water_time;
+        let c = slope_amp * octave_scale * phase.cos();
+        grad[0] += d[0] * c;
+        grad[1] += d[1] * c;
+    }
+    let amp_scale = 0.55 + 0.45 * lod;
+    let scale = (0.38 / total) * amp_scale;
+    [grad[0] * scale, grad[1] * scale]
 }
 
 /// Offscreen renderer: renders a scene to an RGBA8 buffer. Used by tests and
@@ -782,14 +879,17 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
         bind_group_layouts: &[Some(&bind_group_layout), Some(&sky_bind_group_layout)],
         immediate_size: 0,
     });
-    // Flat water (M7b): uniforms + scene copy only (the flat shader has
-    // no base/lightmap textures). Textured water adds the copy as
-    // group 2 after the usual texture group 1.
+    // Flat water (M7b/P18): uniforms + scene copy + sky cube for the
+    // reflection sample (group 2, same layout/bind group as the sky
+    // pass; the flat shader has no base/lightmap textures). Textured
+    // water adds the copy as group 2 and the sky as group 3 after the
+    // usual texture group 1.
     let flat_water_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("engine-render:flat-water-pipeline-layout"),
         bind_group_layouts: &[
             Some(&bind_group_layout),
             Some(&water_copy_bind_group_layout),
+            Some(&sky_bind_group_layout),
         ],
         immediate_size: 0,
     });
@@ -799,6 +899,7 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
             Some(&bind_group_layout),
             Some(&texture_bind_group_layout),
             Some(&water_copy_bind_group_layout),
+            Some(&sky_bind_group_layout),
         ],
         immediate_size: 0,
     });
@@ -1410,6 +1511,7 @@ fn make_scene_copy_bind_group(
 /// only here: fog values are rewritten per frame via
 /// `queue.write_buffer`, so changing them never enters the scene
 /// signature and never rebuilds textures/geometry.
+#[allow(clippy::too_many_arguments)]
 fn uniforms_for(
     camera: &Camera,
     lightmap_scale: f32,
@@ -1418,6 +1520,7 @@ fn uniforms_for(
     sun: Option<&SunDesc>,
     tonemap: Option<&TonemapDesc>,
     water_time: f32,
+    sky_enabled: f32,
 ) -> Uniforms {
     let fog = fog_uniforms(fog);
     let sun = sun_uniforms(sun);
@@ -1458,6 +1561,7 @@ fn uniforms_for(
         sun_color_cos_inner: sun.color_cos_inner,
         camera_forward_tan_half_fovy: [forward.x, forward.y, forward.z, tan_half_fovy],
         camera_right_aspect: [right.x, right.y, right.z, aspect],
+        sky_enabled_pad: [sanitize_unit(sky_enabled), 0.0, 0.0, 0.0],
     }
 }
 
@@ -1503,6 +1607,7 @@ impl UniformCache {
         sun: Option<&SunDesc>,
         tonemap: Option<&TonemapDesc>,
         water_time: f32,
+        sky_enabled: f32,
     ) {
         let uniforms = uniforms_for(
             camera,
@@ -1512,6 +1617,7 @@ impl UniformCache {
             sun,
             tonemap,
             water_time,
+            sky_enabled,
         );
         queue.write_buffer(
             &self.buffer,
@@ -2157,10 +2263,29 @@ struct SceneCache {
     /// cached scene has a sky whose six faces are all in range and
     /// uploaded successfully.
     sky_bind_group: Option<wgpu::BindGroup>,
+    /// P18 dummy sky bind group (the 1x1 dummy texture in all six
+    /// face slots), bound to water draws when the scene has no usable
+    /// sky so the reflection sample always has a valid binding; the
+    /// water shader mixes it away via `sky_enabled = 0` in favour of
+    /// the fog/default colour. Created lazily on the first rebuild.
+    dummy_sky_bind_group: Option<wgpu::BindGroup>,
+    /// 1x1 white sRGB texture backing the dummy sky bind group.
+    dummy_sky: UploadedTexture,
     /// Per-chunk GPU geometry, parallel to the cached scene's chunks.
     geometry: Vec<Option<ChunkBuffers>>,
     dummy_lightmap: UploadedTexture,
     stats: CacheStats,
+}
+
+impl SceneCache {
+    /// Bind group to use for water reflection: the scene sky when
+    /// present, otherwise the dummy (the shader's `sky_enabled`
+    /// uniform distinguishes the two).
+    fn water_sky_bind_group(&self) -> Option<&wgpu::BindGroup> {
+        self.sky_bind_group
+            .as_ref()
+            .or(self.dummy_sky_bind_group.as_ref())
+    }
 }
 
 impl SceneCache {
@@ -2177,12 +2302,26 @@ impl SceneCache {
             "engine-render:lightmap-dummy",
         )
         .expect("1x1 dummy lightmap must upload");
+        // 1x1 white sRGB texture for the dummy sky faces (P18 water
+        // reflection fallback binding). Not counted in `stats.uploads`.
+        let dummy_sky = upload_rgba8(
+            device,
+            queue,
+            1,
+            1,
+            &[255, 255, 255, 255],
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            "engine-render:sky-dummy",
+        )
+        .expect("1x1 dummy sky must upload");
         Self {
             signature: None,
             textures: Vec::new(),
             lightmap_pages: Vec::new(),
             texture_bind_groups: HashMap::new(),
             sky_bind_group: None,
+            dummy_sky_bind_group: None,
+            dummy_sky,
             geometry: Vec::new(),
             dummy_lightmap,
             stats: CacheStats::default(),
@@ -2296,6 +2435,27 @@ impl SceneCache {
             &self.textures,
             scene.sky.as_ref(),
         );
+        // Dummy sky bind group (P18): built once (the layout object is
+        // pipeline-fixed), bound to water draws whenever the scene
+        // sky is absent so the reflection binding is always valid.
+        if self.dummy_sky_bind_group.is_none() {
+            let mut entries: Vec<wgpu::BindGroupEntry<'_>> = (0..6)
+                .map(|binding| wgpu::BindGroupEntry {
+                    binding,
+                    resource: wgpu::BindingResource::TextureView(&self.dummy_sky.view),
+                })
+                .collect();
+            entries.push(wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::Sampler(lightmap_sampler),
+            });
+            self.dummy_sky_bind_group =
+                Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("engine-render:sky-dummy"),
+                    layout: sky_bind_group_layout,
+                    entries: &entries,
+                }));
+        }
 
         // Per-chunk GPU geometry, built once per rebuild (after the
         // texture/page uploads it depends on for textured/colour and
@@ -2503,12 +2663,13 @@ fn encode_scene(
                     cache,
                     true,
                     Some(bind_group),
+                    cache.water_sky_bind_group(),
                 );
             }
         }
         if has_translucent {
             draw_sorted_chunks(
-                &mut pass, scene, camera, uniforms, pipelines, cache, false, None,
+                &mut pass, scene, camera, uniforms, pipelines, cache, false, None, None,
             );
         }
     }
@@ -2540,6 +2701,7 @@ fn draw_opaque_sky_sun(
             pipelines,
             cache,
             false,
+            None,
             None,
         );
     }
@@ -2578,6 +2740,7 @@ fn draw_sorted_chunks(
     cache: &SceneCache,
     water: bool,
     scene_copy_bind_group: Option<&wgpu::BindGroup>,
+    sky_bind_group: Option<&wgpu::BindGroup>,
 ) {
     let mut order: Vec<(usize, f32)> = Vec::new();
     for (index, (chunk, buffers)) in scene.chunks.iter().zip(cache.geometry.iter()).enumerate() {
@@ -2608,6 +2771,7 @@ fn draw_sorted_chunks(
             cache,
             true,
             scene_copy_bind_group,
+            sky_bind_group,
         );
     }
 }
@@ -2641,6 +2805,7 @@ fn draw_one_chunk(
     cache: &SceneCache,
     translucent_pass: bool,
     scene_copy_bind_group: Option<&wgpu::BindGroup>,
+    sky_bind_group: Option<&wgpu::BindGroup>,
 ) {
     let Some(buffers) = buffers else {
         return;
@@ -2665,11 +2830,17 @@ fn draw_one_chunk(
             if let Some(copy) = scene_copy_bind_group {
                 pass.set_bind_group(2, copy, &[]);
             }
+            if let Some(sky) = sky_bind_group {
+                pass.set_bind_group(3, sky, &[]);
+            }
         }
         (true, _, None) => {
             pass.set_pipeline(&pipelines.flat_water_pipeline);
             if let Some(copy) = scene_copy_bind_group {
                 pass.set_bind_group(1, copy, &[]);
+            }
+            if let Some(sky) = sky_bind_group {
+                pass.set_bind_group(2, sky, &[]);
             }
         }
         (false, true, Some(bind_group)) => {
@@ -2872,6 +3043,13 @@ impl Renderer {
         // changed; the cache (and its GPU resources) outlives this call.
         self.ensure_scene_cache(scene);
         // Refresh only the uniform contents; buffer/bind group cached.
+        // `sky_enabled` (P18) mirrors whether the cache built a real
+        // sky bind group for this scene's resolved faces.
+        let sky_enabled = if self.cache.sky_bind_group.is_some() {
+            1.0
+        } else {
+            0.0
+        };
         self.uniforms.update(
             &self.queue,
             camera,
@@ -2881,6 +3059,7 @@ impl Renderer {
             scene.sun.as_ref(),
             scene.tonemap.as_ref(),
             self.started.elapsed().as_secs_f32(),
+            sky_enabled,
         );
 
         // M7b scene copies exist only for water scenes (the headless
@@ -3407,6 +3586,11 @@ impl WindowRenderer {
         // changed; the cache (and its GPU resources) outlives this call.
         self.ensure_scene_cache(scene);
         // Refresh only the uniform contents; buffer/bind group cached.
+        let sky_enabled = if self.cache.sky_bind_group.is_some() {
+            1.0
+        } else {
+            0.0
+        };
         self.uniforms.update(
             &self.queue,
             camera,
@@ -3416,6 +3600,7 @@ impl WindowRenderer {
             scene.sun.as_ref(),
             scene.tonemap.as_ref(),
             self.started.elapsed().as_secs_f32(),
+            sky_enabled,
         );
 
         let has_water = scene
@@ -5351,7 +5536,7 @@ mod tests {
             "degenerate range, at end"
         );
 
-        assert_eq!(size_of::<Uniforms>(), 192, "WGSL uniform struct size");
+        assert_eq!(size_of::<Uniforms>(), 208, "WGSL uniform struct size");
 
         let camera = camera_looking_plus_x();
         let disabled = uniforms_for(
@@ -5362,7 +5547,9 @@ mod tests {
             None,
             None,
             0.0,
+            2.0,
         );
+        assert_eq!(disabled.sky_enabled_pad, [1.0, 0.0, 0.0, 0.0]);
         assert_eq!(
             disabled.fog_color_max_density[3], 0.0,
             "disabled -> density 0"
@@ -5381,7 +5568,9 @@ mod tests {
             None,
             None,
             0.0,
+            f32::NAN,
         );
+        assert_eq!(enabled.sky_enabled_pad, [0.0, 0.0, 0.0, 0.0]);
         assert_eq!(enabled.fog_color_max_density, [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(enabled.fog_start, 10.0);
         assert_eq!(enabled.fog_end, 110.0);
@@ -5393,6 +5582,7 @@ mod tests {
             None,
             None,
             None,
+            0.0,
             0.0,
         );
         assert_eq!(none.fog_color_max_density[3], 0.0, "no fog -> density 0");
@@ -6268,6 +6458,453 @@ mod tests {
         assert!(
             above_right[2] > 180 && above_right[0] < 80 && above_right[1] < 80,
             "above-right of the top edge should be up BL (blue) by corner correspondence, got {above_right:?}"
+        );
+    }
+
+    // ---------- P18: water ripple / sky reflection / height fog ----------
+
+    /// Horizontal quad at height `z` spanning x/y ranges (water
+    /// planes and submerged backdrops in the P18 tests).
+    fn horizontal_quad(
+        z: f32,
+        x0: f32,
+        x1: f32,
+        y0: f32,
+        y1: f32,
+        color: [f32; 3],
+        texture: Option<u32>,
+    ) -> MeshChunk {
+        MeshChunk {
+            positions: vec![[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]],
+            uv: if texture.is_some() {
+                quad_uvs()
+            } else {
+                Vec::new()
+            },
+            indices: vec![0, 1, 2, 0, 2, 3],
+            color,
+            texture,
+            ..Default::default()
+        }
+    }
+
+    fn camera_pose(eye: Vec3, forward: Vec3, up: Vec3) -> Camera {
+        Camera {
+            eye,
+            forward,
+            up,
+            fov_y_deg: 60.0,
+            aspect: 1.0,
+            znear: 0.1,
+            zfar: 5000.0,
+        }
+    }
+
+    /// Mean linear RGB over a pixel rectangle (x/y ranges inclusive-
+    /// exclusive), for region assertions that average out ripples.
+    fn mean_linear_region(image: &[u8], x0: u32, x1: u32, y0: u32, y1: u32) -> [f32; 3] {
+        let mut sum = [0.0f32; 3];
+        let mut count = 0.0f32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let px = pixel(image, x, y);
+                for c in 0..3 {
+                    sum[c] += srgb_to_linear(px[c]);
+                }
+                count += 1.0;
+            }
+        }
+        [sum[0] / count, sum[1] / count, sum[2] / count]
+    }
+
+    /// Pin `Renderer::started` so `water_time` is deterministic
+    /// (the elapsed-since-set drift is milliseconds against the
+    /// multi-second time steps the tests use).
+    fn set_water_time(renderer: &mut Renderer, secs: f32) {
+        renderer.started = Instant::now()
+            .checked_sub(Duration::from_secs_f32(secs.max(0.0)))
+            .expect("water_time test offset within clock range");
+    }
+
+    /// Pure-CPU: P18 water mirrors (Schlick fresnel with floor,
+    /// height fog, LOD ramp, two-octave ripple slope) match the
+    /// formulae documented in `water.wgsl`.
+    #[test]
+    fn water_mirrors_match_p18_formulae() {
+        // Fresnel: floor 0.1 looking down, 1.0 at grazing.
+        assert!((water_fresnel(1.0) - 0.1).abs() < 1e-6, "ndv 1 -> floor");
+        assert!((water_fresnel(0.0) - 1.0).abs() < 1e-6, "ndv 0 -> 1");
+        let expect = 0.02 + 0.98 * 0.8f32.powi(5);
+        assert!((water_fresnel(0.2) - expect).abs() < 1e-6);
+        assert!(
+            (0.09..=0.11).contains(&water_fresnel(0.5)),
+            "ndv 0.5 schlick below floor -> 0.1, got {}",
+            water_fresnel(0.5)
+        );
+
+        // Height fog without scene fog: 0..200 unscaled.
+        assert!((water_height_fog_amount(10.0, false, 0.0, 200.0, 0.0) - 0.05).abs() < 1e-6);
+        assert!((water_height_fog_amount(100.0, false, 0.0, 200.0, 0.0) - 0.5).abs() < 1e-6);
+        assert_eq!(water_height_fog_amount(300.0, false, 0.0, 200.0, 0.0), 1.0);
+        // With scene fog: fog.start..fog.end scaled by max_density.
+        assert_eq!(water_height_fog_amount(5.0, true, 10.0, 110.0, 1.0), 0.0);
+        assert!((water_height_fog_amount(60.0, true, 10.0, 110.0, 1.0) - 0.5).abs() < 1e-6);
+        assert!((water_height_fog_amount(60.0, true, 10.0, 110.0, 0.5) - 0.25).abs() < 1e-6);
+
+        // LOD: full inside 800, none beyond 1600, smooth between.
+        assert_eq!(water_lod_factor(0.0), 1.0);
+        assert_eq!(water_lod_factor(800.0), 1.0);
+        assert_eq!(water_lod_factor(1600.0), 0.0);
+        assert!((water_lod_factor(1200.0) - 0.5).abs() < 1e-6);
+
+        // Ripple slope: bounded, time-varying, far < near on average.
+        let slope = |xy: [f32; 2], t: f32, d: f32| {
+            let s = water_ripple_slope(xy, t, d);
+            (s[0] * s[0] + s[1] * s[1]).sqrt()
+        };
+        let at_origin = slope([0.0, 0.0], 0.0, 10.0);
+        assert!(
+            (0.18..=0.25).contains(&at_origin),
+            "origin slope at t=0 (unaligned wave directions) should be ~0.21, got {at_origin}"
+        );
+        let samples = [[3.0, -7.0], [12.0, 5.0], [-20.0, 11.0], [40.0, -33.0]];
+        let mut near_sum = 0.0;
+        let mut far_sum = 0.0;
+        for xy in samples {
+            near_sum += slope(xy, 0.7, 20.0);
+            far_sum += slope(xy, 0.7, 3000.0);
+            let a = water_ripple_slope(xy, 0.0, 20.0);
+            let b = water_ripple_slope(xy, 1.7, 20.0);
+            let delta = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
+            assert!(
+                delta > 0.03,
+                "slope at {xy:?} must move with water_time (delta {delta})"
+            );
+        }
+        assert!(
+            far_sum < near_sum * 0.7,
+            "far single-octave slope ({far_sum}) must be well under near ({near_sum})"
+        );
+    }
+
+    /// GPU (P18): with a bright green sky and a red backdrop under
+    /// horizontal water, a steep look-down refracted red dominates
+    /// while a grazing look makes the reflected green sky dominate.
+    /// Covers the textured water pipeline (sky group 3) and, at
+    /// grazing, the flat pipeline (sky group 2).
+    #[test]
+    fn water_sky_reflection_dominates_grazing_refraction_steep() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let mut textures: Vec<TextureData> = (0..6)
+            .map(|i| solid_color_texture_2x2(&format!("water-sky-{i}"), [0, 255, 0, 255]))
+            .collect();
+        textures.push(solid_color_texture_2x2(
+            "water-refl-tex",
+            [255, 255, 255, 255],
+        ));
+        let sky = Some(sky_with_faces([
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+        ]));
+        let floor = horizontal_quad(-20.0, -400.0, 1000.0, -500.0, 500.0, [1.0, 0.0, 0.0], None);
+        let mut water =
+            horizontal_quad(0.0, -400.0, 1000.0, -500.0, 500.0, [1.0, 1.0, 1.0], Some(6));
+        water.surface = SurfaceKind::Water;
+        let scene = RenderScene {
+            chunks: vec![floor.clone(), water.clone()],
+            textures: textures.clone(),
+            sky: sky.clone(),
+            ..Default::default()
+        };
+        let steep = camera_pose(
+            Vec3::new(0.0, 0.0, 30.0),
+            Vec3::new(0.35, 0.0, -1.0).normalize(),
+            Vec3::new(1.0, 0.0, 0.35).normalize(),
+        );
+        let image = renderer
+            .render_rgba(&scene, &steep, SIZE, SIZE)
+            .expect("steep water render should succeed");
+        let steep_mean = mean_linear_region(&image, 28, 36, 28, 36);
+        println!(
+            "P18 reflection steep evidence: mean linear R={:.3} G={:.3} B={:.3}",
+            steep_mean[0], steep_mean[1], steep_mean[2]
+        );
+        assert!(
+            steep_mean[0] > 0.5 && steep_mean[0] > steep_mean[1] + 0.25,
+            "steep look-down should be refraction-dominated (red >> green), got {steep_mean:?}"
+        );
+
+        let grazing = camera_pose(
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::new(1.0, 0.0, -0.08).normalize(),
+            Vec3::new(0.08, 0.0, 1.0).normalize(),
+        );
+        let image = renderer
+            .render_rgba(&scene, &grazing, SIZE, SIZE)
+            .expect("grazing water render should succeed");
+        let grazing_mean = mean_linear_region(&image, 28, 36, 28, 36);
+        println!(
+            "P18 reflection grazing evidence: mean linear R={:.3} G={:.3} B={:.3}",
+            grazing_mean[0], grazing_mean[1], grazing_mean[2]
+        );
+        assert!(
+            grazing_mean[1] > 0.35 && grazing_mean[1] > grazing_mean[0] + 0.08,
+            "grazing look should be reflection-dominated (green sky > red refract), got {grazing_mean:?}"
+        );
+
+        // Flat water takes the same sky reflection (group 2 path).
+        let mut flat_water = water.clone();
+        flat_water.texture = None;
+        flat_water.uv = Vec::new();
+        let flat_scene = RenderScene {
+            chunks: vec![floor, flat_water],
+            textures,
+            sky,
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&flat_scene, &grazing, SIZE, SIZE)
+            .expect("flat grazing water render should succeed");
+        let flat_mean = mean_linear_region(&image, 28, 36, 28, 36);
+        println!(
+            "P18 flat reflection grazing evidence: mean linear R={:.3} G={:.3} B={:.3}",
+            flat_mean[0], flat_mean[1], flat_mean[2]
+        );
+        assert!(
+            flat_mean[1] > flat_mean[0] + 0.05,
+            "flat grazing water should also reflect the green sky, got {flat_mean:?}"
+        );
+    }
+
+    /// GPU (P18): height fog — the same blue backdrop 80 units
+    /// below the water fogs toward the yellow fog colour far more
+    /// than the one 5 units below it (centre region, steep pose).
+    #[test]
+    fn water_height_fog_deeper_background_fogs_more() {
+        let camera = camera_pose(
+            Vec3::new(0.0, 0.0, 30.0),
+            Vec3::new(0.35, 0.0, -1.0).normalize(),
+            Vec3::new(1.0, 0.0, 0.35).normalize(),
+        );
+        let make_scene = |depth_z: f32| {
+            let mut water =
+                horizontal_quad(0.0, -200.0, 200.0, -200.0, 200.0, [1.0, 1.0, 1.0], None);
+            water.surface = SurfaceKind::Water;
+            RenderScene {
+                chunks: vec![
+                    horizontal_quad(depth_z, -200.0, 200.0, -200.0, 200.0, [0.0, 0.0, 1.0], None),
+                    water,
+                ],
+                fog: Some(FogParams {
+                    enabled: true,
+                    color: [1.0, 1.0, 0.0],
+                    start: 0.0,
+                    end: 200.0,
+                    max_density: 1.0,
+                }),
+                ..Default::default()
+            }
+        };
+        let fog_proxy = |mean: [f32; 3]| (mean[0] + mean[1]) * 0.5 - mean[2];
+
+        // Fresh renderer per depth: the two scenes differ only in
+        // vertex *contents* at equal lengths, which the upload-cache
+        // signature deliberately does not track (see the plateau
+        // test for the same pattern).
+        let render_depth = |depth_z: f32| -> Option<[f32; 3]> {
+            let mut fresh = try_renderer()?;
+            let image = fresh
+                .render_rgba(&make_scene(depth_z), &camera, SIZE, SIZE)
+                .expect("height-fog render should succeed");
+            Some(mean_linear_region(&image, 28, 36, 28, 36))
+        };
+        let Some(shallow) = render_depth(-5.0) else {
+            return;
+        };
+        let Some(deep) = render_depth(-80.0) else {
+            return;
+        };
+        println!(
+            "P18 height-fog evidence: shallow(-5) RGB={shallow:?} proxy={:.3}; deep(-80) RGB={deep:?} proxy={:.3}",
+            fog_proxy(shallow),
+            fog_proxy(deep)
+        );
+        assert!(
+            fog_proxy(deep) > fog_proxy(shallow) + 0.12,
+            "deep background must fog more toward yellow: shallow {shallow:?} deep {deep:?}"
+        );
+        assert!(
+            deep[2] < shallow[2],
+            "deep blue must be more fogged away than shallow blue: shallow {shallow:?} deep {deep:?}"
+        );
+    }
+
+    /// GPU (P18): ripple — two `water_time` values change pixels
+    /// over a checker backdrop, and the same angular scene scaled
+    /// past the 800-unit LOD threshold changes measurably less.
+    #[test]
+    fn water_ripple_time_changes_pixels_and_far_ripples_less() {
+        // 64x64 black/white checker backdrop texture (~1 texel per
+        // screen pixel): a screen-UV refraction shift flips pixels
+        // between times. The backdrop sits 60 units behind the
+        // water (scaled far with it) so the shallow factor is ~1 in
+        // both scales and only the LOD amplitude differs.
+        let mut checker_rgba = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let v = if (x + y) % 2 == 0 { 255 } else { 0 };
+                checker_rgba.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let checker = TextureData {
+            name: "water-checker".to_string(),
+            width: 64,
+            height: 64,
+            rgba8: checker_rgba,
+        };
+        let make_scene = |scale: f32| {
+            let backdrop = MeshChunk {
+                positions: vec![
+                    [80.0 * scale, -53.0 * scale, -53.0 * scale],
+                    [80.0 * scale, 53.0 * scale, -53.0 * scale],
+                    [80.0 * scale, 53.0 * scale, 53.0 * scale],
+                    [80.0 * scale, -53.0 * scale, 53.0 * scale],
+                ],
+                uv: quad_uvs(),
+                indices: vec![0, 1, 2, 0, 2, 3],
+                color: [1.0, 1.0, 1.0],
+                texture: Some(0),
+                ..Default::default()
+            };
+            let mut water = MeshChunk {
+                positions: vec![
+                    [20.0 * scale, -13.0 * scale, -13.0 * scale],
+                    [20.0 * scale, 13.0 * scale, -13.0 * scale],
+                    [20.0 * scale, 13.0 * scale, 13.0 * scale],
+                    [20.0 * scale, -13.0 * scale, 13.0 * scale],
+                ],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                color: [1.0, 1.0, 1.0],
+                surface: SurfaceKind::Water,
+                ..Default::default()
+            };
+            water.surface = SurfaceKind::Water;
+            RenderScene {
+                chunks: vec![backdrop, water],
+                textures: vec![checker.clone()],
+                ..Default::default()
+            }
+        };
+        let mut camera = camera_looking_plus_x();
+        camera.zfar = 20000.0;
+        let diff_stats = |a: &[u8], b: &[u8]| -> (f32, u32) {
+            let mut sum = 0.0f32;
+            let mut changed = 0u32;
+            let mut count = 0.0f32;
+            for y in 8..56 {
+                for x in 8..56 {
+                    let pa = pixel(a, x, y);
+                    let pb = pixel(b, x, y);
+                    let mut any = false;
+                    for c in 0..3 {
+                        let d = (i32::from(pa[c]) - i32::from(pb[c])).abs() as f32;
+                        sum += d;
+                        count += 1.0;
+                        if d > 8.0 {
+                            any = true;
+                        }
+                    }
+                    if any {
+                        changed += 1;
+                    }
+                }
+            }
+            (sum / count, changed)
+        };
+        // Fresh renderer per scale: near/far scenes differ only in
+        // vertex contents at equal lengths (untracked by the cache
+        // signature), so each scale renders on its own renderer.
+        let render_pair = |scale: f32| -> Option<(Vec<u8>, Vec<u8>)> {
+            let mut fresh = try_renderer()?;
+            let scene = make_scene(scale);
+            let mut images = Vec::new();
+            for time in [0.0f32, 1.7] {
+                set_water_time(&mut fresh, time);
+                images.push(
+                    fresh
+                        .render_rgba(&scene, &camera, SIZE, SIZE)
+                        .expect("ripple render should succeed"),
+                );
+            }
+            let second = images.pop().expect("two ripple renders");
+            let first = images.pop().expect("two ripple renders");
+            Some((first, second))
+        };
+        let Some((near0, near1)) = render_pair(1.0) else {
+            return;
+        };
+        let (near_mean, near_changed) = diff_stats(&near0, &near1);
+        println!("P18 ripple evidence: near mean|diff|={near_mean:.2} changed={near_changed}/2304");
+        assert!(
+            near_changed > 150 && near_mean > 2.0,
+            "near water must visibly ripple between water_times (mean {near_mean}, changed {near_changed})"
+        );
+
+        let Some((far0, far1)) = render_pair(100.0) else {
+            return;
+        };
+        let (far_mean, far_changed) = diff_stats(&far0, &far1);
+        println!(
+            "P18 ripple evidence: far  mean|diff|={far_mean:.2} changed={far_changed}/2304 (near {near_mean:.2}/{near_changed})"
+        );
+        assert!(
+            far_mean < near_mean * 0.75 && far_changed < near_changed,
+            "far water (>800u LOD) must ripple less than near: far ({far_mean},{far_changed}) near ({near_mean},{near_changed})"
+        );
+    }
+
+    /// GPU (P18): no self-sampling — two stacked textured waters
+    /// (far black-tinted, near white) over a red backdrop. Because
+    /// the scene copy is taken before any water draws, the near
+    /// water refracts the bright red copy (centre stays bright red);
+    /// sampling the far water's output instead would double-darken
+    /// it (predicted red byte ~212 vs the copy-based ~240).
+    #[test]
+    fn water_does_not_sample_itself() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let mut far_water = quad_at(12.0, 6.0, [1.0, 1.0, 1.0], quad_uvs(), Some(1));
+        far_water.surface = SurfaceKind::Water;
+        let mut near_water = quad_at(10.0, 5.0, [1.0, 1.0, 1.0], quad_uvs(), Some(0));
+        near_water.surface = SurfaceKind::Water;
+        let scene = RenderScene {
+            chunks: vec![
+                quad_at(20.0, 10.0, [1.0, 0.0, 0.0], Vec::new(), None),
+                far_water,
+                near_water,
+            ],
+            textures: vec![
+                solid_color_texture("selfsample-white", [255, 255, 255, 255]),
+                solid_color_texture("selfsample-black", [0, 0, 0, 255]),
+            ],
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("self-sampling render should succeed");
+        let px = center(&image);
+        println!("P18 self-sampling evidence: centre pixel {px:?}");
+        assert!(
+            px[0] > 225 && px[0] > px[1] + 120,
+            "near water must refract the pre-water copy (bright red), got {px:?}"
         );
     }
 }
