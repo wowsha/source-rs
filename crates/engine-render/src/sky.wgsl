@@ -135,5 +135,9 @@ fn sample_sky(dir: vec3<f32>) -> vec3<f32> {
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let dir = normalize(input.dir);
     // Exposure like every other fragment; still never fogged ($nofog).
-    return vec4<f32>(sample_sky(dir) * uniforms.exposure, 1.0);
+    // Sky gain: shipped LDR sky VTFs are authored darker than the retail
+    // look (reference captures measure sky ~230 vs our ~176 at exposure 1);
+    // 1.25 restores the horizon/ground contrast without touching surfaces.
+    let gain = 1.25;
+    return vec4<f32>(sample_sky(dir) * gain * uniforms.exposure, 1.0);
 }

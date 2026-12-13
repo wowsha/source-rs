@@ -94,6 +94,18 @@ struct Args {
     #[arg(long, default_value_t = 90.0)]
     fov: f32,
 
+    /// Lightmap overbright scale override (renderer default when unset).
+    #[arg(long, value_name = "FACTOR")]
+    lightmap_scale: Option<f32>,
+
+    /// Lighting mode: `gamma` (default), `linear`, or `gamma-lm`.
+    #[arg(long, value_name = "MODE")]
+    lighting_mode: Option<String>,
+
+    /// Exposure override (env_tonemap_controller value when unset).
+    #[arg(long, value_name = "FACTOR")]
+    exposure: Option<f32>,
+
     /// Fixed camera eye position `x,y,z` (Hammer units), for reproducible shots.
     /// In walk mode it seeds the player spawn: the feet origin is `eye - 64`
     /// so the resulting eye matches this position exactly in screenshots.
@@ -1972,8 +1984,34 @@ fn run_screenshot(args: &Args, loaded: &LoadedMap, triangles: usize) -> anyhow::
 
     let mut renderer = Renderer::new_headless()
         .map_err(|e| anyhow::anyhow!("headless renderer creation failed: {e}"))?;
+    if let Some(scale) = args.lightmap_scale {
+        renderer.set_lightmap_scale(scale);
+    }
+    if let Some(mode) = args.lighting_mode.as_deref() {
+        let code = match mode.to_ascii_lowercase().as_str() {
+            "linear" => 0,
+            "gamma" | "gamma-space" | "gammaspace" => 1,
+            "gamma-lm" | "gammalightmap" => 2,
+            other => anyhow::bail!("unknown --lighting-mode {other:?} (gamma|linear|gamma-lm)"),
+        };
+        if let Some(mode) = engine_render::LightingMode::from_code(code) {
+            renderer.set_lighting_mode(mode);
+        }
+    }
+    let mut scene = loaded.scene.clone();
+    if let Some(exposure) = args.exposure {
+        let mut tonemap = scene.tonemap.unwrap_or(engine_core::scene::TonemapDesc {
+            exposure: 1.0,
+            percent_target: 0.5,
+            min_log_lum: -8.0,
+            max_log_lum: -1.0,
+            rate: 1.0,
+        });
+        tonemap.exposure = exposure;
+        scene.tonemap = Some(tonemap);
+    }
     let rgba = renderer
-        .render_rgba(&loaded.scene, &camera, args.width, args.height)
+        .render_rgba(&scene, &camera, args.width, args.height)
         .map_err(|e| anyhow::anyhow!("headless render failed: {e}"))?;
     let ppm = ppm_bytes(&rgba, args.width, args.height)
         .map_err(|e| anyhow::anyhow!("screenshot encode failed: {e}"))?;

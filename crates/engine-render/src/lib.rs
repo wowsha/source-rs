@@ -77,7 +77,7 @@ pub enum RenderError {
 /// main tuning lever (its candidate starting point there is a raw
 /// multiplier of 1.0 with gamma decoding). Golden-image tuning can move
 /// it at runtime via `set_lightmap_scale` without recompiling shaders.
-pub const DEFAULT_LIGHTMAP_SCALE: f32 = 2.0;
+pub const DEFAULT_LIGHTMAP_SCALE: f32 = 1.5;
 
 /// Colour-curve mode for lightmapped diffuse shading (`lighting_mode`
 /// uniform; see `textured.wgsl` for the shader-side formulae).
@@ -4605,7 +4605,7 @@ mod tests {
             DEFAULT_LIGHTMAP_SCALE,
             "fresh renderer must default to the overbright scale"
         );
-        assert_eq!(DEFAULT_LIGHTMAP_SCALE, 2.0);
+        assert_eq!(DEFAULT_LIGHTMAP_SCALE, 1.5);
         // Release the GPU guard before the closure below creates fresh
         // renderers; the guard is not reentrant.
         drop(renderer);
@@ -4622,6 +4622,7 @@ mod tests {
             // This test pins the Linear-mode overbright arithmetic; the
             // default GammaSpace mode has its own numeric test below.
             fresh_renderer.set_lighting_mode(LightingMode::Linear);
+            fresh_renderer.set_lightmap_scale(2.0);
             let scene = RenderScene {
                 chunks: vec![lightmapped_quad(Some(0), true)],
                 textures: vec![solid_texture("test-lm-overbright-base", 255)],
@@ -4834,6 +4835,7 @@ mod tests {
             return;
         };
         assert_eq!(renderer.lighting_mode(), LightingMode::GammaSpace);
+        renderer.set_lightmap_scale(2.0);
         let camera = camera_looking_plus_x();
 
         let assert_centre_in = |image: &[u8], lo: u8, hi: u8, label: &str| {
@@ -5208,8 +5210,9 @@ mod tests {
         // the cache signature (see `scene_signature`).
         let render_with_page = |page_value: u8| -> Option<u8> {
             let mut fresh = try_renderer()?;
+            fresh.set_lightmap_scale(2.0);
             assert_eq!(fresh.lighting_mode(), LightingMode::GammaSpace);
-            assert_eq!(fresh.lightmap_scale(), DEFAULT_LIGHTMAP_SCALE);
+            assert_eq!(fresh.lightmap_scale(), 2.0);
             let scene = RenderScene {
                 chunks: vec![lightmapped_quad(Some(0), true)],
                 textures: vec![solid_texture("test-plateau-base", 128)],
