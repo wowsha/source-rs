@@ -6,6 +6,7 @@
 
 use thiserror::Error;
 
+pub mod collision;
 pub mod geometry;
 pub mod lightmap;
 
@@ -17,5 +18,6 @@ pub enum WorldError {
     Geometry(String),
 }
 
+pub use collision::{CollisionStats, CollisionWorld};
 pub use geometry::{WorldStats, build_scene, build_scene_with_stats};
 pub use lightmap::{LIGHTMAP_PADDING, LIGHTMAP_PAGE_SIZE};

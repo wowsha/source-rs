@@ -1,0 +1,1196 @@
+//! Analytic brush collision: swept-AABB trace against BSP brushes.
+//!
+//! Source 1 ships no clipnode lump (lump 9 is OCCLUSION in v19/v20
+//! files — see `docs/FORMATS.md` §1.2/§2.8), so collision is rebuilt
+//! from brushes (lumps 18/19) plus planes (lump 1). The trace is
+//! analytic, not a triangle soup: a brush is the convex polyhedron
+//! `normal·x <= dist` for each side plane (sides face out of the
+//! brush), and a swept hull is reduced to a point trace against
+//! planes expanded by the hull — the same expansion the SDK tool
+//! trace uses (`DM_ClipBoxToBrush`, `ref/source-sdk-2013`
+//! `src/utils/vrad/trace.cpp`): for plane normal `n`, the expanded
+//! plane is `n·x <= dist - min_b(n·b)` over hull corners `b`, i.e.
+//! `dist - dot(ofs, n)` with `ofs` picking `hull.mins` where
+//! `n >= 0` and `hull.maxs` where `n < 0`. For symmetric hulls this
+//! is the `docs/WORLD.md` §11.2 support expansion; the
+//! `min`-corner form is the correct generalisation to asymmetric
+//! hulls (e.g. Source's feet-origin player hull
+//! `(-16,-16,0)..(16,16,72)`), which the tests exercise both ways.
+//! Bevel planes are included for box hulls and skipped for point
+//! hulls, mirroring the SDK's box/point cases.
+//!
+//! Brush-to-model assignment follows the format: each model's
+//! `headnode` tree is walked to its leaves and the brushes listed
+//! in `LEAFBRUSHES` for those leaves belong to that model (a brush
+//! is assigned to the first model whose leaves list it). Model 0
+//! is world space. Models 1..n store geometry relative to their
+//! entity origin (VBSP subtracts the origin from every plane
+//! distance at compile time), so each model>0 brush plane is
+//! transformed by the owning entity's spawn pose
+//! (`T(origin) · R(angles)`, Source `AngleMatrix` convention)
+//! parsed from the entity lump's `model "*N"` key. Brushes no
+//! model's leaves list are not traced: VBSP omits brushes that
+//! are fully embedded (no exposed surface) from leaf lists —
+//! `d1_trainstation_01` has 35 such brushes (32 solid), none of
+//! them reachable without passing through a listed brush — and
+//! including them would misplace model-local brushes whose
+//! space is otherwise unknown. Brushes whose contents do not intersect
+//! `MASK_PLAYERSOLID_BRUSHONLY` (SOLID|MOVEABLE|PLAYERCLIP|WINDOW|
+//! GRATE) are excluded, which drops detail/water/ladder/trigger/
+//! monsterclip brushes. `dmodel.origin` is not used: VBSP never
+//! writes it (always zero in shipped files).
+//!
+//! Known M4 limitations (documented, not silent): displacement
+//! collision is the flat underlying brush (the `PHYSDISP` blob is
+//! not decoded), brush entities are frozen at spawn pose, and
+//! `allsolid` is per-brush (a segment solid across a union of
+//! brushes with no single all-solid brush reports `allsolid =
+//! false`).
+//!
+//! Broadphase is a linear scan over solid brushes' AABBs against
+//! the swept hull AABB (correctness over speed at M4; a few
+//! thousand brushes scan in well under a millisecond — measured
+//! in the HL2-gated test). Malformed brushes (bad side/plane
+//! ranges, degenerate normals) are skipped and counted in
+//! [`CollisionStats::brushes_skipped`]; malformed lump lengths are
+//! typed [`WorldError::Bsp`] errors from `asset-bsp`. Nothing here
+//! panics on bad input.
+
+use std::collections::HashMap;
+
+use asset_bsp::BspFile;
+use engine_core::collision::{CollisionQuery, Hull, Trace};
+use glam::{Mat3, Vec3};
+
+use crate::WorldError;
+
+/// Plane-distance tolerance in Hammer units (`DIST_EPSILON`,
+/// `ref/source-sdk-2013/src/public/coordsize.h`): hits stop this
+/// far short of the surface, and hulls resting within it of a
+/// plane count as touching it, not as inside it.
+const EPS: f32 = 0.03125;
+
+/// `MASK_PLAYERSOLID_BRUSHONLY` contents bits (`bspflags.h`).
+const MASK_PLAYERSOLID_BRUSHONLY: i32 = 0x1 /* SOLID */
+    | 0x2 /* WINDOW */
+    | 0x8 /* GRATE */
+    | 0x4000 /* MOVEABLE */
+    | 0x10000; /* PLAYERCLIP */
+
+/// Counts from building a [`CollisionWorld`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CollisionStats {
+    /// Brush models in the BSP (model 0 = world).
+    pub models: usize,
+    /// Brush records in lump 18.
+    pub brushes_total: usize,
+    /// Brushes assigned to a model via leaf brushes.
+    pub brushes_assigned: usize,
+    /// Brushes kept as solid collision after the contents filter.
+    pub brushes_solid: usize,
+    /// Assigned solid brushes dropped as malformed (bad side or
+    /// plane range, non-finite/zero plane normal).
+    pub brushes_skipped: usize,
+    /// Bounding planes stored across all solid brushes.
+    pub planes: usize,
+}
+
+/// One bounding plane of a solid brush (`normal·x <= dist`,
+/// normal facing out of the brush, unit length).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BrushPlane {
+    normal: Vec3,
+    dist: f32,
+    bevel: bool,
+}
+
+/// A solid brush in world space: convex half-space intersection
+/// plus the AABB used for broadphase.
+#[derive(Debug, Clone, PartialEq)]
+struct SolidBrush {
+    planes: Vec<BrushPlane>,
+    mins: Vec3,
+    maxs: Vec3,
+    model_index: u32,
+    brush_index: u32,
+    #[allow(dead_code)]
+    contents: i32,
+}
+
+/// Player-solid collision world built from BSP brushes.
+#[derive(Debug, Clone, Default)]
+pub struct CollisionWorld {
+    brushes: Vec<SolidBrush>,
+    stats: CollisionStats,
+}
+
+/// Source `AngleMatrix` for QAngle `(pitch, yaw, roll)` in degrees:
+/// columns are the images of the +X/+Y/+Z axes, i.e.
+/// `R = Rz(yaw)·Ry(pitch)·Rx(roll)` with Source's pitch sign
+/// (positive pitch looks down, so +X maps to z = -sin(pitch)).
+/// Formulas from `AngleMatrix` in
+/// `ref/source-sdk-2013/src/mathlib/mathlib_base.cpp`.
+fn angle_matrix(pitch_deg: f32, yaw_deg: f32, roll_deg: f32) -> Mat3 {
+    let (sp, cp) = pitch_deg.to_radians().sin_cos();
+    let (sy, cy) = yaw_deg.to_radians().sin_cos();
+    let (sr, cr) = roll_deg.to_radians().sin_cos();
+    Mat3::from_cols(
+        Vec3::new(cp * cy, cp * sy, -sp),
+        Vec3::new(sp * sr * cy - cr * sy, sp * sr * sy + cr * cy, sr * cp),
+        Vec3::new(sp * cr * cy + sr * sy, sp * cr * sy - sr * cy, cr * cp),
+    )
+}
+
+/// Transform a local plane by `x_world = R·x_local + origin`:
+/// the normal rotates, `dist_world = dist_local + n_world·origin`.
+fn transform_plane(normal_local: Vec3, dist_local: f32, rot: Mat3, origin: Vec3) -> BrushPlane {
+    let normal = rot * normal_local;
+    let dist = dist_local + normal.dot(origin);
+    BrushPlane {
+        normal,
+        dist,
+        bevel: false,
+    }
+}
+
+/// AABB (expanded by 0.05u) of the convex polyhedron defined by
+/// `planes`, by vertex enumeration: every triple intersection
+/// satisfying all half-spaces is a vertex. `fallback` (the owning
+/// model's transformed AABB) is used when no vertex is found
+/// (degenerate/unbounded brush) so broadphase stays conservative
+/// and the analytic test still decides.
+fn brush_bounds(planes: &[BrushPlane], fallback: (Vec3, Vec3)) -> (Vec3, Vec3) {
+    let mut mins = Vec3::splat(f32::INFINITY);
+    let mut maxs = Vec3::splat(f32::NEG_INFINITY);
+    let mut found = false;
+    for i in 0..planes.len() {
+        for j in (i + 1)..planes.len() {
+            for k in (j + 1)..planes.len() {
+                let (a, b, c) = (planes[i], planes[j], planes[k]);
+                let det = a.normal.dot(b.normal.cross(c.normal));
+                if det.abs() < 1e-8 {
+                    continue;
+                }
+                let x = (a.dist * b.normal.cross(c.normal)
+                    + b.dist * c.normal.cross(a.normal)
+                    + c.dist * a.normal.cross(b.normal))
+                    / det;
+                if !x.is_finite() {
+                    continue;
+                }
+                if planes.iter().all(|p| p.normal.dot(x) <= p.dist + 0.01) {
+                    found = true;
+                    mins = mins.min(x);
+                    maxs = maxs.max(x);
+                }
+            }
+        }
+    }
+    if !found {
+        return fallback;
+    }
+    let pad = Vec3::splat(0.05);
+    (mins - pad, maxs + pad)
+}
+
+/// Transformed AABB of a model's local bounds (8 corners through
+/// `R·x + origin`); non-finite or inverted input collapses to a
+/// world-sized box so it can only over-include in broadphase.
+fn transformed_bounds(mins: [f32; 3], maxs: [f32; 3], rot: Mat3, origin: Vec3) -> (Vec3, Vec3) {
+    let lo = Vec3::from_array(mins);
+    let hi = Vec3::from_array(maxs);
+    if !lo.is_finite() || !hi.is_finite() || (lo.cmple(hi).bitmask() != 0b111) {
+        return (Vec3::splat(-32768.0), Vec3::splat(32768.0));
+    }
+    let mut out_min = Vec3::splat(f32::INFINITY);
+    let mut out_max = Vec3::splat(f32::NEG_INFINITY);
+    for bits in 0..8u32 {
+        let corner = Vec3::new(
+            if bits & 1 != 0 { hi.x } else { lo.x },
+            if bits & 2 != 0 { hi.y } else { lo.y },
+            if bits & 4 != 0 { hi.z } else { lo.z },
+        );
+        let world = rot * corner + origin;
+        out_min = out_min.min(world);
+        out_max = out_max.max(world);
+    }
+    (out_min, out_max)
+}
+
+/// Leaf indices reachable from a model headnode: `>= 0` node
+/// indices, `< 0` leaf `-(child + 1)`. Visited guards make cycles
+/// and out-of-range references harmless on malformed files.
+fn collect_model_leaves(
+    headnode: i32,
+    nodes: &[asset_bsp::DNode],
+    leaf_count: usize,
+) -> Vec<usize> {
+    let mut leaves = Vec::new();
+    let mut seen_leaf = vec![false; leaf_count];
+    let mut seen_node = vec![false; nodes.len()];
+    let mut stack = vec![headnode];
+    while let Some(idx) = stack.pop() {
+        if idx >= 0 {
+            let Some(node_index) = usize::try_from(idx).ok().filter(|&i| i < nodes.len()) else {
+                continue;
+            };
+            if seen_node[node_index] {
+                continue;
+            }
+            seen_node[node_index] = true;
+            let children = nodes[node_index].children;
+            stack.push(children[0]);
+            stack.push(children[1]);
+        } else {
+            let leaf = i64::from(idx)
+                .checked_neg()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&l| l < leaf_count);
+            if let Some(leaf) = leaf {
+                if !seen_leaf[leaf] {
+                    seen_leaf[leaf] = true;
+                    leaves.push(leaf);
+                }
+            }
+        }
+    }
+    leaves
+}
+
+fn player_solid(contents: i32) -> bool {
+    contents & MASK_PLAYERSOLID_BRUSHONLY != 0
+}
+
+/// Outcome of sweeping one brush.
+enum BrushOutcome {
+    None,
+    Hit { fraction: f32, normal: Vec3 },
+    StartSolid { allsolid: bool },
+}
+
+/// SDK `DM_ClipBoxToBrush` against one convex brush, with the
+/// tolerance band treated as "touching, not inside" so a hull
+/// resting on a floor and sliding along it is not startsolid.
+fn sweep_brush(
+    brush: &SolidBrush,
+    hull_mins: Vec3,
+    hull_maxs: Vec3,
+    point_hull: bool,
+    start: Vec3,
+    end: Vec3,
+) -> BrushOutcome {
+    let mut enterfrac = f32::NEG_INFINITY;
+    let mut leavefrac = 1.0f32;
+    let mut clip_normal = Vec3::ZERO;
+    let mut clip_found = false;
+    let mut startout = false;
+    let mut getout = false;
+
+    for plane in &brush.planes {
+        if point_hull && plane.bevel {
+            continue;
+        }
+        let n = plane.normal;
+        // Hull corner minimising n·b: mins where n >= 0, maxs else.
+        let ofs = Vec3::new(
+            if n.x < 0.0 { hull_maxs.x } else { hull_mins.x },
+            if n.y < 0.0 { hull_maxs.y } else { hull_mins.y },
+            if n.z < 0.0 { hull_maxs.z } else { hull_mins.z },
+        );
+        let dist = plane.dist - ofs.dot(n);
+        let d1 = start.dot(n) - dist;
+        let d2 = end.dot(n) - dist;
+
+        if d1 > EPS && d2 > EPS {
+            return BrushOutcome::None;
+        }
+        if d1 > -EPS {
+            startout = true;
+        }
+        if d2 > -EPS {
+            getout = true;
+        }
+        if d1 <= EPS && d2 <= EPS {
+            // Both ends inside/at this plane. Starting on the plane
+            // (within the band, not strictly inside) and moving
+            // strictly in is a hit at fraction 0.
+            if d1 > d2 && d1 > -EPS && d2 < -EPS && enterfrac < 0.0 {
+                enterfrac = 0.0;
+                clip_normal = n;
+                clip_found = true;
+            }
+            continue;
+        }
+        if d1 > d2 {
+            // Entering this half-space.
+            let f = ((d1 - EPS) / (d1 - d2)).clamp(0.0, 1.0);
+            if f > enterfrac {
+                enterfrac = f;
+                clip_normal = n;
+                clip_found = true;
+            }
+        } else if d2 > d1 {
+            // Leaving this half-space.
+            let f = ((d1 + EPS) / (d1 - d2)).clamp(0.0, 1.0);
+            if f < leavefrac {
+                leavefrac = f;
+            }
+        }
+    }
+
+    if !startout {
+        return BrushOutcome::StartSolid { allsolid: !getout };
+    }
+    if clip_found && enterfrac < leavefrac && enterfrac < 1.0 {
+        BrushOutcome::Hit {
+            fraction: enterfrac.clamp(0.0, 1.0),
+            normal: clip_normal,
+        }
+    } else {
+        BrushOutcome::None
+    }
+}
+
+impl CollisionWorld {
+    /// An empty world: every sweep is clear.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.brushes.is_empty()
+    }
+
+    /// Number of solid brushes kept for tracing.
+    pub fn brush_count(&self) -> usize {
+        self.brushes.len()
+    }
+
+    pub fn stats(&self) -> CollisionStats {
+        self.stats
+    }
+
+    /// Build from parsed BSP lumps (see module docs for the
+    /// assignment and transform rules). Malformed lump lengths
+    /// propagate as [`WorldError::Bsp`]; an entity lump that fails
+    /// to parse loses brush-model transforms (models 1..n fall
+    /// back to identity at the origin) rather than failing model 0.
+    pub fn from_bsp(bsp: &BspFile) -> Result<Self, WorldError> {
+        let planes = bsp.planes()?;
+        let nodes = bsp.nodes()?;
+        let leaves = bsp.leaves()?;
+        let leaf_brushes = bsp.leaf_brushes()?;
+        let brushes = bsp.brushes()?;
+        let brush_sides = bsp.brush_sides()?;
+        let models = bsp.models()?;
+        let entities = bsp.entities().unwrap_or_default();
+
+        let mut stats = CollisionStats {
+            models: models.len(),
+            brushes_total: brushes.len(),
+            ..CollisionStats::default()
+        };
+        if models.is_empty() {
+            return Ok(Self {
+                brushes: Vec::new(),
+                stats,
+            });
+        }
+
+        // model index -> (rotation, origin) from the owning entity.
+        let mut transforms: HashMap<i32, (Mat3, Vec3)> = HashMap::new();
+        for entity in &entities {
+            let Some(model_str) = entity.get_str("model") else {
+                continue;
+            };
+            let Some(index_str) = model_str.trim().strip_prefix('*') else {
+                continue;
+            };
+            let Ok(index) = index_str.trim().parse::<i32>() else {
+                continue;
+            };
+            if index <= 0 || transforms.contains_key(&index) {
+                continue;
+            }
+            let origin = entity.origin().map(Vec3::from_array).unwrap_or(Vec3::ZERO);
+            let angles = entity.angles().unwrap_or([0.0, 0.0, 0.0]);
+            let rot = angle_matrix(angles[0], angles[1], angles[2]);
+            transforms.insert(index, (rot, origin));
+        }
+
+        let mut assigned = vec![false; brushes.len()];
+        let mut solid: Vec<SolidBrush> = Vec::new();
+        for (model_index, model) in models.iter().enumerate() {
+            let (rot, origin) = if model_index == 0 {
+                (Mat3::IDENTITY, Vec3::ZERO)
+            } else {
+                transforms
+                    .get(&(model_index as i32))
+                    .copied()
+                    .unwrap_or((Mat3::IDENTITY, Vec3::ZERO))
+            };
+            let fallback = transformed_bounds(model.mins, model.maxs, rot, origin);
+            let model_leaves = collect_model_leaves(model.headnode, nodes, leaves.len());
+            for leaf_index in model_leaves {
+                let leaf = &leaves[leaf_index];
+                let first = usize::from(leaf.first_leafbrush);
+                let Some(end) = first.checked_add(usize::from(leaf.num_leafbrushes)) else {
+                    continue;
+                };
+                let Some(brush_ids) = leaf_brushes.get(first..end) else {
+                    continue;
+                };
+                for &brush_id in brush_ids {
+                    let brush_index = usize::from(brush_id);
+                    if brush_index >= brushes.len() || assigned[brush_index] {
+                        continue;
+                    }
+                    assigned[brush_index] = true;
+                    stats.brushes_assigned += 1;
+                    let brush = &brushes[brush_index];
+                    if !player_solid(brush.contents) {
+                        continue;
+                    }
+                    let malformed = |stats: &mut CollisionStats| stats.brushes_skipped += 1;
+                    let Ok(first_side) = usize::try_from(brush.firstside) else {
+                        malformed(&mut stats);
+                        continue;
+                    };
+                    let Ok(num_sides) = usize::try_from(brush.numsides) else {
+                        malformed(&mut stats);
+                        continue;
+                    };
+                    let Some(sides) = first_side
+                        .checked_add(num_sides)
+                        .and_then(|end| brush_sides.get(first_side..end))
+                    else {
+                        malformed(&mut stats);
+                        continue;
+                    };
+                    if sides.is_empty() {
+                        malformed(&mut stats);
+                        continue;
+                    }
+                    let mut brush_planes: Vec<BrushPlane> = Vec::with_capacity(sides.len());
+                    let mut bad = false;
+                    for side in sides {
+                        let Some(plane) = planes.get(usize::from(side.planenum)) else {
+                            bad = true;
+                            break;
+                        };
+                        let normal = Vec3::from_array(plane.normal);
+                        let length = normal.length();
+                        if !normal.is_finite() || !plane.dist.is_finite() || length < 1e-6 {
+                            bad = true;
+                            break;
+                        }
+                        let mut transformed =
+                            transform_plane(normal / length, plane.dist / length, rot, origin);
+                        transformed.bevel = side.is_bevel();
+                        brush_planes.push(transformed);
+                    }
+                    if bad {
+                        malformed(&mut stats);
+                        continue;
+                    }
+                    let (mins, maxs) = brush_bounds(&brush_planes, fallback);
+                    stats.brushes_solid += 1;
+                    stats.planes += brush_planes.len();
+                    solid.push(SolidBrush {
+                        planes: brush_planes,
+                        mins,
+                        maxs,
+                        model_index: model_index as u32,
+                        brush_index: brush_index as u32,
+                        contents: brush.contents,
+                    });
+                }
+            }
+        }
+        // Deterministic sweep order (ties keep the earliest brush).
+        solid.sort_by_key(|b| b.brush_index);
+        Ok(Self {
+            brushes: solid,
+            stats,
+        })
+    }
+
+    /// Build from whole BSP bytes.
+    pub fn from_bytes(data: &[u8]) -> Result<Self, WorldError> {
+        Self::from_bsp(&BspFile::parse(data)?)
+    }
+
+    /// Swept-hull trace; see [`CollisionQuery::sweep`]. `start` and
+    /// `end` are the points `hull.mins/hull.maxs` are relative to
+    /// (feet-origin hulls pass feet positions, centre hulls pass
+    /// centres — the expansion handles both).
+    pub fn trace_hull(&self, hull: Hull, start: Vec3, end: Vec3) -> Trace {
+        <Self as CollisionQuery>::sweep(self, hull, start, end)
+    }
+
+    #[cfg(test)]
+    fn from_test_brushes(brushes: Vec<SolidBrush>) -> Self {
+        let stats = CollisionStats {
+            brushes_total: brushes.len(),
+            brushes_assigned: brushes.len(),
+            brushes_solid: brushes.len(),
+            planes: brushes.iter().map(|b| b.planes.len()).sum(),
+            ..CollisionStats::default()
+        };
+        Self { brushes, stats }
+    }
+}
+
+impl CollisionQuery for CollisionWorld {
+    fn sweep(&self, hull: Hull, start: Vec3, end: Vec3) -> Trace {
+        let hull_mins = hull.mins.min(hull.maxs);
+        let hull_maxs = hull.mins.max(hull.maxs);
+        if !start.is_finite()
+            || !end.is_finite()
+            || !hull_mins.is_finite()
+            || !hull_maxs.is_finite()
+        {
+            return Trace {
+                end,
+                ..Trace::CLEAR
+            };
+        }
+        let swept_mins = start.min(end) + hull_mins - Vec3::splat(EPS);
+        let swept_maxs = start.max(end) + hull_maxs + Vec3::splat(EPS);
+        let point_hull = hull_mins == Vec3::ZERO && hull_maxs == Vec3::ZERO;
+
+        let mut best_fraction = 1.0f32;
+        let mut best_normal = Vec3::ZERO;
+        let mut startsolid = false;
+        let mut allsolid = false;
+
+        for brush in &self.brushes {
+            // AABB broadphase against the swept hull.
+            if brush.maxs.x < swept_mins.x
+                || brush.mins.x > swept_maxs.x
+                || brush.maxs.y < swept_mins.y
+                || brush.mins.y > swept_maxs.y
+                || brush.maxs.z < swept_mins.z
+                || brush.mins.z > swept_maxs.z
+            {
+                continue;
+            }
+            match sweep_brush(brush, hull_mins, hull_maxs, point_hull, start, end) {
+                BrushOutcome::None => {}
+                BrushOutcome::StartSolid {
+                    allsolid: brush_allsolid,
+                } => {
+                    startsolid = true;
+                    allsolid |= brush_allsolid;
+                    best_fraction = 0.0;
+                    best_normal = Vec3::ZERO;
+                }
+                BrushOutcome::Hit { fraction, normal } => {
+                    if !startsolid && fraction < best_fraction {
+                        best_fraction = fraction;
+                        best_normal = normal;
+                    }
+                }
+            }
+        }
+
+        let endpos = if best_fraction >= 1.0 {
+            end
+        } else {
+            start + (end - start) * best_fraction
+        };
+        Trace {
+            fraction: best_fraction,
+            end: endpos,
+            normal: best_normal,
+            startsolid,
+            allsolid: startsolid && allsolid,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_core::collision::{CollisionQuery, Hull};
+
+    /// Source feet-origin standing hull (PLAYER.md §1).
+    fn feet_hull() -> Hull {
+        Hull {
+            mins: Vec3::new(-16.0, -16.0, 0.0),
+            maxs: Vec3::new(16.0, 16.0, 72.0),
+        }
+    }
+
+    fn axis_box(mins: Vec3, maxs: Vec3, model_index: u32, brush_index: u32) -> SolidBrush {
+        let plane = |normal: Vec3, dist: f32| BrushPlane {
+            normal,
+            dist,
+            bevel: false,
+        };
+        SolidBrush {
+            planes: vec![
+                plane(Vec3::new(1.0, 0.0, 0.0), maxs.x),
+                plane(Vec3::new(-1.0, 0.0, 0.0), -mins.x),
+                plane(Vec3::new(0.0, 1.0, 0.0), maxs.y),
+                plane(Vec3::new(0.0, -1.0, 0.0), -mins.y),
+                plane(Vec3::new(0.0, 0.0, 1.0), maxs.z),
+                plane(Vec3::new(0.0, 0.0, -1.0), -mins.z),
+            ],
+            mins,
+            maxs,
+            model_index,
+            brush_index,
+            contents: 1,
+        }
+    }
+
+    /// Sealed 128x128x128 room (floor top z = 0, ceiling underside
+    /// z = 128) made of 6 brushes.
+    fn room_world() -> CollisionWorld {
+        let v = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        CollisionWorld::from_test_brushes(vec![
+            axis_box(v(-64.0, -64.0, -16.0), v(64.0, 64.0, 0.0), 0, 0), // floor
+            axis_box(v(-64.0, -64.0, 128.0), v(64.0, 64.0, 144.0), 0, 1), // ceiling
+            axis_box(v(-80.0, -64.0, 0.0), v(-64.0, 64.0, 128.0), 0, 2), // west
+            axis_box(v(64.0, -64.0, 0.0), v(80.0, 64.0, 128.0), 0, 3),  // east
+            axis_box(v(-64.0, -80.0, 0.0), v(64.0, -64.0, 128.0), 0, 4), // south
+            axis_box(v(-64.0, 64.0, 0.0), v(64.0, 80.0, 128.0), 0, 5),  // north
+        ])
+    }
+
+    #[test]
+    fn angle_matrix_matches_source_convention() {
+        let yaw90 = angle_matrix(0.0, 90.0, 0.0);
+        assert!(
+            (yaw90 * Vec3::X - Vec3::Y).length() < 1e-6,
+            "yaw 90 maps +X to +Y"
+        );
+        assert!(
+            (yaw90 * Vec3::Y + Vec3::X).length() < 1e-6,
+            "yaw 90 maps +Y to -X"
+        );
+        assert!((yaw90 * Vec3::Z - Vec3::Z).length() < 1e-6);
+        let pitch_down = angle_matrix(90.0, 0.0, 0.0);
+        assert!(
+            (pitch_down * Vec3::X + Vec3::Z).length() < 1e-6,
+            "pitch +90 looks down: +X maps to -Z"
+        );
+        let roll90 = angle_matrix(0.0, 0.0, 90.0);
+        assert!(
+            (roll90 * Vec3::Y - Vec3::Z).length() < 1e-6,
+            "roll 90 maps +Y to +Z"
+        );
+        assert!(
+            (roll90 * Vec3::Z + Vec3::Y).length() < 1e-6,
+            "roll 90 maps +Z to -Y"
+        );
+        // Orthonormal for a mixed rotation.
+        let mixed = angle_matrix(30.0, 40.0, 50.0);
+        assert!((mixed.determinant() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn room_sweep_down_lands_on_floor_feet_and_centre_hulls() {
+        let world = room_world();
+        // Feet hull: feet at z=50 sweep down 100 to z=-50; feet
+        // touch the floor top (z=0) halfway. EPS backoff stops
+        // 0.03125 short, so fraction = (50-EPS)/100.
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(0.0, 0.0, 50.0),
+            Vec3::new(0.0, 0.0, -50.0),
+        );
+        assert!(
+            (trace.fraction - 0.5).abs() < 0.001,
+            "fraction {}",
+            trace.fraction
+        );
+        assert!(
+            (trace.normal - Vec3::Z).length() < 1e-6,
+            "normal {:?}",
+            trace.normal
+        );
+        assert!(trace.end.z.abs() < 0.05, "end {:?}", trace.end);
+        assert!(!trace.startsolid && !trace.allsolid);
+
+        // Centre hull (engine-core PLAYER_STANDING): centre at
+        // z=86 is the same physical pose (bottom at z=50).
+        let trace = world.sweep(
+            Hull::PLAYER_STANDING,
+            Vec3::new(0.0, 0.0, 86.0),
+            Vec3::new(0.0, 0.0, -14.0),
+        );
+        assert!(
+            (trace.fraction - 0.5).abs() < 0.001,
+            "fraction {}",
+            trace.fraction
+        );
+        assert!(
+            (trace.normal - Vec3::Z).length() < 1e-6,
+            "normal {:?}",
+            trace.normal
+        );
+        assert!(trace.end.z - 36.0 < 0.05 && trace.end.z - 36.0 > -0.05);
+
+        // Point hull drops the point itself onto the floor.
+        let trace = world.sweep(
+            Hull::POINT,
+            Vec3::new(0.0, 0.0, 50.0),
+            Vec3::new(0.0, 0.0, -50.0),
+        );
+        assert!((trace.fraction - 0.5).abs() < 0.001);
+        assert!((trace.normal - Vec3::Z).length() < 1e-6);
+    }
+
+    #[test]
+    fn room_sweep_into_wall_open_space_and_startsolid() {
+        let world = room_world();
+        // Open space: short move inside the room is clear.
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(0.0, 0.0, 10.0),
+            Vec3::new(10.0, 0.0, 10.0),
+        );
+        assert_eq!(trace.fraction, 1.0);
+        assert_eq!(trace.normal, Vec3::ZERO);
+        assert!(!trace.startsolid && !trace.allsolid);
+        assert_eq!(trace.end, Vec3::new(10.0, 0.0, 10.0));
+
+        // Into the east wall: hull east face (feet.x + 16) reaches
+        // the wall face (x=64) at feet.x = 48, fraction 48/200.
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(0.0, 0.0, 10.0),
+            Vec3::new(200.0, 0.0, 10.0),
+        );
+        assert!(
+            (trace.fraction - 0.24).abs() < 0.001,
+            "fraction {}",
+            trace.fraction
+        );
+        assert!(
+            (trace.normal + Vec3::X).length() < 1e-6,
+            "normal {:?}",
+            trace.normal
+        );
+        assert!(!trace.startsolid);
+
+        // Starting embedded in the east wall: startsolid at 0,
+        // and allsolid for a zero-length sweep inside it.
+        let embedded = world.sweep(
+            feet_hull(),
+            Vec3::new(70.0, 0.0, 10.0),
+            Vec3::new(70.0, 0.0, 10.0),
+        );
+        assert_eq!(embedded.fraction, 0.0);
+        assert!(embedded.startsolid, "inside wall must be startsolid");
+        assert!(
+            embedded.allsolid,
+            "zero-length inside wall must be allsolid"
+        );
+
+        // Embedded but exiting the far side: still startsolid at
+        // 0, not allsolid.
+        let exiting = world.sweep(
+            feet_hull(),
+            Vec3::new(70.0, 0.0, 10.0),
+            Vec3::new(200.0, 0.0, 10.0),
+        );
+        assert_eq!(exiting.fraction, 0.0);
+        assert!(exiting.startsolid);
+        assert!(!exiting.allsolid);
+    }
+
+    #[test]
+    fn ledge_blocks_horizontally_and_lands_from_above() {
+        let v = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        // Floor with a 16-unit ledge/step on its east half.
+        let world = CollisionWorld::from_test_brushes(vec![
+            axis_box(v(-64.0, -64.0, -16.0), v(64.0, 64.0, 0.0), 0, 0),
+            axis_box(v(0.0, -64.0, 0.0), v(64.0, 64.0, 16.0), 0, 1),
+        ]);
+
+        // Horizontal sweep at floor level (feet exactly on the
+        // floor top) is blocked by the ledge face at x=0: hull
+        // east face reaches it at feet.x = -16, fraction 34/100.
+        // Resting on the floor must not read as startsolid.
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(-50.0, 0.0, 0.0),
+            Vec3::new(50.0, 0.0, 0.0),
+        );
+        assert!(!trace.startsolid, "grazing the floor is not startsolid");
+        assert!(
+            (trace.fraction - 0.34).abs() < 0.001,
+            "fraction {}",
+            trace.fraction
+        );
+        assert!(
+            (trace.normal + Vec3::X).length() < 1e-6,
+            "normal {:?}",
+            trace.normal
+        );
+
+        // From above the ledge the same hull lands on its top
+        // (z=16): fraction = (100-16)/184.
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(32.0, 0.0, 100.0),
+            Vec3::new(32.0, 0.0, -84.0),
+        );
+        assert!(
+            (trace.fraction - 84.0 / 184.0).abs() < 0.001,
+            "fraction {}",
+            trace.fraction
+        );
+        assert!((trace.normal - Vec3::Z).length() < 1e-6);
+        assert!((trace.end.z - 16.0).abs() < 0.05, "end {:?}", trace.end);
+
+        // Beside the ledge it lands on the floor instead.
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(-32.0, 0.0, 100.0),
+            Vec3::new(-32.0, 0.0, -100.0),
+        );
+        assert!((trace.fraction - 0.5).abs() < 0.001);
+        assert!((trace.normal - Vec3::Z).length() < 1e-6);
+        assert!(trace.end.z.abs() < 0.05);
+    }
+
+    #[test]
+    fn parallel_and_zero_length_sweeps() {
+        let world = room_world();
+        // Sliding along the floor (feet exactly on its top) is
+        // clear, not startsolid.
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(-40.0, 0.0, 0.0),
+            Vec3::new(40.0, 0.0, 0.0),
+        );
+        assert_eq!(trace.fraction, 1.0, "floor graze must be clear: {trace:?}");
+        assert!(!trace.startsolid);
+
+        // Straight down from resting contact hits at fraction ~0
+        // with the floor normal (not startsolid).
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, -10.0),
+        );
+        assert!(trace.fraction < 0.01, "fraction {}", trace.fraction);
+        assert!((trace.normal - Vec3::Z).length() < 1e-6);
+        assert!(!trace.startsolid);
+
+        // Empty world never blocks.
+        let empty = CollisionWorld::empty();
+        let trace = empty.sweep(feet_hull(), Vec3::ZERO, Vec3::new(100.0, 0.0, -100.0));
+        assert_eq!(trace.fraction, 1.0);
+        assert_eq!(trace.end, Vec3::new(100.0, 0.0, -100.0));
+    }
+
+    // ---------- synthetic BSP through from_bsp ----------
+
+    fn put_at(buf: &mut [u8], at: usize, bytes: &[u8]) {
+        buf[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn box_planes(mins: [f32; 3], maxs: [f32; 3]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut plane = |normal: [f32; 3], dist: f32| {
+            for c in normal {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+            out.extend_from_slice(&dist.to_le_bytes());
+            out.extend_from_slice(&0i32.to_le_bytes());
+        };
+        plane([1.0, 0.0, 0.0], maxs[0]);
+        plane([-1.0, 0.0, 0.0], -mins[0]);
+        plane([0.0, 1.0, 0.0], maxs[1]);
+        plane([0.0, -1.0, 0.0], -mins[1]);
+        plane([0.0, 0.0, 1.0], maxs[2]);
+        plane([0.0, 0.0, -1.0], -mins[2]);
+        out
+    }
+
+    /// Minimal BSP: model 0 = floor box brush, model 1 = door box
+    /// brush owned by a `func_door` at origin (100,0,0). Headnodes
+    /// point straight at leaves (-1 / -2) so no node records are
+    /// needed; leaf brushes are [0, 1].
+    fn synthetic_bsp() -> Vec<u8> {
+        let mut entities: Vec<u8> = b"{\n\"classname\" \"worldspawn\"\n}\n{\n\"classname\" \"func_door\"\n\"model\" \"*1\"\n\"origin\" \"100 0 0\"\n\"angles\" \"0 0 0\"\n}\n".to_vec();
+        while entities.len() % 4 != 0 {
+            entities.push(b'\n');
+        }
+        let mut planes = box_planes([-64.0, -64.0, -16.0], [64.0, 64.0, 0.0]);
+        planes.extend_from_slice(&box_planes([-8.0, -16.0, -16.0], [8.0, 16.0, 16.0]));
+        let mut leafbrushes = Vec::new();
+        for id in [0u16, 1] {
+            leafbrushes.extend_from_slice(&id.to_le_bytes());
+        }
+        let mut leaves = Vec::new();
+        for first in [0u16, 1] {
+            let mut rec = vec![0u8; 32];
+            put_at(&mut rec, 24, &first.to_le_bytes()); // firstleafbrush
+            put_at(&mut rec, 26, &1u16.to_le_bytes()); // numleafbrushes
+            leaves.extend_from_slice(&rec);
+        }
+        let mut brushes = Vec::new();
+        for firstside in [0i32, 6] {
+            brushes.extend_from_slice(&firstside.to_le_bytes());
+            brushes.extend_from_slice(&6i32.to_le_bytes());
+            brushes.extend_from_slice(&1i32.to_le_bytes()); // CONTENTS_SOLID
+        }
+        let mut sides = Vec::new();
+        for planenum in 0..12u16 {
+            sides.extend_from_slice(&planenum.to_le_bytes());
+            sides.extend_from_slice(&(-1i16).to_le_bytes()); // texinfo
+            sides.extend_from_slice(&(-1i16).to_le_bytes()); // dispinfo
+            sides.extend_from_slice(&0i16.to_le_bytes()); // bevel
+        }
+        let model = |mins: [f32; 3], maxs: [f32; 3], headnode: i32| {
+            let mut rec = vec![0u8; 48];
+            for (i, c) in mins.iter().enumerate() {
+                put_at(&mut rec, i * 4, &c.to_le_bytes());
+            }
+            for (i, c) in maxs.iter().enumerate() {
+                put_at(&mut rec, 12 + i * 4, &c.to_le_bytes());
+            }
+            put_at(&mut rec, 36, &headnode.to_le_bytes());
+            rec
+        };
+        let mut models = model([-64.0, -64.0, -16.0], [64.0, 64.0, 0.0], -1);
+        models.extend_from_slice(&model([-8.0, -16.0, -16.0], [8.0, 16.0, 16.0], -2));
+
+        let lumps: Vec<(usize, Vec<u8>)> = vec![
+            (asset_bsp::LUMP_ENTITIES, entities),
+            (asset_bsp::LUMP_PLANES, planes),
+            (asset_bsp::LUMP_LEAVES, leaves),
+            (asset_bsp::LUMP_LEAFBRUSHES, leafbrushes),
+            (asset_bsp::LUMP_BRUSHES, brushes),
+            (asset_bsp::LUMP_BRUSHSIDES, sides),
+            (asset_bsp::LUMP_MODELS, models),
+        ];
+        let total: usize = lumps.iter().map(|(_, b)| b.len()).sum();
+        let mut file = vec![0u8; asset_bsp::HEADER_SIZE + total];
+        file[0..4].copy_from_slice(b"VBSP");
+        file[4..8].copy_from_slice(&20i32.to_le_bytes());
+        let mut off = asset_bsp::HEADER_SIZE;
+        for (idx, bytes) in &lumps {
+            assert_eq!(off % 4, 0, "lump {idx} offset must stay 4-aligned");
+            let base = 8 + idx * 16;
+            put_at(&mut file, base, &(off as i32).to_le_bytes());
+            put_at(&mut file, base + 4, &(bytes.len() as i32).to_le_bytes());
+            if *idx == asset_bsp::LUMP_LEAVES {
+                put_at(&mut file, base + 8, &1i32.to_le_bytes()); // leaf v1 (32-byte records)
+            }
+            put_at(&mut file, off, bytes);
+            off += bytes.len();
+        }
+        file
+    }
+
+    #[test]
+    fn from_bsp_assigns_models_and_transforms_door() {
+        let bytes = synthetic_bsp();
+        let world = CollisionWorld::from_bytes(&bytes).expect("synthetic builds");
+        let stats = world.stats();
+        assert_eq!(stats.models, 2);
+        assert_eq!(stats.brushes_total, 2);
+        assert_eq!(stats.brushes_assigned, 2);
+        assert_eq!(stats.brushes_solid, 2);
+        assert_eq!(stats.brushes_skipped, 0);
+
+        // Point sweep into the transformed door: local x=8 face
+        // sits at world x=100-8=92 (west face), fraction ~92/200.
+        let trace = world.sweep(
+            Hull::POINT,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(200.0, 0.0, 0.0),
+        );
+        assert!(
+            (trace.fraction - 92.0 / 200.0).abs() < 0.001,
+            "fraction {}",
+            trace.fraction
+        );
+        assert!(
+            (trace.normal + Vec3::X).length() < 1e-6,
+            "normal {:?}",
+            trace.normal
+        );
+
+        // Feet hull lands on the model-0 floor.
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(0.0, 0.0, 50.0),
+            Vec3::new(0.0, 0.0, -50.0),
+        );
+        assert!((trace.fraction - 0.5).abs() < 0.001);
+        assert!((trace.normal - Vec3::Z).length() < 1e-6);
+
+        // And on top of the transformed door (top z=16) at x=100.
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(100.0, 0.0, 116.0),
+            Vec3::new(100.0, 0.0, -84.0),
+        );
+        assert!(
+            (trace.fraction - 0.5).abs() < 0.001,
+            "fraction {}",
+            trace.fraction
+        );
+        assert!((trace.normal - Vec3::Z).length() < 1e-6);
+        assert!((trace.end.z - 16.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn malformed_inputs_error_or_empty_never_panic() {
+        let bytes = synthetic_bsp();
+        // Truncated file cannot parse.
+        assert!(CollisionWorld::from_bytes(&bytes[..100]).is_err());
+        assert!(CollisionWorld::from_bytes(&[]).is_err());
+
+        // Brush lump length not a multiple of 12: typed BSP error.
+        let mut bad = bytes.clone();
+        let base = 8 + asset_bsp::LUMP_BRUSHES * 16;
+        bad[base + 4..base + 8].copy_from_slice(&13i32.to_le_bytes());
+        match CollisionWorld::from_bytes(&bad) {
+            Err(WorldError::Bsp(asset_bsp::BspError::InvalidLumpLength {
+                lump: asset_bsp::LUMP_BRUSHES,
+                length: 13,
+                record_size: 12,
+            })) => {}
+            other => panic!("expected typed InvalidLumpLength, got {other:?}"),
+        }
+
+        // Header-only BSP (all lumps empty): empty world, clear traces.
+        let mut empty = vec![0u8; asset_bsp::HEADER_SIZE];
+        empty[0..4].copy_from_slice(b"VBSP");
+        empty[4..8].copy_from_slice(&20i32.to_le_bytes());
+        let world = CollisionWorld::from_bytes(&empty).expect("empty bsp builds empty world");
+        assert!(world.is_empty());
+        assert_eq!(world.stats().brushes_solid, 0);
+        let trace = world.sweep(feet_hull(), Vec3::ZERO, Vec3::new(0.0, 0.0, -100.0));
+        assert_eq!(trace.fraction, 1.0);
+    }
+
+    // ---------- real HL2 content (HL2_DIR-gated) ----------
+
+    fn hl2_maps_dir() -> Option<std::path::PathBuf> {
+        let root = std::path::PathBuf::from(std::env::var_os("HL2_DIR")?);
+        [
+            root.join("hl2").join("maps"),
+            root.join("maps"),
+            root.clone(),
+        ]
+        .into_iter()
+        .find(|cand| cand.is_dir())
+    }
+
+    #[test]
+    fn hl2_trainstation_collision() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        let path = maps.join("d1_trainstation_01.bsp");
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return;
+        }
+        let bytes = std::fs::read(&path).expect("read trainstation");
+        let bsp = BspFile::parse(&bytes).expect("parse trainstation");
+        let models = bsp.models().expect("models").len();
+        let brushes_total = bsp.brushes().expect("brushes").len();
+        let planes_total = bsp.planes().expect("planes").len();
+
+        let build_start = std::time::Instant::now();
+        let world = CollisionWorld::from_bytes(&bytes).expect("collision world builds");
+        let build_elapsed = build_start.elapsed();
+        let stats = world.stats();
+        eprintln!(
+            "trainstation collision: build {:?}, models {}, brushes total {} assigned {} solid {} skipped {}, stored planes {} (lump planes {})",
+            build_elapsed,
+            stats.models,
+            stats.brushes_total,
+            stats.brushes_assigned,
+            stats.brushes_solid,
+            stats.brushes_skipped,
+            stats.planes,
+            planes_total
+        );
+        assert_eq!(stats.models, models);
+        assert_eq!(stats.brushes_total, brushes_total);
+        assert!(
+            stats.brushes_solid > 1000,
+            "solid brushes {}",
+            stats.brushes_solid
+        );
+
+        let entities = bsp.entities().expect("entities");
+        let spawn = entities
+            .iter()
+            .find(|e| e.classname() == Some("info_player_start"))
+            .expect("info_player_start present");
+        let origin = Vec3::from_array(spawn.origin().expect("spawn origin"));
+        let angles = spawn.angles().unwrap_or([0.0, 0.0, 0.0]);
+        let hull = feet_hull();
+
+        // Down 200 from spawn feet: must land on a floor.
+        let down_end = origin + Vec3::new(0.0, 0.0, -200.0);
+        let down = world.sweep(hull, origin, down_end);
+        eprintln!(
+            "down sweep: fraction {:.4} normal {:?} end {:?} startsolid {} allsolid {}",
+            down.fraction, down.normal, down.end, down.startsolid, down.allsolid
+        );
+        assert!(
+            down.fraction < 1.0,
+            "down sweep must hit the floor: {down:?}"
+        );
+        assert!(
+            !down.startsolid,
+            "spawn must not start inside solid: {down:?}"
+        );
+        assert!(
+            down.normal.z > 0.7,
+            "floor normal must point up: {:?}",
+            down.normal
+        );
+
+        // Forward 512 along spawn yaw: either clear, or a hit
+        // with a real surface normal.
+        let yaw = angles[1].to_radians();
+        let forward = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
+        let fwd_end = origin + forward * 512.0;
+        let fwd = world.sweep(hull, origin, fwd_end);
+        eprintln!(
+            "forward sweep (yaw {}): fraction {:.4} normal {:?} end {:?} startsolid {}",
+            angles[1], fwd.fraction, fwd.normal, fwd.end, fwd.startsolid
+        );
+        assert!(
+            (0.0..=1.0).contains(&fwd.fraction),
+            "fraction in range: {fwd:?}"
+        );
+        if fwd.fraction < 1.0 {
+            assert!(
+                fwd.normal.length() > 0.5,
+                "a hit must carry a surface normal: {fwd:?}"
+            );
+        }
+
+        // Timing: repeat both sweeps; linear candidate scan must
+        // stay cheap at trainstation brush counts.
+        let reps = 100;
+        let sweep_start = std::time::Instant::now();
+        for _ in 0..reps {
+            let _ = world.sweep(hull, origin, down_end);
+            let _ = world.sweep(hull, origin, fwd_end);
+        }
+        let per_sweep = sweep_start.elapsed() / (2 * reps);
+        eprintln!(
+            "sweep time: {:?} per sweep over {} solid brushes",
+            per_sweep, stats.brushes_solid
+        );
+    }
+}

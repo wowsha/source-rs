@@ -280,8 +280,7 @@ impl PlayerController {
                     last_trace = trace;
                 } else {
                     // Blocked horizontally: Source StepMove sequence.
-                    let (npos, nvel, ntrace) =
-                        step_move(world, hull, pos, vel, dt, trace);
+                    let (npos, nvel, ntrace) = step_move(world, hull, pos, vel, dt, trace);
                     pos = npos;
                     vel = nvel;
                     last_trace = ntrace;
@@ -342,11 +341,7 @@ fn hull_for(ducked: bool) -> Hull {
 }
 
 fn sanitize_scalar(v: f32) -> f32 {
-    if v.is_finite() {
-        v
-    } else {
-        0.0
-    }
+    if v.is_finite() { v } else { 0.0 }
 }
 
 fn sanitize_vec(v: Vec3) -> Vec3 {
@@ -393,12 +388,7 @@ fn categorize<W: CollisionQuery>(world: &W, hull: Hull, pos: Vec3, vel: Vec3) ->
     if vel.z > NON_JUMP_VELOCITY || !vel.z.is_finite() {
         return false;
     }
-    let trace = sweep_feet(
-        world,
-        hull,
-        pos,
-        pos - Vec3::Z * GROUND_PROBE_DISTANCE,
-    );
+    let trace = sweep_feet(world, hull, pos, pos - Vec3::Z * GROUND_PROBE_DISTANCE);
     trace.fraction < 1.0 && !trace.startsolid && trace.normal.z >= GROUND_NORMAL_Z
 }
 
@@ -503,9 +493,11 @@ fn try_player_move<W: CollisionQuery>(
         allsolid: false,
     };
     let mut planes = [Vec3::ZERO; MAX_SLIDE_BUMPS];
-    let mut num_planes = 0usize;
 
-    for _ in 0..MAX_SLIDE_BUMPS {
+    // Every iteration that reaches the clip adds exactly one plane and
+    // every other path breaks, so the bump index doubles as the plane
+    // count (planes are stored in iteration order).
+    for (bump, _) in (0..MAX_SLIDE_BUMPS).enumerate() {
         if cur_vel.length_squared() < 1e-12 {
             break;
         }
@@ -525,17 +517,12 @@ fn try_player_move<W: CollisionQuery>(
             floor_hit = true;
         }
         time_left -= time_left * trace.fraction;
-        if num_planes >= MAX_SLIDE_BUMPS {
-            cur_vel = Vec3::ZERO;
-            break;
-        }
-        planes[num_planes] = trace.normal;
-        num_planes += 1;
+        planes[bump] = trace.normal;
         // Clip against every plane collected (Source iterates the set;
         // the crease/cross-product special case collapses to the
         // dot(primal) <= 0 stop below).
         let mut clipped = cur_vel;
-        for plane in &planes[..num_planes] {
+        for plane in &planes[..=bump] {
             clipped = clip_velocity(clipped, *plane);
         }
         if clipped.dot(primal) <= 0.0 {
@@ -796,32 +783,74 @@ mod tests {
         let world = floor_world();
         // Normal 190: 2 s of full forward from rest ends within ±2.
         let mut c = PlayerController::new(Vec3::ZERO);
-        run(&mut c, &MoveInput { forward: 1.0, ..Default::default() }, 240, &world);
+        run(
+            &mut c,
+            &MoveInput {
+                forward: 1.0,
+                ..Default::default()
+            },
+            240,
+            &world,
+        );
         let v190 = speed2d(&c);
         assert!((v190 - 190.0).abs() <= 2.0, "normal cruise {v190}");
         assert!(c.state.on_ground, "still grounded on flat floor");
-        assert!(c.state.position.z.abs() < 0.01, "no z drift: {}", c.state.position.z);
+        assert!(
+            c.state.position.z.abs() < 0.01,
+            "no z drift: {}",
+            c.state.position.z
+        );
         // Friction stop from cruise: plausible distance (~35 u predicted:
         // exponential to 100 u/s then linear at 400 u/s^2), ends at rest.
         let release_x = c.state.position.x;
         run(&mut c, &MoveInput::default(), 240, &world);
         let stop_dist = c.state.position.x - release_x;
         assert!(speed2d(&c) < 1.0, "stopped, speed {}", speed2d(&c));
-        eprintln!("MEASURED v190={v190} stop_dist={stop_dist}");
         assert!(
             (15.0..=80.0).contains(&stop_dist),
             "stop distance {stop_dist} (predicted ~35)"
         );
         // Walk tier 150 and sprint tier 320.
         let mut cw = PlayerController::new(Vec3::ZERO);
-        run(&mut cw, &MoveInput { forward: 1.0, walk: true, ..Default::default() }, 240, &world);
+        run(
+            &mut cw,
+            &MoveInput {
+                forward: 1.0,
+                walk: true,
+                ..Default::default()
+            },
+            240,
+            &world,
+        );
         assert!((speed2d(&cw) - 150.0).abs() <= 2.0, "walk {}", speed2d(&cw));
         let mut cs = PlayerController::new(Vec3::ZERO);
-        run(&mut cs, &MoveInput { forward: 1.0, sprint: true, ..Default::default() }, 240, &world);
-        assert!((speed2d(&cs) - 320.0).abs() <= 2.0, "sprint {}", speed2d(&cs));
+        run(
+            &mut cs,
+            &MoveInput {
+                forward: 1.0,
+                sprint: true,
+                ..Default::default()
+            },
+            240,
+            &world,
+        );
+        assert!(
+            (speed2d(&cs) - 320.0).abs() <= 2.0,
+            "sprint {}",
+            speed2d(&cs)
+        );
         // Ducked ground cruise: tier/3 crop (SDK), NOT half.
         let mut cd = PlayerController::new(Vec3::ZERO);
-        run(&mut cd, &MoveInput { forward: 1.0, crouch: true, ..Default::default() }, 240, &world);
+        run(
+            &mut cd,
+            &MoveInput {
+                forward: 1.0,
+                crouch: true,
+                ..Default::default()
+            },
+            240,
+            &world,
+        );
         let vduck = speed2d(&cd);
         assert!((vduck - 190.0 / 3.0).abs() <= 2.0, "duck cruise {vduck}");
         assert!(cd.state.ducked);
@@ -833,11 +862,13 @@ mod tests {
         let mut c = PlayerController::new(Vec3::ZERO);
         let mut apex = 0.0f32;
         for i in 0..120 {
-            let input = MoveInput { jump: i == 0, ..Default::default() };
+            let input = MoveInput {
+                jump: i == 0,
+                ..Default::default()
+            };
             c.step(&input, DT, &world);
             apex = apex.max(c.state.position.z);
         }
-        eprintln!("MEASURED apex={apex}");
         assert!(
             (20.5..=21.5).contains(&apex),
             "standing jump apex {apex} (expect ~20.7 discrete / 21 nominal)"
@@ -855,12 +886,31 @@ mod tests {
     fn running_jump_boost_launches_to_285() {
         let world = floor_world();
         let mut c = PlayerController::new(Vec3::ZERO);
-        run(&mut c, &MoveInput { forward: 1.0, ..Default::default() }, 240, &world);
+        run(
+            &mut c,
+            &MoveInput {
+                forward: 1.0,
+                ..Default::default()
+            },
+            240,
+            &world,
+        );
         assert!((speed2d(&c) - 190.0).abs() <= 2.0);
-        c.step(&MoveInput { forward: 1.0, jump: true, ..Default::default() }, DT, &world);
+        c.step(
+            &MoveInput {
+                forward: 1.0,
+                jump: true,
+                ..Default::default()
+            },
+            DT,
+            &world,
+        );
         assert!(!c.state.on_ground, "jump left the ground");
         let v = speed2d(&c);
-        assert!((v - 285.0).abs() <= 3.0, "boosted launch speed {v} (190 + 50%)");
+        assert!(
+            (v - 285.0).abs() <= 3.0,
+            "boosted launch speed {v} (190 + 50%)"
+        );
     }
 
     #[test]
@@ -877,7 +927,14 @@ mod tests {
         for step in 0..10 {
             let vang = c.state.velocity.y.atan2(c.state.velocity.x).to_degrees();
             c.yaw = vang + 90.0;
-            c.step(&MoveInput { forward: 1.0, ..Default::default() }, DT, &world);
+            c.step(
+                &MoveInput {
+                    forward: 1.0,
+                    ..Default::default()
+                },
+                DT,
+                &world,
+            );
             let v = speed2d(&c);
             assert!(v > prev, "step {step}: speed {prev} -> {v} must increase");
             if step == 0 {
@@ -889,7 +946,6 @@ mod tests {
             }
             prev = v;
         }
-        eprintln!("MEASURED strafe10={prev}");
         assert!(prev > 194.0, "10 strafe steps: {prev} (expect ~196.5)");
     }
 
@@ -897,14 +953,25 @@ mod tests {
     fn step_up_16_traversed_20_blocked() {
         fn ledge_world(top: f32) -> BoxWorld {
             BoxWorld::new(&[
-                (Vec3::new(-2000.0, -2000.0, -100.0), Vec3::new(2000.0, 2000.0, 0.0)),
+                (
+                    Vec3::new(-2000.0, -2000.0, -100.0),
+                    Vec3::new(2000.0, 2000.0, 0.0),
+                ),
                 (Vec3::new(0.0, -1000.0, 0.0), Vec3::new(2000.0, 1000.0, top)),
             ])
         }
         // 16 u ledge (< 18 step): walked onto and along the top.
         let world = ledge_world(16.0);
         let mut c = PlayerController::new(Vec3::new(-120.0, 0.0, 0.0));
-        run(&mut c, &MoveInput { forward: 1.0, ..Default::default() }, 300, &world);
+        run(
+            &mut c,
+            &MoveInput {
+                forward: 1.0,
+                ..Default::default()
+            },
+            300,
+            &world,
+        );
         assert!(c.state.position.x > 100.0, "x={}", c.state.position.x);
         assert!(
             (c.state.position.z - 16.0).abs() <= 0.6,
@@ -914,7 +981,15 @@ mod tests {
         // 20 u ledge (> 18 step): blocked at the face, feet stay at 0.
         let world = ledge_world(20.0);
         let mut c = PlayerController::new(Vec3::new(-120.0, 0.0, 0.0));
-        run(&mut c, &MoveInput { forward: 1.0, ..Default::default() }, 300, &world);
+        run(
+            &mut c,
+            &MoveInput {
+                forward: 1.0,
+                ..Default::default()
+            },
+            300,
+            &world,
+        );
         assert!(
             c.state.position.x + 16.0 <= 0.5,
             "hull face must not pass ledge face: x={}",
@@ -926,12 +1001,26 @@ mod tests {
     #[test]
     fn wall_slide_stops_at_surface_and_preserves_tangent() {
         let world = BoxWorld::new(&[
-            (Vec3::new(-2000.0, -2000.0, -100.0), Vec3::new(2000.0, 2000.0, 0.0)),
-            (Vec3::new(100.0, -2000.0, 0.0), Vec3::new(300.0, 2000.0, 300.0)),
+            (
+                Vec3::new(-2000.0, -2000.0, -100.0),
+                Vec3::new(2000.0, 2000.0, 0.0),
+            ),
+            (
+                Vec3::new(100.0, -2000.0, 0.0),
+                Vec3::new(300.0, 2000.0, 300.0),
+            ),
         ]);
         let mut c = PlayerController::new(Vec3::new(-100.0, -100.0, 0.0));
         c.yaw = 45.0; // diagonal into the +X wall
-        run(&mut c, &MoveInput { forward: 1.0, ..Default::default() }, 240, &world);
+        run(
+            &mut c,
+            &MoveInput {
+                forward: 1.0,
+                ..Default::default()
+            },
+            240,
+            &world,
+        );
         assert!(
             c.state.position.x + 16.0 <= 100.5,
             "no penetration: x={}",
@@ -942,26 +1031,47 @@ mod tests {
             "reached the wall face: x={}",
             c.state.position.x
         );
-        assert!(c.state.position.y > 50.0, "slid along wall: y={}", c.state.position.y);
+        assert!(
+            c.state.position.y > 50.0,
+            "slid along wall: y={}",
+            c.state.position.y
+        );
         assert!(
             c.state.velocity.x.abs() < 5.0,
             "normal velocity zeroed: vx={}",
             c.state.velocity.x
         );
-        assert!(c.state.velocity.y > 50.0, "tangent preserved: vy={}", c.state.velocity.y);
+        assert!(
+            c.state.velocity.y > 50.0,
+            "tangent preserved: vy={}",
+            c.state.velocity.y
+        );
     }
 
     #[test]
     fn ceiling_clamps_jump() {
         // Standing hull top is 72; ceiling underside at 80 leaves 8 u.
         let world = BoxWorld::new(&[
-            (Vec3::new(-2000.0, -2000.0, -100.0), Vec3::new(2000.0, 2000.0, 0.0)),
-            (Vec3::new(-500.0, -500.0, 80.0), Vec3::new(500.0, 500.0, 200.0)),
+            (
+                Vec3::new(-2000.0, -2000.0, -100.0),
+                Vec3::new(2000.0, 2000.0, 0.0),
+            ),
+            (
+                Vec3::new(-500.0, -500.0, 80.0),
+                Vec3::new(500.0, 500.0, 200.0),
+            ),
         ]);
         let mut c = PlayerController::new(Vec3::ZERO);
         let mut apex = 0.0f32;
         for i in 0..120 {
-            c.step(&MoveInput { jump: i == 0, ..Default::default() }, DT, &world);
+            c.step(
+                &MoveInput {
+                    jump: i == 0,
+                    ..Default::default()
+                },
+                DT,
+                &world,
+            );
             apex = apex.max(c.state.position.z);
         }
         assert!(
@@ -975,8 +1085,14 @@ mod tests {
     fn duck_under_low_ceiling_and_stand_in_open() {
         // 40 u tunnel: ducked hull (36) fits, standing (72) does not.
         let tunnel = BoxWorld::new(&[
-            (Vec3::new(-500.0, -500.0, -100.0), Vec3::new(500.0, 500.0, 0.0)),
-            (Vec3::new(-500.0, -500.0, 40.0), Vec3::new(500.0, 500.0, 200.0)),
+            (
+                Vec3::new(-500.0, -500.0, -100.0),
+                Vec3::new(500.0, 500.0, 0.0),
+            ),
+            (
+                Vec3::new(-500.0, -500.0, 40.0),
+                Vec3::new(500.0, 500.0, 200.0),
+            ),
         ]);
         let mut c = PlayerController::new(Vec3::ZERO);
         c.state.ducked = true;
@@ -987,7 +1103,15 @@ mod tests {
         // Open floor: duck then release -> stands, eye back to 64.
         let world = floor_world();
         let mut c = PlayerController::new(Vec3::ZERO);
-        run(&mut c, &MoveInput { crouch: true, ..Default::default() }, 5, &world);
+        run(
+            &mut c,
+            &MoveInput {
+                crouch: true,
+                ..Default::default()
+            },
+            5,
+            &world,
+        );
         assert!(c.state.ducked);
         assert!((c.state.eye_position().z - 28.0).abs() <= 0.01);
         run(&mut c, &MoveInput::default(), 5, &world);
@@ -1039,11 +1163,33 @@ mod tests {
         let world = floor_world();
         let mut c = PlayerController::new(Vec3::ZERO);
         let pos0 = c.state.position;
-        c.step(&MoveInput { forward: 1.0, jump: true, ..Default::default() }, 0.0, &world);
+        c.step(
+            &MoveInput {
+                forward: 1.0,
+                jump: true,
+                ..Default::default()
+            },
+            0.0,
+            &world,
+        );
         assert_eq!(c.state.position, pos0, "zero dt must not move");
-        c.step(&MoveInput { forward: f32::NAN, ..Default::default() }, DT, &world);
+        c.step(
+            &MoveInput {
+                forward: f32::NAN,
+                ..Default::default()
+            },
+            DT,
+            &world,
+        );
         assert!(c.state.position.is_finite() && c.state.velocity.is_finite());
-        c.step(&MoveInput { forward: 1.0, ..Default::default() }, f32::NAN, &world);
+        c.step(
+            &MoveInput {
+                forward: 1.0,
+                ..Default::default()
+            },
+            f32::NAN,
+            &world,
+        );
         assert!(c.state.position.is_finite() && c.state.velocity.is_finite());
         c.look(f32::NAN, f32::INFINITY);
         assert!(c.yaw.is_finite() && c.pitch.is_finite());

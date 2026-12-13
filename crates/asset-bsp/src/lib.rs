@@ -2349,7 +2349,7 @@ mod tests {
         put_i32(&mut brush, 2); // firstside
         put_i32(&mut brush, 3); // numsides
         put_i32(&mut brush, 1); // contents SOLID
-        let mut brushside = |planenum: u16, texinfo: i16, dispinfo: i16, bevel: i16| {
+        let brushside = |planenum: u16, texinfo: i16, dispinfo: i16, bevel: i16| {
             let mut rec = Vec::with_capacity(8);
             rec.extend_from_slice(&planenum.to_le_bytes());
             rec.extend_from_slice(&texinfo.to_le_bytes());
@@ -2459,7 +2459,10 @@ mod tests {
         let bsp = BspFile::parse(&bytes).expect("parseable container");
         assert!(matches!(
             bsp.leaves(),
-            Err(BspError::InvalidLumpData { lump: LUMP_LEAVES, .. })
+            Err(BspError::InvalidLumpData {
+                lump: LUMP_LEAVES,
+                ..
+            })
         ));
         let mut bytes = vec![0u8; HEADER_SIZE + 33];
         bytes[0..4].copy_from_slice(b"VBSP");
