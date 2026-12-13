@@ -101,6 +101,51 @@
 //! skipped and counted in `detail_model_skipped` (MDL loading is
 //! outside this crate's geometry builder), as are shape types 2/3.
 //!
+//! M7 scope notes — sky/fog/water/overlays (`docs/WORLD.md` §7–§10):
+//! - **2D sky**: `RenderScene.sky` carries the worldspawn `skyname`
+//!   (with any `_hdr` suffix stripped) as `material_base`, a
+//!   `sky_camera` origin/scale when present, and `faces = [None; 6]`
+//!   for the asset layer to resolve; a missing `skyname` with no
+//!   `sky_camera` leaves `sky = None`. **3D sky geometry is not
+//!   extracted** (`SkyDesc.chunks` stays empty): the cheap leaf
+//!   signals do not identify the sealed sky region — `LEAF_FLAGS_SKY`
+//!   marks leaves whose PVS merely *contains* sky (most outdoor
+//!   leaves; 6899 faces in `d1_canals_01`), and the `sky_camera`
+//!   leaf's own PVS cluster covers one leaf, not the skybox volume —
+//!   so a correct extraction needs a sealed-component partition of
+//!   the leaf graph, deferred. Skybox-shell faces
+//!   (`SURF_SKY`/`tools/toolsskybox`) still emit in the main chunks
+//!   (behaviour unchanged; moving them would break the drift-free
+//!   model-0 counts).
+//! - **Fog**: the selected `env_fog_controller` populates
+//!   `RenderScene.fog` (master spawnflag wins, else first enabled,
+//!   else `None`; colour normalised to 0..1). `env_tonemap_controller`
+//!   / `color_correction` presence is noted only (logged, not applied).
+//! - **Water**: faces tag as [`SurfaceKind::Water`] when any of: the
+//!   brush entity is `func_water_analog`; texinfo flags carry
+//!   `SURF_WATER` (0x20 per the M7 brief; the SDK names 0x20
+//!   `SURF_NOPORTAL` and shipped HL2 sets it on no faces — verified
+//!   0 in `d1_canals_01`/`d1_trainstation_01`) or `SURF_WARP` (0x08,
+//!   which VBSP sets exactly on `%compileWater` materials, SDK
+//!   `textures.cpp`); or the resolved material name contains
+//!   `water`. The material *shader* family (`Water`/`Refract` VMTs)
+//!   is not visible at this layer (no VMT access in the world
+//!   builder), so name/flag/classname heuristics are the detection;
+//!   the chunk key includes the surface kind so water and opaque
+//!   faces sharing a material never merge. Underwater detection is
+//!   out of scope.
+//! - **Overlays** (lump 45): each referenced face polygon is
+//!   projected into overlay basis space (`dot(v-origin, basisU/V)`,
+//!   basis decoded from the packed `uv_points` per the SDK/noclip
+//!   encoding), Sutherland–Hodgman clipped to the overlay rect
+//!   (opposite corners `uv_points[0]`/`[2]`), and emitted as its own
+//!   translucent chunk (material from the overlay's texinfo, falling
+//!   back to each face's material; overlay UVs from `flU`/`flV`;
+//!   no lightmap). Displacement faces use their flat walk polygon
+//!   (may sink under the grid on bumpy ground — `docs/WORLD.md` §7.2
+//!   v1 policy). Bad face indexes, zero counts and degenerate
+//!   basis/rect/UV data skip the face/overlay, never abort the map.
+//!
 //! A face whose
 //! texinfo/texdata/name chain does not resolve (out-of-range index,
 //! empty lumps, bad name) still emits geometry under a synthetic
@@ -110,8 +155,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use asset_bsp::{BspFile, CDispTri, CDispVert, DDispInfo, DFace, DModel, DetailProps, EntityEntry};
-use engine_core::scene::{MeshChunk, RenderScene, SurfaceKind};
+use asset_bsp::{
+    BspFile, CDispTri, CDispVert, DDispInfo, DFace, DModel, DOVerlay, DetailProps, EntityEntry,
+};
+use engine_core::scene::{FogParams, MeshChunk, RenderScene, SkyDesc, SurfaceKind};
 use glam::{Mat4, Vec3};
 
 use crate::WorldError;
@@ -162,6 +209,14 @@ use crate::transform::entity_transform;
 /// `func_areaportal` models that produce no visible geometry.
 /// Entities whose `model` does not start with `*` (`.mdl` paths,
 /// sprites) are not brush candidates and never count here.
+///
+/// M7 counts: `water_faces` / `water_triangles` count the faces /
+/// emitted triangles tagged [`SurfaceKind::Water`] (a subset of
+/// `faces` / `triangles`); `overlays` is the number of lump-45
+/// overlays that emitted at least one triangle and `overlay_tris`
+/// the triangles they emitted (also subsets — `triangles` is the
+/// scene total, so model-0 triangles =
+/// `triangles - brush_triangles - detail_triangles - overlay_tris`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WorldStats {
     pub faces: usize,
@@ -182,6 +237,10 @@ pub struct WorldStats {
     pub detail_triangles: usize,
     pub detail_model_skipped: usize,
     pub detail_skipped: usize,
+    pub water_faces: usize,
+    pub water_triangles: usize,
+    pub overlays: usize,
+    pub overlay_tris: usize,
 }
 
 /// Deterministic flat colour for a material name, each channel in
@@ -221,6 +280,78 @@ fn fallback_material_name(texinfo_index: i32) -> String {
     format!("texinfo/{texinfo_index}")
 }
 
+/// Texinfo flag bit the M7 brief names `SURF_WATER` (0x20). Honest
+/// caveat (module docs): SDK 2013 `bspflags.h` calls 0x20
+/// `SURF_NOPORTAL`, and shipped HL2 water texinfos do not set it
+/// (0 faces in the surveyed canals/trainstation maps set 0x20 at
+/// all) — the name heuristic and `SURF_WARP` below are what
+/// actually identify shipped water. The bit is still honoured as
+/// specified so brief-conformant content tags correctly.
+const SURF_WATER_BRIEF: i32 = 0x20;
+/// `SURF_WARP` (SDK `bspflags.h`): VBSP sets it (with `SURF_NOSHADOWS`
+/// / `SURF_NODECALS`) on every `%compileWater` material, which in
+/// shipped HL2 is exactly the `Water`-shader surface set
+/// (`d1_canals_01`: the same 26 faces carry `0x8` and a `water`
+/// material name).
+const SURF_WARP: i32 = 0x08;
+
+/// Chunk-map key component for the surface kind (the scene's
+/// [`SurfaceKind`] has no `Ord`): opaque chunks sort before water
+/// chunks of the same `(material, lightmap_page)`, and the two
+/// never merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ChunkSurface {
+    Opaque,
+    Water,
+}
+
+impl From<SurfaceKind> for ChunkSurface {
+    fn from(surface: SurfaceKind) -> Self {
+        match surface {
+            SurfaceKind::Opaque => ChunkSurface::Opaque,
+            SurfaceKind::Water => ChunkSurface::Water,
+        }
+    }
+}
+
+/// Whether a normalized material name indicates water. The world
+/// builder has no VMT access, so the `Water`/`Refract` *shader*
+/// family cannot be read here; shipped HL2 water materials are
+/// named `water/...` or contain a `water` token
+/// (`nature/water_canals_city_beneath`, plus its synthetic cubemap
+/// copy `maps/<map>/nature/water_canals_city_<x>_<y>_<z>`), which
+/// is the load-bearing heuristic. Substring match on the
+/// already-lowercased name; false positives would need a texture
+/// with `water` in its name that is not a water surface.
+fn material_name_indicates_water(material: &str) -> bool {
+    material.contains("water")
+}
+
+/// Surface kind for one face (module docs list the signals):
+/// `func_water_analog` brush models are water wholesale; otherwise
+/// texinfo water flags or a water-indicating material name tag the
+/// face. `translucent` stays `false` for water chunks — the
+/// surface kind is the routing signal for the renderer's water
+/// pass.
+fn face_surface_kind(
+    resolved: Option<&ResolvedTexInfo>,
+    material: &str,
+    is_water_brush: bool,
+) -> SurfaceKind {
+    if is_water_brush {
+        return SurfaceKind::Water;
+    }
+    if let Some(resolved) = resolved {
+        if resolved.flags & (SURF_WATER_BRIEF | SURF_WARP) != 0 {
+            return SurfaceKind::Water;
+        }
+    }
+    if material_name_indicates_water(material) {
+        return SurfaceKind::Water;
+    }
+    SurfaceKind::Opaque
+}
+
 /// One texinfo resolved through its texdata record: grouping material,
 /// texture axes, and texdata dimensions (0 when the texdata record is
 /// missing/invalid, which forces the per-component UV fallback).
@@ -230,6 +361,9 @@ struct ResolvedTexInfo {
     texture_t: [f32; 4],
     lightmap_s: [f32; 4],
     lightmap_t: [f32; 4],
+    /// Raw `texinfo_t.flags` (`SURF_*` bits; water detection, see
+    /// [`face_surface_kind`]).
+    flags: i32,
     width: i32,
     height: i32,
 }
@@ -257,6 +391,7 @@ fn resolve_texinfos(
                 texture_t: texinfo.texture_t(),
                 lightmap_s: texinfo.lightmap_s(),
                 lightmap_t: texinfo.lightmap_t(),
+                flags: texinfo.flags,
                 width: texdata.map_or(0, |td| td.width),
                 height: texdata.map_or(0, |td| td.height),
             }
@@ -296,9 +431,12 @@ fn geometry_error(message: String) -> WorldError {
 
 /// One brush entity's spawn placement: model index plus the
 /// `T(origin)·R(angles)` transform applied to its local verts.
-struct BrushPlacement {
-    model_index: usize,
-    transform: Mat4,
+pub(crate) struct BrushPlacement {
+    pub(crate) model_index: usize,
+    pub(crate) transform: Mat4,
+    /// `func_water_analog`: every face of this model is water
+    /// regardless of material/flags (M7, module docs).
+    pub(crate) is_water: bool,
 }
 
 /// Parse a brush-model reference `"*<n>"`. Anything else (studio
@@ -354,7 +492,7 @@ fn finite_or_zero(v: [f32; 3]) -> [f32; 3] {
 /// other mapped class render at spawn pose; only `prop_*` (studio
 /// models) and geometry-less `func_breakable_surf` /
 /// `func_areaportal` are skipped.
-fn brush_placements(
+pub(crate) fn brush_placements(
     entities: &[EntityEntry],
     models: &[DModel],
     faces: &[DFace],
@@ -403,6 +541,7 @@ fn brush_placements(
         placements.push(BrushPlacement {
             model_index,
             transform: entity_transform(origin, angles),
+            is_water: classname == "func_water_analog",
         });
         placed.insert(model_index);
     }
@@ -415,11 +554,11 @@ fn brush_placements(
 /// texinfo UVs), grid fractions `(tx, ty)` per vertex (for lightmap
 /// UVs), and local triangle indices (grid space, before the chunk
 /// base offset; REMOVE-tagged triangles already filtered out).
-struct DispGrid {
-    positions: Vec<[f32; 3]>,
-    base_positions: Vec<[f32; 3]>,
-    fractions: Vec<[f32; 2]>,
-    indices: Vec<[u32; 3]>,
+pub(crate) struct DispGrid {
+    pub(crate) positions: Vec<[f32; 3]>,
+    pub(crate) base_positions: Vec<[f32; 3]>,
+    pub(crate) fractions: Vec<[f32; 2]>,
+    pub(crate) indices: Vec<[u32; 3]>,
 }
 
 /// Build the displacement grid replacing one quad face.
@@ -448,7 +587,7 @@ struct DispGrid {
 /// dispinfo index itself, non-quad face, non-finite displacement
 /// data or result) is a typed [`WorldError::Geometry`] naming the
 /// face — never a panic, never a silently flat face.
-fn displacement_grid(
+pub(crate) fn displacement_grid(
     face_index: usize,
     info: &DDispInfo,
     corners: &[[f32; 3]],
@@ -610,6 +749,180 @@ fn detail_material_for(entities: &[EntityEntry]) -> String {
     "detail/detailsprites".to_string()
 }
 
+/// Finite `f32` entity key (`None` when missing/unparseable; NaN/inf
+/// spellings the parser accepts are rejected so they cannot poison
+/// fog/sky values).
+fn entity_f32(entity: &EntityEntry, key: &str) -> Option<f32> {
+    entity
+        .get_str(key)
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+}
+
+/// `i32` entity key as `f32`-tolerant parse (spawnflags/fogenable are
+/// authored as plain integers; `"1.0"` spellings parse too).
+fn entity_i32(entity: &EntityEntry, key: &str) -> Option<i32> {
+    entity
+        .get_str(key)
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v as i32)
+}
+
+/// `fogcolor` ("r g b") normalized to 0..1: components authored
+/// above 1 are the shipped 0..255 form and scale by 1/255; values
+/// already in 0..1 pass through. Missing/malformed/non-finite data
+/// falls back to white (noclip's `vmtParseColor` default) with any
+/// parseable leading components kept. fogcolor2/fogdir/fogblend
+/// (sky blending) are not represented in [`FogParams`].
+fn fog_color(entity: &EntityEntry) -> [f32; 3] {
+    let mut color = [1.0f32; 3];
+    let Some(raw) = entity.get_str("fogcolor") else {
+        return color;
+    };
+    let values: Vec<f32> = raw
+        .split_whitespace()
+        .filter_map(|t| t.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
+        .collect();
+    for (slot, value) in color.iter_mut().zip(values.iter()) {
+        *slot = *value;
+    }
+    let scale = if values.iter().any(|v| *v > 1.0) {
+        1.0 / 255.0
+    } else {
+        1.0
+    };
+    for component in color.iter_mut() {
+        *component = (*component * scale).clamp(0.0, 1.0);
+    }
+    color
+}
+
+/// Selected fog state from `env_fog_controller` entities (M7): the
+/// first master controller (spawnflags bit 0) wins regardless of
+/// its enable flag (its `fogenable` lands in
+/// [`FogParams::enabled`]); else the first enabled controller;
+/// else `None` (no controllers, or all disabled and none master).
+/// `fogenable` defaults to 1 (enabled) when the key is absent —
+/// shipped controllers variously omit it, set `"0"` (inactive
+/// alternates) or `"1"`. `fogmaxdensity` defaults to 1.0, distances
+/// to 0.0. This is load-time selection only: per-area switching
+/// (`fog_volume`, `setfogcontroller` inputs) is later work.
+fn env_fog(entities: &[EntityEntry]) -> Option<FogParams> {
+    let mut master: Option<FogParams> = None;
+    let mut first_enabled: Option<FogParams> = None;
+    for entity in entities {
+        let is_fog = entity
+            .classname()
+            .is_some_and(|c| c.trim().eq_ignore_ascii_case("env_fog_controller"));
+        if !is_fog {
+            continue;
+        }
+        let enabled = entity_i32(entity, "fogenable") != Some(0);
+        let params = FogParams {
+            enabled,
+            color: fog_color(entity),
+            start: entity_f32(entity, "fogstart").unwrap_or(0.0),
+            end: entity_f32(entity, "fogend").unwrap_or(0.0),
+            max_density: entity_f32(entity, "fogmaxdensity").unwrap_or(1.0),
+        };
+        let is_master = entity_i32(entity, "spawnflags").is_some_and(|f| f & 0x01 != 0);
+        if is_master && master.is_none() {
+            master = Some(params);
+        }
+        if enabled && first_enabled.is_none() {
+            first_enabled = Some(params);
+        }
+    }
+    master.or(first_enabled)
+}
+
+/// Whether `classname` matches (case-insensitive, trimmed).
+fn entity_is(entity: &EntityEntry, classname: &str) -> bool {
+    entity
+        .classname()
+        .is_some_and(|c| c.trim().eq_ignore_ascii_case(classname))
+}
+
+/// 2D sky descriptor from worldspawn `skyname` plus the first
+/// `sky_camera` (M7 task 1): `material_base` is the skyname with
+/// any `_hdr` suffix stripped (`sky_day01_01_hdr` ->
+/// `sky_day01_01`; face textures
+/// `skybox/<base>{rt,lf,bk,ft,up,dn}` are the asset layer's to
+/// resolve, hence `faces = [None; 6]`). `scale` is
+/// `1 / sky_camera.scale` (shipped value 16, so 1/16; a missing or
+/// bad key also defaults to 1/16) and `camera` its origin (world
+/// origin when no `sky_camera`). Returns `None` only when neither
+/// a usable `skyname` nor a `sky_camera` exists. `chunks` stays
+/// empty — 3D skybox extraction is not implemented (module docs
+/// explain why the cheap leaf signals cannot identify it).
+fn sky_desc(entities: &[EntityEntry]) -> Option<SkyDesc> {
+    let mut material_base: Option<String> = None;
+    for entity in entities {
+        if !entity_is(entity, "worldspawn") {
+            continue;
+        }
+        if let Some(raw) = entity.get_str("skyname") {
+            let trimmed = raw.trim();
+            let base = trimmed.strip_suffix("_hdr").unwrap_or(trimmed);
+            if !base.is_empty() {
+                material_base = Some(base.to_string());
+            }
+        }
+        break;
+    }
+    let mut camera = [0.0f32; 3];
+    let mut scale = 1.0f32 / 16.0;
+    let mut has_sky_camera = false;
+    for entity in entities {
+        if !entity_is(entity, "sky_camera") {
+            continue;
+        }
+        has_sky_camera = true;
+        camera = finite_or_zero(entity.origin().unwrap_or([0.0, 0.0, 0.0]));
+        if let Some(s) = entity_f32(entity, "scale") {
+            if s > 0.0 {
+                scale = 1.0 / s;
+            }
+        }
+        break;
+    }
+    if material_base.is_none() && !has_sky_camera {
+        return None;
+    }
+    Some(SkyDesc {
+        material_base: material_base.unwrap_or_default(),
+        faces: [None; 6],
+        scale,
+        camera,
+        chunks: Vec::new(),
+    })
+}
+
+/// Presence-only env controllers (M7 task 2): `env_tonemap_controller`
+/// and `color_correction` are detected and logged here; applying
+/// tonemap state / a correction LUT is renderer work (no fields for
+/// either exist in `RenderScene` yet). Returns
+/// `(tonemap_count, color_correction_count)`.
+fn note_env_controllers(entities: &[EntityEntry]) -> (usize, usize) {
+    let tonemap = entities
+        .iter()
+        .filter(|e| entity_is(e, "env_tonemap_controller"))
+        .count();
+    let correction = entities
+        .iter()
+        .filter(|e| entity_is(e, "color_correction"))
+        .count();
+    if tonemap > 0 || correction > 0 {
+        eprintln!(
+            "engine-world: env_tonemap_controller x{tonemap}, color_correction \
+             x{correction} present; presence only in M7 world half \
+             (tonemap/LUT application is renderer work)"
+        );
+    }
+    (tonemap, correction)
+}
+
 /// Emit `prpd` sprite records as one upright yaw-free quad chunk
 /// (see module docs for the v1 billboard convention), updating the
 /// `detail_*` counters in `stats` (including `triangles`, which
@@ -720,6 +1033,339 @@ fn emit_detail_sprites(
     }
 }
 
+/// Decoded overlay basis + UV rect (see [`overlay_basis`]).
+struct OverlayBasis {
+    origin: [f32; 3],
+    basis_u: Vec3,
+    basis_v: Vec3,
+    /// Rect in projected (pu, pv) space: opposite corners are
+    /// `uv_points[0]` (pu0, pv0) and `uv_points[2]` (pu1, pv1).
+    pu0: f32,
+    pv0: f32,
+    pu_span: f32,
+    pv_span: f32,
+    pu_min: f32,
+    pu_max: f32,
+    pv_min: f32,
+    pv_max: f32,
+    fl_u: [f32; 2],
+    fl_v: [f32; 2],
+}
+
+/// Decode a [`DOVerlay`]'s placement basis per the SDK VBSP encoding
+/// (`overlay.cpp` / noclip `BSPFile.ts`): BasisU is packed into the
+/// z components of `uv_points[0..3]`, BasisV is
+/// `normal × BasisU` (negated when `uv_points[3].z == 1.0`), and
+/// `uv_points[i].x/y` are the corner coordinates along (U, V) from
+/// `origin`. Returns `None` for non-finite data, a (near-)zero
+/// basis, or a degenerate rect (`uv_points[0] == uv_points[2]` on
+/// either axis) — the caller skips such overlays entirely.
+fn overlay_basis(overlay: &DOVerlay) -> Option<OverlayBasis> {
+    let origin = overlay.origin;
+    let normal = Vec3::from_array(overlay.basis_normal);
+    let basis_u = Vec3::new(
+        overlay.uv_points[0][2],
+        overlay.uv_points[1][2],
+        overlay.uv_points[2][2],
+    );
+    let finite = Vec3::from_array(origin).is_finite()
+        && normal.is_finite()
+        && basis_u.is_finite()
+        && overlay
+            .uv_points
+            .iter()
+            .all(|p| p.iter().all(|c| c.is_finite()))
+        && overlay.fl_u.iter().all(|c| c.is_finite())
+        && overlay.fl_v.iter().all(|c| c.is_finite());
+    if !finite {
+        return None;
+    }
+    let mut basis_v = normal.cross(basis_u);
+    if overlay.uv_points[3][2] == 1.0 {
+        basis_v = -basis_v;
+    }
+    if basis_u.length() <= 1e-9 || basis_v.length() <= 1e-9 {
+        return None;
+    }
+    let (pu0, pv0) = (overlay.uv_points[0][0], overlay.uv_points[0][1]);
+    let (pu1, pv1) = (overlay.uv_points[2][0], overlay.uv_points[2][1]);
+    let pu_span = pu1 - pu0;
+    let pv_span = pv1 - pv0;
+    if pu_span == 0.0 || pv_span == 0.0 {
+        return None;
+    }
+    Some(OverlayBasis {
+        origin,
+        basis_u,
+        basis_v,
+        pu0,
+        pv0,
+        pu_span,
+        pv_span,
+        pu_min: pu0.min(pu1),
+        pu_max: pu0.max(pu1),
+        pv_min: pv0.min(pv1),
+        pv_max: pv0.max(pv1),
+        fl_u: overlay.fl_u,
+        fl_v: overlay.fl_v,
+    })
+}
+
+/// One face vertex projected into overlay (pu, pv) space, carrying
+/// its 3D position for exact edge interpolation during clipping.
+struct OverlayVert {
+    pos: [f32; 3],
+    pu: f32,
+    pv: f32,
+}
+
+impl OverlayVert {
+    fn coord(&self, use_u: bool) -> f32 {
+        if use_u { self.pu } else { self.pv }
+    }
+
+    fn lerp(&self, other: &OverlayVert, t: f32) -> OverlayVert {
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        OverlayVert {
+            pos: [
+                mix(self.pos[0], other.pos[0]),
+                mix(self.pos[1], other.pos[1]),
+                mix(self.pos[2], other.pos[2]),
+            ],
+            pu: mix(self.pu, other.pu),
+            pv: mix(self.pv, other.pv),
+        }
+    }
+}
+
+/// Sutherland–Hodgman clip of `poly` against one rect edge
+/// (`pu >= bound` / `pu <= bound` when `use_u`, likewise for `pv`).
+/// Order and winding are preserved; intersections interpolate all
+/// fields linearly (exact on the face plane).
+fn clip_overlay_edge(
+    poly: Vec<OverlayVert>,
+    use_u: bool,
+    bound: f32,
+    keep_above: bool,
+) -> Vec<OverlayVert> {
+    if poly.is_empty() {
+        return poly;
+    }
+    let inside = |v: &OverlayVert| {
+        if keep_above {
+            v.coord(use_u) >= bound
+        } else {
+            v.coord(use_u) <= bound
+        }
+    };
+    let mut out = Vec::with_capacity(poly.len() + 1);
+    for i in 0..poly.len() {
+        let cur = &poly[i];
+        let prev = &poly[(i + poly.len() - 1) % poly.len()];
+        let (cur_in, prev_in) = (inside(cur), inside(prev));
+        if cur_in != prev_in {
+            let denom = cur.coord(use_u) - prev.coord(use_u);
+            let t = if denom != 0.0 {
+                (bound - prev.coord(use_u)) / denom
+            } else {
+                0.0
+            };
+            out.push(prev.lerp(cur, t));
+        }
+        if cur_in {
+            out.push(OverlayVert {
+                pos: cur.pos,
+                pu: cur.pu,
+                pv: cur.pv,
+            });
+        }
+    }
+    out
+}
+
+/// Face polygon for overlay clipping (surfedge walk, same
+/// convention as the main emission loop). Overlay-local duplicate
+/// returning `None` on any malformed reference — a bad referenced
+/// face skips that overlay face only, never aborts the map (the
+/// main loop still validates every *emitted* face strictly).
+fn overlay_face_polygon(
+    face: &DFace,
+    vertices: &[asset_bsp::DVertex],
+    edges: &[asset_bsp::DEdge],
+    surfedges: &[i32],
+) -> Option<Vec<[f32; 3]>> {
+    let firstedge = usize::try_from(face.firstedge).ok()?;
+    let numedges = usize::try_from(face.numedges).ok()?;
+    if numedges < 3 {
+        return None;
+    }
+    let end = firstedge.checked_add(numedges)?;
+    let range = surfedges.get(firstedge..end)?;
+    let mut polygon = Vec::with_capacity(numedges);
+    for &surfedge in range {
+        let edge_index = usize::try_from(surfedge.checked_abs()?).ok()?;
+        let edge = edges.get(edge_index)?;
+        let vertex_index = usize::from(if surfedge >= 0 { edge.v[0] } else { edge.v[1] });
+        polygon.push(vertices.get(vertex_index)?.position);
+    }
+    Some(polygon)
+}
+
+/// Emit overlays (lump 45) as translucent chunks (module docs):
+/// one chunk per (overlay, material) — normally one per overlay,
+/// since its texinfo names the material; faces of an overlay whose
+/// texinfo index is out of range fall back to each face's own
+/// material. Updates `stats.overlays` (overlays emitting >= 1
+/// triangle) / `stats.overlay_tris` / `stats.triangles`.
+#[allow(clippy::too_many_arguments)]
+fn emit_overlays(
+    overlays: &[DOVerlay],
+    faces: &[DFace],
+    vertices: &[asset_bsp::DVertex],
+    edges: &[asset_bsp::DEdge],
+    surfedges: &[i32],
+    resolved_texinfos: &[ResolvedTexInfo],
+    face_transforms: &std::collections::HashMap<usize, Mat4>,
+    stats: &mut WorldStats,
+) -> Vec<MeshChunk> {
+    let mut chunks: Vec<MeshChunk> = Vec::new();
+    for overlay in overlays {
+        if overlay.face_count() == 0 {
+            continue;
+        }
+        let Some(basis) = overlay_basis(overlay) else {
+            continue;
+        };
+        let overlay_material = usize::try_from(overlay.texinfo)
+            .ok()
+            .and_then(|i| resolved_texinfos.get(i))
+            .map(|r| r.material.clone());
+        let mut local: BTreeMap<String, MeshChunk> = BTreeMap::new();
+        let mut overlay_tris = 0usize;
+        for &face_ref in overlay.referenced_faces() {
+            let Ok(face_index) = usize::try_from(face_ref) else {
+                continue; // malformed reference: skip this face
+            };
+            let Some(face) = faces.get(face_index) else {
+                continue; // out-of-range reference: skip this face
+            };
+            let Some(polygon) = overlay_face_polygon(face, vertices, edges, surfedges) else {
+                continue;
+            };
+            // Brush-model faces are model-local like in the main
+            // loop; overlay planes are world-space, so place first.
+            let world_polygon: Vec<[f32; 3]> = match face_transforms.get(&face_index) {
+                Some(mat) => polygon
+                    .iter()
+                    .map(|p| mat.transform_point3(Vec3::from_array(*p)).to_array())
+                    .collect(),
+                None => polygon,
+            };
+            let origin = Vec3::from_array(basis.origin);
+            let mut clipped: Vec<OverlayVert> = world_polygon
+                .iter()
+                .map(|&pos| {
+                    let d = Vec3::from_array(pos) - origin;
+                    OverlayVert {
+                        pos,
+                        pu: d.dot(basis.basis_u),
+                        pv: d.dot(basis.basis_v),
+                    }
+                })
+                .collect();
+            clipped = clip_overlay_edge(clipped, true, basis.pu_min, true);
+            clipped = clip_overlay_edge(clipped, true, basis.pu_max, false);
+            clipped = clip_overlay_edge(clipped, false, basis.pv_min, true);
+            clipped = clip_overlay_edge(clipped, false, basis.pv_max, false);
+            // Drop consecutive duplicates (Sutherland–Hodgman emits
+            // a polygon vertex lying exactly on a clip edge twice,
+            // once per adjacent edge) and a closing duplicate, as
+            // with the face walk hygiene in the module docs.
+            let mut deduped: Vec<OverlayVert> = Vec::with_capacity(clipped.len());
+            for vert in clipped {
+                if deduped
+                    .last()
+                    .is_some_and(|last: &OverlayVert| last.pos == vert.pos)
+                {
+                    continue;
+                }
+                deduped.push(vert);
+            }
+            if deduped.len() > 1
+                && deduped
+                    .first()
+                    .is_some_and(|f: &OverlayVert| f.pos == deduped[deduped.len() - 1].pos)
+            {
+                deduped.pop();
+            }
+            let clipped = deduped;
+            if clipped.len() < 3 {
+                continue;
+            }
+            if !clipped.iter().all(|v| v.pos.iter().all(|c| c.is_finite())) {
+                continue;
+            }
+            let material = match &overlay_material {
+                Some(m) => m.clone(),
+                None => {
+                    let texinfo_index = i32::from(face.texinfo);
+                    usize::try_from(texinfo_index)
+                        .ok()
+                        .and_then(|i| resolved_texinfos.get(i))
+                        .map_or_else(
+                            || fallback_material_name(texinfo_index),
+                            |r| r.material.clone(),
+                        )
+                }
+            };
+            let chunk = local.entry(material.clone()).or_insert_with(|| MeshChunk {
+                positions: Vec::new(),
+                uv: Vec::new(),
+                lm_uv: Vec::new(),
+                lightmap_page: None,
+                indices: Vec::new(),
+                color: color_for_material(&material),
+                material: Some(material),
+                texture: None,
+                alpha_test: None,
+                translucent: true,
+                surface: SurfaceKind::Opaque,
+            });
+            let Ok(base) = u32::try_from(chunk.positions.len()) else {
+                continue;
+            };
+            for vert in &clipped {
+                chunk.positions.push(vert.pos);
+                let fu = (vert.pu - basis.pu0) / basis.pu_span;
+                let fv = (vert.pv - basis.pv0) / basis.pv_span;
+                chunk.uv.push([
+                    basis.fl_u[0] + fu * (basis.fl_u[1] - basis.fl_u[0]),
+                    basis.fl_v[0] + fv * (basis.fl_v[1] - basis.fl_v[0]),
+                ]);
+            }
+            for i in 1..clipped.len() - 1 {
+                chunk
+                    .indices
+                    .extend_from_slice(&[base, base + i as u32, base + (i + 1) as u32]);
+                overlay_tris += 1;
+            }
+        }
+        if overlay_tris == 0 {
+            continue;
+        }
+        stats.overlays += 1;
+        stats.overlay_tris += overlay_tris;
+        stats.triangles += overlay_tris;
+        for chunk in local.into_values() {
+            debug_assert_eq!(chunk.uv.len(), chunk.positions.len());
+            debug_assert!(chunk.translucent && chunk.alpha_test.is_none());
+            debug_assert!(chunk.lightmap_page.is_none() && chunk.lm_uv.is_empty());
+            chunks.push(chunk);
+        }
+    }
+    chunks
+}
+
 /// Build a flat-shaded scene from BSP bytes.
 ///
 /// `data` is the whole `.bsp` file. Returns chunks grouped by material
@@ -792,7 +1438,9 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
     // page) — stable alphabetical order, deterministically. A chunk
     // carries a single page index, so lit faces of one material split
     // across pages and unlit faces (`None`) form their own chunks.
-    let mut chunks: BTreeMap<(String, Option<u32>), MeshChunk> = BTreeMap::new();
+    // Key includes the surface kind (M7): water and opaque faces
+    // of one material (and one lightmap page) never merge.
+    let mut chunks: BTreeMap<(String, Option<u32>, ChunkSurface), MeshChunk> = BTreeMap::new();
 
     // Emission order (M5): every model-0 face first, in index order,
     // with no transform; then brush-model faces in entity encounter
@@ -805,10 +1453,15 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
     let entities = bsp.entities().unwrap_or_default();
     let (placements, skipped) = brush_placements(&entities, models, faces);
     stats.brush_skipped = skipped;
-    // (face index, spawn transform, is-brush-model face)
-    let mut jobs: Vec<(usize, Option<Mat4>, bool)> =
+    // (face index, spawn transform, is-brush-model face,
+    // is-func_water_analog face)
+    let mut jobs: Vec<(usize, Option<Mat4>, bool, bool)> =
         Vec::with_capacity(num_faces + placements.len() * 4);
-    jobs.extend((first_face..face_end).map(|i| (i, None, false)));
+    jobs.extend((first_face..face_end).map(|i| (i, None, false, false)));
+    // Face -> spawn transform for overlay clipping (brush-model
+    // faces are model-local; overlay planes are world-space).
+    let mut face_transforms: std::collections::HashMap<usize, Mat4> =
+        std::collections::HashMap::new();
     for placement in &placements {
         let model = &models[placement.model_index];
         let range = usize::try_from(model.firstface)
@@ -821,10 +1474,13 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
             continue;
         };
         stats.brush_models += 1;
-        jobs.extend((first..end).map(|i| (i, Some(placement.transform), true)));
+        jobs.extend((first..end).map(|i| (i, Some(placement.transform), true, placement.is_water)));
+        for i in first..end {
+            face_transforms.insert(i, placement.transform);
+        }
     }
 
-    for &(face_index, transform, is_brush) in &jobs {
+    for &(face_index, transform, is_brush, is_water_brush) in &jobs {
         let face = &faces[face_index];
         stats.faces += 1;
         if is_brush {
@@ -978,8 +1634,9 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
             }
         }
 
+        let surface = face_surface_kind(resolved, &material, is_water_brush);
         let chunk = chunks
-            .entry((material.clone(), lightmap_page))
+            .entry((material.clone(), lightmap_page, surface.into()))
             .or_insert_with(|| MeshChunk {
                 positions: Vec::new(),
                 uv: Vec::new(),
@@ -991,8 +1648,9 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
                 lightmap_page,
                 alpha_test: None,
                 translucent: false,
-                surface: SurfaceKind::Opaque,
+                surface,
             });
+        debug_assert_eq!(chunk.surface, surface);
         let base = u32::try_from(chunk.positions.len()).map_err(|_| {
             geometry_error(format!(
                 "chunk for material {} exceeds u32 vertex indices",
@@ -1050,6 +1708,10 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
         };
         debug_assert_eq!(chunk.uv.len(), chunk.positions.len());
         stats.triangles += emitted_tris;
+        if surface == SurfaceKind::Water {
+            stats.water_faces += 1;
+            stats.water_triangles += emitted_tris;
+        }
         if disp_grid.is_some() {
             stats.displacement_faces += 1;
             stats.displacement_triangles += emitted_tris;
@@ -1082,13 +1744,31 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
         debug_assert_eq!(chunk.uv.len(), chunk.positions.len());
         chunk_vec.push(chunk);
     }
+    // Overlays (lump 45): translucent chunks after all faces, in
+    // lump order. A malformed lump length is a typed Bsp error like
+    // every other lump; per-overlay/per-face damage skips locally.
+    let overlay_chunks = emit_overlays(
+        bsp.overlays()?,
+        faces,
+        vertices,
+        edges,
+        surf_edges,
+        &resolved_texinfos,
+        &face_transforms,
+        &mut stats,
+    );
+    chunk_vec.extend(overlay_chunks);
     // Re-establish the documented (material, page) chunk order with
-    // the sprite chunk included (stable sort keeps face-chunk order
-    // within equal keys).
+    // the sprite/overlay chunks included. Tie-breaks keep it
+    // deterministic: opaque before water, opaque before
+    // translucent (stable sort alone would also preserve the
+    // insertion order above).
     chunk_vec.sort_by(|a, b| {
         a.material
             .cmp(&b.material)
             .then_with(|| a.lightmap_page.cmp(&b.lightmap_page))
+            .then_with(|| ChunkSurface::from(a.surface).cmp(&ChunkSurface::from(b.surface)))
+            .then_with(|| a.translucent.cmp(&b.translucent))
     });
     stats.materials = chunk_vec
         .iter()
@@ -1097,9 +1777,14 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
         .len();
     let pages = atlas.into_pages();
     stats.lightmap_pages = pages.len();
+    // M7 env state (module docs): fog selection, 2D sky descriptor,
+    // tonemap/color-correction presence note.
+    let _ = note_env_controllers(&entities);
     let scene = RenderScene {
         chunks: chunk_vec,
         lightmap_pages: pages,
+        fog: env_fog(&entities),
+        sky: sky_desc(&entities),
         ..Default::default()
     };
     Ok((scene, stats))
@@ -1439,7 +2124,11 @@ mod tests {
                 detail_sprites: 0,
                 detail_triangles: 0,
                 detail_model_skipped: 0,
-                detail_skipped: 0
+                detail_skipped: 0,
+                water_faces: 0,
+                water_triangles: 0,
+                overlays: 0,
+                overlay_tris: 0
             }
         );
         assert_eq!(scene.chunks.len(), 1);
@@ -1671,7 +2360,11 @@ mod tests {
                 detail_sprites: 0,
                 detail_triangles: 0,
                 detail_model_skipped: 0,
-                detail_skipped: 0
+                detail_skipped: 0,
+                water_faces: 0,
+                water_triangles: 0,
+                overlays: 0,
+                overlay_tris: 0
             }
         );
         assert_eq!(scene.chunks.len(), 1);
@@ -2552,6 +3245,430 @@ mod tests {
         assert_eq!(detail_material_for(&entities), "detail/detailsprites");
     }
 
+    // ---------- sky / fog / water / overlays (M7 synthetic) ----------
+
+    /// 352-byte `doverlay_t` record (offsets `docs/FORMATS.md` §2.12).
+    #[allow(clippy::too_many_arguments)]
+    fn overlay_record(
+        texinfo: i16,
+        faces: &[i32],
+        fl_u: [f32; 2],
+        fl_v: [f32; 2],
+        uv_points: [[f32; 3]; 4],
+        origin: [f32; 3],
+        normal: [f32; 3],
+    ) -> Vec<u8> {
+        let mut rec = vec![0u8; 352];
+        put_at(&mut rec, 0, &0i32.to_le_bytes()); // nId
+        put_at(&mut rec, 4, &texinfo.to_le_bytes());
+        put_at(&mut rec, 6, &(faces.len() as u16 & 0x3fff).to_le_bytes());
+        for (i, f) in faces.iter().enumerate() {
+            put_at(&mut rec, 8 + i * 4, &f.to_le_bytes());
+        }
+        put_at(&mut rec, 264, &fl_u[0].to_le_bytes());
+        put_at(&mut rec, 268, &fl_u[1].to_le_bytes());
+        put_at(&mut rec, 272, &fl_v[0].to_le_bytes());
+        put_at(&mut rec, 276, &fl_v[1].to_le_bytes());
+        for (k, p) in uv_points.iter().enumerate() {
+            for (c, v) in p.iter().enumerate() {
+                put_at(&mut rec, 280 + k * 12 + c * 4, &v.to_le_bytes());
+            }
+        }
+        for (c, v) in origin.iter().enumerate() {
+            put_at(&mut rec, 328 + c * 4, &v.to_le_bytes());
+        }
+        for (c, v) in normal.iter().enumerate() {
+            put_at(&mut rec, 340 + c * 4, &v.to_le_bytes());
+        }
+        rec
+    }
+
+    /// Quad-face BSP (the `quad_parts` square per face) with an
+    /// entity lump and optional overlay records, for M7 tests.
+    #[allow(clippy::too_many_arguments)]
+    fn m7_test_bsp(
+        faces: &[(i32, i16, i16)],
+        models: &[(i32, i32)],
+        texinfo_records: &[Vec<u8>],
+        texdata_records: &[Vec<u8>],
+        names: &[&str],
+        entities: &str,
+        overlays: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let (vertices, edges, _) = quad_parts();
+        let mut surfedges = Vec::new();
+        let mut face_records = Vec::new();
+        for &(firstedge, numedges, texinfo) in faces {
+            surfedges.extend_from_slice(&[1, -2, 3, -4]);
+            face_records.push(face_record(firstedge, numedges, texinfo));
+        }
+        let mut extra = vec![(asset_bsp::LUMP_ENTITIES, entities_bytes(entities))];
+        if !overlays.is_empty() {
+            extra.push((asset_bsp::LUMP_OVERLAYS, overlays.concat()));
+        }
+        make_bsp_lit(
+            &vertices,
+            &edges,
+            &surfedges,
+            &face_records,
+            models,
+            texinfo_records,
+            texdata_records,
+            names,
+            &extra,
+        )
+    }
+
+    /// Single-quad BSP with the baseline texinfo and the given
+    /// entity text (fog/sky tests).
+    fn env_quad_bsp(entities: &str) -> (RenderScene, WorldStats) {
+        let bytes = m7_test_bsp(
+            &[(0, 4, 0)],
+            &[(0, 1)],
+            &[texinfo_record(
+                [0.25, 0.0, 0.0, 0.0],
+                [0.0, 0.25, 0.0, 0.0],
+                0,
+                0,
+            )],
+            &[texdata_record(0, 64, 128)],
+            &["DEV/DEFAULT"],
+            entities,
+            &[],
+        );
+        build_scene_with_stats(&bytes).expect("env quad builds")
+    }
+
+    fn fog_entity(c: &str) -> String {
+        format!("{{\n\"classname\" \"env_fog_controller\"\n{c}}}\n")
+    }
+
+    #[test]
+    fn fog_selection_master_wins_else_first_enabled_else_none() {
+        let plain = fog_entity(
+            "\"spawnflags\" \"0\"\n\"fogenable\" \"1\"\n\
+                        \"fogcolor\" \"255 0 0\"\n\"fogstart\" \"100\"\n\
+                        \"fogend\" \"2000\"\n\"fogmaxdensity\" \"0.5\"\n",
+        );
+        // Master: no fogenable key (defaults enabled), no fogmaxdensity (1.0).
+        let master = fog_entity(
+            "\"spawnflags\" \"1\"\n\"fogcolor\" \"0 128 255\"\n\
+             \"fogstart\" \"512\"\n\"fogend\" \"4096\"\n",
+        );
+        let worldspawn = "{\n\"classname\" \"worldspawn\"\n}\n";
+
+        // Master wins over an earlier plain enabled controller.
+        let (scene, _) = env_quad_bsp(&format!("{worldspawn}{plain}{master}"));
+        let fog = scene.fog.expect("master fog selected");
+        assert!(fog.enabled, "missing fogenable defaults to enabled");
+        assert!((fog.color[0] - 0.0).abs() < 1e-6, "color {:?}", fog.color);
+        assert!(
+            (fog.color[1] - 128.0 / 255.0).abs() < 1e-6,
+            "color {:?}",
+            fog.color
+        );
+        assert!((fog.color[2] - 1.0).abs() < 1e-6, "color {:?}", fog.color);
+        assert_eq!(fog.start, 512.0);
+        assert_eq!(fog.end, 4096.0);
+        assert_eq!(fog.max_density, 1.0, "missing fogmaxdensity defaults to 1");
+
+        // No master: first *enabled* wins (disabled one skipped).
+        let disabled = fog_entity(
+            "\"fogenable\" \"0\"\n\"fogcolor\" \"0 0 0\"\n\
+             \"fogstart\" \"1\"\n\"fogend\" \"2\"\n",
+        );
+        let (scene, _) = env_quad_bsp(&format!("{worldspawn}{disabled}{plain}"));
+        let fog = scene.fog.expect("first enabled fog selected");
+        assert!(fog.enabled);
+        assert_eq!(fog.start, 100.0);
+        assert_eq!(fog.end, 2000.0);
+        assert_eq!(fog.max_density, 0.5);
+        assert!((fog.color[0] - 1.0).abs() < 1e-6, "color {:?}", fog.color);
+
+        // Disabled master still wins, carrying enabled=false.
+        let dead_master = fog_entity(
+            "\"spawnflags\" \"1\"\n\"fogenable\" \"0\"\n\
+             \"fogcolor\" \"9 9 9\"\n\"fogstart\" \"7\"\n\"fogend\" \"8\"\n",
+        );
+        let (scene, _) = env_quad_bsp(&format!("{worldspawn}{plain}{dead_master}"));
+        let fog = scene.fog.expect("disabled master selected");
+        assert!(!fog.enabled, "master fogenable=0 lands in enabled");
+        assert_eq!(fog.start, 7.0);
+
+        // All disabled (no master) and no controllers at all: None.
+        let (scene, _) = env_quad_bsp(&format!("{worldspawn}{disabled}"));
+        assert!(scene.fog.is_none(), "all disabled -> None");
+        let (scene, _) = env_quad_bsp(worldspawn);
+        assert!(scene.fog.is_none(), "no controllers -> None");
+    }
+
+    #[test]
+    fn fog_color_scales_255_form_and_passes_unit_form() {
+        let with_color = |raw: &str| {
+            vec![EntityEntry {
+                fields: asset_kv::KvObject {
+                    entries: vec![(
+                        "fogcolor".to_string(),
+                        asset_kv::KvValue::Str(raw.to_string()),
+                    )],
+                },
+            }]
+        };
+        let c = fog_color(&with_color("255 206 139")[0]);
+        assert!((c[0] - 1.0).abs() < 1e-6, "{c:?}");
+        assert!((c[1] - 206.0 / 255.0).abs() < 1e-6, "{c:?}");
+        assert!((c[2] - 139.0 / 255.0).abs() < 1e-6, "{c:?}");
+        assert_eq!(fog_color(&with_color("0.25 0.5 1")[0]), [0.25, 0.5, 1.0]);
+        assert_eq!(fog_color(&with_color("0 0 0")[0]), [0.0, 0.0, 0.0]);
+        assert_eq!(fog_color(&with_color("")[0]), [1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn sky_desc_from_worldspawn_skyname_and_sky_camera() {
+        // skyname with _hdr suffix + sky_camera: scale 1/16.
+        let entities = "{\n\"classname\" \"worldspawn\"\n\
+                        \"skyname\" \"sky_day01_01_hdr\"\n}\n\
+                        {\n\"classname\" \"sky_camera\"\n\
+                        \"origin\" \"100 200 300\"\n\"scale\" \"16\"\n}\n";
+        let (scene, _) = env_quad_bsp(entities);
+        let sky = scene.sky.expect("sky desc present");
+        assert_eq!(sky.material_base, "sky_day01_01", "_hdr suffix stripped");
+        assert_eq!(sky.faces, [None; 6], "faces left for the asset layer");
+        assert!((sky.scale - 1.0 / 16.0).abs() < 1e-7, "scale {}", sky.scale);
+        assert_eq!(sky.camera, [100.0, 200.0, 300.0]);
+        assert!(
+            sky.chunks.is_empty(),
+            "3D sky extraction deferred (module docs)"
+        );
+
+        // No _hdr suffix, no sky_camera: world origin, default scale.
+        let entities = "{\n\"classname\" \"worldspawn\"\n\
+                        \"skyname\" \"sky_dust\"\n}\n";
+        let (scene, _) = env_quad_bsp(entities);
+        let sky = scene.sky.expect("skyname-only sky desc");
+        assert_eq!(sky.material_base, "sky_dust");
+        assert_eq!(sky.camera, [0.0, 0.0, 0.0]);
+        assert!((sky.scale - 1.0 / 16.0).abs() < 1e-7);
+
+        // Neither skyname nor sky_camera: no sky.
+        let (scene, _) = env_quad_bsp("{\n\"classname\" \"worldspawn\"\n}\n");
+        assert!(scene.sky.is_none());
+    }
+
+    #[test]
+    fn water_faces_split_chunks_by_surface_kind() {
+        // texinfo 0: SURF_WATER bit (0x20) only, material test/same.
+        // texinfo 1: plain, same material test/same (must not merge).
+        // texinfo 2: plain flags, water-named material.
+        // texinfo 3: SURF_WARP (0x08), plain-named material.
+        let bytes = m7_test_bsp(
+            &[(0, 4, 0), (4, 4, 1), (8, 4, 2), (12, 4, 3)],
+            &[(0, 4)],
+            &[
+                texinfo_record([0.25, 0.0, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0], 0x20, 0),
+                texinfo_record([0.25, 0.0, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0], 0, 0),
+                texinfo_record([0.25, 0.0, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0], 0, 1),
+                texinfo_record([0.25, 0.0, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0], 0x08, 2),
+            ],
+            &[
+                texdata_record(0, 64, 64),
+                texdata_record(1, 64, 64),
+                texdata_record(2, 64, 64),
+            ],
+            &["TEST/SAME", "WATER/NAMEONLY", "TEST/WARP"],
+            "{\n\"classname\" \"worldspawn\"\n}\n",
+            &[],
+        );
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("water quad builds");
+        assert_eq!(stats.faces, 4);
+        assert_eq!(stats.water_faces, 3, "0x20 + name + 0x08 faces");
+        assert_eq!(stats.water_triangles, 6);
+        let kinds: Vec<(String, SurfaceKind)> = scene
+            .chunks
+            .iter()
+            .map(|c| (c.material.clone().expect("material"), c.surface))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("test/same".to_string(), SurfaceKind::Opaque),
+                ("test/same".to_string(), SurfaceKind::Water),
+                ("test/warp".to_string(), SurfaceKind::Water),
+                ("water/nameonly".to_string(), SurfaceKind::Water),
+            ],
+            "same-material opaque/water faces must not merge"
+        );
+        for chunk in &scene.chunks {
+            assert_eq!(chunk.positions.len(), 4, "one quad per chunk");
+            assert!(!chunk.translucent, "surface kind is the water signal");
+        }
+    }
+
+    #[test]
+    fn water_brush_model_faces_are_water() {
+        // Model 1 is a func_water_analog: water wholesale even
+        // though its material/flags are plain (same material as
+        // model 0's opaque face -> separate chunks by kind).
+        let bytes = m7_test_bsp(
+            &[(0, 4, 0), (4, 4, 0)],
+            &[(0, 1), (1, 1)],
+            &[texinfo_record(
+                [0.25, 0.0, 0.0, 0.0],
+                [0.0, 0.25, 0.0, 0.0],
+                0,
+                0,
+            )],
+            &[texdata_record(0, 64, 128)],
+            &["DEV/DEFAULT"],
+            "{\n\"classname\" \"worldspawn\"\n}\n\
+             {\n\"classname\" \"func_water_analog\"\n\"model\" \"*1\"\n}\n",
+            &[],
+        );
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("water brush builds");
+        assert_eq!(stats.brush_models, 1);
+        assert_eq!(stats.water_faces, 1);
+        assert_eq!(stats.water_triangles, 2);
+        assert_eq!(scene.chunks.len(), 2, "opaque + water chunks split");
+        assert_eq!(scene.chunks[0].surface, SurfaceKind::Opaque);
+        assert_eq!(scene.chunks[1].surface, SurfaceKind::Water);
+        assert_eq!(
+            scene.chunks[0].material, scene.chunks[1].material,
+            "same material, split by surface kind"
+        );
+    }
+
+    /// Overlay test BSP: texinfo 0 = dev/default face material,
+    /// texinfo 1 = decals/poster01 overlay material.
+    fn overlay_test_bsp(overlays: &[Vec<u8>]) -> Vec<u8> {
+        m7_test_bsp(
+            &[(0, 4, 0)],
+            &[(0, 1)],
+            &[
+                texinfo_record([0.25, 0.0, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0], 0, 0),
+                texinfo_record([0.25, 0.0, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0], 0, 1),
+            ],
+            &[texdata_record(0, 64, 128), texdata_record(1, 64, 64)],
+            &["DEV/DEFAULT", "DECALS/POSTER01"],
+            "{\n\"classname\" \"worldspawn\"\n}\n",
+            overlays,
+        )
+    }
+
+    #[test]
+    fn overlay_quad_clips_to_exact_square() {
+        // Face: 128x128 quad at z=0. Overlay: origin (32,32,0),
+        // BasisU=(1,0,0) (packed in uv z's), BasisV=(0,1,0) =
+        // normal(0,0,1) x U, rect pu/pv in [0,64].
+        let overlay = overlay_record(
+            1,
+            &[0],
+            [0.0, 1.0],
+            [0.0, 1.0],
+            [
+                [0.0, 0.0, 1.0],
+                [0.0, 64.0, 0.0],
+                [64.0, 64.0, 0.0],
+                [64.0, 0.0, 0.0],
+            ],
+            [32.0, 32.0, 0.0],
+            [0.0, 0.0, 1.0],
+        );
+        let bytes = overlay_test_bsp(&[overlay]);
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("overlay builds");
+        assert_eq!(stats.overlays, 1);
+        assert_eq!(stats.overlay_tris, 2);
+        assert_eq!(stats.triangles, 4, "face quad + overlay quad");
+        assert_eq!(scene.triangle_count(), 4);
+        let chunk = scene
+            .chunks
+            .iter()
+            .find(|c| c.translucent)
+            .expect("translucent overlay chunk");
+        assert_eq!(chunk.material.as_deref(), Some("decals/poster01"));
+        assert_eq!(chunk.alpha_test, None);
+        assert_eq!(chunk.lightmap_page, None);
+        assert!(chunk.lm_uv.is_empty());
+        assert_eq!(chunk.surface, SurfaceKind::Opaque);
+        // Hand-derived Sutherland–Hodgman result (module docs):
+        // face projected to pu/pv in [-32,96]^2, clipped to
+        // [0,64]^2; boundary vertices land exactly on the rect.
+        assert_eq!(
+            chunk.positions,
+            vec![
+                [32.0, 96.0, 0.0],
+                [32.0, 32.0, 0.0],
+                [96.0, 32.0, 0.0],
+                [96.0, 96.0, 0.0],
+            ]
+        );
+        assert_eq!(
+            chunk.uv,
+            vec![[0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]
+        );
+        assert_eq!(chunk.indices, vec![0, 1, 2, 0, 2, 3]);
+        assert_eq!(chunk.uv.len(), chunk.positions.len());
+        // The opaque face chunk is untouched.
+        let face_chunk = scene
+            .chunks
+            .iter()
+            .find(|c| c.material.as_deref() == Some("dev/default"))
+            .expect("face chunk");
+        assert!(!face_chunk.translucent);
+        assert_eq!(face_chunk.positions.len(), 4);
+    }
+
+    #[test]
+    fn malformed_overlays_are_skipped_without_aborting() {
+        let good_basis = [
+            [0.0, 0.0, 1.0],
+            [0.0, 64.0, 0.0],
+            [64.0, 64.0, 0.0],
+            [64.0, 0.0, 0.0],
+        ];
+        let bad_face = overlay_record(
+            1,
+            &[999],
+            [0.0, 1.0],
+            [0.0, 1.0],
+            good_basis,
+            [32.0, 32.0, 0.0],
+            [0.0, 0.0, 1.0],
+        );
+        let zero_faces = overlay_record(
+            1,
+            &[],
+            [0.0, 1.0],
+            [0.0, 1.0],
+            good_basis,
+            [32.0, 32.0, 0.0],
+            [0.0, 0.0, 1.0],
+        );
+        // Degenerate rect: uv_points[0].x == uv_points[2].x.
+        let bad_uv = overlay_record(
+            1,
+            &[0],
+            [0.0, 1.0],
+            [0.0, 1.0],
+            [
+                [0.0, 0.0, 1.0],
+                [0.0, 64.0, 0.0],
+                [0.0, 64.0, 0.0],
+                [0.0, 0.0, 0.0],
+            ],
+            [32.0, 32.0, 0.0],
+            [0.0, 0.0, 1.0],
+        );
+        let bytes = overlay_test_bsp(&[bad_face, zero_faces, bad_uv]);
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("malformed overlays build");
+        assert_eq!(stats.overlays, 0);
+        assert_eq!(stats.overlay_tris, 0);
+        assert_eq!(stats.triangles, 2, "only the face quad");
+        assert!(
+            scene.chunks.iter().all(|c| !c.translucent),
+            "no overlay chunk emitted"
+        );
+    }
+
     // ---------- direct-vs-atlas lightmap audit (HL2-gated) ----------
 
     /// For every lit model-0 face of d1_trainstation_01: compare
@@ -3246,7 +4363,7 @@ mod tests {
         assert_eq!(m0_disp_faces, 3, "trainstation model-0 displacements");
         assert_eq!(m0_disp_grid_tris, 384);
         assert_eq!(
-            stats.triangles - stats.brush_triangles - stats.detail_triangles,
+            stats.triangles - stats.brush_triangles - stats.detail_triangles - stats.overlay_tris,
             m0_tris - 3 * 2 + m0_disp_grid_tris,
             "model-0 regression: triangles (fan - flat disp + grid)"
         );
@@ -3317,7 +4434,7 @@ mod tests {
             stats.brush_triangles,
             rows.len(),
             mapped_tris,
-            stats.triangles - stats.brush_triangles - stats.detail_triangles,
+            stats.triangles - stats.brush_triangles - stats.detail_triangles - stats.overlay_tris,
             stats.triangles
         );
         for (rank, (tris, index, classname)) in rows.iter().take(10).enumerate() {
@@ -3506,6 +4623,171 @@ mod tests {
             assert!(uv.iter().all(|c| c.is_finite()), "sprite uv {uv:?}");
         }
         assert_eq!(scene.triangle_count(), stats.triangles);
+    }
+
+    /// M7 trainstation: 22 lump-45 overlays (decals) emit
+    /// translucent chunks, 2D sky from worldspawn, first-enabled
+    /// fog controller present.
+    #[test]
+    fn hl2_trainstation_m7_overlays_sky_fog() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        let path = maps.join("d1_trainstation_01.bsp");
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return;
+        }
+        let bytes = std::fs::read(&path).expect("read trainstation");
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("trainstation builds");
+        let bsp = BspFile::parse(&bytes).expect("parse trainstation");
+        let lump_overlays = bsp.overlays().expect("overlay lump").len();
+        let fog = scene.fog;
+        let sky = scene.sky.as_ref();
+        eprintln!(
+            "trainstation M7: lump_overlays={} overlays={} overlay_tris={} \
+             water_tris={} fog={fog:?} sky_base={:?} sky_scale={:?} sky_chunks={}",
+            lump_overlays,
+            stats.overlays,
+            stats.overlay_tris,
+            stats.water_triangles,
+            sky.map(|s| s.material_base.as_str()),
+            sky.map(|s| s.scale),
+            sky.map_or(0, |s| s.chunks.len()),
+        );
+        assert_eq!(lump_overlays, 22, "verified lump-45 census");
+        assert!(stats.overlays > 0, "overlays emitted: {}", stats.overlays);
+        assert!(
+            stats.overlay_tris > 0,
+            "overlay tris: {}",
+            stats.overlay_tris
+        );
+        assert_eq!(scene.triangle_count(), stats.triangles);
+        // Translucent chunks are exactly the overlay emission.
+        let translucent_tris: usize = scene
+            .chunks
+            .iter()
+            .filter(|c| c.translucent)
+            .map(|c| c.indices.len() / 3)
+            .sum();
+        assert_eq!(translucent_tris, stats.overlay_tris);
+        for chunk in scene.chunks.iter().filter(|c| c.translucent) {
+            assert_eq!(chunk.alpha_test, None, "overlay alpha_test");
+            assert_eq!(chunk.lightmap_page, None, "overlay lightmap");
+            assert!(chunk.lm_uv.is_empty());
+            assert_eq!(chunk.uv.len(), chunk.positions.len());
+            for uv in &chunk.uv {
+                assert!(uv.iter().all(|c| c.is_finite()), "overlay uv {uv:?}");
+            }
+        }
+        // 2D sky: skyname sky_day01_01_hdr -> base without _hdr.
+        let sky = sky.expect("trainstation sky desc");
+        assert_eq!(sky.material_base, "sky_day01_01");
+        assert_eq!(sky.faces, [None; 6]);
+        assert!(sky.chunks.is_empty(), "no sky_camera on trainstation");
+        // Fog: first enabled controller (fog_gman, verified bytes:
+        // start 2000, end 8000, color 0 0 0, fogenable 1).
+        let fog = fog.expect("trainstation fog selected");
+        assert!(fog.enabled);
+        assert_eq!(fog.start, 2000.0);
+        assert_eq!(fog.end, 8000.0);
+        assert_eq!(fog.color, [0.0, 0.0, 0.0]);
+        assert_eq!(fog.max_density, 1.0);
+    }
+
+    /// M7 canals: water faces (nature/water_canals_city_* +
+    /// SURF_WARP) tag as SurfaceKind::Water with triangles > 0;
+    /// single fog controller and sky_camera-based 2D sky present.
+    #[test]
+    fn hl2_canals_m7_water_fog_sky() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        let path = maps.join("d1_canals_01.bsp");
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return;
+        }
+        let bytes = std::fs::read(&path).expect("read canals");
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("canals builds");
+        let water_tris: usize = scene
+            .chunks
+            .iter()
+            .filter(|c| c.surface == SurfaceKind::Water)
+            .map(|c| c.indices.len() / 3)
+            .sum();
+        let water_materials: Vec<&str> = scene
+            .chunks
+            .iter()
+            .filter(|c| c.surface == SurfaceKind::Water)
+            .map(|c| c.material.as_deref().expect("material set"))
+            .collect();
+        eprintln!(
+            "canals M7: water_faces={} water_tris={} (stats {}) materials={water_materials:?} \
+             overlays={} overlay_tris={} fog={:?} sky={:?}",
+            stats.water_faces,
+            water_tris,
+            stats.water_triangles,
+            stats.overlays,
+            stats.overlay_tris,
+            scene.fog,
+            scene.sky.as_ref().map(|s| (
+                s.material_base.as_str(),
+                s.scale,
+                s.camera,
+                s.chunks.len()
+            )),
+        );
+        assert!(water_tris > 0, "canals water triangles");
+        assert_eq!(water_tris, stats.water_triangles);
+        assert!(stats.water_faces > 0, "canals water faces");
+        assert_eq!(scene.triangle_count(), stats.triangles);
+        for chunk in &scene.chunks {
+            assert_eq!(chunk.uv.len(), chunk.positions.len(), "canals invariant");
+        }
+        // Fog: the single controller (verified bytes: start 2048,
+        // end 30000, color 255 206 139, maxdensity 1, enabled).
+        let fog = scene.fog.expect("canals fog present");
+        assert!(fog.enabled);
+        assert_eq!(fog.start, 2048.0);
+        assert_eq!(fog.end, 30000.0);
+        assert!((fog.color[0] - 1.0).abs() < 1e-6, "color {:?}", fog.color);
+        assert!(
+            (fog.color[1] - 206.0 / 255.0).abs() < 1e-6,
+            "color {:?}",
+            fog.color
+        );
+        assert!(
+            (fog.color[2] - 139.0 / 255.0).abs() < 1e-6,
+            "color {:?}",
+            fog.color
+        );
+        assert_eq!(fog.max_density, 1.0);
+        // Sky: skyname sky_day01_04_hdr; sky_camera origin/scale 16.
+        let sky = scene.sky.as_ref().expect("canals sky desc");
+        assert_eq!(sky.material_base, "sky_day01_04");
+        assert!((sky.scale - 1.0 / 16.0).abs() < 1e-7, "scale {}", sky.scale);
+        assert!(
+            (sky.camera[0] - 9374.99).abs() < 0.01,
+            "camera {:?}",
+            sky.camera
+        );
+        assert!(
+            (sky.camera[1] + 5560.06).abs() < 0.01,
+            "camera {:?}",
+            sky.camera
+        );
+        assert!(
+            (sky.camera[2] + 4380.0).abs() < 0.01,
+            "camera {:?}",
+            sky.camera
+        );
+        assert!(
+            sky.chunks.is_empty(),
+            "3D sky extraction deferred (documented in module docs)"
+        );
     }
 
     #[test]

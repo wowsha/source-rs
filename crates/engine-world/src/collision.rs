@@ -40,27 +40,38 @@
 //! monsterclip brushes. `dmodel.origin` is not used: VBSP never
 //! writes it (always zero in shipped files).
 //!
-//! Known M4 limitations (documented, not silent): displacement
-//! collision is the flat underlying brush (the `PHYSDISP` blob is
-//! not decoded), brush entities are frozen at spawn pose, and
-//! `allsolid` is per-brush (a segment solid across a union of
-//! brushes with no single all-solid brush reports `allsolid =
-//! false`).
+//! Known limitations (documented, not silent): brush entities
+//! are frozen at spawn pose, and `allsolid` is per-brush (a
+//! segment solid across a union of brushes with no single
+//! all-solid brush reports `allsolid = false`).
 //!
-//! Broadphase is a linear scan over solid brushes' AABBs against
-//! the swept hull AABB (correctness over speed at M4; a few
-//! thousand brushes scan in well under a millisecond — measured
-//! in the HL2-gated test). Malformed brushes (bad side/plane
-//! ranges, degenerate normals) are skipped and counted in
-//! [`CollisionStats::brushes_skipped`]; malformed lump lengths are
-//! typed [`WorldError::Bsp`] errors from `asset-bsp`. Nothing here
+//! Displacement terrain (M7): the tessellated displacement
+//! surface — the exact grid `geometry` renders (`2^power + 1`,
+//! corner rotation, alternating diagonals, REMOVE-tagged
+//! triangles dropped exactly as for rendering) — is traced as a
+//! triangle list alongside the brushes, because Source terrain
+//! collision comes from the displaced surface, not the flat
+//! brush underneath it (which otherwise lets the player sink
+//! into / fall through slopes). See [`sweep_terrain_tri`] for
+//! the two tests (footprint rays + expanded-plane crossing)
+//! and their conservatism. Terrain triangles are world-space
+//! (brush-model placements applied), with per-triangle AABBs.
+//!
+//! Broadphase is a linear scan over solid brushes' and terrain
+//! triangles' AABBs against the swept hull AABB (correctness
+//! over speed; measured in the HL2-gated tests). Malformed
+//! brushes (bad side/plane ranges, degenerate normals) are
+//! skipped and counted in [`CollisionStats::brushes_skipped`];
+//! malformed displacement faces are skipped and counted in
+//! `terrain_faces_skipped`; malformed lump lengths are typed
+//! [`WorldError::Bsp`] errors from `asset-bsp`. Nothing here
 //! panics on bad input.
 
 use std::collections::{HashMap, HashSet};
 
-use asset_bsp::{BspFile, EntityEntry};
+use asset_bsp::{BspFile, DFace, EntityEntry};
 use engine_core::collision::{CollisionQuery, Hull, Trace};
-use glam::{Mat3, Vec3};
+use glam::{Mat3, Mat4, Vec3};
 
 use crate::WorldError;
 
@@ -97,6 +108,11 @@ pub struct CollisionStats {
     pub brushes_skipped: usize,
     /// Bounding planes stored across all solid brushes.
     pub planes: usize,
+    /// Displacement terrain triangles kept for tracing.
+    pub terrain_triangles: usize,
+    /// Displacement faces dropped as malformed (bad polygon walk,
+    /// dispinfo range, or grid tessellation error).
+    pub terrain_faces_skipped: usize,
 }
 
 /// Returns a reason when a brush entity must not contribute player collision.
@@ -152,8 +168,27 @@ struct SolidBrush {
     contents: i32,
 }
 
+/// `DebugHit::model_index` sentinel for displacement-terrain hits:
+/// terrain triangles belong to no brush model, so they report this
+/// index and carry the terrain triangle index in
+/// `DebugHit::brush_index`.
+pub const TERRAIN_MODEL_INDEX: u32 = u32::MAX;
+
+/// One displacement terrain triangle in world space. `normal` is
+/// the unit geometric normal oriented to the outward (visible)
+/// side of the parent face plane; the solid side is `-normal`.
+#[derive(Debug, Clone, PartialEq)]
+struct TerrainTri {
+    verts: [Vec3; 3],
+    normal: Vec3,
+    mins: Vec3,
+    maxs: Vec3,
+}
+
 /// One brush that a diagnostic sweep touched (used by tests/tools to map an
-/// invisible blocker back to its owning entity).
+/// invisible blocker back to its owning entity). For terrain hits
+/// `model_index == TERRAIN_MODEL_INDEX` and `brush_index` is the
+/// terrain triangle index (see [`TERRAIN_MODEL_INDEX`]).
 #[derive(Debug, Clone, Copy)]
 pub struct DebugHit {
     pub brush_index: u32,
@@ -168,6 +203,7 @@ pub struct DebugHit {
 #[derive(Debug, Clone, Default)]
 pub struct CollisionWorld {
     brushes: Vec<SolidBrush>,
+    terrain: Vec<TerrainTri>,
     stats: CollisionStats,
 }
 

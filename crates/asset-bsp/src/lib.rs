@@ -80,6 +80,11 @@ pub const LUMP_DISP_TRIS: usize = 48;
 /// [`BspFile::water_overlays`] is the SDK-accurate alias for the same
 /// lump. No multiblend record layout is defined for BSP v19/v20 HL2.
 pub const LUMP_WATEROVERLAYS: usize = 50;
+/// Overlay (decal) records (`doverlay_t`, 352 bytes; `docs/FORMATS.md`
+/// §2.12, SDK `bspfile.h`). Each record references up to 64 faces the
+/// overlay is clipped onto; geometry construction (basis decode +
+/// UV-space clipping) lives in `engine-world`.
+pub const LUMP_OVERLAYS: usize = 45;
 
 /// Game-lump sub-lump ids, legacy (HL2) and modern spellings.
 pub const GAME_LUMP_STATIC_PROPS_LEGACY: [u8; 4] = *b"prps";
@@ -818,6 +823,64 @@ impl CDispTri {
     }
 }
 
+/// Maximum faces one `doverlay_t` can reference (`OVERLAY_BSP_FACE_COUNT`
+/// in the SDK).
+pub const OVERLAY_MAX_FACES: usize = 64;
+
+/// `doverlay_t` (lump 45, 352 bytes; `docs/FORMATS.md` §2.12, SDK
+/// `bspfile.h`, VBSP `overlay.cpp` encoding):
+/// - `n_id` — overlay id (matches `info_overlay_accessor.overlayid`),
+/// - `texinfo` — texinfo whose texdata names the overlay material
+///   (VBSP creates it from the map overlay's material name; its
+///   texture/lightmap vectors are sentinel `-99999` offsets and carry
+///   no usable axes),
+/// - `face_count_and_render_order` — low 14 bits = face count into
+///   [`Self::faces`], top 2 bits = render order (see
+///   [`DOVerlay::face_count`] / [`DOVerlay::render_order`]),
+/// - `fl_u`/`fl_v` — texture UV range `[start, end]` per axis
+///   (either may be reversed, e.g. `fl_u = [0, -1]` in shipped HL2),
+/// - `uv_points` — per-corner packed data, **not** world positions:
+///   `[x, y]` of points 0..3 are coordinates along the overlay basis
+///   (U then V) from `origin`; points 0..2's `z` components together
+///   encode BasisU, and point 3's `z` is `1.0` when BasisV is flipped
+///   (see `engine-world`'s basis decode, which mirrors noclip/SDK),
+/// - `basis_normal` — the overlay plane normal (BasisN, unit).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct DOVerlay {
+    pub n_id: i32,
+    /// Texinfo index carrying the overlay material name.
+    pub texinfo: i16,
+    /// Raw packed field: bits 0..13 face count, bits 14..15 render order.
+    pub face_count_and_render_order: u16,
+    pub faces: [i32; OVERLAY_MAX_FACES],
+    pub fl_u: [f32; 2],
+    pub fl_v: [f32; 2],
+    /// Packed corner data (see struct docs); field name per FORMATS/SDK.
+    pub uv_points: [[f32; 3]; 4],
+    pub origin: [f32; 3],
+    pub basis_normal: [f32; 3],
+}
+
+impl DOVerlay {
+    /// Referenced face count (low 14 bits), clamped to the stored
+    /// [`OVERLAY_MAX_FACES`] entries so a malformed count can never
+    /// read past the array.
+    pub fn face_count(&self) -> usize {
+        (self.face_count_and_render_order & 0x3fff) as usize
+    }
+
+    /// Render order (top 2 bits, 0..3).
+    pub fn render_order(&self) -> u16 {
+        self.face_count_and_render_order >> 14
+    }
+
+    /// Referenced face indices (`faces[..face_count]`, clamped).
+    pub fn referenced_faces(&self) -> &[i32] {
+        &self.faces[..self.face_count().min(OVERLAY_MAX_FACES)]
+    }
+}
+
 #[derive(Debug)]
 pub struct BspFile<'a> {
     pub version: i32,
@@ -1083,6 +1146,12 @@ impl<'a> BspFile<'a> {
     /// [`BspFile::disp_multiblend`]); raw bytes, empty in shipped HL2.
     pub fn water_overlays(&self) -> Result<&[u8], BspError> {
         self.lump_bytes(LUMP_WATEROVERLAYS)
+    }
+
+    /// Overlay (decal) records (lump 45, 352-byte `doverlay_t`).
+    /// Empty when the map has no overlays.
+    pub fn overlays(&self) -> Result<&[DOVerlay], BspError> {
+        self.typed_lump_slice(LUMP_OVERLAYS)
     }
 
     /// Checked sub-slice helper for displacement ranges: `start` +
@@ -3309,6 +3378,67 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn overlays_lump_decodes_packed_count_and_fields() {
+        // One 352-byte record built field-by-field at FORMATS §2.12
+        // offsets; face count/render order packed into one u16.
+        let mut rec = vec![0u8; 352];
+        let put = |rec: &mut [u8], at: usize, bytes: &[u8]| {
+            rec[at..at + bytes.len()].copy_from_slice(bytes);
+        };
+        put(&mut rec, 0, &7i32.to_le_bytes()); // nId
+        put(&mut rec, 4, &12i16.to_le_bytes()); // nTexInfo
+        // 3 faces, render order 2: (2 << 14) | 3.
+        put(&mut rec, 6, &((2u16 << 14) | 3).to_le_bytes());
+        for (i, f) in [100i32, 200, 300].iter().enumerate() {
+            put(&mut rec, 8 + i * 4, &f.to_le_bytes());
+        }
+        put(&mut rec, 264, &0.0f32.to_le_bytes());
+        put(&mut rec, 268, &(-1.0f32).to_le_bytes()); // flU reversed, as shipped
+        put(&mut rec, 272, &0.25f32.to_le_bytes());
+        put(&mut rec, 276, &0.75f32.to_le_bytes());
+        let uvp = [
+            [-53.0f32, -68.0, 1.0],
+            [-63.0, 68.0, 0.0],
+            [56.0, 68.0, 0.0],
+            [60.0, -68.0, 1.0],
+        ];
+        for (k, p) in uvp.iter().enumerate() {
+            for (c, v) in p.iter().enumerate() {
+                let at = 280 + k * 12 + c * 4;
+                put(&mut rec, at, &v.to_le_bytes());
+            }
+        }
+        put(&mut rec, 328, &(-4990.0f32).to_le_bytes());
+        put(&mut rec, 332, &(-1360.0f32).to_le_bytes());
+        put(&mut rec, 336, &(-32.0f32).to_le_bytes());
+        put(&mut rec, 348, &1.0f32.to_le_bytes()); // basis normal (0,0,1): z at 340+8
+
+        let mut file = vec![0u8; HEADER_SIZE + rec.len()];
+        file[0..4].copy_from_slice(b"VBSP");
+        file[4..8].copy_from_slice(&20i32.to_le_bytes());
+        let base = 8 + LUMP_OVERLAYS * 16;
+        file[base..base + 4].copy_from_slice(&(HEADER_SIZE as i32).to_le_bytes());
+        file[base + 4..base + 8].copy_from_slice(&(rec.len() as i32).to_le_bytes());
+        file[HEADER_SIZE..].copy_from_slice(&rec);
+
+        let bsp = BspFile::parse(&file).expect("parseable container");
+        let overlays = bsp.overlays().expect("overlays parse");
+        assert_eq!(overlays.len(), 1);
+        let ov = &overlays[0];
+        assert_eq!(ov.n_id, 7);
+        assert_eq!(ov.texinfo, 12);
+        assert_eq!(ov.face_count(), 3);
+        assert_eq!(ov.render_order(), 2);
+        assert_eq!(ov.referenced_faces(), &[100, 200, 300]);
+        assert_eq!(ov.fl_u, [0.0, -1.0]);
+        assert_eq!(ov.fl_v, [0.25, 0.75]);
+        assert_eq!(ov.uv_points, uvp);
+        assert_eq!(ov.origin, [-4990.0, -1360.0, -32.0]);
+        assert_eq!(ov.basis_normal, [0.0, 0.0, 1.0]);
+        assert_eq!(std::mem::size_of::<DOVerlay>(), 352);
     }
 
     #[test]
