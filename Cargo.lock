@@ -1876,6 +1876,7 @@ dependencies = [
  "asset-bsp",
  "asset-vpk",
  "clap",
+ "engine-assets",
  "engine-core",
  "engine-render",
  "engine-world",

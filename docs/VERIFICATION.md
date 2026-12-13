@@ -147,6 +147,15 @@ misreads the struct by 8 bytes.
 `engine-assets` has a regression test for the VPK-beats-loose rule; the earlier draft had it
 inverted (my brief, not the docs).
 
+## V4d. Synthetic cubemap texdata names
+
+| Fact | Value | Evidence |
+|---|---|---|
+| Shape | `maps/<map>/<base>_<x>_<y>_<z>`, coords are `i32` (negative allowed) | dumped 305 synthetic names from `d1_trainstation_01` TEXDATA |
+| `<base>` is a real material | e.g. `maps/d1_trainstation_01/metal/metalwall063a_-10432_-13632_-1403` → `metal/metalwall063a` | same dump |
+| Retargeting result | 215/216 synthetic chunks resolve; textured chunks 126/342 → **341/342** | app run, 2026-12-13 |
+| Visual check | floor tiles, benches and gate render correctly; no z-fighting at spawn | PPM → PNG inspection |
+
 ## V5. The 2D sky is never fogged
 
 | Fact | Value | Evidence |

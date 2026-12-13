@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 engine-core.workspace = true
+engine-assets.workspace = true
 engine-world.workspace = true
 engine-render.workspace = true
 asset-bsp.workspace = true

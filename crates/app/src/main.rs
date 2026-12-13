@@ -1,4 +1,4 @@
-//! `source-rs` viewer binary (M1b).
+//! `source-rs` viewer binary (M2b: real material textures).
 //!
 //! Two modes share one map loader and one camera constructor:
 //! - windowed (default): winit free-fly viewer over a wgpu surface
@@ -11,15 +11,16 @@
 //! `pitch yaw` with positive pitch looking *down*; the fly camera stores
 //! pitch positive-up internally and converts once at that boundary.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use asset_bsp::BspFile;
 use clap::Parser;
-use engine_core::scene::{Camera, RenderScene};
+use engine_assets::AssetDb;
+use engine_core::scene::{Camera, RenderScene, TextureData};
 use engine_render::{Renderer, WindowRenderer};
 use glam::Vec3;
 use winit::application::ApplicationHandler;
@@ -40,7 +41,7 @@ const PITCH_LIMIT_DEG: f32 = 89.0;
 const EYE_HEIGHT: f32 = 64.0;
 
 #[derive(Debug, Parser)]
-#[command(about = "Source 1 / HL2 map viewer (M1b)", version)]
+#[command(about = "Source 1 / HL2 map viewer (M2b)", version)]
 struct Args {
     /// HL2 install root (contains `hl2/`, `episodic/`, `ep2/`).
     /// Falls back to the `HL2_DIR` environment variable.
@@ -75,6 +76,16 @@ struct Args {
     /// positive pitch looks down; yaw 0 = +X, yaw 90 = +Y).
     #[arg(long, value_name = "PITCH,YAW", value_parser = parse_pair_arg)]
     angles: Option<[f32; 2]>,
+
+    /// Force the flat debug-colour look (M1): no material/texture
+    /// resolution, every chunk's `texture` stays `None`.
+    #[arg(long)]
+    no_textures: bool,
+
+    /// Print extra stats (the distinct missing-material names) on top of
+    /// the always-printed resolution counts line.
+    #[arg(long)]
+    stats: bool,
 }
 
 fn parse_f32s(s: &str, count: usize, what: &str) -> Result<Vec<f32>, String> {
@@ -357,6 +368,237 @@ fn ppm_bytes(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
 }
 
 // ---------------------------------------------------------------------------
+// Material / texture wiring (M2b)
+// ---------------------------------------------------------------------------
+
+/// Resolution counts from wiring chunk materials to scene textures.
+///
+/// `resolved` / `missing` / `synthetic_skipped` count *distinct* material
+/// names (after case/`\` normalization), not chunks: the world already
+/// groups faces into one chunk per material, and distinct counts are what
+/// shows how much of the material set resolved. `textured_chunks` is the
+/// chunk-level counterpart. `texture_bytes` is the sum of the deduped
+/// `RenderScene.textures` RGBA8 payloads.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct MaterialStats {
+    resolved: usize,
+    missing: usize,
+    synthetic_skipped: usize,
+    /// Synthetic cubemap pseudo-materials retargeted to their base material.
+    synthetic_retargeted: usize,
+    textures: usize,
+    texture_bytes: usize,
+    textured_chunks: usize,
+    total_chunks: usize,
+    no_textures: bool,
+    /// Distinct missing material names, in first-seen order.
+    missing_names: Vec<String>,
+}
+
+impl MaterialStats {
+    fn texture_mb(&self) -> f64 {
+        self.texture_bytes as f64 / (1024.0 * 1024.0)
+    }
+
+    /// The `materials: N resolved, M missing; textures: K (X MB)` line.
+    fn log_line(&self, load_trace_elapsed: Duration) -> String {
+        let mut line = format!(
+            "materials: {} resolved, {} missing ({} synthetic retargeted, {} skipped); \
+             textures: {} ({:.1} MB); textured chunks: {}/{}; load+trace: {:.1}ms",
+            self.resolved,
+            self.missing,
+            self.synthetic_retargeted,
+            self.synthetic_skipped,
+            self.textures,
+            self.texture_mb(),
+            self.textured_chunks,
+            self.total_chunks,
+            load_trace_elapsed.as_secs_f64() * 1000.0,
+        );
+        if self.no_textures {
+            line.push_str("; textures disabled (--no-textures)");
+        }
+        line
+    }
+}
+
+/// Dedupe key for a material or texture name: trimmed, `/` separators,
+/// lowercased, leading slashes dropped. `AssetDb` normalizes the same way,
+/// so differently-spelled aliases of one asset share an entry.
+fn normalize_name_key(name: &str) -> String {
+    name.trim()
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+        .trim_start_matches('/')
+        .to_string()
+}
+
+/// Synthetic cubemap-probe pseudo-materials (`maps/<map>/<base>_<x>_<y>_<z>`)
+/// have no `.vmt` of their own and are skipped (left flat), never counted
+/// as missing. The prefix check covers every `maps/…` name; the
+/// `engine-assets` predicate recognizes the exact cubemap form.
+fn is_synthetic_material_name(name: &str) -> bool {
+    engine_assets::is_synthetic_cubemap_name(name) || normalize_name_key(name).starts_with("maps/")
+}
+
+/// `maps/<map>/<base>_<x>_<y>_<z>` -> `Some(<base>)`.
+///
+/// The synthetic cubemap texdata entries embed the real material as their base
+/// (e.g. `maps/d1_trainstation_01/metal/metalwall063a_-10432_-13632_-1403` ->
+/// `metal/metalwall063a`). Faces that reference them render with the base
+/// material; without this they show the flat debug colour.
+fn synthetic_base_material(name: &str) -> Option<&str> {
+    if !name.as_bytes().get(..5)?.eq_ignore_ascii_case(b"maps/") {
+        return None;
+    }
+    let rest = &name[5..];
+    let (_map, tail) = rest.split_once('/')?;
+    let mut tokens = tail.rsplitn(4, '_');
+    let z = tokens.next()?;
+    let y = tokens.next()?;
+    let x = tokens.next()?;
+    let base = tokens.next()?;
+    if base.is_empty() {
+        return None;
+    }
+    for coord in [x, y, z] {
+        coord.parse::<i32>().ok()?;
+    }
+    Some(base)
+}
+
+/// Wire every chunk's material to a deduped `RenderScene.textures` entry
+/// using `resolve(material_name) -> Option<TextureData>`.
+///
+/// - Each distinct (normalized) material name is resolved once, however
+///   many chunks carry it; misses are cached too and counted once.
+/// - Resolved textures are deduped by texture name into
+///   `scene.textures`; chunks whose materials share a `$basetexture`
+///   point at the same index.
+/// - Synthetic cubemap pseudo-materials and chunks without a material
+///   stay `None` (flat debug colour); misses likewise stay `None`.
+/// - Any pre-existing `scene.textures` / chunk indices are cleared first,
+///   so re-wiring is idempotent. UVs are kept exactly as produced.
+fn wire_textures_with<F>(scene: &mut RenderScene, mut resolve: F) -> MaterialStats
+where
+    F: FnMut(&str) -> Option<TextureData>,
+{
+    let mut stats = MaterialStats {
+        total_chunks: scene.chunks.len(),
+        ..MaterialStats::default()
+    };
+    scene.textures.clear();
+    for chunk in &mut scene.chunks {
+        chunk.texture = None;
+    }
+
+    // Distinct material name -> texture index (None = miss, cached).
+    let mut index_by_material: HashMap<String, Option<u32>> = HashMap::new();
+    // Texture name -> index into scene.textures.
+    let mut index_by_texture_name: HashMap<String, u32> = HashMap::new();
+    let mut synthetic_seen: HashSet<String> = HashSet::new();
+
+    for chunk in &mut scene.chunks {
+        let Some(material) = chunk.material.clone() else {
+            continue;
+        };
+        let material = if is_synthetic_material_name(&material) {
+            let seen_key = normalize_name_key(&material);
+            match synthetic_base_material(&material) {
+                Some(base) => {
+                    if synthetic_seen.insert(seen_key) {
+                        stats.synthetic_retargeted += 1;
+                    }
+                    base.to_string()
+                }
+                None => {
+                    if synthetic_seen.insert(seen_key) {
+                        stats.synthetic_skipped += 1;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            material
+        };
+        let key = normalize_name_key(&material);
+
+        let index = match index_by_material.get(&key) {
+            Some(&cached) => cached,
+            None => {
+                let resolved = resolve(&material).map(|tex| {
+                    // An unnamed texture cannot be shared by name; key it
+                    // by the material so at least it dedupes per material.
+                    let texture_key = if tex.name.is_empty() {
+                        key.clone()
+                    } else {
+                        normalize_name_key(&tex.name)
+                    };
+                    match index_by_texture_name.get(&texture_key) {
+                        Some(&existing) => existing,
+                        None => {
+                            let new_index = u32::try_from(scene.textures.len())
+                                .expect("texture count fits u32");
+                            index_by_texture_name.insert(texture_key, new_index);
+                            scene.textures.push(tex);
+                            new_index
+                        }
+                    }
+                });
+                match resolved {
+                    Some(_) => stats.resolved += 1,
+                    None => {
+                        stats.missing += 1;
+                        stats.missing_names.push(material.clone());
+                    }
+                }
+                index_by_material.insert(key, resolved);
+                resolved
+            }
+        };
+        chunk.texture = index;
+        if index.is_some() {
+            stats.textured_chunks += 1;
+        }
+    }
+
+    stats.textures = scene.textures.len();
+    stats.texture_bytes = scene.textures.iter().map(|tex| tex.rgba8.len()).sum();
+    stats
+}
+
+/// Wire textures from an opened content database, or force the M1 flat
+/// look with `no_textures` (all chunk textures `None`, no resolution at
+/// all). A missing database (no content root / open failure, handled by
+/// the caller) resolves nothing: every non-synthetic material counts as
+/// missing and stays flat, rather than aborting the map load.
+fn wire_textures(
+    scene: &mut RenderScene,
+    db: Option<&AssetDb>,
+    no_textures: bool,
+) -> MaterialStats {
+    if no_textures {
+        scene.textures.clear();
+        for chunk in &mut scene.chunks {
+            chunk.texture = None;
+        }
+        return MaterialStats {
+            total_chunks: scene.chunks.len(),
+            no_textures: true,
+            ..MaterialStats::default()
+        };
+    }
+    match db {
+        Some(db) => wire_textures_with(scene, |name| {
+            // Corrupt/missing assets are misses (flat colour), not fatal:
+            // one bad VMT/VTF must not abort the whole map.
+            db.texture_data(name).ok().flatten()
+        }),
+        None => wire_textures_with(scene, |_| None),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Loading
 // ---------------------------------------------------------------------------
 
@@ -364,9 +606,21 @@ struct LoadedMap {
     path: PathBuf,
     bytes: Vec<u8>,
     scene: RenderScene,
+    material_stats: MaterialStats,
 }
 
-fn load_map(path: &Path) -> anyhow::Result<LoadedMap> {
+/// Load a map and (unless `no_textures`) wire real materials onto its
+/// chunks from `content` — shared by the windowed and `--screenshot`
+/// paths, so both report and render identically. With no usable content
+/// database the scene stays flat and every material counts as missing
+/// (a warning is printed) rather than failing the load.
+fn load_map(
+    path: &Path,
+    content: Option<&Path>,
+    no_textures: bool,
+    detailed_stats: bool,
+) -> anyhow::Result<LoadedMap> {
+    let load_start = Instant::now();
     let bytes =
         std::fs::read(path).with_context(|| format!("failed to read map {}", path.display()))?;
     if bytes.is_empty() {
@@ -374,7 +628,7 @@ fn load_map(path: &Path) -> anyhow::Result<LoadedMap> {
     }
     let version = BspFile::parse(&bytes).map(|bsp| bsp.version).unwrap_or(0);
     let start = Instant::now();
-    let (scene, stats) = engine_world::build_scene_with_stats(&bytes)
+    let (mut scene, stats) = engine_world::build_scene_with_stats(&bytes)
         .with_context(|| format!("failed to build geometry from {}", path.display()))?;
     let elapsed = start.elapsed();
     eprintln!(
@@ -393,10 +647,45 @@ fn load_map(path: &Path) -> anyhow::Result<LoadedMap> {
             path.display()
         );
     }
+
+    // Open the content database once and resolve each distinct material
+    // at most once (AssetDb caches too, but we also dedupe the calls and
+    // the resulting textures by name in `wire_textures`).
+    let db = if no_textures {
+        None
+    } else {
+        match content {
+            Some(root) => match AssetDb::open(root) {
+                Ok(db) => Some(db),
+                Err(e) => {
+                    eprintln!(
+                        "warning: failed to open content {} ({e}); rendering flat colours",
+                        root.display()
+                    );
+                    None
+                }
+            },
+            None => {
+                eprintln!("warning: no --content/HL2_DIR content root; rendering flat colours");
+                None
+            }
+        }
+    };
+    let material_stats = wire_textures(&mut scene, db.as_ref(), no_textures);
+    eprintln!("{}", material_stats.log_line(load_start.elapsed()));
+    if detailed_stats && !material_stats.missing_names.is_empty() {
+        eprintln!(
+            "missing materials ({}): {}",
+            material_stats.missing_names.len(),
+            material_stats.missing_names.join(", ")
+        );
+    }
+
     Ok(LoadedMap {
         path: path.to_path_buf(),
         bytes,
         scene,
+        material_stats,
     })
 }
 
@@ -430,11 +719,13 @@ fn run_screenshot(args: &Args, loaded: &LoadedMap, triangles: usize) -> anyhow::
     std::fs::write(out, &ppm)
         .with_context(|| format!("failed to write screenshot {}", out.display()))?;
     println!(
-        "screenshot: {} {}x{} {} tris",
+        "screenshot: {} {}x{} {} tris ({} textured chunks, {} textures)",
         out.display(),
         args.width,
         args.height,
-        triangles
+        triangles,
+        loaded.material_stats.textured_chunks,
+        loaded.material_stats.textures
     );
     Ok(())
 }
@@ -731,7 +1022,7 @@ fn run() -> anyhow::Result<()> {
         });
 
     let map_path = resolve_map(content.as_deref(), &args.map).map_err(|e| anyhow::anyhow!(e))?;
-    let loaded = load_map(&map_path)?;
+    let loaded = load_map(&map_path, content.as_deref(), args.no_textures, args.stats)?;
     let triangles = loaded.scene.triangle_count();
 
     if args.screenshot.is_some() {
@@ -950,11 +1241,183 @@ mod tests {
         assert_eq!(fly.to_camera().up, Vec3::Z);
     }
 
-    /// HL2_DIR-gated integration: real map -> scene -> 320x200 headless
-    /// render must be non-uniform. Skips (passes) when HL2_DIR is unset
-    /// or no GPU adapter exists; never opens a window.
+    fn fake_chunk(material: Option<&str>) -> engine_core::scene::MeshChunk {
+        engine_core::scene::MeshChunk {
+            material: material.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn hl2_trainstation_headless_render_is_non_uniform() {
+    fn synthetic_base_material_extracts_the_real_name() {
+        assert_eq!(
+            synthetic_base_material(
+                "maps/d1_trainstation_01/metal/metalwall063a_-10432_-13632_-1403"
+            ),
+            Some("metal/metalwall063a")
+        );
+        assert_eq!(
+            synthetic_base_material("maps/m/vehicle/metaltrain001e_-5424_-1856_119"),
+            Some("vehicle/metaltrain001e")
+        );
+        // Underscores inside the base survive; only the three coords are stripped.
+        assert_eq!(
+            synthetic_base_material("maps/m/stone/wall_05_a_1_2_3"),
+            Some("stone/wall_05_a")
+        );
+        // Not synthetic, or coords are not integers.
+        assert_eq!(synthetic_base_material("stone/wall_05_a"), None);
+        assert_eq!(synthetic_base_material("maps/m/stone/wall_x_2_3"), None);
+        assert_eq!(synthetic_base_material("maps/m/stone/wall_1_2"), None);
+    }
+
+    fn shared_texture() -> TextureData {
+        TextureData {
+            name: "materials/shared/tex.vtf".to_string(),
+            width: 1,
+            height: 1,
+            rgba8: vec![10, 20, 30, 255],
+        }
+    }
+
+    /// Duplicate (and differently-spelled) material names resolve once,
+    /// materials sharing a texture name share one `scene.textures` entry,
+    /// synthetic `maps/…` pseudo-materials are retargeted to their base
+    /// material, and real misses stay flat.
+    #[test]
+    fn wire_textures_dedupes_materials_and_texture_names() {
+        let mut scene = RenderScene {
+            chunks: vec![
+                fake_chunk(Some("brick/brickwall")),
+                fake_chunk(Some("brick/brickwall")),
+                fake_chunk(Some("BRICK\\BrickWall")),
+                fake_chunk(Some("concrete/wall")),
+                fake_chunk(Some("missing/mat")),
+                fake_chunk(Some("missing/mat")),
+                fake_chunk(Some(
+                    "maps/d1_trainstation_01/brick/brickwall034d_-6656_-1536_448",
+                )),
+                fake_chunk(Some("maps/other/concrete/wall_1_2_3")),
+                fake_chunk(None),
+            ],
+            ..Default::default()
+        };
+        let calls = std::cell::RefCell::new(std::collections::HashMap::<String, usize>::new());
+        let stats = wire_textures_with(&mut scene, |name| {
+            *calls.borrow_mut().entry(name.to_string()).or_default() += 1;
+            match name {
+                "brick/brickwall" | "brick/brickwall034d" | "concrete/wall" => {
+                    Some(shared_texture())
+                }
+                "missing/mat" => None,
+                other => panic!("resolver must not be called for {other:?}"),
+            }
+        });
+
+        // One texture entry for the shared texture name; every chunk that
+        // resolved (directly, retargeted, or via the shared texture) points at it.
+        assert_eq!(scene.textures.len(), 1);
+        assert_eq!(scene.textures[0].name, "materials/shared/tex.vtf");
+        let indices: Vec<Option<u32>> = scene.chunks.iter().map(|c| c.texture).collect();
+        assert_eq!(
+            indices,
+            vec![
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                None,
+                None,
+                Some(0),
+                Some(0),
+                None
+            ]
+        );
+        // Each distinct material was resolved exactly once; retargeted
+        // synthetics collapse onto their base, material-less chunks never
+        // reach the resolver.
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 4, "resolver calls: {calls:?}");
+        assert_eq!(calls.get("brick/brickwall"), Some(&1));
+        assert_eq!(calls.get("brick/brickwall034d"), Some(&1));
+        assert_eq!(calls.get("concrete/wall"), Some(&1));
+        assert_eq!(calls.get("missing/mat"), Some(&1));
+
+        assert_eq!(stats.resolved, 3);
+        assert_eq!(stats.missing, 1);
+        assert_eq!(stats.synthetic_retargeted, 2);
+        assert_eq!(stats.synthetic_skipped, 0);
+        assert_eq!(stats.textures, 1);
+        assert_eq!(stats.texture_bytes, 4);
+        assert_eq!(stats.textured_chunks, 6);
+        assert_eq!(stats.total_chunks, 9);
+        assert_eq!(stats.missing_names, ["missing/mat"]);
+        let line = stats.log_line(Duration::ZERO);
+        assert!(
+            line.starts_with(
+                "materials: 3 resolved, 1 missing (2 synthetic retargeted, 0 skipped); textures: 1 (0.0 MB)"
+            ),
+            "log line: {line}"
+        );
+        assert!(line.contains("textured chunks: 6/9"), "log line: {line}");
+    }
+
+    /// `--no-textures` forces the M1 flat look: no resolution, no scene
+    /// textures, every chunk's `texture` cleared to `None`.
+    #[test]
+    fn wire_textures_no_textures_leaves_all_none() {
+        let mut textured = fake_chunk(Some("brick/brickwall"));
+        textured.texture = Some(0);
+        let mut scene = RenderScene {
+            chunks: vec![textured, fake_chunk(Some("concrete/wall"))],
+            textures: vec![shared_texture()],
+        };
+        let stats = wire_textures(&mut scene, None, true);
+        assert!(scene.textures.is_empty());
+        assert!(scene.chunks.iter().all(|c| c.texture.is_none()));
+        assert_eq!(
+            stats,
+            MaterialStats {
+                total_chunks: 2,
+                no_textures: true,
+                ..MaterialStats::default()
+            }
+        );
+        assert!(
+            stats.log_line(Duration::ZERO).contains("--no-textures"),
+            "log line must note the flag: {}",
+            stats.log_line(Duration::ZERO)
+        );
+    }
+
+    /// With no usable content database, resolution attempts count as
+    /// missing (synthetics retarget to their base first) and chunks stay flat.
+    #[test]
+    fn wire_textures_without_db_counts_missing_after_retargeting_synthetic() {
+        let mut scene = RenderScene {
+            chunks: vec![
+                fake_chunk(Some("brick/brickwall")),
+                fake_chunk(Some("brick/brickwall")),
+                fake_chunk(Some("maps/d1_trainstation_01/brick/wall_1_2_3")),
+            ],
+            ..Default::default()
+        };
+        let stats = wire_textures(&mut scene, None, false);
+        assert_eq!(stats.resolved, 0);
+        assert_eq!(stats.missing, 2);
+        assert_eq!(stats.synthetic_retargeted, 1);
+        assert_eq!(stats.synthetic_skipped, 0);
+        assert_eq!(stats.textures, 0);
+        assert_eq!(stats.textured_chunks, 0);
+        assert!(scene.chunks.iter().all(|c| c.texture.is_none()));
+    }
+
+    /// HL2_DIR-gated integration: real map -> scene -> wired textures ->
+    /// 640x360 headless render must be non-uniform with far more distinct
+    /// colours than the flat M1 image (~63). Skips (passes) when HL2_DIR
+    /// is unset or no GPU adapter exists; never opens a window.
+    #[test]
+    fn hl2_trainstation_textured_headless_render_is_non_uniform() {
         let Some(hl2_dir) = std::env::var_os("HL2_DIR") else {
             println!("SKIP: HL2_DIR unset");
             return;
@@ -963,9 +1426,39 @@ mod tests {
         let path = resolve_map(Some(&content), "d1_trainstation_01")
             .expect("d1_trainstation_01 resolves under HL2_DIR");
         let bytes = std::fs::read(&path).expect("read trainstation");
-        let (scene, stats) =
+        let load_start = Instant::now();
+        let (mut scene, stats) =
             engine_world::build_scene_with_stats(&bytes).expect("trainstation builds");
         assert!(stats.triangles > 0, "expected triangles, got {stats:?}");
+
+        let db = AssetDb::open(&content).expect("open HL2 content");
+        let material_stats = wire_textures(&mut scene, Some(&db), false);
+        let load_trace = load_start.elapsed();
+        println!("{}", material_stats.log_line(load_trace));
+        assert_eq!(
+            material_stats.textures,
+            scene.textures.len(),
+            "stats must describe the wired scene"
+        );
+        let textured_chunks = scene
+            .chunks
+            .iter()
+            .filter(|chunk| chunk.texture.is_some())
+            .count();
+        assert_eq!(textured_chunks, material_stats.textured_chunks);
+        assert!(
+            textured_chunks >= 100,
+            "expected >= 100 textured chunks, got {textured_chunks} \
+             (resolved={}, missing={}, synthetic skipped={}, textures={})",
+            material_stats.resolved,
+            material_stats.missing,
+            material_stats.synthetic_skipped,
+            material_stats.textures,
+        );
+        assert!(
+            material_stats.resolved > 0,
+            "expected some resolved materials, got {material_stats:?}"
+        );
 
         let mut renderer = match Renderer::new_headless() {
             Ok(renderer) => renderer,
@@ -975,7 +1468,7 @@ mod tests {
             }
             Err(e) => panic!("headless renderer creation failed: {e}"),
         };
-        let (width, height) = (320u32, 200u32);
+        let (width, height) = (640u32, 360u32);
         let aspect = width as f32 / height as f32;
         let fly = initial_fly_camera(&scene, &bytes, None, None, 90.0, aspect);
         let image = renderer
@@ -986,7 +1479,30 @@ mod tests {
         let non_uniform = image.chunks_exact(4).any(|px| px != first);
         assert!(
             non_uniform,
-            "320x200 render of d1_trainstation_01 must not be a single flat colour"
+            "640x360 textured render of d1_trainstation_01 must not be a single flat colour"
+        );
+        // Flat M1 shading produced ~63 distinct colours on this map;
+        // real textures (envision + interpolation) must clear that bar.
+        let distinct_colours: HashSet<[u8; 3]> = image
+            .chunks_exact(4)
+            .map(|px| [px[0], px[1], px[2]])
+            .collect();
+        println!(
+            "textured 640x360 render: {} distinct colours (flat M1 was ~63)",
+            distinct_colours.len()
+        );
+        assert!(
+            distinct_colours.len() > 64,
+            "expected > 64 distinct colours with textures, got {}",
+            distinct_colours.len()
+        );
+
+        // PPM writing still works on the textured frame.
+        let ppm = ppm_bytes(&image, width, height).expect("ppm encode");
+        assert!(ppm.starts_with(b"P6\n640 360\n255\n"), "ppm header");
+        assert_eq!(
+            ppm.len(),
+            "P6\n640 360\n255\n".len() + (width * height * 3) as usize
         );
     }
 }
