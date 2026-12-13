@@ -93,9 +93,17 @@
 //! quad is **yaw-free** in v1: width along world +X, height along
 //! world +Z from the record origin (the sprite's planted base),
 //! scaled by the record `scale`. Source's true orientation is
-//! camera-facing (SCREEN_ALIGNED_VERTICAL) — a per-frame billboard
-//! the static scene cannot express; M7/M8 must expand sprites
-//! camera-facing in the renderer (or re-emit with camera yaw).
+//! camera-facing (SCREEN_ALIGNED_VERTICAL, per-record sway
+//! included) — a per-frame billboard the static scene cannot
+//! express; expanding sprites camera-facing (or re-emitting with
+//! camera yaw) remains M7b renderer work. Two cheap v1 fixes on
+//! top of the yaw-free quad: the origin is lifted 0.5u along the
+//! paired surface normal (face plane via the record's leaf +
+//! LEAFFACES; +Z fallback) so quads do not z-fight the surface,
+//! and each sprite is tinted by the nearest luxel of its face's
+//! packed lightmap at the record origin (fallback mid-grey, never
+//! forced white), with chunks split into 8-levels-per-channel
+//! tint buckets carrying the bucket-centre colour.
 //! Records with non-finite origin/scale or a bad sprite index are
 //! skipped and counted; model-type records (`type == 0`) are
 //! skipped and counted in `detail_model_skipped` (MDL loading is
@@ -114,9 +122,12 @@
 //!   leaf's own PVS cluster covers one leaf, not the skybox volume —
 //!   so a correct extraction needs a sealed-component partition of
 //!   the leaf graph, deferred. Skybox-shell faces
-//!   (`SURF_SKY`/`tools/toolsskybox`) still emit in the main chunks
-//!   (behaviour unchanged; moving them would break the drift-free
-//!   model-0 counts).
+//!   (`SURF_SKY`/`tools/toolsskybox`) and tool-material faces
+//!   (`TOOLS/*` editor materials, see [`is_tool_material`]) are
+//!   skipped in the face loop (model 0 and brush models alike)
+//!   and counted in `skipped` / `tool_faces_skipped` — drawing
+//!   them tiles editor-only textures across the world (the
+//!   orange `TOOLS/TOOLSTRIGGER` plane bug).
 //! - **Fog**: the selected `env_fog_controller` populates
 //!   `RenderScene.fog` (master spawnflag wins, else first enabled,
 //!   else `None`; colour normalised to 0..1). `env_tonemap_controller`
@@ -241,6 +252,10 @@ pub struct WorldStats {
     pub water_triangles: usize,
     pub overlays: usize,
     pub overlay_tris: usize,
+    /// Faces skipped because their material is an editor tool
+    /// material ([`is_tool_material`]); sky-shell skips count in
+    /// `skipped` instead. Neither emits triangles.
+    pub tool_faces_skipped: usize,
 }
 
 /// Deterministic flat colour for a material name, each channel in
@@ -294,6 +309,31 @@ const SURF_WATER_BRIEF: i32 = 0x20;
 /// (`d1_canals_01`: the same 26 faces carry `0x8` and a `water`
 /// material name).
 const SURF_WARP: i32 = 0x08;
+
+/// Editor tool materials whose faces are never drawn (Hammer
+/// `TOOLS/*` brushes: triggers, clips, portals, occluders, nodraw
+/// blockers). Compared case-insensitively against the resolved
+/// (already lowercased) material name. `tools/toolsskybox` is
+/// handled by the sky-skip beside this list; `tools/toolsblack`
+/// is deliberately absent (shipped HL2 uses it for real black
+/// geometry, e.g. 180 model-0 faces in trainstation).
+const TOOL_MATERIALS_NEVER_DRAWN: [&str; 9] = [
+    "tools/toolstrigger",
+    "tools/toolsinvisible",
+    "tools/toolsnodraw",
+    "tools/toolsplayerclip",
+    "tools/toolsnpcclip",
+    "tools/toolsblockbullets",
+    "tools/toolsblocklight",
+    "tools/toolsareaportal",
+    "tools/toolsoccluder",
+];
+
+fn is_tool_material(material: &str) -> bool {
+    TOOL_MATERIALS_NEVER_DRAWN
+        .iter()
+        .any(|tool| material.eq_ignore_ascii_case(tool))
+}
 
 /// Chunk-map key component for the surface kind (the scene's
 /// [`SurfaceKind`] has no `Ord`): opaque chunks sort before water
@@ -923,14 +963,170 @@ fn note_env_controllers(entities: &[EntityEntry]) -> (usize, usize) {
     (tonemap, correction)
 }
 
-/// Emit `prpd` sprite records as one upright yaw-free quad chunk
-/// (see module docs for the v1 billboard convention), updating the
-/// `detail_*` counters in `stats` (including `triangles`, which
-/// grows by the emitted sprite triangles). Returns `None` when no
-/// sprite was emitted (no chunk is created for an all-model or
-/// empty `prpd`).
+/// Everything sprite placement needs beyond the `prpd` records:
+/// the record's leaf -> LEAFFACES pairing data, face polygons,
+/// planes, texinfo lightmap axes, packed face rects, and the atlas
+/// (for tint sampling). Bundled so emission stays one call.
+struct DetailSpriteContext<'a> {
+    leaves: &'a [asset_bsp::DLeaf],
+    leaf_faces: &'a [u16],
+    faces: &'a [DFace],
+    vertices: &'a [asset_bsp::DVertex],
+    edges: &'a [asset_bsp::DEdge],
+    surfedges: &'a [i32],
+    planes: &'a [asset_bsp::DPlane],
+    resolved_texinfos: &'a [ResolvedTexInfo],
+    face_rects: &'a std::collections::HashMap<usize, lightmap::PackedRect>,
+    atlas: &'a LightmapAtlas,
+}
+
+/// Tint used when no lit face can be paired/sampled: mid-grey,
+/// deliberately not white (unlit-white sprites read as sparkle
+/// noise against lit terrain).
+const SPRITE_FALLBACK_TINT: [f32; 3] = [0.5, 0.5, 0.5];
+
+/// Point-in-convex-polygon test in the plane's dominant-axis 2D
+/// projection (even-odd ray cast). Projections of planar convex
+/// faces along their dominant axis are area-preserving enough
+/// that containment there matches containment on the face.
+fn point_in_face_polygon_2d(origin: Vec3, normal: Vec3, polygon: &[[f32; 3]]) -> bool {
+    let a = normal.abs();
+    let drop = if a.x >= a.y && a.x >= a.z {
+        0
+    } else if a.y >= a.z {
+        1
+    } else {
+        2
+    };
+    let proj = |p: Vec3| -> (f32, f32) {
+        match drop {
+            0 => (p.y, p.z),
+            1 => (p.x, p.z),
+            _ => (p.x, p.y),
+        }
+    };
+    let (px, py) = proj(origin);
+    let mut inside = false;
+    let mut prev = proj(Vec3::from_array(polygon[polygon.len() - 1]));
+    for vertex in polygon {
+        let cur = proj(Vec3::from_array(*vertex));
+        if (cur.1 > py) != (prev.1 > py)
+            && px < (prev.0 - cur.0) * (py - cur.1) / (prev.1 - cur.1) + cur.0
+        {
+            inside = !inside;
+        }
+        prev = cur;
+    }
+    inside
+}
+
+/// Pair a sprite record with the face it sits on: among the
+/// record leaf's LEAFFACES whose (world) polygon contains the
+/// origin in dominant-axis projection, the one whose plane is
+/// nearest. Returns `(face_index, outward_plane_normal)` —
+/// outward per the `side` flip, the convention collision terrain
+/// uses. `None` (caller falls back to +Z / unlit tint) when the
+/// leaf or its faces are missing/malformed, or none contain the
+/// point. Displacement faces pair by their flat polygon/plane
+/// (approximation; the grid bulge is ignored in v1).
+fn sprite_surface(
+    ctx: &DetailSpriteContext,
+    origin: Vec3,
+    leaf_index: u16,
+) -> Option<(usize, Vec3)> {
+    let leaf = ctx.leaves.get(usize::from(leaf_index))?;
+    let first = usize::from(leaf.first_leafface);
+    let count = usize::from(leaf.num_leaffaces);
+    let face_refs = ctx.leaf_faces.get(first..first.checked_add(count)?)?;
+    let mut best: Option<(f32, usize, Vec3)> = None;
+    for &face_ref in face_refs {
+        let face_index = usize::from(face_ref);
+        let Some(face) = ctx.faces.get(face_index) else {
+            continue;
+        };
+        let Some(polygon) = overlay_face_polygon(face, ctx.vertices, ctx.edges, ctx.surfedges)
+        else {
+            continue;
+        };
+        let Some(plane) = ctx.planes.get(usize::from(face.planenum)) else {
+            continue;
+        };
+        let raw_normal = Vec3::from_array(plane.normal);
+        let len = raw_normal.length();
+        if !raw_normal.is_finite() || !plane.dist.is_finite() || len <= 1e-6 {
+            continue;
+        }
+        let plane_normal = raw_normal / len;
+        let outward = if face.side != 0 {
+            -plane_normal
+        } else {
+            plane_normal
+        };
+        if !point_in_face_polygon_2d(origin, outward, &polygon) {
+            continue;
+        }
+        let plane_dist = (plane_normal.dot(origin) - plane.dist / len).abs();
+        if best.is_none_or(|(d, _, _)| plane_dist < d) {
+            best = Some((plane_dist, face_index, outward));
+        }
+    }
+    best.map(|(_, face_index, normal)| (face_index, normal))
+}
+
+/// Sprite tint: the nearest luxel of the paired face's packed
+/// lightmap at `origin` (texinfo lightmap axes, the same formula
+/// as `face_lm_uvs`), or [`SPRITE_FALLBACK_TINT`] when the face
+/// is unlit/unpacked/unresolvable.
+fn sprite_tint(ctx: &DetailSpriteContext, origin: Vec3, paired: Option<(usize, Vec3)>) -> [f32; 3] {
+    let Some((face_index, _)) = paired else {
+        return SPRITE_FALLBACK_TINT;
+    };
+    let (Some(face), Some(rect)) = (ctx.faces.get(face_index), ctx.face_rects.get(&face_index))
+    else {
+        return SPRITE_FALLBACK_TINT;
+    };
+    let texinfo_index = usize::try_from(i32::from(face.texinfo)).ok();
+    let Some(resolved) = texinfo_index.and_then(|i| ctx.resolved_texinfos.get(i)) else {
+        return SPRITE_FALLBACK_TINT;
+    };
+    let mins = face.lightmap_mins();
+    let texel_index = |axis_s: [f32; 4], mins_i: i32, count: u32| -> u32 {
+        // Continuous texel coord (texel centres at i+0.5), clamped
+        // to the texel-centre range; nearest texel is its floor.
+        let raw = origin.x * axis_s[0] + origin.y * axis_s[1] + origin.z * axis_s[2] + axis_s[3]
+            - mins_i as f32
+            + 0.5;
+        let clamped = if raw.is_finite() {
+            raw.clamp(0.5, (count as f32 - 0.5).max(0.5))
+        } else {
+            0.0
+        };
+        (clamped.floor() as i64).clamp(0, i64::from(count.saturating_sub(1))) as u32
+    };
+    let tx = texel_index(resolved.lightmap_s, mins[0], rect.width);
+    let ty = texel_index(resolved.lightmap_t, mins[1], rect.height);
+    ctx.atlas
+        .texel_linear(*rect, tx, ty)
+        .unwrap_or(SPRITE_FALLBACK_TINT)
+}
+
+/// 8-levels-per-channel tint bucket key + its centre colour.
+fn tint_bucket(color: [f32; 3]) -> ((u8, u8, u8), [f32; 3]) {
+    let quantize = |c: f32| (c.clamp(0.0, 1.0) * 7.0).round() as u8;
+    let key = (quantize(color[0]), quantize(color[1]), quantize(color[2]));
+    let centre = |q: u8| (f32::from(q) + 0.5) / 8.0;
+    (key, [centre(key.0), centre(key.1), centre(key.2)])
+}
+
+/// Emit `prpd` sprite records as upright yaw-free quads grouped
+/// into tint-bucket chunks (see module docs for the v1
+/// convention, the 0.5u normal lift, and tint sampling), updating
+/// the `detail_*` counters in `stats` (including `triangles`,
+/// which grows by the emitted sprite triangles). Returns one
+/// chunk per tint bucket (empty when no sprite was emitted).
+/// `alpha_test = Some(0.5)`, `translucent = false` throughout.
 ///
-/// Quad per sprite, record origin = planted base centre:
+/// Quad per sprite, lifted origin = planted base centre:
 /// `BL=(ox-hw, oy, oz)`, `BR=(ox+hw, oy, oz)`,
 /// `TR=(ox+hw, oy, oz+h)`, `TL=(ox-hw, oy, oz+h)` with
 /// `hw = |sprite.half_width| * scale`, `h = |sprite.height| *
@@ -939,30 +1135,19 @@ fn note_env_controllers(entities: &[EntityEntry]) -> (usize, usize) {
 /// `(BL,BR,TR)`, `(BL,TR,TL)`, UVs `(u0,v1)`, `(u1,v1)`,
 /// `(u1,v0)`, `(u0,v0)` — top verts take `v0`, matching noclip's
 /// sprite texcoords. Per-record `angles` are ignored in this
-/// yaw-free convention (documented; camera-facing expansion is
-/// M7/M8). Model records (`type == 0`) cannot be emitted here —
+/// yaw-free convention (camera-facing expansion and sway remain
+/// M7b). Model records (`type == 0`) cannot be emitted here —
 /// they need MDL loading outside this builder — and are counted in
 /// `detail_model_skipped`; shape records (2/3) and records with a
 /// bad sprite index or non-finite/non-positive placement are
 /// counted in `detail_skipped` (model records count in both).
 fn emit_detail_sprites(
+    ctx: &DetailSpriteContext,
     detail_props: &DetailProps,
     material: &str,
     stats: &mut WorldStats,
-) -> Result<Option<MeshChunk>, WorldError> {
-    let mut chunk = MeshChunk {
-        positions: Vec::new(),
-        uv: Vec::new(),
-        indices: Vec::new(),
-        color: color_for_material(material),
-        material: Some(material.to_string()),
-        texture: None,
-        lm_uv: Vec::new(),
-        lightmap_page: None,
-        alpha_test: Some(0.5),
-        translucent: false,
-        surface: SurfaceKind::Opaque,
-    };
+) -> Result<Vec<MeshChunk>, WorldError> {
+    let mut buckets: BTreeMap<(u8, u8, u8), MeshChunk> = BTreeMap::new();
     let mut sprites = 0usize;
     for prop in &detail_props.props {
         if prop.detail_type == 0 {
@@ -997,7 +1182,15 @@ fn emit_detail_sprites(
         }
         let hw = half_width * scale;
         let h = height * scale;
-        let [ox, oy, oz] = prop.origin;
+        let origin = Vec3::from_array(prop.origin);
+        // Surface pairing via the record's leaf: lift 0.5u along
+        // the face normal (fallback +Z) and tint from that face's
+        // lightmap (fallback mid-grey).
+        let paired = sprite_surface(ctx, origin, prop.leaf);
+        let normal = paired.map_or(Vec3::Z, |(_, n)| n);
+        let lifted = origin + normal * 0.5;
+        let tint = sprite_tint(ctx, origin, paired);
+        let (ox, oy, oz) = (lifted.x, lifted.y, lifted.z);
         let quad = [
             [ox - hw, oy, oz],
             [ox + hw, oy, oz],
@@ -1009,6 +1202,20 @@ fn emit_detail_sprites(
             continue;
         }
         let [u0, v0, u1, v1] = sprite.texcoord();
+        let (key, bucket_color) = tint_bucket(tint);
+        let chunk = buckets.entry(key).or_insert_with(|| MeshChunk {
+            positions: Vec::new(),
+            uv: Vec::new(),
+            indices: Vec::new(),
+            color: bucket_color,
+            material: Some(material.to_string()),
+            texture: None,
+            lm_uv: Vec::new(),
+            lightmap_page: None,
+            alpha_test: Some(0.5),
+            translucent: false,
+            surface: SurfaceKind::Opaque,
+        });
         let base = u32::try_from(chunk.positions.len()).map_err(|_| {
             geometry_error("detail sprite chunk exceeds u32 vertex indices".to_string())
         })?;
@@ -1024,13 +1231,14 @@ fn emit_detail_sprites(
     stats.detail_sprites += sprites;
     stats.detail_triangles += sprites * 2;
     stats.triangles += sprites * 2;
-    if sprites == 0 {
-        Ok(None)
-    } else {
+    let chunks: Vec<MeshChunk> = buckets.into_values().collect();
+    for chunk in &chunks {
         debug_assert_eq!(chunk.uv.len(), chunk.positions.len());
         debug_assert!(chunk.lm_uv.is_empty() && chunk.lightmap_page.is_none());
-        Ok(Some(chunk))
+        debug_assert_eq!(chunk.alpha_test, Some(0.5));
+        debug_assert!(!chunk.translucent);
     }
+    Ok(chunks)
 }
 
 /// Decoded overlay basis + UV rect (see [`overlay_basis`]).
@@ -1441,6 +1649,10 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
     // Key includes the surface kind (M7): water and opaque faces
     // of one material (and one lightmap page) never merge.
     let mut chunks: BTreeMap<(String, Option<u32>, ChunkSurface), MeshChunk> = BTreeMap::new();
+    // Packed lightmap rect per emitted face, for detail-sprite
+    // tint sampling at their placement points (below).
+    let mut face_rects: std::collections::HashMap<usize, lightmap::PackedRect> =
+        std::collections::HashMap::new();
 
     // Emission order (M5): every model-0 face first, in index order,
     // with no transform; then brush-model faces in entity encounter
@@ -1578,6 +1790,14 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
             stats.skipped += 1;
             continue;
         }
+        // Editor tool materials (triggers/clips/portals/...) are
+        // never drawn: their faces exist only for Hammer/engine
+        // logic, and tiling the orange tool texture across the
+        // world is the classic live-session bug this guards.
+        if is_tool_material(&material) {
+            stats.tool_faces_skipped += 1;
+            continue;
+        }
         // UVs parallel to the emitted positions (chunk invariant:
         // uv.len() == positions.len(), debug-asserted below). Flat
         // faces use the polygon positions; displacement grids use
@@ -1638,6 +1858,7 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
                     stats.luxels += (rect.width as usize) * (rect.height as usize);
                     lightmap_page = Some(rect.page);
                     lm_uvs = uvs;
+                    face_rects.insert(face_index, rect);
                 }
                 None => stats.lm_missing += 1,
             }
@@ -1738,21 +1959,38 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
             "MeshChunk lm_uv/page invariant violated"
         );
     }
-    // Detail sprites (prpd): one extra chunk after all faces, in
-    // its own chunk so its `alpha_test` can never merge with a flat
-    // face chunk sharing the material name. A missing game lump
-    // yields no chunk; a malformed one is a typed Bsp error.
-    let mut sprite_chunk: Option<MeshChunk> = None;
+    // Detail sprites (prpd): extra chunks after all faces, in
+    // their own tint-bucket chunks so `alpha_test` can never merge
+    // with a flat face chunk sharing the material name. A missing
+    // game lump yields no chunks; a malformed one is a typed Bsp
+    // error. Missing leaves/leaf-faces/planes degrade pairing to
+    // the +Z lift / fallback tint.
+    let mut sprite_chunks: Vec<MeshChunk> = Vec::new();
     if let Some(detail_props) = bsp.detail_props()? {
+        let leaves = bsp.leaves().unwrap_or_default();
+        let leaf_faces = bsp.leaf_faces().unwrap_or(&[]);
+        let planes = bsp.planes().unwrap_or(&[]);
+        let ctx = DetailSpriteContext {
+            leaves: &leaves,
+            leaf_faces,
+            faces,
+            vertices,
+            edges,
+            surfedges: surf_edges,
+            planes,
+            resolved_texinfos: &resolved_texinfos,
+            face_rects: &face_rects,
+            atlas: &atlas,
+        };
         let material = detail_material_for(&entities);
-        sprite_chunk = emit_detail_sprites(&detail_props, &material, &mut stats)?;
+        sprite_chunks = emit_detail_sprites(&ctx, &detail_props, &material, &mut stats)?;
     }
 
     let mut chunk_vec: Vec<MeshChunk> = chunks.into_values().collect();
-    if let Some(chunk) = sprite_chunk.take() {
+    for chunk in &sprite_chunks {
         debug_assert_eq!(chunk.uv.len(), chunk.positions.len());
-        chunk_vec.push(chunk);
     }
+    chunk_vec.extend(sprite_chunks);
     // Overlays (lump 45): translucent chunks after all faces, in
     // lump order. A malformed lump length is a typed Bsp error like
     // every other lump; per-overlay/per-face damage skips locally.
@@ -2137,7 +2375,8 @@ mod tests {
                 water_faces: 0,
                 water_triangles: 0,
                 overlays: 0,
-                overlay_tris: 0
+                overlay_tris: 0,
+                tool_faces_skipped: 0
             }
         );
         assert_eq!(scene.chunks.len(), 1);
@@ -2373,7 +2612,8 @@ mod tests {
                 water_faces: 0,
                 water_triangles: 0,
                 overlays: 0,
-                overlay_tris: 0
+                overlay_tris: 0,
+                tool_faces_skipped: 0
             }
         );
         assert_eq!(scene.chunks.len(), 1);
@@ -3202,19 +3442,26 @@ mod tests {
         assert_eq!(chunk.positions.len(), 8);
         assert_eq!(chunk.indices.len(), 12);
         // Sprite 0: hw=8, h=16, scale 2 at (10,20,30), yaw-free XZ quad.
-        // Sprite 1: hw=4, h=8, scale 1 at (100,0,0).
+        // Sprite 1: hw=4, h=8, scale 1 at (100,0,0). This BSP has no
+        // leaves/planes, so pairing falls back to the +Z lift (+0.5)
+        // and the mid-grey tint bucket (centre 4.5/8 per channel).
         assert_eq!(
             chunk.positions,
             vec![
-                [-6.0, 20.0, 30.0],
-                [26.0, 20.0, 30.0],
-                [26.0, 20.0, 62.0],
-                [-6.0, 20.0, 62.0],
-                [96.0, 0.0, 0.0],
-                [104.0, 0.0, 0.0],
-                [104.0, 0.0, 8.0],
-                [96.0, 0.0, 8.0],
+                [-6.0, 20.0, 30.5],
+                [26.0, 20.0, 30.5],
+                [26.0, 20.0, 62.5],
+                [-6.0, 20.0, 62.5],
+                [96.0, 0.0, 0.5],
+                [104.0, 0.0, 0.5],
+                [104.0, 0.0, 8.5],
+                [96.0, 0.0, 8.5],
             ]
+        );
+        assert_eq!(
+            chunk.color,
+            [0.5625, 0.5625, 0.5625],
+            "unpaired sprites tint mid-grey bucket, never forced white"
         );
         assert_eq!(
             chunk.uv,
@@ -3678,6 +3925,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tool_material_faces_are_skipped_and_never_chunked() {
+        // Face materials: dev/default (drawn), TOOLS/TOOLSTRIGGER
+        // and TOOLS/TOOLSPLAYERCLIP (editor tools: skipped).
+        // Mixed stored case exercises case-insensitive matching
+        // on top of name normalization.
+        let bytes = m7_test_bsp(
+            &[(0, 4, 0), (4, 4, 1), (8, 4, 2)],
+            &[(0, 3)],
+            &[
+                texinfo_record([0.25, 0.0, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0], 0, 0),
+                texinfo_record([0.25, 0.0, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0], 0, 1),
+                texinfo_record([0.25, 0.0, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0], 0, 2),
+            ],
+            &[
+                texdata_record(0, 64, 64),
+                texdata_record(1, 64, 64),
+                texdata_record(2, 64, 64),
+            ],
+            &["DEV/DEFAULT", "Tools/ToolsTrigger", "TOOLS/TOOLSPLAYERCLIP"],
+            "{\n\"classname\" \"worldspawn\"\n}\n",
+            &[],
+        );
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("tool quad builds");
+        assert_eq!(stats.faces, 3);
+        assert_eq!(stats.tool_faces_skipped, 2, "trigger + playerclip faces");
+        assert_eq!(stats.skipped, 0, "tool skips use their own counter");
+        assert_eq!(stats.triangles, 2, "only the dev/default quad emits");
+        assert_eq!(scene.chunks.len(), 1);
+        assert_eq!(scene.chunks[0].material.as_deref(), Some("dev/default"));
+        assert!(
+            scene
+                .chunks
+                .iter()
+                .all(|c| !is_tool_material(c.material.as_deref().unwrap_or(""))),
+            "no tool material may reach a chunk"
+        );
+    }
+
     // ---------- direct-vs-atlas lightmap audit (HL2-gated) ----------
 
     /// For every lit model-0 face of d1_trainstation_01: compare
@@ -4106,10 +4392,11 @@ mod tests {
         let (scene, stats) = build_scene_with_stats(&bytes).expect("trainstation builds");
         let elapsed = start.elapsed();
         eprintln!(
-            "d1_trainstation_01: faces={} skipped={} triangles={} chunks={} materials={} \
-             lm_pages={} luxels={} lm_missing={} build={}ms",
+            "d1_trainstation_01: faces={} skipped={} tool_skipped={} triangles={} chunks={} \
+             materials={} lm_pages={} luxels={} lm_missing={} build={}ms",
             stats.faces,
             stats.skipped,
+            stats.tool_faces_skipped,
             stats.triangles,
             scene.chunks.len(),
             stats.materials,
@@ -4136,7 +4423,9 @@ mod tests {
 
         assert!(stats.faces > 5_000, "faces {}", stats.faces);
         assert!(stats.triangles > 10_000, "triangles {}", stats.triangles);
-        assert_eq!(stats.skipped, 0);
+        // 298 SURF_SKY/toolsskybox shell faces (verified census)
+        // are hidden by the sky-skip; nothing else degenerates.
+        assert_eq!(stats.skipped, 298, "sky-shell faces skipped");
         assert_eq!(scene.triangle_count(), stats.triangles);
         // Distinct materials; chunks split further by lightmap page.
         let distinct: std::collections::BTreeSet<&str> = scene
@@ -4381,10 +4670,50 @@ mod tests {
             });
         assert_eq!(m0_disp_faces, 3, "trainstation model-0 displacements");
         assert_eq!(m0_disp_grid_tris, 384);
+        // Hidden faces (SURF_SKY / toolsskybox / editor tool
+        // materials) emit no triangles: subtract their fan tris
+        // independently resolved from the lumps.
+        let tex_infos = bsp.tex_infos().expect("texinfos");
+        let tex_datas = bsp.tex_datas().expect("texdatas");
+        let hidden_face = |f: &DFace| -> bool {
+            let Ok(ti) = usize::try_from(i32::from(f.texinfo)) else {
+                return false;
+            };
+            let Some(texinfo) = tex_infos.get(ti) else {
+                return false;
+            };
+            if texinfo.flags & 0x4 != 0 {
+                return true;
+            }
+            let material = usize::try_from(texinfo.texdata)
+                .ok()
+                .and_then(|i| tex_datas.get(i))
+                .and_then(|td| bsp.texture_name(td.name_index).ok())
+                .map(|n| n.replace('\\', "/").to_ascii_lowercase())
+                .unwrap_or_default();
+            material == "tools/toolsskybox" || is_tool_material(&material)
+        };
+        let fan_tris = |f: &DFace| -> usize {
+            usize::try_from(f.numedges)
+                .ok()
+                .and_then(|n| n.checked_sub(2))
+                .filter(|_| f.numedges >= 3)
+                .unwrap_or(0)
+        };
+        let m0_hidden_tris: usize = faces[m0_first..m0_first + m0_count]
+            .iter()
+            .filter(|f| hidden_face(f))
+            .map(fan_tris)
+            .sum();
+        eprintln!(
+            "trainstation hidden: model0 fan tris {m0_tris}, hidden fan tris {m0_hidden_tris}, \
+             tool_faces_skipped={}",
+            stats.tool_faces_skipped
+        );
         assert_eq!(
             stats.triangles - stats.brush_triangles - stats.detail_triangles - stats.overlay_tris,
-            m0_tris - 3 * 2 + m0_disp_grid_tris,
-            "model-0 regression: triangles (fan - flat disp + grid)"
+            m0_tris - m0_hidden_tris - 3 * 2 + m0_disp_grid_tris,
+            "model-0 regression: triangles (fan - hidden - flat disp + grid)"
         );
         assert_eq!(stats.displacement_faces, 3);
         assert_eq!(stats.displacement_triangles, 384);
@@ -4435,7 +4764,7 @@ mod tests {
             let count = model.numfaces as usize;
             let tris: usize = faces[first..first + count]
                 .iter()
-                .filter(|f| f.numedges >= 3)
+                .filter(|f| f.numedges >= 3 && !hidden_face(f))
                 .map(|f| (f.numedges - 2) as usize)
                 .sum();
             rows.push((tris, index, classname));
@@ -4569,9 +4898,11 @@ mod tests {
         }
     }
 
-    /// M6 trainstation detail sprites: 1010 sprite records -> one
-    /// alpha-tested chunk (4040 verts / 2020 tris), material from
-    /// worldspawn `detailmaterial`, zero model records.
+    /// M6 trainstation detail sprites: 1010 sprite records ->
+    /// alpha-tested tint-bucket chunks (4040 verts / 2020 tris
+    /// total), material from worldspawn `detailmaterial`, zero
+    /// model records. Sprite-fix update: chunks split by 8-level
+    /// lightmap tint buckets (never forced white).
     #[test]
     fn hl2_trainstation_detail_sprites() {
         let Some(maps) = hl2_maps_dir() else {
@@ -4617,30 +4948,55 @@ mod tests {
             .iter()
             .filter(|c| c.alpha_test.is_some())
             .collect();
-        assert_eq!(sprite_chunks.len(), 1, "one detail sprite chunk");
-        let chunk = sprite_chunks[0];
-        let material = chunk.material.as_deref().expect("material set");
-        assert!(!material.is_empty(), "sprite material name non-empty");
-        assert_eq!(material, "detail/detailsprites");
-        assert_eq!(chunk.alpha_test, Some(0.5));
-        assert_eq!(chunk.lightmap_page, None);
-        assert!(chunk.lm_uv.is_empty());
-        assert_eq!(chunk.positions.len(), 4040);
-        assert_eq!(chunk.uv.len(), chunk.positions.len());
-        let tris = chunk.indices.len() / 3;
+        assert!(
+            !sprite_chunks.is_empty(),
+            "at least one tint-bucket sprite chunk"
+        );
+        eprintln!(
+            "sprite tint buckets: {} chunk(s), sample colors {:?}",
+            sprite_chunks.len(),
+            sprite_chunks
+                .iter()
+                .take(5)
+                .map(|c| c.color)
+                .collect::<Vec<_>>()
+        );
+        // Every sprite chunk: same material/alpha-test, no lightmap,
+        // tinted (never full white, never the old hash colour rule).
+        for chunk in &sprite_chunks {
+            assert_eq!(chunk.material.as_deref(), Some("detail/detailsprites"));
+            assert_eq!(chunk.alpha_test, Some(0.5));
+            assert!(!chunk.translucent);
+            assert_eq!(chunk.lightmap_page, None);
+            assert!(chunk.lm_uv.is_empty());
+            assert_eq!(chunk.uv.len(), chunk.positions.len());
+            assert!(
+                chunk.color != [1.0, 1.0, 1.0],
+                "sprite tint must not be forced white: {:?}",
+                chunk.color
+            );
+            for pos in &chunk.positions {
+                assert!(pos.iter().all(|c| c.is_finite()), "sprite pos {pos:?}");
+            }
+            for uv in &chunk.uv {
+                assert!(uv.iter().all(|c| c.is_finite()), "sprite uv {uv:?}");
+            }
+        }
+        assert_eq!(
+            sprite_chunks
+                .iter()
+                .map(|c| c.positions.len())
+                .sum::<usize>(),
+            4040,
+            "1010 sprites x 4 verts across tint buckets"
+        );
+        let tris: usize = sprite_chunks.iter().map(|c| c.indices.len() / 3).sum();
         assert_eq!(tris, 2020);
         // 1010 sprites x 2 tris = 2020 tris (6060 indices); the
         // brief's ">3600 triangles" cannot mean sprite tris alone
         // at this census — total scene triangles exceed it easily.
         assert!(stats.detail_sprites > 900);
-        assert!(chunk.indices.len() > 3600);
         assert!(scene.triangle_count() > 3600);
-        for pos in &chunk.positions {
-            assert!(pos.iter().all(|c| c.is_finite()), "sprite pos {pos:?}");
-        }
-        for uv in &chunk.uv {
-            assert!(uv.iter().all(|c| c.is_finite()), "sprite uv {uv:?}");
-        }
         assert_eq!(scene.triangle_count(), stats.triangles);
     }
 
@@ -4807,6 +5163,44 @@ mod tests {
             sky.chunks.is_empty(),
             "3D sky extraction deferred (documented in module docs)"
         );
+    }
+
+    /// Tool-material faces never reach chunks (live orange
+    /// TOOLS/TOOLSTRIGGER plane bug): coast has trigger/tool
+    /// brush faces in the lump; none may be drawn.
+    #[test]
+    fn hl2_coast_no_tool_material_chunks() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        let path = maps.join("d2_coast_01.bsp");
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return;
+        }
+        let bytes = std::fs::read(&path).expect("read coast");
+        let (scene, stats) = build_scene_with_stats(&bytes).expect("coast builds");
+        eprintln!(
+            "coast tools: tool_faces_skipped={} sky_skipped={} triangles={} chunks={}",
+            stats.tool_faces_skipped,
+            stats.skipped,
+            stats.triangles,
+            scene.chunks.len()
+        );
+        for chunk in &scene.chunks {
+            assert_eq!(chunk.uv.len(), chunk.positions.len(), "coast invariant");
+            let material = chunk.material.as_deref().expect("material set");
+            assert!(
+                !is_tool_material(material),
+                "tool material chunk must never be drawn: {material}"
+            );
+            assert_ne!(
+                material, "tools/toolsskybox",
+                "skybox shell must never be drawn"
+            );
+        }
+        assert_eq!(scene.triangle_count(), stats.triangles);
     }
 
     #[test]

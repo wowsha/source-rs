@@ -105,6 +105,28 @@ impl LightmapAtlas {
         self.page_size
     }
 
+    /// Linear (0..1) RGB of texel (`tx`, `ty`) inside `rect`
+    /// (atlas coordinates `rect.x + tx`, `rect.y + ty`), for
+    /// sampling a packed face's lightmap at an arbitrary point
+    /// (detail-sprite tinting). `None` for out-of-rect texels or a
+    /// missing page.
+    pub(crate) fn texel_linear(&self, rect: PackedRect, tx: u32, ty: u32) -> Option<[f32; 3]> {
+        if tx >= rect.width || ty >= rect.height {
+            return None;
+        }
+        let page = self.pages.get(rect.page as usize)?;
+        let x = (rect.x + tx) as usize;
+        let y = (rect.y + ty) as usize;
+        let stride = self.page_size as usize;
+        let o = (y * stride + x) * 4;
+        let px = page.rgba8.get(o..o + 3)?;
+        Some([
+            f32::from(px[0]) / 255.0,
+            f32::from(px[1]) / 255.0,
+            f32::from(px[2]) / 255.0,
+        ])
+    }
+
     pub(crate) fn into_pages(self) -> Vec<LightmapPage> {
         self.pages
     }

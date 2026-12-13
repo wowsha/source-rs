@@ -860,6 +860,44 @@ impl CollisionWorld {
         self.terrain.len()
     }
 
+    /// Highest displacement-terrain surface height at `(x, y)`:
+    /// every terrain triangle whose XY bounding box contains the
+    /// point contributes its barycentric height (XY-projected
+    /// barycentrics, so vertical-ish triangles with a near-zero XY
+    /// determinant are skipped), and the maximum wins — layered
+    /// or folded terrain reports its top surface. `None` when no
+    /// terrain covers the point (or the point is non-finite).
+    pub fn terrain_height_at(&self, x: f32, y: f32) -> Option<f32> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let mut best: Option<f32> = None;
+        for tri in &self.terrain {
+            if x < tri.mins.x || x > tri.maxs.x || y < tri.mins.y || y > tri.maxs.y {
+                continue;
+            }
+            let [a, b, c] = tri.verts;
+            let denom = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+            if denom.abs() < 1e-9 {
+                continue; // (near-)vertical in XY: no heightfield value
+            }
+            let u = ((x - a.x) * (c.y - a.y) - (c.x - a.x) * (y - a.y)) / denom;
+            let v = ((b.x - a.x) * (y - a.y) - (x - a.x) * (b.y - a.y)) / denom;
+            let w = 1.0 - u - v;
+            const EDGE_TOL: f32 = 1e-4;
+            if (-EDGE_TOL..=1.0 + EDGE_TOL).contains(&u)
+                && (-EDGE_TOL..=1.0 + EDGE_TOL).contains(&v)
+                && (-EDGE_TOL..=1.0 + EDGE_TOL).contains(&w)
+            {
+                let z = w * a.z + u * b.z + v * c.z;
+                if z.is_finite() {
+                    best = Some(best.map_or(z, |current| current.max(z)));
+                }
+            }
+        }
+        best
+    }
+
     pub fn stats(&self) -> CollisionStats {
         self.stats
     }
@@ -1254,6 +1292,28 @@ impl CollisionQuery for CollisionWorld {
                     {
                         best_fraction = fraction;
                         best_normal = normal;
+                    }
+                }
+            }
+        }
+
+        // Terrain safety net (live fall-through fix): if the
+        // traced sweep ends with the hull bottom below the
+        // heightfield surface at the end XY while the start was
+        // above it, the footprint/plane tests missed the surface
+        // (narrow ridge between samples, edge crossing) — clamp
+        // to the surface crossing fraction with a +Z normal.
+        if !startsolid && end.z < start.z {
+            if let Some(height) = self.terrain_height_at(end.x, end.y) {
+                let start_bottom = start.z + hull_mins.z;
+                let end_bottom = end.z + hull_mins.z;
+                let traced_end_z = start.z + (end.z - start.z) * best_fraction;
+                let traced_bottom = traced_end_z + hull_mins.z;
+                if start_bottom > height && traced_bottom < height && end_bottom < height {
+                    let t = (start_bottom - height) / (start_bottom - end_bottom);
+                    if t.is_finite() && (0.0..best_fraction).contains(&t) {
+                        best_fraction = t;
+                        best_normal = Vec3::Z;
                     }
                 }
             }
@@ -2089,6 +2149,131 @@ mod tests {
         eprintln!(
             "sweep time: {:?} per sweep over {} solid brushes",
             per_sweep, stats.brushes_solid
+        );
+    }
+
+    #[test]
+    fn terrain_height_at_ramp_overlaps_and_off_mesh() {
+        let world = terrain_world(vec![gentle_ramp()]);
+        // Ramp plane z = (x + 128) / 2 over the region x + y <= 0.
+        let at = world.terrain_height_at(0.0, -64.0);
+        assert!(
+            at.is_some_and(|z| (z - 64.0).abs() < 1e-4),
+            "height at (0,-64): {at:?}"
+        );
+        let corner = world.terrain_height_at(-128.0, -128.0);
+        assert!(
+            corner.is_some_and(|z| z.abs() < 1e-4),
+            "corner height: {corner:?}"
+        );
+        assert_eq!(
+            world.terrain_height_at(0.0, 64.0),
+            None,
+            "outside the triangle"
+        );
+        assert_eq!(
+            world.terrain_height_at(1000.0, 1000.0),
+            None,
+            "off the mesh"
+        );
+        assert_eq!(
+            world.terrain_height_at(f32::NAN, 0.0),
+            None,
+            "non-finite point"
+        );
+
+        // Overlapping surfaces: the highest wins.
+        let sheet = terrain_tri(
+            Vec3::new(-128.0, -128.0, 80.0),
+            Vec3::new(128.0, -128.0, 80.0),
+            Vec3::new(-128.0, 128.0, 80.0),
+        );
+        let layered = terrain_world(vec![gentle_ramp(), sheet]);
+        let top = layered.terrain_height_at(0.0, -64.0);
+        assert!(
+            top.is_some_and(|z| (z - 80.0).abs() < 1e-4),
+            "top height: {top:?}"
+        );
+    }
+
+    #[test]
+    fn downward_sweep_safety_net_clamps_tunneled_fall() {
+        // Flat terrain patch at z=100 over x in [90,130], y in
+        // [-20,20]. A diagonal fall from (0,0,200) to (110,0,-100)
+        // passes beside/above the patch: footprint rays descend
+        // to z=100 at x≈53 (west of the patch) and the expanded
+        // plane crossing box test misses, so the plain trace
+        // tunnels to fraction 1. The height safety net must clamp
+        // it at the z=100 crossing (t = 100/300) with normal +Z.
+        let patch = |a: Vec3, b: Vec3, c: Vec3| terrain_tri(a, b, c);
+        let world = terrain_world(vec![
+            patch(
+                Vec3::new(90.0, -20.0, 100.0),
+                Vec3::new(130.0, -20.0, 100.0),
+                Vec3::new(130.0, 20.0, 100.0),
+            ),
+            patch(
+                Vec3::new(90.0, -20.0, 100.0),
+                Vec3::new(130.0, 20.0, 100.0),
+                Vec3::new(90.0, 20.0, 100.0),
+            ),
+        ]);
+        assert_eq!(world.terrain_height_at(110.0, 0.0), Some(100.0));
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(0.0, 0.0, 200.0),
+            Vec3::new(110.0, 0.0, -100.0),
+        );
+        assert!(!trace.startsolid, "fall starts in air: {trace:?}");
+        assert!(
+            (trace.fraction - 1.0 / 3.0).abs() < 1e-4,
+            "safety net must clamp at the surface crossing, fraction {}",
+            trace.fraction
+        );
+        assert!(
+            (trace.end.z - 100.0).abs() < 1e-3,
+            "clamped end must sit on the surface: {:?}",
+            trace.end
+        );
+        assert_eq!(trace.normal, Vec3::Z, "safety-net normal is +Z");
+    }
+
+    /// Live F2 fall-through point: height query must find the
+    /// displaced surface (z well above the old 256.03 brush
+    /// landing) and a down sweep from z=1200 must end above it.
+    #[test]
+    fn hl2_coast_terrain_height_at_f2_point() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        let path = maps.join("d2_coast_01.bsp");
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return;
+        }
+        let bytes = std::fs::read(&path).expect("read coast");
+        let world = CollisionWorld::from_bytes(&bytes).expect("collision world builds");
+        let (x, y) = (-9640.69f32, -173.79f32);
+        let height = world.terrain_height_at(x, y);
+        let trace = world.sweep(
+            feet_hull(),
+            Vec3::new(x, y, 1200.0),
+            Vec3::new(x, y, -400.0),
+        );
+        eprintln!(
+            "coast F2 point ({x}, {y}): terrain_height={height:?} \
+             down-sweep fraction={:.4} end={:?} normal={:?} startsolid={}",
+            trace.fraction, trace.end, trace.normal, trace.startsolid
+        );
+        let height = height.expect("terrain must cover the F2 point");
+        assert!(height > 256.0, "terrain height {height} must be above 256");
+        assert!(trace.fraction < 1.0, "down sweep must land: {trace:?}");
+        assert!(!trace.startsolid, "sweep starts in air: {trace:?}");
+        assert!(
+            trace.end.z > 256.0,
+            "sweep end z {} must end above 256 (surface {height})",
+            trace.end.z
         );
     }
 

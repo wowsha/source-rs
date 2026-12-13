@@ -29,6 +29,9 @@ pub const LUMP_TEXDATA: usize = 2;
 pub const LUMP_VERTEXES: usize = 3;
 pub const LUMP_NODES: usize = 5;
 pub const LUMP_TEXINFO: usize = 6;
+/// Per-leaf face lists (`LEAFFACES`, `u16` face index per entry;
+/// leaf `i` lists `first_leafface..first_leafface + num_leaffaces`).
+pub const LUMP_LEAFFACES: usize = 16;
 pub const LUMP_FACES: usize = 7;
 /// LDR face lightmap samples (`ColorRGBExp32` luxels, `docs/FORMATS.md`
 /// §6.1). Raw bytes only — decoding lives in `engine-world`.
@@ -1347,6 +1350,13 @@ impl<'a> BspFile<'a> {
             });
         }
         Ok(leaves)
+    }
+
+    /// Per-leaf face indices (lump 16, `u16` per entry): leaf `i`
+    /// lists faces `first_leafface..first_leafface + num_leaffaces`
+    /// here (see [`DLeaf::first_leafface`]).
+    pub fn leaf_faces(&self) -> Result<&[u16], BspError> {
+        self.typed_lump_slice(LUMP_LEAFFACES)
     }
 
     /// Brushes (lump 18, 12-byte `dbrush_t` records) — the Source 1
