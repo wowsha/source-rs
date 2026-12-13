@@ -28,7 +28,7 @@ use asset_bsp::BspFile;
 use clap::Parser;
 use engine_assets::AssetDb;
 use engine_core::collision::{CollisionQuery, Hull};
-use engine_core::scene::{Camera, RenderScene, TextureData};
+use engine_core::scene::{Camera, MeshChunk, RenderScene, TextureData};
 use engine_player::{MoveInput, PlayerController};
 use engine_render::{Renderer, WindowRenderer};
 use engine_world::CollisionWorld;
@@ -734,6 +734,9 @@ struct MaterialStats {
     /// Chunks whose resolved material is translucent (drawn opaque).
     translucent_chunks: usize,
     no_textures: bool,
+    /// Static props spawned by `load_map` before wiring (0 in pure
+    /// `wire_textures` tests, which never see props).
+    props_spawned: usize,
     /// Distinct missing material names, in first-seen order.
     missing_names: Vec<String>,
 }
@@ -764,6 +767,7 @@ impl MaterialStats {
             self.translucent_chunks,
             load_trace_elapsed.as_secs_f64() * 1000.0,
         );
+        line.push_str(&format!("; props: {} spawned", self.props_spawned));
         if self.no_textures {
             line.push_str("; textures disabled (--no-textures)");
         }
@@ -1030,6 +1034,173 @@ fn wire_textures(
 }
 
 // ---------------------------------------------------------------------------
+// Static props (M5c): `prps` baked props -> separate MeshChunks
+// ---------------------------------------------------------------------------
+
+/// Neutral debug colour for prop chunks (when no texture resolves, or
+/// with `--no-textures`, props render in this flat colour).
+const PROP_DEBUG_COLOR: [f32; 3] = [0.6, 0.6, 0.6];
+
+/// Outcome of spawning one map's baked static props.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PropStats {
+    /// Prop instances placed into the scene.
+    spawned: usize,
+    /// Prop instances skipped: absent/empty model name, or any of the
+    /// model files missing/unparseable. Never aborts the map load.
+    missing: usize,
+    /// Distinct models successfully loaded (the cache size that parsed).
+    distinct_models: usize,
+    /// Triangles appended by spawned props.
+    triangles: usize,
+    /// Props carrying nonzero `flags` or fade distances (logged only:
+    /// fade/shadow flag handling is not implemented).
+    flagged: usize,
+}
+
+impl PropStats {
+    /// The `props: N spawned, M missing models (...); props unlit` line.
+    fn log_line(&self, elapsed: Duration) -> String {
+        format!(
+            "props: {} spawned, {} missing models ({} distinct models loaded, {} triangles, {:.1}ms); \
+             props unlit; flags/fade ignored on {} props",
+            self.spawned,
+            self.missing,
+            self.distinct_models,
+            self.triangles,
+            elapsed.as_secs_f64() * 1000.0,
+            self.flagged,
+        )
+    }
+}
+
+/// Companion file paths for one `prps` model name: `(mdl, vvd, vtx
+/// candidates)`. The name is normalized (lowercase, `/` separators);
+/// the `.vvd` shares the `.mdl` stem, and `.vtx` candidates are tried
+/// in dx90, sw, dx80 order. `None` for an empty name/stem.
+fn prop_model_paths(model: &str) -> Option<(String, String, Vec<String>)> {
+    let normalized = normalize_name_key(model);
+    if normalized.is_empty() {
+        return None;
+    }
+    let stem = normalized.strip_suffix(".mdl").unwrap_or(&normalized);
+    if stem.is_empty() {
+        return None;
+    }
+    let vtx_candidates = [".dx90.vtx", ".sw.vtx", ".dx80.vtx"]
+        .iter()
+        .map(|suffix| format!("{stem}{suffix}"))
+        .collect();
+    Some((format!("{stem}.mdl"), format!("{stem}.vvd"), vtx_candidates))
+}
+
+/// Load one prop model (LOD0 meshes) through the content database:
+/// `<model>`, its `.vvd`, and the first present `.dx90`/`.sw`/`.dx80`
+/// `.vtx`. `None` when any file is missing or the trio fails to parse.
+fn load_prop_model(db: &AssetDb, model: &str) -> Option<Vec<asset_mdl::ModelMesh>> {
+    let (mdl_path, vvd_path, vtx_candidates) = prop_model_paths(model)?;
+    let mdl = db.read(&mdl_path).ok()?;
+    let vvd = db.read(&vvd_path).ok()?;
+    let vtx = vtx_candidates
+        .iter()
+        .find_map(|candidate| db.read(candidate).ok())?;
+    asset_mdl::load_meshes(&mdl, &vvd, &vtx).ok()
+}
+
+/// Append one `MeshChunk` per mesh per `prps` prop, transformed into
+/// world space (`R(angles) * local + origin`, `R` from
+/// [`engine_world::entity_angle_matrix`]). Parsed meshes are cached by
+/// normalized model path — `load_model` runs at most once per distinct
+/// model (failures cached too) — and cloned per instance. Skin is
+/// ignored for now; `flags`/fade distances are only counted for the
+/// log line. Props stay in their own chunks (never merged into world
+/// chunks) so texture wiring and future per-prop culling see them
+/// separately.
+fn spawn_static_props_with<F>(
+    scene: &mut RenderScene,
+    prps: &asset_bsp::StaticProps,
+    mut load_model: F,
+) -> PropStats
+where
+    F: FnMut(&str) -> Option<Vec<asset_mdl::ModelMesh>>,
+{
+    let mut stats = PropStats::default();
+    let mut cache: HashMap<String, Option<Vec<asset_mdl::ModelMesh>>> = HashMap::new();
+    for prop in &prps.props {
+        if prop.flags != 0 || prop.fade_min_dist != 0.0 || prop.fade_max_dist != 0.0 {
+            stats.flagged += 1;
+        }
+        let _ = prop.skin; // skin family selection is out of scope for M5c
+        let Some(model_name) = prps
+            .dict
+            .get(usize::from(prop.prop_type))
+            .map(String::as_str)
+            .filter(|name| !name.trim().is_empty())
+        else {
+            stats.missing += 1;
+            continue;
+        };
+        let key = normalize_name_key(model_name);
+        if key.is_empty() {
+            stats.missing += 1;
+            continue;
+        }
+        if !cache.contains_key(&key) {
+            let loaded = load_model(model_name);
+            cache.insert(key.clone(), loaded);
+        }
+        let Some(meshes) = cache.get(&key).and_then(Option::as_ref) else {
+            stats.missing += 1;
+            continue;
+        };
+        let rotation = engine_world::entity_angle_matrix(prop.angles);
+        let origin = Vec3::from_array(prop.origin);
+        for mesh in meshes {
+            // TODO(M5d): leaf ambient/baked prop lightmap — props render
+            // with the unlit/white fallback (empty `lm_uv`, no page) until
+            // then; `first_leaf`/`leaf_count` are for that later work.
+            let positions = mesh
+                .positions
+                .iter()
+                .map(|p| (rotation.transform_point3(Vec3::from_array(*p)) + origin).to_array())
+                .collect();
+            stats.triangles += mesh.indices.len() / 3;
+            scene.chunks.push(MeshChunk {
+                positions,
+                uv: mesh.uv.clone(),
+                lm_uv: Vec::new(),
+                lightmap_page: None,
+                indices: mesh.indices.clone(),
+                color: PROP_DEBUG_COLOR,
+                material: Some(mesh.material.clone()),
+                texture: None,
+                alpha_test: None,
+            });
+        }
+        stats.spawned += 1;
+    }
+    stats.distinct_models = cache.values().filter(|m| m.is_some()).count();
+    stats
+}
+
+/// Spawn a map's baked static props (`bsp.static_props()`) into the
+/// scene. A missing/unparseable `prps` lump (or no content database)
+/// yields zero spawned props with a warning, never a failed load.
+fn spawn_static_props(scene: &mut RenderScene, bytes: &[u8], db: Option<&AssetDb>) -> PropStats {
+    let parsed = BspFile::parse(bytes).and_then(|bsp| bsp.static_props());
+    match parsed {
+        Ok(Some(prps)) => spawn_static_props_with(scene, &prps, |model| {
+            db.and_then(|db| load_prop_model(db, model))
+        }),
+        Ok(None) => PropStats::default(),
+        Err(e) => {
+            eprintln!("warning: failed to parse prps static props ({e}); skipping static props");
+            PropStats::default()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Loading
 // ---------------------------------------------------------------------------
 
@@ -1039,6 +1210,7 @@ struct LoadedMap {
     scene: RenderScene,
     collision: CollisionWorld,
     material_stats: MaterialStats,
+    prop_stats: PropStats,
 }
 
 /// Load a map and (unless `no_textures`) wire real materials onto its
@@ -1063,14 +1235,51 @@ fn load_map(
     let (mut scene, stats) = engine_world::build_scene_with_stats(&bytes)
         .with_context(|| format!("failed to build geometry from {}", path.display()))?;
     let elapsed = start.elapsed();
+
+    // Open the content database once: it serves prop model bytes below
+    // and material/texture resolution in `wire_textures`. It is opened
+    // even with `--no-textures` so prop geometry still spawns (in the
+    // flat debug colour); `wire_textures` still forces the flat look in
+    // that mode, keeping `--no-textures` behaviour unchanged.
+    let db = match content {
+        Some(root) => match AssetDb::open(root) {
+            Ok(db) => Some(db),
+            Err(e) => {
+                if !no_textures {
+                    eprintln!(
+                        "warning: failed to open content {} ({e}); rendering flat colours",
+                        root.display()
+                    );
+                }
+                None
+            }
+        },
+        None => {
+            if !no_textures {
+                eprintln!("warning: no --content/HL2_DIR content root; rendering flat colours");
+            }
+            None
+        }
+    };
+
+    // Baked static props (`prps`) go in as their own chunks *before*
+    // texture wiring, so their materials resolve like world chunks.
+    // Missing model files skip individual props; they never abort the map.
+    let world_chunks = scene.chunks.len();
+    let props_start = Instant::now();
+    let prop_stats = spawn_static_props(&mut scene, &bytes, db.as_ref());
+    eprintln!("{}", prop_stats.log_line(props_start.elapsed()));
+
     eprintln!(
-        "loaded {}: BSP version {}, {} triangles, {} chunks, {} faces ({} skipped) in {:.1}ms",
+        "loaded {}: BSP version {}, {} triangles ({} prop triangles), {} chunks, {} faces ({} skipped), {} props spawned in {:.1}ms",
         path.display(),
         version,
         stats.triangles,
-        scene.chunks.len(),
+        prop_stats.triangles,
+        world_chunks,
         stats.faces,
         stats.skipped,
+        prop_stats.spawned,
         elapsed.as_secs_f64() * 1000.0,
     );
     if stats.triangles == 0 {
@@ -1108,30 +1317,11 @@ fn load_map(
         }
     };
 
-    // Open the content database once and resolve each distinct material
-    // at most once (AssetDb caches too, but we also dedupe the calls and
-    // the resulting textures by name in `wire_textures`).
-    let db = if no_textures {
-        None
-    } else {
-        match content {
-            Some(root) => match AssetDb::open(root) {
-                Ok(db) => Some(db),
-                Err(e) => {
-                    eprintln!(
-                        "warning: failed to open content {} ({e}); rendering flat colours",
-                        root.display()
-                    );
-                    None
-                }
-            },
-            None => {
-                eprintln!("warning: no --content/HL2_DIR content root; rendering flat colours");
-                None
-            }
-        }
-    };
-    let material_stats = wire_textures(&mut scene, db.as_ref(), no_textures);
+    // Resolve each distinct material at most once (AssetDb caches too,
+    // but we also dedupe the calls and the resulting textures by name in
+    // `wire_textures`), prop chunks included.
+    let mut material_stats = wire_textures(&mut scene, db.as_ref(), no_textures);
+    material_stats.props_spawned = prop_stats.spawned;
     eprintln!("{}", material_stats.log_line(load_start.elapsed()));
     if detailed_stats && !material_stats.missing_names.is_empty() {
         eprintln!(
@@ -1147,6 +1337,7 @@ fn load_map(
         scene,
         collision,
         material_stats,
+        prop_stats,
     })
 }
 
@@ -1196,13 +1387,14 @@ fn run_screenshot(args: &Args, loaded: &LoadedMap, triangles: usize) -> anyhow::
     std::fs::write(out, &ppm)
         .with_context(|| format!("failed to write screenshot {}", out.display()))?;
     println!(
-        "screenshot: {} {}x{} {} tris ({} textured chunks, {} textures) mode: {} eye: ({:.1}, {:.1}, {:.1})",
+        "screenshot: {} {}x{} {} tris ({} textured chunks, {} textures, {} props) mode: {} eye: ({:.1}, {:.1}, {:.1})",
         out.display(),
         args.width,
         args.height,
         triangles,
         loaded.material_stats.textured_chunks,
         loaded.material_stats.textures,
+        loaded.prop_stats.spawned,
         mode.label(),
         camera.eye.x,
         camera.eye.y,
@@ -2569,6 +2761,266 @@ mod tests {
         );
 
         // PPM writing still works on the textured frame.
+        let ppm = ppm_bytes(&image, width, height).expect("ppm encode");
+        assert!(ppm.starts_with(b"P6\n640 360\n255\n"), "ppm header");
+        assert_eq!(
+            ppm.len(),
+            "P6\n640 360\n255\n".len() + (width * height * 3) as usize
+        );
+    }
+
+    // ---------- static props (M5c) ----------
+
+    fn fake_static_prop(
+        prop_type: u16,
+        origin: [f32; 3],
+        angles: [f32; 3],
+    ) -> asset_bsp::StaticProp {
+        asset_bsp::StaticProp {
+            origin,
+            angles,
+            prop_type,
+            first_leaf: 0,
+            leaf_count: 0,
+            solid: 0,
+            flags: 0,
+            skin: 0,
+            fade_min_dist: 0.0,
+            fade_max_dist: 0.0,
+            lighting_origin: [0.0, 0.0, 0.0],
+            forced_fade_scale: 1.0,
+            min_dx_level: 0,
+            max_dx_level: 0,
+            lightmap_resolution: [0, 0],
+            diffuse_modulation: 0,
+            disable_x360: 0,
+            flags_ex: 0,
+            uniform_scale: 1.0,
+        }
+    }
+
+    fn fake_model_mesh(material: &str) -> asset_mdl::ModelMesh {
+        asset_mdl::ModelMesh {
+            positions: vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            uv: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            indices: vec![0, 1, 2],
+            material: material.to_string(),
+        }
+    }
+
+    #[test]
+    fn prop_model_paths_lowercase_and_vtx_fallback_order() {
+        assert_eq!(
+            prop_model_paths("MODELS\\Props_Test\\Foo.MDL"),
+            Some((
+                "models/props_test/foo.mdl".to_string(),
+                "models/props_test/foo.vvd".to_string(),
+                vec![
+                    "models/props_test/foo.dx90.vtx".to_string(),
+                    "models/props_test/foo.sw.vtx".to_string(),
+                    "models/props_test/foo.dx80.vtx".to_string(),
+                ],
+            ))
+        );
+        // No extension in the dict name: `.mdl` is appended to the stem.
+        assert_eq!(
+            prop_model_paths("models/x/bar").map(|(mdl, _, _)| mdl),
+            Some("models/x/bar.mdl".to_string())
+        );
+        assert_eq!(prop_model_paths(""), None);
+        assert_eq!(prop_model_paths("  "), None);
+        assert_eq!(prop_model_paths(".mdl"), None);
+    }
+
+    #[test]
+    fn prop_transform_yaw90_matches_hand_computation() {
+        // Yaw +90 about +Z: +X -> +Y, +Y -> -X, +Z -> +Z; then + origin.
+        let prps = asset_bsp::StaticProps {
+            version: 6,
+            dict: vec!["models/props_test/tri.mdl".to_string()],
+            leaves: vec![],
+            props: vec![fake_static_prop(0, [10.0, 20.0, 30.0], [0.0, 90.0, 0.0])],
+        };
+        let mut scene = RenderScene::default();
+        let stats = spawn_static_props_with(&mut scene, &prps, |_| {
+            Some(vec![fake_model_mesh("models/props_test/tri")])
+        });
+        assert_eq!(
+            stats,
+            PropStats {
+                spawned: 1,
+                missing: 0,
+                distinct_models: 1,
+                triangles: 1,
+                flagged: 0,
+            }
+        );
+        assert_eq!(scene.chunks.len(), 1);
+        let chunk = &scene.chunks[0];
+        let expected = [[10.0, 21.0, 30.0], [9.0, 20.0, 30.0], [10.0, 20.0, 31.0]];
+        assert_eq!(chunk.positions.len(), expected.len());
+        for (got, want) in chunk.positions.iter().zip(expected.iter()) {
+            for i in 0..3 {
+                assert!(
+                    approx(got[i], want[i]),
+                    "position {got:?} vs hand-computed {want:?}"
+                );
+            }
+        }
+        assert_eq!(chunk.uv, vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]);
+        assert_eq!(chunk.indices, vec![0, 1, 2]);
+        assert_eq!(chunk.material.as_deref(), Some("models/props_test/tri"));
+        assert_eq!(chunk.texture, None);
+        assert_eq!(chunk.lightmap_page, None);
+        assert!(chunk.lm_uv.is_empty());
+        assert_eq!(chunk.color, PROP_DEBUG_COLOR);
+        let line = stats.log_line(Duration::ZERO);
+        assert!(
+            line.starts_with(
+                "props: 1 spawned, 0 missing models (1 distinct models loaded, 1 triangles, 0.0ms); props unlit"
+            ),
+            "log line: {line}"
+        );
+    }
+
+    #[test]
+    fn prop_skip_logic_for_absent_empty_and_missing_models() {
+        let prps = asset_bsp::StaticProps {
+            version: 6,
+            dict: vec![
+                String::new(),
+                "   ".to_string(),
+                "models/missing.mdl".to_string(),
+                "models/present.mdl".to_string(),
+            ],
+            leaves: vec![],
+            props: vec![
+                // Out-of-range dict index, empty name, blank name, loader miss.
+                fake_static_prop(9, [0.0; 3], [0.0; 3]),
+                fake_static_prop(0, [0.0; 3], [0.0; 3]),
+                fake_static_prop(1, [0.0; 3], [0.0; 3]),
+                fake_static_prop(2, [0.0; 3], [0.0; 3]),
+                fake_static_prop(3, [0.0; 3], [0.0; 3]),
+            ],
+        };
+        let mut scene = RenderScene::default();
+        let calls = std::cell::Cell::new(0usize);
+        let stats = spawn_static_props_with(&mut scene, &prps, |model| {
+            calls.set(calls.get() + 1);
+            match model {
+                "models/missing.mdl" => None,
+                "models/present.mdl" => Some(vec![fake_model_mesh("models/present")]),
+                other => panic!("loader must not be called for {other:?}"),
+            }
+        });
+        assert_eq!(stats.spawned, 1);
+        assert_eq!(stats.missing, 4);
+        assert_eq!(stats.distinct_models, 1);
+        assert_eq!(scene.chunks.len(), 1);
+        // Absent/empty names never reach the loader; the two real names do.
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn prop_model_loads_are_deduped_across_instances() {
+        let prps = asset_bsp::StaticProps {
+            version: 6,
+            dict: vec!["models/shared.mdl".to_string()],
+            leaves: vec![],
+            props: vec![
+                fake_static_prop(0, [0.0, 0.0, 0.0], [0.0; 3]),
+                fake_static_prop(0, [100.0, 0.0, 0.0], [0.0; 3]),
+            ],
+        };
+        let mut scene = RenderScene::default();
+        let calls = std::cell::Cell::new(0usize);
+        let stats = spawn_static_props_with(&mut scene, &prps, |_| {
+            calls.set(calls.get() + 1);
+            Some(vec![fake_model_mesh("models/shared")])
+        });
+        assert_eq!(calls.get(), 1, "shared model must load exactly once");
+        assert_eq!(stats.spawned, 2);
+        assert_eq!(stats.missing, 0);
+        assert_eq!(stats.distinct_models, 1);
+        assert_eq!(stats.triangles, 2);
+        assert_eq!(scene.chunks.len(), 2);
+        // Identity rotation: second instance is offset by its origin.
+        assert!(
+            approx(scene.chunks[1].positions[0][0], 101.0)
+                && approx(scene.chunks[1].positions[0][1], 0.0)
+                && approx(scene.chunks[1].positions[0][2], 0.0),
+            "second instance origin: {:?}",
+            scene.chunks[1].positions[0]
+        );
+    }
+
+    /// HL2_DIR-gated: `d1_trainstation_01` carries 300 baked `prps` props;
+    /// the shared `load_map` path must spawn most of them, add > 20k
+    /// triangles, and the resulting scene must still render non-uniform
+    /// at 640x360 (the screenshot path). Skips when HL2_DIR is unset or
+    /// no GPU adapter exists.
+    #[test]
+    fn hl2_trainstation_static_props_spawn_and_render() {
+        let Some(hl2_dir) = std::env::var_os("HL2_DIR") else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let content = PathBuf::from(hl2_dir);
+        let path = resolve_map(Some(&content), "d1_trainstation_01")
+            .expect("d1_trainstation_01 resolves under HL2_DIR");
+        let started = Instant::now();
+        let loaded = load_map(&path, Some(&content), false, false)
+            .expect("trainstation loads with static props");
+        println!(
+            "props gated: {:?} in {:?}; scene {} triangles, {} chunks",
+            loaded.prop_stats,
+            started.elapsed(),
+            loaded.scene.triangle_count(),
+            loaded.scene.chunks.len()
+        );
+        assert!(
+            loaded.prop_stats.spawned > 0,
+            "expected spawned props (> 0, ~300 in prps), got {:?}",
+            loaded.prop_stats
+        );
+        assert!(
+            loaded.prop_stats.triangles > 20_000,
+            "expected > 20k triangles added by props, got {}",
+            loaded.prop_stats.triangles
+        );
+        assert_eq!(
+            loaded.material_stats.props_spawned, loaded.prop_stats.spawned,
+            "materials stats line must carry the prop count"
+        );
+        assert!(
+            loaded
+                .scene
+                .triangle_count()
+                .saturating_sub(loaded.prop_stats.triangles)
+                > 0,
+            "world triangles must remain alongside prop triangles"
+        );
+
+        let mut renderer = match Renderer::new_headless() {
+            Ok(renderer) => renderer,
+            Err(RenderError::NoAdapter) => {
+                println!("SKIP: no GPU adapter available");
+                return;
+            }
+            Err(e) => panic!("headless renderer creation failed: {e}"),
+        };
+        let (width, height) = (640u32, 360u32);
+        let aspect = width as f32 / height as f32;
+        let fly = initial_fly_camera(&loaded.scene, &loaded.bytes, None, None, 90.0, aspect);
+        let image = renderer
+            .render_rgba(&loaded.scene, &fly.to_camera(), width, height)
+            .expect("headless prop render succeeds");
+        let first = &image[0..4];
+        assert!(
+            image.chunks_exact(4).any(|px| px != first),
+            "640x360 render with props must not be a single flat colour"
+        );
         let ppm = ppm_bytes(&image, width, height).expect("ppm encode");
         assert!(ppm.starts_with(b"P6\n640 360\n255\n"), "ppm header");
         assert_eq!(

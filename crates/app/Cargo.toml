@@ -16,6 +16,7 @@ engine-world.workspace = true
 engine-render.workspace = true
 engine-player.workspace = true
 asset-bsp.workspace = true
+asset-mdl.workspace = true
 asset-vpk.workspace = true
 glam.workspace = true
 winit.workspace = true
