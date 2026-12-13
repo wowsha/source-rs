@@ -1576,16 +1576,26 @@ fn model_local_bounds(meshes: &[asset_mdl::ModelMesh]) -> Option<(Vec3, Vec3)> {
 /// log line. Props stay in their own chunks (never merged into world
 /// chunks) so texture wiring and future per-prop culling see them
 /// separately.
+///
+/// Leaf-ambient lighting comes from `lighting`, which receives the
+/// whole prop (so it can pick the baked `lighting_origin` when
+/// flag 0x02 is set, else `origin`) and returns
+/// `(tint, ambient)`: `tint` is the clamped flat colour kept in
+/// `MeshChunk.color`, and `ambient` (when the leaf has samples)
+/// drives `MeshChunk.tint = Some(ambient.average())` plus
+/// per-vertex `vertex_light` from the world-transformed MDL
+/// normals. With no ambient cube, `tint` is the flat fallback and
+/// `vertex_light` stays empty.
 fn spawn_static_props_with<F, T>(
     scene: &mut RenderScene,
     mut collision: Option<&mut CollisionWorld>,
     prps: &asset_bsp::StaticProps,
     mut load_model: F,
-    tint: T,
+    lighting: T,
 ) -> PropStats
 where
     F: FnMut(&str) -> Option<Vec<asset_mdl::ModelMesh>>,
-    T: Fn([f32; 3]) -> [f32; 3],
+    T: Fn(&asset_bsp::StaticProp) -> ([f32; 3], Option<engine_world::lighting::AmbientCube>),
 {
     let mut stats = PropStats::default();
     let mut cache: HashMap<String, Option<Vec<asset_mdl::ModelMesh>>> = HashMap::new();
@@ -1644,23 +1654,45 @@ where
                 stats.collision_obbs += 1;
             }
         }
-        // Leaf ambient at the baked lighting origin (flag 0x02) or the prop
-        // origin. Source lights static props from the leaf's ambient cube.
-        let light_origin = if prop.flags & 0x02 != 0 {
-            prop.lighting_origin
-        } else {
-            prop.origin
-        };
-        let prop_color = tint(light_origin);
+        // Leaf ambient at the baked lighting origin (flag 0x02) or
+        // the prop origin, resolved by the caller (which holds the
+        // BSP). Source lights static props from the leaf's ambient
+        // cube: flat `tint` is the cube average, and each vertex
+        // gets the cube sampled along its world-space normal.
+        let (prop_color, ambient) = lighting(prop);
+        let chunk_tint = Some(ambient.map(|cube| cube.average()).unwrap_or(prop_color));
+        let rotation3 = glam::Mat3::from_mat4(rotation);
         for mesh in meshes {
-            // TODO(M5d): leaf ambient/baked prop lightmap — props render
-            // per-vertex directional ambient / baked prop lightmaps remain M7b.
-
             let positions: Vec<[f32; 3]> = mesh
                 .positions
                 .iter()
                 .map(|p| (rotation.transform_point3(Vec3::from_array(*p)) + origin).to_array())
                 .collect();
+            // Per-vertex directional ambient, parallel to
+            // `positions`: world-transform each MDL normal with
+            // the prop rotation, then sample the cube. A missing
+            // normal degrades to the zero vector (cube average via
+            // `directional`), so the lengths always match; with no
+            // ambient cube the list stays empty (flat `tint` only).
+            let vertex_light: Vec<[f32; 3]> = match ambient {
+                Some(cube) => mesh
+                    .positions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| {
+                        let local_normal = mesh.normals.get(i).copied().unwrap_or([0.0; 3]);
+                        let world_normal = rotation3
+                            .mul_vec3(Vec3::from_array(local_normal))
+                            .to_array();
+                        cube.directional(world_normal)
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            debug_assert!(
+                vertex_light.is_empty() || vertex_light.len() == positions.len(),
+                "prop vertex_light must stay parallel to positions"
+            );
             stats.triangles += mesh.indices.len() / 3;
             scene.chunks.push(MeshChunk {
                 positions,
@@ -1676,8 +1708,8 @@ where
                 surface: engine_core::scene::SurfaceKind::Opaque,
                 blend: Vec::new(),
                 texture2: None,
-                tint: None,
-                vertex_light: Vec::new(),
+                tint: chunk_tint,
+                vertex_light,
             });
         }
         stats.spawned += 1;
@@ -1715,7 +1747,19 @@ fn spawn_static_props(
         collision,
         &prps,
         |model| db.and_then(|db| load_prop_model(db, model)),
-        |origin| engine_world::lighting::prop_tint(&bsp, origin),
+        |prop| {
+            // Baked lighting origin (flag 0x02) or the prop origin.
+            let light_origin = if prop.flags & 0x02 != 0 {
+                prop.lighting_origin
+            } else {
+                prop.origin
+            };
+            let ambient = engine_world::lighting::ambient_at(&bsp, light_origin);
+            (
+                engine_world::lighting::prop_tint(&bsp, light_origin),
+                ambient,
+            )
+        },
     )
 }
 
@@ -3779,7 +3823,7 @@ mod tests {
             None,
             &prps,
             |_| Some(vec![fake_model_mesh("models/props_test/tri")]),
-            |_| [0.6, 0.6, 0.6],
+            |_| ([0.6, 0.6, 0.6], None),
         );
         assert_eq!(
             stats,
@@ -3811,6 +3855,10 @@ mod tests {
         assert_eq!(chunk.lightmap_page, None);
         assert!(chunk.lm_uv.is_empty());
         assert_eq!(chunk.color, [0.6, 0.6, 0.6]);
+        // No ambient cube: flat tint falls back to the closure tint
+        // and per-vertex light stays empty.
+        assert_eq!(chunk.tint, Some([0.6, 0.6, 0.6]));
+        assert!(chunk.vertex_light.is_empty());
         let line = stats.log_line(Duration::ZERO);
         assert!(
             line.starts_with(
@@ -3818,6 +3866,114 @@ mod tests {
             ),
             "log line: {line}"
         );
+    }
+
+    /// Synthetic two/three-face ambient cube: per-vertex light is
+    /// the cube sampled along each vertex's *world* normal (local
+    /// MDL normal rotated by the prop pose), parallel to positions,
+    /// and flat `tint` is the cube average.
+    #[test]
+    fn prop_vertex_light_uses_rotated_normals_and_ambient_cube() {
+        use engine_world::lighting::AmbientCube;
+        // Distinct axis faces (order +x, -x, +y, -y, +z, -z):
+        // +x red, -x green, +y blue, -y yellow, +z cyan, -z grey.
+        let cube = AmbientCube {
+            faces: [
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 1.0],
+                [0.5, 0.5, 0.5],
+            ],
+        };
+        // Local normals +X/+Z/+Y; yaw +90 maps them to world
+        // +Y/+Z/-X, so the expected lights are the +y, +z and -x
+        // cube faces respectively — all different, which also
+        // proves the normals were rotated (unrotated, vertex 0
+        // would sample +=x red instead of +y blue).
+        let mut mesh = fake_model_mesh("models/props_test/tri");
+        mesh.normals = vec![[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]];
+        let prps = asset_bsp::StaticProps {
+            version: 6,
+            dict: vec!["models/props_test/tri.mdl".to_string()],
+            leaves: vec![],
+            props: vec![fake_static_prop(0, [10.0, 20.0, 30.0], [0.0, 90.0, 0.0])],
+        };
+        let mut scene = RenderScene::default();
+        let stats = spawn_static_props_with(
+            &mut scene,
+            None,
+            &prps,
+            |_| Some(vec![mesh.clone()]),
+            |prop| {
+                // The closure receives the whole prop.
+                assert_eq!(prop.origin, [10.0, 20.0, 30.0]);
+                ([0.6, 0.6, 0.6], Some(cube))
+            },
+        );
+        assert_eq!(stats.spawned, 1);
+        assert_eq!(scene.chunks.len(), 1);
+        let chunk = &scene.chunks[0];
+        assert_eq!(chunk.color, [0.6, 0.6, 0.6], "closure tint stays in color");
+        assert_eq!(
+            chunk.tint,
+            Some(cube.average()),
+            "flat tint is the cube average"
+        );
+        assert_eq!(
+            chunk.vertex_light.len(),
+            chunk.positions.len(),
+            "vertex_light must be parallel to positions"
+        );
+        let expected = [
+            [0.0, 0.0, 1.0], // local +X -> world +Y face
+            [0.0, 1.0, 1.0], // local +Z -> world +Z face
+            [0.0, 1.0, 0.0], // local +Y -> world -X face
+        ];
+        assert_eq!(chunk.vertex_light.len(), expected.len());
+        for (got, want) in chunk.vertex_light.iter().zip(expected.iter()) {
+            for i in 0..3 {
+                assert!(
+                    approx(got[i], want[i]),
+                    "vertex light {got:?} vs hand-computed {want:?}"
+                );
+            }
+        }
+        // Values differ by normal direction (each pair differs in
+        // at least one channel by a wide margin).
+        let vl = &chunk.vertex_light;
+        assert!(!approx(vl[0][1], vl[1][1]), "v0/v1 differ: {vl:?}");
+        assert!(!approx(vl[1][1], vl[2][1]) || !approx(vl[1][2], vl[2][2]));
+        assert!(!approx(vl[0][0], vl[2][1]) || !approx(vl[0][2], vl[2][2]));
+    }
+
+    /// Without an ambient cube, `vertex_light` is empty (only then)
+    /// and the flat tint falls back to the closure tint.
+    #[test]
+    fn prop_vertex_light_empty_without_ambient() {
+        let prps = asset_bsp::StaticProps {
+            version: 6,
+            dict: vec!["models/props_test/tri.mdl".to_string()],
+            leaves: vec![],
+            props: vec![fake_static_prop(0, [0.0; 3], [0.0; 3])],
+        };
+        let mut scene = RenderScene::default();
+        let stats = spawn_static_props_with(
+            &mut scene,
+            None,
+            &prps,
+            |_| Some(vec![fake_model_mesh("models/props_test/tri")]),
+            |_| ([0.6, 0.6, 0.6], None),
+        );
+        assert_eq!(stats.spawned, 1);
+        let chunk = &scene.chunks[0];
+        assert_eq!(chunk.tint, Some([0.6, 0.6, 0.6]));
+        assert!(
+            chunk.vertex_light.is_empty(),
+            "no ambient cube -> no per-vertex light"
+        );
+        assert_eq!(chunk.positions.len(), 3);
     }
 
     #[test]
@@ -3854,7 +4010,7 @@ mod tests {
                     other => panic!("loader must not be called for {other:?}"),
                 }
             },
-            |_| [0.6, 0.6, 0.6],
+            |_| ([0.6, 0.6, 0.6], None),
         );
         assert_eq!(stats.spawned, 1);
         assert_eq!(stats.missing, 4);
@@ -3885,7 +4041,7 @@ mod tests {
                 calls.set(calls.get() + 1);
                 Some(vec![fake_model_mesh("models/shared")])
             },
-            |_| [0.6, 0.6, 0.6],
+            |_| ([0.6, 0.6, 0.6], None),
         );
         assert_eq!(calls.get(), 1, "shared model must load exactly once");
         assert_eq!(stats.spawned, 2);
@@ -3926,7 +4082,7 @@ mod tests {
                 empty_mesh.indices = Vec::new();
                 Some(vec![fake_model_mesh("models/props_test/tri"), empty_mesh])
             },
-            |_| [0.6, 0.6, 0.6],
+            |_| ([0.6, 0.6, 0.6], None),
         );
         assert_eq!(stats.spawned, 1);
         assert_eq!(stats.collision_obbs, 1, "one OBB per prop instance");
@@ -4026,6 +4182,141 @@ mod tests {
         assert_eq!(
             ppm.len(),
             "P6\n640 360\n255\n".len() + (width * height * 3) as usize
+        );
+    }
+
+    /// HL2_DIR-gated (W1 prop lighting): every spawned prop chunk
+    /// on coast carries `tint` (and parallel `vertex_light` when
+    /// its leaf has an ambient cube); interior station props are
+    /// darker on average than open-sky coast props (means
+    /// printed); sprite chunks in the coast world scene carry
+    /// `tint` with empty `vertex_light` while world/brush chunks
+    /// stay untinted.
+    #[test]
+    fn hl2_prop_lighting_tint_vertex_light_and_station_darker_than_coast() {
+        let Some(hl2_dir) = std::env::var_os("HL2_DIR") else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let content = PathBuf::from(hl2_dir);
+        let db = AssetDb::open(&content).expect("content db opens under HL2_DIR");
+
+        // Spawn one map's props into an isolated scene (so every
+        // chunk here is a prop chunk) and return the per-vertex
+        // weighted mean tint luminance.
+        let mean_tint_luminance = |map_name: &str| -> f32 {
+            let path = resolve_map(Some(&content), map_name)
+                .unwrap_or_else(|e| panic!("{map_name} resolves under HL2_DIR: {e}"));
+            let bytes = std::fs::read(&path).expect("read map");
+            let mut scene = RenderScene::default();
+            let stats = spawn_static_props(&mut scene, None, &bytes, Some(&db));
+            assert!(
+                stats.spawned > 0,
+                "{map_name}: expected spawned props, got {stats:?}"
+            );
+            assert!(!scene.chunks.is_empty(), "{map_name}: expected prop chunks");
+            let mut weighted_tint = 0.0f32;
+            let mut tint_verts = 0usize;
+            let mut lit_chunks = 0usize;
+            let mut vertex_light_sum = 0.0f32;
+            let mut vertex_light_verts = 0usize;
+            for chunk in &scene.chunks {
+                let tint = chunk
+                    .tint
+                    .unwrap_or_else(|| panic!("{map_name}: prop chunk tint.is_some()"));
+                assert!(
+                    tint.iter().all(|v| v.is_finite()),
+                    "{map_name}: prop tint finite: {tint:?}"
+                );
+                assert!(
+                    chunk.vertex_light.is_empty()
+                        || chunk.vertex_light.len() == chunk.positions.len(),
+                    "{map_name}: vertex_light parallel when ambient exists \
+                     ({} vs {} positions, material {:?})",
+                    chunk.vertex_light.len(),
+                    chunk.positions.len(),
+                    chunk.material
+                );
+                if !chunk.vertex_light.is_empty() {
+                    lit_chunks += 1;
+                    for light in &chunk.vertex_light {
+                        assert!(
+                            light.iter().all(|v| v.is_finite()),
+                            "{map_name}: vertex light finite: {light:?}"
+                        );
+                        vertex_light_sum += light[0] * 0.299 + light[1] * 0.587 + light[2] * 0.114;
+                        vertex_light_verts += 1;
+                    }
+                }
+                let lum = tint[0] * 0.299 + tint[1] * 0.587 + tint[2] * 0.114;
+                weighted_tint += lum * chunk.positions.len() as f32;
+                tint_verts += chunk.positions.len();
+            }
+            let mean_tint = weighted_tint / tint_verts.max(1) as f32;
+            let mean_vl = if vertex_light_verts > 0 {
+                vertex_light_sum / vertex_light_verts as f32
+            } else {
+                0.0
+            };
+            println!(
+                "{map_name} prop lighting: spawned {} props, {} chunks, {tint_verts} verts, \
+                 {lit_chunks} lit chunks ({vertex_light_verts} verts), \
+                 mean tint luminance {mean_tint:.5}, mean vertex_light luminance {mean_vl:.5}",
+                stats.spawned,
+                scene.chunks.len()
+            );
+            assert!(
+                lit_chunks > 0,
+                "{map_name}: some prop chunks must carry vertex_light"
+            );
+            mean_tint
+        };
+
+        let coast_mean = mean_tint_luminance("d2_coast_01");
+        let station_mean = mean_tint_luminance("d1_trainstation_01");
+        println!("prop tint means: coast={coast_mean:.5} trainstation={station_mean:.5}");
+        assert!(
+            station_mean < coast_mean,
+            "interior station props must be darker on average than coast props \
+             (station {station_mean} vs coast {coast_mean})"
+        );
+
+        // Sprites / world chunks in the (prop-free) coast world scene.
+        let coast_path =
+            resolve_map(Some(&content), "d2_coast_01").expect("coast resolves under HL2_DIR");
+        let coast_bytes = std::fs::read(&coast_path).expect("read coast");
+        let (world_scene, _stats) =
+            engine_world::build_scene_with_stats(&coast_bytes).expect("coast world builds");
+        let sprite_chunks: Vec<&MeshChunk> = world_scene
+            .chunks
+            .iter()
+            .filter(|c| c.surface == SurfaceKind::Sprite)
+            .collect();
+        assert!(
+            !sprite_chunks.is_empty(),
+            "coast world scene has sprite chunks"
+        );
+        for chunk in &sprite_chunks {
+            assert!(chunk.tint.is_some(), "coast sprite chunk tint set");
+            assert!(
+                chunk.vertex_light.is_empty(),
+                "coast sprite chunk vertex_light empty"
+            );
+        }
+        for chunk in world_scene
+            .chunks
+            .iter()
+            .filter(|c| c.surface != SurfaceKind::Sprite)
+        {
+            assert!(
+                chunk.tint.is_none() && chunk.vertex_light.is_empty(),
+                "world/brush chunks must not carry prop tint (material {:?})",
+                chunk.material
+            );
+        }
+        println!(
+            "coast sprites: {} chunks, all tinted; world chunks untinted",
+            sprite_chunks.len()
         );
     }
 

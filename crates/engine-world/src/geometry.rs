@@ -117,7 +117,9 @@
 //! and each sprite is tinted by the nearest luxel of its face's
 //! packed lightmap at the record origin (fallback mid-grey, never
 //! forced white), with chunks split into 8-levels-per-channel
-//! tint buckets carrying the bucket-centre colour.
+//! tint buckets carrying the bucket-centre colour in
+//! `MeshChunk.tint` (`color` stays the debug colour, `vertex_light`
+//! stays empty).
 //! Records with non-finite origin/scale, a bad sprite index, or an
 //! atlas rect outside `[0, 1]` (`SpriteDef::atlas_rect_inside`) are
 //! skipped and counted; model-type records (`type == 0`) are
@@ -1511,14 +1513,19 @@ fn emit_detail_sprites(
             positions: Vec::new(),
             uv: Vec::new(),
             indices: Vec::new(),
-            color: bucket_color,
+            // `color` stays the per-material debug colour (as on
+            // every other chunk); the baked lightmap bucket colour
+            // lives in `tint`, which the textured pipeline applies.
+            color: color_for_material(material),
             material: Some(material.to_string()),
             texture: None,
             lm_uv: Vec::new(),
             lightmap_page: None,
             alpha_test: Some(0.5),
             blend: Vec::new(),
-            texture2: None, tint: None, vertex_light: Vec::new(),
+            texture2: None,
+            tint: Some(bucket_color),
+            vertex_light: Vec::new(),
             translucent: false,
             surface: SurfaceKind::Sprite,
         });
@@ -1544,6 +1551,8 @@ fn emit_detail_sprites(
         debug_assert_eq!(chunk.alpha_test, Some(0.5));
         debug_assert!(!chunk.translucent);
         debug_assert_eq!(chunk.surface, SurfaceKind::Sprite);
+        debug_assert!(chunk.tint.is_some(), "sprite bucket colour in tint");
+        debug_assert!(chunk.vertex_light.is_empty());
     }
     Ok(chunks)
 }
@@ -1890,7 +1899,9 @@ fn emit_overlays(
                 texture: None,
                 alpha_test: None,
                 blend: Vec::new(),
-                texture2: None, tint: None, vertex_light: Vec::new(),
+                texture2: None,
+                tint: None,
+                vertex_light: Vec::new(),
                 translucent: true,
                 surface: SurfaceKind::Opaque,
             });
@@ -2237,7 +2248,9 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
                 lightmap_page,
                 alpha_test: None,
                 blend: Vec::new(),
-                texture2: None, tint: None, vertex_light: Vec::new(),
+                texture2: None,
+                tint: None,
+                vertex_light: Vec::new(),
                 translucent: false,
                 surface,
             });
@@ -3848,9 +3861,18 @@ mod tests {
             ]
         );
         assert_eq!(
+            chunk.tint,
+            Some([0.5625, 0.5625, 0.5625]),
+            "unpaired sprites tint mid-grey bucket in `tint`, never forced white"
+        );
+        assert_eq!(
             chunk.color,
-            [0.5625, 0.5625, 0.5625],
-            "unpaired sprites tint mid-grey bucket, never forced white"
+            color_for_material("detail/detailsprites"),
+            "`color` stays the per-material debug colour"
+        );
+        assert!(
+            chunk.vertex_light.is_empty(),
+            "sprites carry no per-vertex light"
         );
         assert_eq!(
             chunk.uv,
@@ -5635,8 +5657,13 @@ mod tests {
             "at least one tint-bucket sprite chunk"
         );
         eprintln!(
-            "sprite tint buckets: {} chunk(s), sample colors {:?}",
+            "sprite tint buckets: {} chunk(s), sample tints {:?}, debug colors {:?}",
             sprite_chunks.len(),
+            sprite_chunks
+                .iter()
+                .take(5)
+                .map(|c| c.tint)
+                .collect::<Vec<_>>(),
             sprite_chunks
                 .iter()
                 .take(5)
@@ -5644,7 +5671,8 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         // Every sprite chunk: same material/alpha-test, no lightmap,
-        // tinted (never full white, never the old hash colour rule).
+        // bucket tint in `tint` (never full white), debug hash in
+        // `color`, no per-vertex light.
         for chunk in &sprite_chunks {
             assert_eq!(chunk.material.as_deref(), Some("detail/detailsprites"));
             assert_eq!(chunk.alpha_test, Some(0.5));
@@ -5653,10 +5681,20 @@ mod tests {
             assert_eq!(chunk.lightmap_page, None);
             assert!(chunk.lm_uv.is_empty());
             assert_eq!(chunk.uv.len(), chunk.positions.len());
+            assert!(chunk.tint.is_some(), "sprite chunk must carry tint");
             assert!(
-                chunk.color != [1.0, 1.0, 1.0],
+                chunk.tint != Some([1.0, 1.0, 1.0]),
                 "sprite tint must not be forced white: {:?}",
-                chunk.color
+                chunk.tint
+            );
+            assert!(
+                chunk.vertex_light.is_empty(),
+                "sprite chunks carry no vertex_light"
+            );
+            assert_eq!(
+                chunk.color,
+                color_for_material("detail/detailsprites"),
+                "`color` stays the debug colour on sprite chunks"
             );
             for pos in &chunk.positions {
                 assert!(pos.iter().all(|c| c.is_finite()), "sprite pos {pos:?}");
@@ -5930,6 +5968,8 @@ mod tests {
             for chunk in &sprite_chunks {
                 assert_eq!(chunk.alpha_test, Some(0.5));
                 assert!(!chunk.translucent);
+                assert!(chunk.tint.is_some(), "coast sprite chunk tint set");
+                assert!(chunk.vertex_light.is_empty());
             }
             assert_eq!(
                 sprite_chunks

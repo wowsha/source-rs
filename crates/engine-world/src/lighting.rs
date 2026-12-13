@@ -94,22 +94,43 @@ impl AmbientCube {
     }
 
     /// Ambient light arriving from `normal`'s direction: the
-    /// axis-weighted blend of the three faces facing the normal.
-    /// Each axis contributes its sign-facing face with weight
-    /// `|n_axis| / Σ|n|`, so axis-aligned normals return that face
-    /// exactly and diagonals blend the corner faces evenly (the
-    /// "simple lerp of nearest cube faces" analogue of Source's
-    /// light-cube sampling). The normal need not be normalised.
-    /// A zero or non-finite normal yields [`Self::average`].
+    /// squared-weight blend of the three faces facing the normal
+    /// (Source/noclip light-cube sampling). Each axis contributes
+    /// its sign-facing face with weight `n_i² / Σ n_j²`, so
+    /// axis-aligned normals return that face exactly, equal
+    /// diagonals blend the corner faces evenly, and off-axis
+    /// normals bias more strongly toward the dominant axis than a
+    /// linear `|n_i| / Σ|n|` blend would. The normal need not be
+    /// normalised: the weights are scale-invariant (an extreme-magnitude
+    /// fallback via the max component keeps that true even when the
+    /// raw squares would overflow/underflow). A zero or non-finite
+    /// normal yields [`Self::average`].
     pub fn directional(&self, normal: [f32; 3]) -> [f32; 3] {
         if normal.iter().any(|v| !v.is_finite()) {
             return self.average();
         }
-        let weights = [normal[0].abs(), normal[1].abs(), normal[2].abs()];
-        let sum: f32 = weights.iter().sum();
-        if !sum.is_finite() || sum <= 0.0 {
-            return self.average();
-        }
+        let squares = normal.map(|v| v * v);
+        let sum_sq: f32 = squares.iter().sum();
+        let weights = if sum_sq.is_finite() && sum_sq > 0.0 {
+            squares.map(|s| s / sum_sq)
+        } else {
+            // Overflow (huge components) or underflow (tiny ones):
+            // rescale by the max component first — the normalised
+            // squared weights are unchanged by any positive scale.
+            let max_abs = normal.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            if !max_abs.is_finite() || max_abs <= 0.0 {
+                return self.average();
+            }
+            let scaled = normal.map(|v| {
+                let s = v / max_abs;
+                s * s
+            });
+            let scaled_sum: f32 = scaled.iter().sum();
+            if !scaled_sum.is_finite() || scaled_sum <= 0.0 {
+                return self.average();
+            }
+            scaled.map(|s| s / scaled_sum)
+        };
         let face_index = [
             usize::from(normal[0] < 0.0),     // +x (0) or −x (1)
             2 + usize::from(normal[1] < 0.0), // +y (2) or −y (3)
@@ -117,7 +138,7 @@ impl AmbientCube {
         ];
         let mut out = [0.0f32; 3];
         for axis in 0..3 {
-            let w = weights[axis] / sum;
+            let w = weights[axis];
             if w == 0.0 {
                 continue;
             }
@@ -564,20 +585,69 @@ mod tests {
         assert_eq!(cube.directional([0.0, 0.0, -1.0]), cube.faces[5]);
         // Unnormalised axes are scale-invariant.
         assert_eq!(cube.directional([10.0, 0.0, 0.0]), cube.faces[0]);
-        // Diagonal: equal blend of +x, +y, +z = ([1,0,0]+[0,0,1]+[0,1,1])/3.
+        assert_eq!(cube.directional([0.5, 0.0, 0.0]), cube.faces[0]);
+        assert_eq!(cube.directional([-3.0, 0.0, 0.0]), cube.faces[1]);
+        // Diagonal: squared weights are equal (1/3 each), so the
+        // blend is (+x + +y + +z)/3 = ([1,0,0]+[0,0,1]+[0,1,1])/3.
         assert_eq!(
             cube.directional([1.0, 1.0, 1.0]),
             [1.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0]
         );
-        // Weighted: (−2, 1, 0) → 2/3·(−x face) + 1/3·(+y face).
+        // Scale invariance: [2,2,2] blends exactly like [1,1,1].
+        assert_eq!(
+            cube.directional([2.0, 2.0, 2.0]),
+            cube.directional([1.0, 1.0, 1.0])
+        );
+        // Negative diagonal: (−x + −y + −z)/3
+        // = ([0,1,0]+[1,1,0]+[0.5,0.5,0.5])/3 = [0.5, 2.5/3, 0.5/3].
+        let neg_diag = cube.directional([-1.0, -1.0, -1.0]);
+        let want_neg_diag = [0.5, 2.5 / 3.0, 0.5 / 3.0];
+        for c in 0..3 {
+            assert!(
+                (neg_diag[c] - want_neg_diag[c]).abs() < 1e-6,
+                "neg diagonal channel {c}: {} != {}",
+                neg_diag[c],
+                want_neg_diag[c]
+            );
+        }
+        // Squared weighting (not linear): (−2, 1, 0) → squares
+        // (4, 1, 0)/5 → 4/5·(−x face) + 1/5·(+y face)
+        // = 4/5·[0,1,0] + 1/5·[0,0,1]. A linear |n| blend would
+        // give 2/3 : 1/3 instead.
         assert_eq!(
             cube.directional([-2.0, 1.0, 0.0]),
-            [0.0, 2.0 / 3.0, 1.0 / 3.0]
+            [0.0, 4.0 / 5.0, 1.0 / 5.0]
         );
-        // Zero / non-finite normals fall back to the average.
+        // Hand-computed (1, 2, 3): squares (1, 4, 9)/14 over the
+        // +x/+y/+z faces → r = 1/14·1, g = 9/14·1,
+        // b = 4/14·1 + 9/14·1 = 13/14.
+        let weighted = cube.directional([1.0, 2.0, 3.0]);
+        let want_weighted = [1.0 / 14.0, 9.0 / 14.0, 13.0 / 14.0];
+        for c in 0..3 {
+            assert!(
+                (weighted[c] - want_weighted[c]).abs() < 1e-6,
+                "weighted (1,2,3) channel {c}: {} != {}",
+                weighted[c],
+                want_weighted[c]
+            );
+        }
+        // Extreme magnitudes stay scale-invariant (raw squares
+        // would overflow/underflow f32): [1e20, 1e20, 0] blends
+        // +x/+y evenly; [1e-25, 0, 0] is the +x face.
+        assert_eq!(
+            cube.directional([1e20, 1e20, 0.0]),
+            [0.5, 0.0, 0.5],
+            "huge equal components blend 1/2 : 1/2 of +x/+y faces"
+        );
+        assert_eq!(cube.directional([1e-25, 0.0, 0.0]), cube.faces[0]);
+        // Zero / non-finite normals (in any component) fall back
+        // to the average.
         assert_eq!(cube.directional([0.0, 0.0, 0.0]), avg);
         assert_eq!(cube.directional([f32::NAN, 0.0, 0.0]), avg);
+        assert_eq!(cube.directional([0.0, f32::NAN, 0.0]), avg);
+        assert_eq!(cube.directional([0.0, 0.0, f32::NAN]), avg);
         assert_eq!(cube.directional([f32::INFINITY, 0.0, 0.0]), avg);
+        assert_eq!(cube.directional([0.0, 0.0, f32::NEG_INFINITY]), avg);
     }
 
     #[test]
