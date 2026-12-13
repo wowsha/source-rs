@@ -871,11 +871,16 @@ grade. World owns: which triangles, the subdivision, the state.
 
 ## 11. Collision for the player
 
-Input: `CLIPNODES` lump + per-model headnodes (`dmodel_t` headnode for
-hull 0, headnodes[1..3] for hulls 1–3 [exact field layout in FORMATS.md]).
-Output: swept-AABB trace. This is the *only* physics in Phase 1; a player
-controller (step-up, gravity, duck) sits on top later and is out of scope,
-except that the interface below is designed for it (feet-origin traces).
+**Verified correction (2026-12-13): Source 1 has no `CLIPNODES` lump.** Lump 9 is
+`OCCLUSION` (trainstation: 216 B, version 2, count 3). Player collision is rebuilt from
+brushes: `PLANES` (1) + `BRUSHES` (18) + `BRUSHSIDES` (19), with `NODES` (5) / `LEAVES`
+(10) / `LEAFBRUSHES` (17) resolving brush→model ownership, and brush-entity models
+(`dmodel_t`) transformed by their entity `origin/angles`. `engine-world::collision`
+implements this as analytic half-space clipping (not triangle soup) with the SDK hull
+expansion, bevel planes for box hulls, `MASK_PLAYERSOLID_BRUSHONLY`, and
+`DIST_EPSILON = 0.03125`. Evidence: trainstation has 2,618 solid brushes, builds in
+~162 ms (debug), and sweeps in ~10.8 µs on average. Output is still a swept-AABB trace;
+the player controller sits on top of it.
 
 ### 11.1 Hulls
 
@@ -891,67 +896,53 @@ Player box relative to a **feet-origin** trace start `p`:
 
 ### 11.2 The expand-by-hull math (precise)
 
-For a clip plane `n·x ≤ d` (solid on the negative side per Source clipnode
-convention [FORMATS.md pins the sign; code asserts it against a known map]):
+Shipped hulls are **not symmetric about the trace origin** (feet-origin: `mins.z = 0`,
+`maxs.z = 72`), so the SDK's per-axis offset form is required. For brush plane
+`n·x ≤ d` (solid on the negative side):
 
 ```
-support(n) = max over box corners c of n·c
-           = Σ_i ( n_i ≥ 0 ? maxs_i : mins_i ) · n_i        // asymmetric box
-expanded plane:  n·x ≤ d + support(n)
+offset_i = (n_i < 0) ? maxs_i : mins_i          // per axis
+d'       = d − Σ_i n_i·offset_i                  // expanded plane distance
 ```
 
-Tracing the box along `p(t) = start + t·delta` is then exactly tracing the
-**point** `p(t)` against expanded planes. This is the whole algorithm;
-everything else is traversal bookkeeping. (Source does the equivalent
-expansion inline with hull mins/maxs; the support-function form is identical
-for AABB hulls and avoids per-plane sign bugs.)
+Tracing the hull from `start` to `end` is then exactly tracing the **point**
+`start + t·(end−start)` against expanded planes. Box hulls also need **bevel planes**
+(SDK supplies the axis-aligned planes) or the box catches on edges it should slide past.
+`WORLD.md`'s earlier "symmetric support function" form is equivalent only for hulls
+centred at the origin; do not use it for feet-origin traces.
 
-### 11.3 Traversal
+### 11.3 Traversal (brush clipping)
+
+Broadphase: per-brush AABB against the swept hull's AABB. Narrow phase, per candidate
+brush (SDK `DM_ClipBoxToBrush`):
 
 ```
-trace_node(node, t0, t1) -> earliest hit in [t0, t1]:
-  plane := expanded plane (normal n, dist d')          // §11.2
-  ds := n·start' − d'   where start' accounts: distance of segment start
-  de := n·end'   − d'   // segment end; both in expanded space
-  if ds ≥ −eps and de ≥ −eps:  entirely front  → visit front child only
-  if ds ≤  eps and de ≤  eps:  entirely back   → visit back child only
-  else: crossing; tc := ds / (ds − de)          // plane crossing fraction
-  visit front child over [t0, min(t1,tc)], back child over [max(t0,tc), t1]
-leaf (child < 0): contents := CONTENTS[−child−1]
-  if contents is solid (CONTENTS_SOLID):
-     if t0 == 0 → startsolid (and allsolid if segment never exits — see below)
-     hit.fraction := t0 (entry fraction from the crossing that led here)
+enter = -INF; leave = INF; startout = endout = false
+for each expanded plane (n, d')  (§11.2):
+    ds = d' - n·start ; de = d' - n·end      // > 0 means outside this half-space
+    startout |= ds > 0
+    endout   |= de > 0
+    if ds > 0 && de > 0 { continue }         // stays outside, no crossing
+    if ds <= 0 && de <= 0 { goto next_brush }// fully inside one plane: no hit from this brush
+    f = ds / (ds - de)
+    if ds > de { enter = max(enter, f); hit_normal = n }
+    else       { leave = min(leave, f) }
+if enter >= leave { goto next_brush }
+if enter < 0 { enter = 0; startsolid = true }
+if enter < best { best = enter; best_normal = hit_normal }
+allsolid = startsolid && !endout
 ```
 
-```rust
-pub struct TraceResult {
-    pub fraction: f32,          // 1.0 = no hit; 0.0 = started inside
-    pub endpos_feet: Vec3,
-    pub plane_normal: Vec3,     // original (unexpanded) plane normal
-    pub plane_dist: f32,        // original plane dist
-    pub startsolid: bool, pub allsolid: bool,
-    pub contents: i32,          // contents at endpos (water/empty/solid…)
-    pub model_index: u16,       // 0 = world, 1..n brush entity
-    pub surface_id: u32,        // texinfo/surfaceprop id if known, else 0
-}
-pub fn trace(&self, start_feet: Vec3, end_feet: Vec3, hull: Hull,
-             model: u16 /* 0 for world; brush models traced in §11.4 */) -> TraceResult;
-```
-
-- **Earliest hit wins**: traversal prunes subtrees whose interval starts at
-  or after the best `fraction` found. Front/back visitation order (near
-  segment first) makes pruning effective immediately.
-- `fraction` is parametrised on the *segment*, so partial moves
-  (`start + delta·0.37`) are just shorter traces — the controller composes.
-- `allsolid`: start point inside solid *and* end point inside solid with no
-  exit crossing (track whether any front-side exit was seen). The controller
-  uses `startsolid/allsolid` to unstuck/teleport-out; the viewer logs it.
-- Epsilon: `eps = 0.03125u` (1/32) plane-distance tolerance [UNVERIFIED
-  Source value; tune against wall-sliding feel — too small sticks, too large
-  sinks into walls].
-- Recursion depth ≤ node-tree depth (~30); implement iteratively with an
-  explicit interval stack to keep the trace allocation-free (called 10–100×
-  per controller frame later; v1: movement code only).
+- Solid side is `n·x > d` in the brush representation (sign verified against a real map,
+  not assumed).
+- Earliest entering fraction wins; the normal comes from the plane that produced the
+  largest entering fraction.
+- `DIST_EPSILON = 0.03125` (1/32 unit). A segment that starts outside and never leaves is
+  a grazing contact, not `startsolid`.
+- Output type is `engine_core::collision::Trace` (`fraction`, `end`, `normal`,
+  `startsolid`, `allsolid`); the controller composes partial moves from it.
+- Measured on trainstation: 2,618 solid brushes, ~10.8 µs per sweep (debug, linear scan
+  over candidates after AABB rejection). Spatial partitioning is an M8 optimization.
 
 ### 11.4 Brush models and transforms
 

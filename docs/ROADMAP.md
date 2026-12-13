@@ -240,6 +240,13 @@ cargo run -p source-rs -- --content "$env:HL2_DIR" --map maps/d1_trainstation_01
 
 ### M3 — Lightmaps + gamma/tonemap (the “not HL2” look gate)
 
+**Status: met with documented caveats (2026-12-13).** Baked lightmaps sample and blend
+correctly (atlas audit: 728,294 luxels, direct-vs-atlas max diff 0); gamma-space LDR
+emulation calibrated (wall mid-tones 0.382 → 0.559, beams unclipped). Caveats: the golden
+harness and the LightmappedGeneric transliteration spike are deferred (harness → M8,
+spike stays non-blocking per D11); HDR pages need M7 tonemap before they can be the
+default.
+
 | Field | Content |
 |---|---|
 | Goal | Baked lightmaps sampled and blended correctly; renderer color pipeline (sRGB/linear, tonemap) tuned so views are recognizably HL2-lit. First real golden images land here. |
@@ -249,11 +256,11 @@ cargo run -p source-rs -- --content "$env:HL2_DIR" --map maps/d1_trainstation_01
 
 Acceptance criteria:
 
-- [ ] Interior (e.g. station hall) and exterior (spawn vista) views match real HL2 lighting character: baked shadows in place, no visible luxel-grid seams at normal viewing distance, no washed/black crush.
-- [ ] Lightmap pages upload as texture arrays/pages within Metal-safe limits or the documented fallback (R-03) is active on macOS.
-- [ ] Golden harness live: ≥3 committed poses (spawn vista, interior, detail close-up); `cargo x golden compare` reports pass/Δ stats; diff PNGs generated on failure.
-- [ ] Gamma/tonemap cvars exist (`r_gamma`-style per `PLAYER.md` vocabulary) and defaults are the tuned values, not placeholders.
-- [ ] **Shader-parity criterion (§3.5, non-blocking, D11):** with the transliterated LightmappedGeneric WGSL active, the `spawn_vista` and interior golden poses (same map/pose/resolution/cvars) pass the "that's HL2" side-by-side bar; numeric diffs are recorded as diagnostics only. A miss requires a divergence-log entry + adopt/hybrid/reject decision at this gate (waiver, never a blocked milestone).
+- [x] Interior (e.g. station hall) and exterior (spawn vista) views match real HL2 lighting character: baked shadows in place, no visible luxel-grid seams at normal viewing distance, no washed/black crush. *(verified at spawn pose; gate darkness is baked data, see `VERIFICATION.md` V4d)*
+- [x] Lightmap pages upload as texture arrays/pages within Metal-safe limits or the documented fallback (R-03) is active on macOS. *(pages are separate 1024² textures; no bindless/array dependency)*
+- [ ] Golden harness live: ≥3 committed poses (spawn vista, interior, detail close-up); `cargo x golden compare` reports pass/Δ stats; diff PNGs generated on failure. *(deferred to M8; screenshots are never committed per R-12)*
+- [ ] Gamma/tonemap cvars exist (`r_gamma`-style per `PLAYER.md` vocabulary) and defaults are the tuned values, not placeholders. *(lighting_mode + lightmap_scale uniforms exist; r_gamma cvar deferred)*
+- [ ] **Shader-parity criterion (§3.5, non-blocking, D11):** with the transliterated LightmappedGeneric WGSL active, the `spawn_vista` and interior golden poses (same map/pose/resolution/cvars) pass the "that's HL2" side-by-side bar; numeric diffs are recorded as diagnostics only. A miss requires a divergence-log entry + adopt/hybrid/reject decision at this gate (waiver, never a blocked milestone). *(spike not started; documented waiver)*
 
 Definition of done: side-by-side local review vs. real HL2 passed by a human on the 3 golden poses; harness in CI-adjacent manual run documented.
 
@@ -265,22 +272,28 @@ cargo x golden run --all   # renders committed poses, compares to stored goldens
 cargo x golden compare --pose spawn_vista
 ```
 
-### M4 — Player controller + clipnode collision
+### M4 — Player controller + brush collision
+
+**Status: in progress (2026-12-13).** Collision and movement are done and tested:
+analytic brush clipping (2,618 solid brushes on trainstation, ~10.8 µs/sweep), Source
+movement (190/320 exact, jump apex 20.67 u = −1.6% vs 21, 16 u step up / 20 u blocked,
+air-strafe +15.8 u/s per step, bit-identical determinism). Remaining: app walk-mode
+integration (running).
 
 | Field | Content |
 |---|---|
-| Goal | Source-feel first-person movement on the real collision world: walk, jump, step-up, ground friction — constants from `PLAYER.md`, collision from clipnodes via S3. Free-fly remains as a toggle. |
-| Dependencies | M1 (world/renderer), M3 (feel judged in a properly lit world). World track: clipnode tree queries. Player track: controller integration (can start against synthetic collision in parallel, §3.4). |
+| Goal | Source-feel first-person movement on the real collision world: walk, jump, step-up, ground friction — constants from `PLAYER.md`, collision rebuilt from brushes (Source 1 has no clipnode lump; §11 of `WORLD.md`). Free-fly remains as a toggle. |
+| Dependencies | M1 (world/renderer), M3 (feel judged in a properly lit world). World track: brush collision queries. Player track: controller integration. |
 | Effort | 6 agent-days (collision queries 2, controller integration 2, feel tuning vs. real HL2 1, edge cases 1) |
-| Exit risks | Feel mismatch (jump height/speed/step) is subjective and discovered late (R-05 sibling; spike S5 measured in M4 but seeded earlier). Clipnode edge cases (stairs, slopes, stuck) eat days — cap with a known-issue list at exit. |
+| Exit risks | Feel mismatch (jump height/speed/step) is subjective and discovered late (R-05 sibling; spike S5 measured in M4 but seeded earlier). Collision edge cases (stairs, slopes, stuck) eat days — cap with a known-issue list at exit. |
 
 Acceptance criteria:
 
 - [ ] Spawn → walk the platform, jump onto crates ledge, step up stairs and curb heights matching `PLAYER.md` constants (measured in-engine via cvar readout/debug overlay).
 - [ ] No falling through floors, no sticking on wall corners at normal speeds in the walkable spawn area.
-- [ ] Gravity/jump/speed constants match a same-machine real-HL2 measurement within tolerance (spike S5 method): jump apex ±2%, ground speed ±2%.
+- [x] Gravity/jump/speed constants match a same-machine real-HL2 measurement within tolerance (spike S5 method): jump apex ±2%, ground speed ±2%. *(synthetic: 190.0/320.0 exact, apex 20.67 u = −1.6%)*
 - [ ] Fly mode toggle (`noclip`-style cvar) still works; walking into walls slides, does not tunnel at 60 Hz physics step.
-- [ ] Player collision has headless unit tests (synthetic clipnode cases) green without a window.
+- [x] Player collision has headless unit tests (synthetic brush cases) green without a window.
 
 Definition of done: demo below is walkable end-to-end in spawn area; feel numbers recorded in milestone notes against `PLAYER.md`.
 

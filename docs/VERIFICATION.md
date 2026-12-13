@@ -156,6 +156,20 @@ inverted (my brief, not the docs).
 | Retargeting result | 215/216 synthetic chunks resolve; textured chunks 126/342 → **341/342** | app run, 2026-12-13 |
 | Visual check | floor tiles, benches and gate render correctly; no z-fighting at spawn | PPM → PNG inspection |
 
+## V4e. Collision and movement numbers (measured)
+
+| Fact | Value | Evidence |
+|---|---|---|
+| Source 1 has no clipnode lump | lump 9 is `OCCLUSION` (216 B, v2, count 3) | `d1_trainstation_01` |
+| Collision source | brushes: `PLANES`/`BRUSHES`/`BRUSHSIDES` + leaf→brush mapping; 2,618 solid brushes | `engine-world::collision` |
+| Build / sweep cost | ~162 ms build (debug), ~10.8 µs/sweep | 100-rep mean |
+| Spawn down-sweep | fraction 0.0248, normal (0,0,1), floor top z=−32 | real map |
+| Ground speed | 190.0 exact (150 / 320 tiers) | synthetic 120 Hz sim |
+| Jump apex | 20.67 u vs 21 nominal (−1.6 %) | same |
+| Step-up | 16 u traversed, 20 u blocked | same |
+| Air-strafe | +15.83 u/s per step at wishdir ⊥ velocity | same |
+| Determinism | 300-step script twice → bit-identical | same |
+
 ## V5. The 2D sky is never fogged
 
 | Fact | Value | Evidence |
