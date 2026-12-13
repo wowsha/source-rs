@@ -24,7 +24,16 @@ pub const LUMP_COUNT: usize = 64;
 /// Size of the BSP header: magic + version + 64 lump entries + map revision.
 pub const HEADER_SIZE: usize = 1036;
 pub const LUMP_ENTITIES: usize = 0;
+pub const LUMP_VERTEXES: usize = 3;
+pub const LUMP_TEXINFO: usize = 6;
+pub const LUMP_FACES: usize = 7;
+pub const LUMP_EDGES: usize = 12;
+pub const LUMP_SURFEDGES: usize = 13;
+pub const LUMP_MODELS: usize = 14;
 pub const LUMP_GAME_LUMP: usize = 35;
+/// HDR face lump. M1 reads [`LUMP_FACES`]; in shipped v20 files the two
+/// lumps have equal lengths (see `docs/FORMATS.md` §1.2).
+pub const LUMP_FACES_HDR: usize = 58;
 
 /// Game-lump sub-lump ids, legacy (HL2) and modern spellings.
 pub const GAME_LUMP_STATIC_PROPS_LEGACY: [u8; 4] = *b"prps";
@@ -60,6 +69,14 @@ pub enum BspError {
     },
     #[error("lump index {0} out of range (max {LUMP_COUNT})")]
     LumpIndexOutOfRange(usize),
+    #[error("lump {lump} length {length} is not a multiple of record size {record_size}")]
+    InvalidLumpLength {
+        lump: usize,
+        length: u32,
+        record_size: usize,
+    },
+    #[error("lump {lump} cannot be viewed as typed records: {message}")]
+    InvalidLumpData { lump: usize, message: String },
     #[error("malformed game lump: {0}")]
     GameLump(String),
     #[error("malformed entity lump: {0}")]
@@ -194,6 +211,114 @@ fn read_i32_at(data: &[u8], offset: usize) -> Option<i32> {
     Some(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
+/// `dvertex_t` (lump 3, 12 bytes): a vertex position in Hammer units.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct DVertex {
+    pub position: [f32; 3],
+}
+
+/// `dedge_t` (lump 12, 4 bytes): a pair of vertex indices into lump 3.
+/// Edge 0 is unused in shipped files. A negative surfedge referencing
+/// this edge selects `v[1]` first (see `docs/FORMATS.md` §3.1).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct DEdge {
+    pub v: [u16; 2],
+}
+
+/// `dface_t` (lump 7, 56 bytes; layout `docs/FORMATS.md` §2.1).
+///
+/// `numedges` and `texinfo`/`dispinfo` are signed 16-bit in the file
+/// (offset 8 is `i16` per FORMATS.md and the SDK `short`); shipped
+/// values are small and positive. `surface_fog_volume_id` occupies the
+/// often-omitted i16 at offset 14 (-1 normally).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct DFace {
+    pub planenum: u16,
+    pub side: u8,
+    pub on_node: u8,
+    pub firstedge: i32,
+    pub numedges: i16,
+    pub texinfo: i16,
+    pub dispinfo: i16,
+    pub surface_fog_volume_id: i16,
+    pub styles: [u8; 4],
+    pub lightofs: i32,
+    pub area: f32,
+    pub lightmap_texture_mins_in_luxels: [i32; 2],
+    pub lightmap_texture_size_in_luxels: [i32; 2],
+    pub orig_face: i32,
+    /// Raw prim field: bits 0..14 = prim count, bit 15 set =
+    /// dynamic shadows disabled. Use [`DFace::prim_count`] /
+    /// [`DFace::dynamic_shadows_enabled`] for the decoded views.
+    pub num_prims: u16,
+    pub first_prim_id: u16,
+    pub smoothing_groups: u32,
+}
+
+impl DFace {
+    /// Decoded prim count (low 15 bits of `num_prims`).
+    pub fn prim_count(&self) -> u16 {
+        self.num_prims & 0x7fff
+    }
+
+    /// True unless the top bit of `num_prims` is set (mirrors the SDK's
+    /// `AreDynamicShadowsEnabled`).
+    pub fn dynamic_shadows_enabled(&self) -> bool {
+        self.num_prims & 0x8000 == 0
+    }
+}
+
+/// `texinfo_t` (lump 6, 72 bytes; layout `docs/FORMATS.md` §2.5).
+///
+/// Each vector is `[x, y, z, offset]`, so texture/lightmap texel
+/// coordinates are `dot(position, vec.xyz) + vec.w`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct TexInfo {
+    /// `[s, t]` texture vectors.
+    pub texture_vecs: [[f32; 4]; 2],
+    /// `[s, t]` lightmap vectors.
+    pub lightmap_vecs: [[f32; 4]; 2],
+    pub flags: i32,
+    /// Index into the `TEXDATA` lump.
+    pub texdata: i32,
+}
+
+impl TexInfo {
+    pub fn texture_s(&self) -> [f32; 4] {
+        self.texture_vecs[0]
+    }
+
+    pub fn texture_t(&self) -> [f32; 4] {
+        self.texture_vecs[1]
+    }
+
+    pub fn lightmap_s(&self) -> [f32; 4] {
+        self.lightmap_vecs[0]
+    }
+
+    pub fn lightmap_t(&self) -> [f32; 4] {
+        self.lightmap_vecs[1]
+    }
+}
+
+/// `dmodel_t` (lump 14, 48 bytes; layout `docs/FORMATS.md` §2.4).
+/// Model 0 is the worldspawn; its faces are
+/// `firstface..firstface + numfaces` in the `FACES` lump.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct DModel {
+    pub mins: [f32; 3],
+    pub maxs: [f32; 3],
+    pub origin: [f32; 3],
+    pub headnode: i32,
+    pub firstface: i32,
+    pub numfaces: i32,
+}
+
 #[derive(Debug)]
 pub struct BspFile<'a> {
     pub version: i32,
@@ -289,6 +414,71 @@ impl<'a> BspFile<'a> {
             length: lump.length,
             file_size: self.data.len(),
         })
+    }
+
+    /// View a lump as typed records without copying.
+    ///
+    /// The record count is derived from the lump's actual byte length
+    /// (which must be an exact multiple of the record size), so a
+    /// malformed length errors instead of allocating or over-reading.
+    /// The on-disk format is little-endian; all supported targets are
+    /// little-endian (`docs/FORMATS.md` §1.1), and an alignment failure
+    /// (a lump not 4-byte aligned in memory) is reported, not UB.
+    fn typed_lump_slice<T>(&self, lump: usize) -> Result<&[T], BspError>
+    where
+        T: bytemuck::Pod,
+    {
+        if cfg!(not(target_endian = "little")) {
+            return Err(BspError::InvalidLumpData {
+                lump,
+                message: "typed lump access requires a little-endian host".to_string(),
+            });
+        }
+        let bytes = self.lump_bytes(lump)?;
+        let record_size = std::mem::size_of::<T>();
+        if record_size == 0 || bytes.len() % record_size != 0 {
+            return Err(BspError::InvalidLumpLength {
+                lump,
+                length: bytes.len() as u32,
+                record_size,
+            });
+        }
+        bytemuck::try_cast_slice(bytes).map_err(|e| BspError::InvalidLumpData {
+            lump,
+            message: e.to_string(),
+        })
+    }
+
+    /// Vertex positions (lump 3).
+    pub fn vertices(&self) -> Result<&[DVertex], BspError> {
+        self.typed_lump_slice(LUMP_VERTEXES)
+    }
+
+    /// Texture/lightmap info records (lump 6).
+    pub fn tex_infos(&self) -> Result<&[TexInfo], BspError> {
+        self.typed_lump_slice(LUMP_TEXINFO)
+    }
+
+    /// Brush faces (lump 7). M1 uses the LDR faces lump; shipped v20
+    /// files duplicate it as `FACES_HDR` (lump 58) at equal length.
+    pub fn faces(&self) -> Result<&[DFace], BspError> {
+        self.typed_lump_slice(LUMP_FACES)
+    }
+
+    /// Edge vertex-index pairs (lump 12).
+    pub fn edges(&self) -> Result<&[DEdge], BspError> {
+        self.typed_lump_slice(LUMP_EDGES)
+    }
+
+    /// Signed surfedge references (lump 13): index into [`BspFile::edges`],
+    /// sign selects direction (`>= 0` forward, `< 0` reversed).
+    pub fn surf_edges(&self) -> Result<&[i32], BspError> {
+        self.typed_lump_slice(LUMP_SURFEDGES)
+    }
+
+    /// Brush models (lump 14); model 0 is the worldspawn.
+    pub fn models(&self) -> Result<&[DModel], BspError> {
+        self.typed_lump_slice(LUMP_MODELS)
     }
 
     /// Raw entity-lump text (UTF-8-ish ASCII KeyValues).
@@ -1530,6 +1720,194 @@ mod tests {
         assert_eq!(entities[1].origin(), Some([1.0, 2.0, 3.0]));
         assert_eq!(entities[1].angles(), Some([0.0, 90.0, 0.0]));
         assert_eq!(entities[1].targetname(), Some("spawn1"));
+    }
+
+    // ---------- typed geometry lumps ----------
+
+    /// Synthetic BSP carrying one record in each geometry lump, at
+    /// 4-byte-aligned offsets (as vbsp writes them).
+    fn make_geometry_bsp() -> Vec<u8> {
+        // vertices: 2 x vec3
+        let mut vertices = Vec::new();
+        put_vec3(&mut vertices, [1.0, 2.0, 3.0]);
+        put_vec3(&mut vertices, [-4.0, 5.0, 6.0]);
+        // texinfo: 1 x 72 bytes
+        let mut texinfo = Vec::new();
+        for v in [1.0f32, 0.0, 0.0, 7.0, 0.0, 1.0, 0.0, 8.0] {
+            put_f32(&mut texinfo, v);
+        }
+        for v in [0.125f32, 0.0, 0.0, 0.0, 0.0, 0.0, -0.125, 0.0] {
+            put_f32(&mut texinfo, v);
+        }
+        put_i32(&mut texinfo, 2048);
+        put_i32(&mut texinfo, 7);
+        assert_eq!(texinfo.len(), 72);
+        // face: 1 x 56 bytes, patched by offset
+        let mut face = vec![0u8; 56];
+        let patch = |buf: &mut [u8], at: usize, bytes: &[u8]| {
+            buf[at..at + bytes.len()].copy_from_slice(bytes);
+        };
+        patch(&mut face, 0, &9u16.to_le_bytes()); // planenum
+        face[2] = 1; // side
+        face[3] = 0; // onNode
+        patch(&mut face, 4, &12i32.to_le_bytes()); // firstedge
+        patch(&mut face, 8, &4i16.to_le_bytes()); // numedges
+        patch(&mut face, 10, &3i16.to_le_bytes()); // texinfo
+        patch(&mut face, 12, &(-1i16).to_le_bytes()); // dispinfo
+        patch(&mut face, 14, &(-1i16).to_le_bytes()); // surfaceFogVolumeID
+        patch(&mut face, 16, &[0, 255, 255, 255]); // styles
+        patch(&mut face, 20, &(-1i32).to_le_bytes()); // lightofs
+        patch(&mut face, 24, &12.5f32.to_le_bytes()); // area
+        patch(&mut face, 28, &2i32.to_le_bytes());
+        patch(&mut face, 32, &3i32.to_le_bytes());
+        patch(&mut face, 36, &4i32.to_le_bytes());
+        patch(&mut face, 40, &5i32.to_le_bytes());
+        patch(&mut face, 44, &11i32.to_le_bytes()); // origFace
+        patch(&mut face, 48, &0x8002u16.to_le_bytes()); // numPrims: 2 prims, shadows off
+        patch(&mut face, 50, &6u16.to_le_bytes()); // firstPrimID
+        patch(&mut face, 52, &0xdead_beefu32.to_le_bytes()); // smoothingGroups
+        // edges: 2 x u16 pair
+        let mut edges = Vec::new();
+        put_u16(&mut edges, 0);
+        put_u16(&mut edges, 1);
+        put_u16(&mut edges, 5);
+        put_u16(&mut edges, 7);
+        // surfedges: 2 x i32
+        let mut surfedges = Vec::new();
+        put_i32(&mut surfedges, 2);
+        put_i32(&mut surfedges, -3);
+        // model: 1 x 48 bytes
+        let mut model = Vec::new();
+        put_vec3(&mut model, [-1.0, -2.0, -3.0]);
+        put_vec3(&mut model, [4.0, 5.0, 6.0]);
+        put_vec3(&mut model, [7.0, 8.0, 9.0]);
+        put_i32(&mut model, 42);
+        put_i32(&mut model, 2);
+        put_i32(&mut model, 3);
+        assert_eq!(model.len(), 48);
+
+        let lumps: [(usize, Vec<u8>); 6] = [
+            (LUMP_VERTEXES, vertices),
+            (LUMP_TEXINFO, texinfo),
+            (LUMP_FACES, face),
+            (LUMP_EDGES, edges),
+            (LUMP_SURFEDGES, surfedges),
+            (LUMP_MODELS, model),
+        ];
+        let total: usize = lumps.iter().map(|(_, b)| b.len()).sum();
+        let mut file = vec![0u8; HEADER_SIZE + total];
+        file[0..4].copy_from_slice(b"VBSP");
+        file[4..8].copy_from_slice(&20i32.to_le_bytes());
+        let mut off = HEADER_SIZE;
+        for (idx, bytes) in &lumps {
+            assert_eq!(off % 4, 0, "lump {idx} offset must stay 4-aligned");
+            let base = 8 + idx * 16;
+            file[base..base + 4].copy_from_slice(&(off as i32).to_le_bytes());
+            file[base + 4..base + 8].copy_from_slice(&(bytes.len() as i32).to_le_bytes());
+            file[off..off + bytes.len()].copy_from_slice(bytes);
+            off += bytes.len();
+        }
+        file
+    }
+
+    #[test]
+    fn geometry_record_sizes() {
+        assert_eq!(std::mem::size_of::<DVertex>(), 12);
+        assert_eq!(std::mem::size_of::<DEdge>(), 4);
+        assert_eq!(std::mem::size_of::<DFace>(), 56);
+        assert_eq!(std::mem::size_of::<TexInfo>(), 72);
+        assert_eq!(std::mem::size_of::<DModel>(), 48);
+    }
+
+    #[test]
+    fn typed_geometry_lumps_round_trip() {
+        let bytes = make_geometry_bsp();
+        let bsp = BspFile::parse(&bytes).expect("geometry bsp");
+
+        let vertices = bsp.vertices().expect("vertices");
+        assert_eq!(vertices.len(), 2);
+        assert_eq!(vertices[0].position, [1.0, 2.0, 3.0]);
+        assert_eq!(vertices[1].position, [-4.0, 5.0, 6.0]);
+
+        let tex_infos = bsp.tex_infos().expect("texinfos");
+        assert_eq!(tex_infos.len(), 1);
+        let ti = tex_infos[0];
+        assert_eq!(ti.texture_s(), [1.0, 0.0, 0.0, 7.0]);
+        assert_eq!(ti.texture_t(), [0.0, 1.0, 0.0, 8.0]);
+        assert_eq!(ti.lightmap_s(), [0.125, 0.0, 0.0, 0.0]);
+        assert_eq!(ti.lightmap_t(), [0.0, 0.0, -0.125, 0.0]);
+        assert_eq!(ti.flags, 2048);
+        assert_eq!(ti.texdata, 7);
+
+        let faces = bsp.faces().expect("faces");
+        assert_eq!(faces.len(), 1);
+        let f = faces[0];
+        assert_eq!(f.planenum, 9);
+        assert_eq!(f.side, 1);
+        assert_eq!(f.on_node, 0);
+        assert_eq!(f.firstedge, 12);
+        assert_eq!(f.numedges, 4);
+        assert_eq!(f.texinfo, 3);
+        assert_eq!(f.dispinfo, -1);
+        assert_eq!(f.surface_fog_volume_id, -1);
+        assert_eq!(f.styles, [0, 255, 255, 255]);
+        assert_eq!(f.lightofs, -1);
+        assert_eq!(f.area, 12.5);
+        assert_eq!(f.lightmap_texture_mins_in_luxels, [2, 3]);
+        assert_eq!(f.lightmap_texture_size_in_luxels, [4, 5]);
+        assert_eq!(f.orig_face, 11);
+        assert_eq!(f.num_prims, 0x8002);
+        assert_eq!(f.prim_count(), 2);
+        assert!(!f.dynamic_shadows_enabled());
+        assert_eq!(f.first_prim_id, 6);
+        assert_eq!(f.smoothing_groups, 0xdead_beef);
+
+        let edges = bsp.edges().expect("edges");
+        assert_eq!(edges.len(), 2);
+        assert_eq!(edges[0].v, [0, 1]);
+        assert_eq!(edges[1].v, [5, 7]);
+
+        let surf_edges = bsp.surf_edges().expect("surfedges");
+        assert_eq!(surf_edges, &[2, -3]);
+
+        let models = bsp.models().expect("models");
+        assert_eq!(models.len(), 1);
+        let m = models[0];
+        assert_eq!(m.mins, [-1.0, -2.0, -3.0]);
+        assert_eq!(m.maxs, [4.0, 5.0, 6.0]);
+        assert_eq!(m.origin, [7.0, 8.0, 9.0]);
+        assert_eq!(m.headnode, 42);
+        assert_eq!(m.firstface, 2);
+        assert_eq!(m.numfaces, 3);
+    }
+
+    #[test]
+    fn typed_geometry_lumps_empty_and_malformed_length() {
+        let empty = make_empty_bsp();
+        let bsp = BspFile::parse(&empty).expect("empty bsp");
+        assert!(bsp.vertices().expect("vertices").is_empty());
+        assert!(bsp.faces().expect("faces").is_empty());
+        assert!(bsp.edges().expect("edges").is_empty());
+        assert!(bsp.surf_edges().expect("surfedges").is_empty());
+        assert!(bsp.tex_infos().expect("texinfos").is_empty());
+        assert!(bsp.models().expect("models").is_empty());
+
+        // Faces lump of 55 bytes: not a multiple of the 56-byte record.
+        let mut bytes = vec![0u8; HEADER_SIZE + 55];
+        bytes[0..4].copy_from_slice(b"VBSP");
+        bytes[4..8].copy_from_slice(&20i32.to_le_bytes());
+        let base = 8 + LUMP_FACES * 16;
+        bytes[base..base + 4].copy_from_slice(&(HEADER_SIZE as i32).to_le_bytes());
+        bytes[base + 4..base + 8].copy_from_slice(&55i32.to_le_bytes());
+        let bsp = BspFile::parse(&bytes).expect("parseable container");
+        assert!(matches!(
+            bsp.faces(),
+            Err(BspError::InvalidLumpLength {
+                lump: LUMP_FACES,
+                length: 55,
+                record_size: 56
+            })
+        ));
     }
 
     // ---------- robustness fuzz-lite ----------

@@ -16,4 +16,4 @@ pub enum WorldError {
     Geometry(String),
 }
 
-pub use geometry::build_scene;
+pub use geometry::{WorldStats, build_scene, build_scene_with_stats};
