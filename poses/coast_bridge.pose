@@ -1,0 +1,6 @@
+map d2_coast_01
+pos -7771.2 -10095.8 967
+angles 0 106
+fov 90
+size 1280 720
+mode walk

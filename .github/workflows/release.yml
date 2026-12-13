@@ -1,0 +1,128 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_BACKTRACE: "1"
+  # HL2_DIR is deliberately NOT set: no game content in CI or releases,
+  # ever (docs/RISKS.md R-12). There is nothing to download or upload.
+
+jobs:
+  build:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            os_name: windows
+            arch: x86_64
+            ext: zip
+          - os: ubuntu-latest
+            os_name: linux
+            arch: x86_64
+            ext: tar.gz
+          - os: macos-latest
+            os_name: macos
+            arch: arm64
+            ext: tar.gz
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            version="${{ github.ref_name }}"
+            version="${version#v}"
+          else
+            version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          fi
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Version: $version"
+      # Same workspace test suite CI runs (ci.yml), before packaging.
+      # CI additionally runs fmt, clippy and the no-assets check.
+      - name: Test (no HL2_DIR)
+        run: cargo test --workspace
+      - name: Build
+        run: cargo build --release -p source-rs
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "source-rs-${{ steps.version.outputs.version }}-${{ matrix.os_name }}-${{ matrix.arch }}"
+          $dist = Join-Path "dist" $name
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Copy-Item "target/release/source-rs.exe" $dist
+          Copy-Item "README.md", "LICENSE", "NOTICE" $dist
+          Compress-Archive -Path "$dist/*" -DestinationPath "$name.zip"
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          name="source-rs-${{ steps.version.outputs.version }}-${{ matrix.os_name }}-${{ matrix.arch }}"
+          dist="dist/$name"
+          mkdir -p "$dist"
+          cp target/release/source-rs README.md LICENSE NOTICE "$dist/"
+          tar -czf "$name.tar.gz" -C "$dist" .
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-rs-${{ steps.version.outputs.version }}-${{ matrix.os_name }}-${{ matrix.arch }}
+          path: source-rs-${{ steps.version.outputs.version }}-${{ matrix.os_name }}-${{ matrix.arch }}.${{ matrix.ext }}
+          if-no-files-found: error
+
+  release:
+    name: release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Release tag
+        id: reltag
+        shell: bash
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            tag="${{ github.ref_name }}"
+          else
+            tag="v$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          fi
+          test -n "$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.reltag.outputs.tag }}
+          name: ${{ steps.reltag.outputs.tag }}
+          fail_on_unmatched_files: true
+          files: artifacts/*
+          body: |
+            source-rs ${{ steps.reltag.outputs.tag }} — Rust + wgpu map viewer for Half-Life 2.
+
+            Archives (binary, README.md, LICENSE and NOTICE only):
+            - `source-rs-<version>-windows-x86_64.zip`
+            - `source-rs-<version>-linux-x86_64.tar.gz`
+            - `source-rs-<version>-macos-arm64.tar.gz`
+
+            **No game assets are included, ever.** You must own Half-Life 2 and
+            point the viewer at your own install with `HL2_DIR` or `--content`
+            (see `docs/PACKAGING.md`). Not affiliated with Valve.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

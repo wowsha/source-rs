@@ -39,6 +39,14 @@ works: DX12 or Vulkan on Windows, Vulkan on Linux, Metal on macOS.
 
 Plan and design docs: [`docs/README.md`](docs/README.md).
 
+## Releases
+
+Prebuilt archives for Windows, Linux and macOS are attached to GitHub
+Releases by the `v*` tag workflow: each `source-rs-<version>-<os>-<arch>`
+`.zip`/`.tar.gz` contains only the binary, `README.md`, `LICENSE` and
+`NOTICE` — no game assets, fonts or skins, ever. You must own Half-Life 2;
+see [`docs/PACKAGING.md`](docs/PACKAGING.md) for build and run notes.
+
 ## License
 
 MIT — our code only. Third-party references and attributions are listed in

@@ -36,6 +36,11 @@ Sibling specifications: `docs/FORMATS.md` (BSP/VPK/VTF/VMT/MDL), `docs/RENDERER.
 | M8 | Polish: perf, goldens, docs, packaging | ≥60 fps on the 86 MB-class map at 1080p on reference machine; packaged builds Win/Linux/macOS | 5 | M4–M7 |
 | **Total** | | | **54 agent-days** | |
 
+**Actual velocity note (2026-12-13):** agent-days are sequential plan units. In practice
+M0–M7 landed in roughly one wall-clock day using parallel free agents, so treat the total
+as a *relative* effort scale, not a schedule. Re-estimate at each milestone gate from
+observed throughput.
+
 Estimates are planning-grade (±50% per milestone). M5 is the widest because MDL parsing, prop placement semantics, and brush-entity motion each carry unknown-format tail risk (see exit risks and `docs/RISKS.md` R-10). Total rose 52 → **54 agent-days (+2)** for the M2 shader-parity spike (§3.5); the M3 LightmappedGeneric parity gate reuses M3's existing lightmap/tonemap effort and adds no further estimate.
 
 ## 3. Parallel tracks and the `RenderScene` handoff
@@ -402,6 +407,25 @@ cargo run -p source-rs -- --content "$env:HL2_DIR" --map maps/d1_trainstation_01
 # Expected: full vista (sky, fog). Swim/fly to water area in the chosen test map; check reflection.
 cargo x golden run --pose spawn_vista
 ```
+
+### M7b — Visual fidelity pass (added 2026-12-13)
+
+**Status: in progress.** Split out after live review because "M7 done" was structurally
+true but visually short of HL2.
+
+| Item | State |
+|---|---|
+| Prop collision (triangle meshes + spatial grid) | in progress |
+| Detail-sprite rect audit (flowers-on-sand) | in progress |
+| Displacement multiblend weights → `MeshChunk.blend` | in progress |
+| Renderer `WorldVertexTransition` mix + app `$basetexture2` | queued |
+| Leaf ambient cubes + per-vertex prop lighting | queued |
+| Water reflection/refraction + water fog | queued |
+| Sun disc (`env_sun`), HDR lightmaps, tonemap/exposure | queued |
+| Camera-facing detail sprites | queued |
+
+Exit bar: coast pose matches the user's reference captures at a glance (terrain blending,
+lit props, reflective water, sun/tonemap), measured with `cargo x golden compare`.
 
 ### M8 — Polish: perf pass, golden images, docs, packaging
 

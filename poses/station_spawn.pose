@@ -1,0 +1,6 @@
+map d1_trainstation_01
+pos -4690 -1186 37
+angles 0 165
+fov 90
+size 1280 720
+mode walk
