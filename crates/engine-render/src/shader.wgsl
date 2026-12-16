@@ -93,9 +93,6 @@ struct VertexOutput {
     @location(4) alpha_test: f32,
     @location(5) world_pos: vec3<f32>,
     @location(6) blend: f32,
-    // Screen-space UV into the framebuffer copies (M7b water): NDC
-    // mapped to [0,1] with y flipped (framebuffer row 0 is the top).
-    @location(7) screen_uv: vec2<f32>,
     @location(8) light: vec3<f32>,
     @location(9) fog_mode: f32,
 };
@@ -104,8 +101,6 @@ struct VertexOutput {
 fn vs_main(input: VertexInput) -> VertexOutput {
     var output: VertexOutput;
     output.clip_position = uniforms.view_proj * vec4<f32>(input.position, 1.0);
-    let ndc = output.clip_position.xy / max(output.clip_position.w, 1e-6);
-    output.screen_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     output.color = input.color;
     output.uv = input.uv;
     output.lm_uv = input.lm_uv;
@@ -326,6 +321,13 @@ fn fs_translucent(input: VertexOutput) -> @location(0) vec4<f32> {
 // fog and exposure. Alpha 0.85.
 @fragment
 fn fs_water(input: VertexOutput) -> @location(0) vec4<f32> {
+    // Screen UV from the actual fragment coordinate (`VertexOutput`'s
+    // `@builtin(position)` is the framebuffer pixel coord in a fragment
+    // shader), not a vertex clip-space varying: water quads are large
+    // and their corners can sit behind the camera (negative clip.w),
+    // which would poison the interpolated UV and smear refraction.
+    let screen_dims = vec2<f32>(max(textureDimensions(scene_color_texture), vec2<u32>(1u)));
+    let screen_uv = clamp(input.clip_position.xy / screen_dims, vec2<f32>(0.0), vec2<f32>(1.0));
     let geo_n = geometric_normal(input.world_pos);
     let v = view_vector(input.world_pos);
     let view_len = length(uniforms.camera_eye - input.world_pos);
@@ -339,11 +341,11 @@ fn fs_water(input: VertexOutput) -> @location(0) vec4<f32> {
     let water_fog_linear = clamp(uniforms.fog_color, vec3<f32>(0.0), vec3<f32>(1.0));
     let exposure = max(uniforms.exposure, 1e-4);
     let water_view_depth = dot(input.world_pos - uniforms.camera_eye, uniforms.cam_forward);
-    let base_uv = clamp(input.screen_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let base_uv = screen_uv;
     let base_scene_depth = linearize_view_depth(load_scene_depth(base_uv));
     let shallow_factor = smoothstep(0.0, 48.0, max(base_scene_depth - water_view_depth, 0.0));
     var refract_uv = clamp(
-        input.screen_uv + wn.tangent_xy * 0.06 * shallow_factor,
+        screen_uv + wn.tangent_xy * 0.06 * shallow_factor,
         vec2<f32>(0.0),
         vec2<f32>(1.0),
     );

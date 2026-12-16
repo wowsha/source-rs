@@ -1,51 +1,59 @@
-// P18 water pipeline: same vertex layout and texture/lightmap bind
-// group (group 1) as `textured.wgsl`, plus the scene-colour/depth
-// copy in group 2 taken after opaque+sky+sun (see `encode_scene` in
-// lib.rs; pass ordering matches noclip's indirect pass semantically,
-// so water never samples itself), plus the 2D sky cube in group 3
-// (the same six face textures / clamp sampler layout as the sky
-// pass; a 1x1 dummy is bound there when the scene has no usable sky
-// and `sky_enabled` selects the fog-colour fallback instead).
-// Composition, in order:
-//   N       = geometric normal perturbed by a two-octave procedural
-//             ripple (see `ripple_slope`): 2-3 directional sine waves
-//             in world XY + `water_time`, wavelengths ~64 / ~23 units
-//   refract = copy.sample(screen_uv + N.tangent_xy * 0.06 *
-//             shallow_factor) / exposure, where shallow_factor
-//             ramps the UV offset down near the surface (view-depth
-//             difference behind the water), and the in-front guard
-//             falls back to the undistorted sample when the shifted
-//             sample lands in front of the water
-//   fogged  = mix(refract * tint, water_fog, height_fog_amount)
-//             where height_fog_amount comes from the vertical depth
-//             of the reconstructed refracted scene point below this
-//             fragment (world-Z difference, see below)
-//   refl    = sample_sky_cube(reflect(-V, N)) (fallback: water_fog)
-//   color   = mix(fogged, refl, schlick_fresnel(NdotV))
-//   out     = apply_fog_scene(color) * exposure     alpha = 0.85
-// Alpha testing, when set, still discards first. The shared-layout
-// `light` attribute (location 7) is carried but ignored here: water
-// is unaffected by chunk tint/vertex light (see `lib.rs`). `tint` is
-// the textured/lightmapped albedo weakened to a 0.3 mix toward
-// white, so the water texture/lightmap modulate the refraction
-// without hiding the backdrop.
+// Water pipeline (Source 1 `Water` shader look, original WGSL).
 //
-// Height fog (P18): the refracted scene point is reconstructed from
-// its depth and screen UV (`reconstruct_scene_world`, camera basis
-// in the uniform block); `height_depth = max(water_z - scene_z, 0)`
-// is fogged over `fog.start..fog.end` (scaled by `fog.max_density`)
-// when a fog is configured, else over `0..200` units unscaled. The
-// ordinary distance scene fog (`apply_fog_scene`) still runs afterwards.
+// Bind groups (see `lib.rs`):
+//   group 0: camera uniform (view-proj, fog, sun, exposure, water_time, ...)
+//   group 1: base texture + repeat sampler, lightmap, base_texture2 (or
+//            the primary water `$normalmap` in slot 4 for water chunks),
+//            envmap cubemap, envmap mask, phong texture, cube sampler,
+//            material-fx storage, second normal map (10), flow/DUDV map
+//            (11), WaterFx storage (13, indexed by `Vertex::fx_index`
+//            from location 10)
+//   group 2: scene colour + depth copies taken after opaque+sky+sun
+//            (water never samples itself)
+//   group 3: 2D sky cube fallback faces (rt/lf/bk/ft/up/dn + sampler)
 //
-// Cheap-water LOD (P18): beyond 800 units from the eye the 23-unit
-// octave fades out by 1600 units (`water_lod_factor`, smoothstep),
-// the total ripple amplitude eases to 0.55x, and the reflection is
-// blended halfway toward the fog colour, so far water is a stable
-// single-octave surface. No planar reflection render target is used
-// (documented simplification): reflection is the 2D sky cube along
-// the reflected view vector, which reads correct at the horizon
-// where HL2 water reflection matters most. Original shader written
-// for this project.
+// Shading model:
+//   1. Geometric normal from derivatives; tangent frame built from it.
+//   2. Procedural world-space ripple (P18 fallback, also mixed at reduced
+//      strength under real normal maps).
+//   3. Real VMT normal maps (`$normalmap` / `$normalmap2`) sampled in
+//      three scrolling layers (base, 0.1x diagonal, 0.45x swapped using
+//      `$scroll1` / `$scroll2`, `$scale`), mirroring Source's
+//      MULTITEXTURE layout; `$flowmap` / `$bumpmap` DUDV map adds
+//      scrolling distortion. Tangent-space normals are decoded from
+//      sRGB-uploaded textures via exact sRGB inverse. Normal-map detail
+//      fades with cheap-water LOD.
+//   4. Refraction samples the scene-copy colour/depth at a UV offset
+//      from the water normal and flow map, scaled by `$refractamount`
+//      and reduced near the surface; in-front samples fall back to the
+//      undistorted coordinate. `$waterblurrefract` averages a 5-tap
+//      neighbourhood. `$refracttint` (linear) and a weak base-texture
+//      tint color the refraction.
+//   5. Depth-aware water fog: refracted world point height below the
+//      surface is fogged toward `$fogcolor` over `$fogstart..$fogend`
+//      when `$fogenable` is set, else toward the scene fog colour over
+//      the scene fog range (P18 behavior).
+//   6. Reflection: world-space reflect(-V, N). Prefer the high-resolution
+//      2D sky cube; use the wired `$envmap` cubemap (tinted by
+//      `$envmaptint`/`$reflecttint`) when no sky is available or when
+//      `$forceenvmap` asks for it (fog-colour fallback otherwise). Above
+//      water, screen-space reflection against the pre-water scene copy
+//      adds local world reflections (planar reflection targets are not
+//      implemented). `$reflectamount` scales reflection weight and the
+//      far cheap-water blend toward fog.
+//   7. Fresnel: procedural P18 chunks keep Schlick F0=0.02 with a 0.1
+//      floor; parsed Water VMT chunks use HL2 reflectance (0.2 floor
+//      looking down, 1.0 at grazing) scaled by `$reflectamount`; the
+//      beneath (`$abovewater 0`) side also weakens reflection since the
+//      camera is underwater. `env_sun` adds a tight + broad specular
+//      glint on the reflected vector.
+//   8. Cheap-water LOD: `$cheapwaterstartdistance`..`$cheapwaterenddistance`
+//      (default 800..1600 for procedural P18 chunks), `$forcecheap`
+//      pins the cheap path (fogged reflection, reduced ripple detail).
+//   9. Scene distance fog (`apply_fog_scene`) then exposure, alpha 0.85.
+//  10. Paired `$abovewater 1` / `$abovewater 0` (`*_beneath`) chunks on
+//      the same plane are split by the renderer on the camera's side of
+//      the water surface; the beneath side also dims reflection above.
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
@@ -81,23 +89,34 @@ struct Uniforms {
 @group(1) @binding(1) var base_sampler: sampler;
 @group(1) @binding(2) var lightmap_texture: texture_2d<f32>;
 @group(1) @binding(3) var lightmap_sampler: sampler;
-// Blend-target second texture, same slot as `textured.wgsl` (the base
-// view itself when the chunk has no usable texture2). Water chunks
-// carry blend 0 in practice, so this is declared for the shared bind
-// group layout and mixed exactly like the textured path when set.
-@group(1) @binding(4) var base_texture2: texture_2d<f32>;
+// Slot 4 is reused as the primary water `$normalmap` (water chunks do
+// not use the terrain texture2 blend; keeps sampled textures <= 16).
+@group(1) @binding(4) var water_normal_texture: texture_2d<f32>;
+@group(1) @binding(5) var envmap_cube: texture_cube<f32>;
+@group(1) @binding(8) var cube_sampler: sampler;
+@group(1) @binding(10) var water_normal2_texture: texture_2d<f32>;
+@group(1) @binding(11) var water_flow_texture: texture_2d<f32>;
 
-// P18 scene copy (group 2): colour + depth copied after
-// opaque+sky+sun, before water draws, so water never samples itself.
+// Mirrors `WaterFxUniform` in `water_fx.rs` (ten vec4<f32>).
+struct WaterFx {
+    scroll_normal: vec4<f32>,
+    normal_scale_bump: vec4<f32>,
+    refract: vec4<f32>,
+    reflect: vec4<f32>,
+    fog_color: vec4<f32>,
+    fog_range: vec4<f32>,
+    cheap: vec4<f32>,
+    flags: vec4<f32>,
+    flow: vec4<f32>,
+    envmap_tint: vec4<f32>,
+};
+
+@group(1) @binding(13) var<storage, read> water_fx: array<WaterFx>;
+
 @group(2) @binding(0) var scene_color_texture: texture_2d<f32>;
 @group(2) @binding(1) var scene_depth_texture: texture_depth_2d;
 @group(2) @binding(2) var scene_copy_sampler: sampler;
 
-// P18 sky cube (group 3): the same six faces as the sky pass
-// (rt/lf/bk/ft/up/dn + clamp sampler), sampled along the reflected
-// view vector. When the scene has no usable sky the host binds a
-// 1x1 dummy here and `sky_enabled == 0` mixes the sample away in
-// favour of the fog/default colour.
 @group(3) @binding(0) var sky_rt_texture: texture_2d<f32>;
 @group(3) @binding(1) var sky_lf_texture: texture_2d<f32>;
 @group(3) @binding(2) var sky_bk_texture: texture_2d<f32>;
@@ -117,6 +136,7 @@ struct VertexInput {
     @location(7) light: vec3<f32>,
     // P7 fog policy: 0 normal, 1 $nofog, 2 additive-black.
     @location(8) fog_mode: f32,
+    @location(10) fx_index: f32,
 };
 
 struct VertexOutput {
@@ -128,17 +148,15 @@ struct VertexOutput {
     @location(4) alpha_test: f32,
     @location(5) world_pos: vec3<f32>,
     @location(6) blend: f32,
-    @location(7) screen_uv: vec2<f32>,
     @location(8) light: vec3<f32>,
     @location(9) fog_mode: f32,
+    @location(10) @interpolate(flat) fx_index: f32,
 };
 
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
     var output: VertexOutput;
     output.clip_position = uniforms.view_proj * vec4<f32>(input.position, 1.0);
-    let ndc = output.clip_position.xy / max(output.clip_position.w, 1e-6);
-    output.screen_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     output.color = input.color;
     output.uv = input.uv;
     output.lm_uv = input.lm_uv;
@@ -148,11 +166,10 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     output.blend = input.blend;
     output.light = input.light;
     output.fog_mode = input.fog_mode;
+    output.fx_index = input.fx_index;
     return output;
 }
 
-// Geometric normal from screen-space derivatives (the vertex layout
-// carries no normals); orientation toward the view happens in fs_main.
 fn geometric_normal(v: vec3<f32>) -> vec3<f32> {
     var n = cross(dpdx(v), dpdy(v));
     let len = length(n);
@@ -163,9 +180,6 @@ fn geometric_normal(v: vec3<f32>) -> vec3<f32> {
     return n;
 }
 
-// Linearize a [0,1] depth value to a view-plane depth for the
-// directx-style projection (0 -> znear, 1 -> zfar). CPU mirror
-// `linearize_view_depth` in lib.rs.
 fn linearize_view_depth(depth01: f32) -> f32 {
     let zn = max(uniforms.znear, 1e-4);
     let zf = max(uniforms.zfar, zn + 1e-3);
@@ -174,14 +188,11 @@ fn linearize_view_depth(depth01: f32) -> f32 {
     return clamp((zn * zf) / max(denom, 1e-6), zn, zf);
 }
 
-// Half-texel inset at sky face edges (same seam clamp as `sky.wgsl`).
 fn inset_uv(uv_in: vec2<f32>, dims: vec2<u32>) -> vec2<f32> {
     let half_texel = vec2<f32>(0.5) / vec2<f32>(max(dims, vec2<u32>(1u)));
     return clamp(uv_in, half_texel, vec2<f32>(1.0) - half_texel);
 }
 
-// 2D sky cube sample along `dir` (same face bases as `sky.wgsl`:
-// rt/lf/bk/ft/up/dn = +x/-x/+y/-y/+z/-z).
 fn sample_sky_cube(dir: vec3<f32>) -> vec3<f32> {
     let a = abs(dir);
     if (a.x >= a.y && a.x >= a.z) {
@@ -207,27 +218,46 @@ fn sample_sky_cube(dir: vec3<f32>) -> vec3<f32> {
     }
 }
 
-// Cheap-water LOD: 1 at/inside 800 units from the eye, 0 beyond
-// 1600 (smoothstep between), so far fragments keep only the
-// 64-unit octave.
-fn water_lod_factor(dist: f32) -> f32 {
-    return 1.0 - smoothstep(800.0, 1600.0, dist);
+// Exact inverse of the hardware sRGB decode applied when textures were
+// uploaded as Rgba8UnormSrgb: recovers authored 0..1 data (normal / DUDV
+// maps) instead of perceptual colour.
+fn raw_rgb(color: vec3<f32>) -> vec3<f32> {
+    let c = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
+    let hi = 1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055;
+    let lo = c * 12.92;
+    return select(hi, lo, c <= vec3<f32>(0.0031308));
 }
 
-// Two-octave procedural ripple slope `(dh/dx, dh/dy)` in world XY:
-// two 64-unit waves plus one 23-unit wave (faded by `lod`), phases
-// travelling with `water_time`. Slope amplitudes `A*k` are summed
-// and the gradient normalised by their total, then scaled to a
-// 0.38 maximum slope (0.55x of that far away). CPU mirror
-// `water_ripple_slope` in lib.rs — keep the constants in sync.
+struct TangentFrame {
+    t: vec3<f32>,
+    b: vec3<f32>,
+};
+
+fn tangent_frame(geo_n: vec3<f32>) -> TangentFrame {
+    var helper = vec3<f32>(0.0, 0.0, 1.0);
+    if (abs(geo_n.z) > 0.99) {
+        helper = vec3<f32>(1.0, 0.0, 0.0);
+    }
+    var t = cross(helper, geo_n);
+    let tlen = length(t);
+    if (tlen > 1e-6) {
+        t = t / tlen;
+    } else {
+        t = vec3<f32>(1.0, 0.0, 0.0);
+    }
+    let b = cross(geo_n, t);
+    return TangentFrame(t, b);
+}
+
+// Procedural two-octave ripple slope (P18 fallback / subtle detail under
+// normal maps): two 64-unit waves plus one 23-unit wave faded by `lod`.
+// CPU mirror `water_ripple_slope` in lib.rs - keep constants in sync.
 fn ripple_slope(world_pos: vec3<f32>, lod: f32) -> vec2<f32> {
     let t = uniforms.water_time;
     let p = world_pos.xy;
-    // Directions (normalised): (1, 0.35), (-0.45, 1), (0.8, -0.6).
     let d1 = vec2<f32>(0.94386, 0.33035);
     let d2 = vec2<f32>(-0.41036, 0.91194);
     let d3 = vec2<f32>(0.8, -0.6);
-    // Slope amplitudes A*k with k = 2*pi/wavelength.
     let s1 = 0.13744;
     let s2 = 0.09817;
     let s3 = 0.15025;
@@ -244,48 +274,107 @@ fn ripple_slope(world_pos: vec3<f32>, lod: f32) -> vec2<f32> {
 struct WaterNormal {
     value: vec3<f32>,
     tangent_xy: vec2<f32>,
+    flow_xy: vec2<f32>,
+};
+
+// Sample the scrolling DUDV / flow map at a time-warped UV. `$bumpmap`
+// maps are scroll-driven; `$flow_timeintervalinseconds` and
+// `$flow_uvscrolldistance` drive the phase.
+fn sample_flow(fx: WaterFx, uv: vec2<f32>) -> vec2<f32> {
+    if (fx.flags.z < 0.5) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let scale = max(fx.normal_scale_bump.xy, vec2<f32>(0.001, 0.001));
+    let interval = max(fx.flow.y, 0.01);
+    let phase = uniforms.water_time / (interval * 2.0);
+    let scroll = fx.flow.z * 0.5;
+    let base_uv = uv * scale * 0.5;
+    let drift = fx.scroll_normal.xy * uniforms.water_time * 0.6;
+    let flow_uv = base_uv + drift + vec2<f32>(phase * scroll, -phase * scroll * 0.73);
+    let sample = textureSample(water_flow_texture, base_sampler, flow_uv);
+    let raw = raw_rgb(sample.rgb).xy * 2.0 - 1.0;
+    // `$flow_bumpstrength` scales the distortion vector (bounded so a
+    // pathological VMT cannot fold the refraction UV across the screen).
+    return clamp(raw * clamp(fx.flow.x, 0.0, 4.0), vec2<f32>(-2.0), vec2<f32>(2.0));
 }
 
-// Tangent-space normal from the geometric normal and the ripple
-// slope: build an orthonormal tangent frame (T, B, N), project the
-// world-XY slope onto it, form `normalize(-slope_s, -slope_t, 1)`
-// in tangent space, and rotate back to world space. `tangent_xy`
-// (the tangent-space xy) also drives the refraction UV offset.
-fn water_normal(geo_n: vec3<f32>, world_pos: vec3<f32>, lod: f32) -> WaterNormal {
+fn water_normal(
+    fx: WaterFx,
+    geo_n: vec3<f32>,
+    world_pos: vec3<f32>,
+    uv: vec2<f32>,
+    lod: f32,
+) -> WaterNormal {
+    let frame = tangent_frame(geo_n);
     let slope = ripple_slope(world_pos, lod);
     let slope_world = vec3<f32>(slope.x, slope.y, 0.0);
-    var helper = vec3<f32>(0.0, 0.0, 1.0);
-    if (abs(geo_n.z) > 0.99) {
-        helper = vec3<f32>(1.0, 0.0, 0.0);
+    let proc_slope = vec2<f32>(-dot(slope_world, frame.t), -dot(slope_world, frame.b));
+    let proc_nts = normalize(vec3<f32>(proc_slope.x, proc_slope.y, 1.0));
+
+    let time = uniforms.water_time;
+    let scale = max(fx.normal_scale_bump.xy, vec2<f32>(0.001, 0.001));
+    let scroll1 = fx.scroll_normal.xy;
+    let scroll2 = fx.scroll_normal.zw;
+    let flow = sample_flow(fx, uv);
+
+    if (fx.flags.x < 0.5) {
+        var out: WaterNormal;
+        out.value = normalize(
+            frame.t * proc_nts.x + frame.b * proc_nts.y + geo_n * proc_nts.z
+        );
+        out.tangent_xy = proc_nts.xy;
+        out.flow_xy = flow;
+        return out;
     }
-    var t = cross(helper, geo_n);
-    let tlen = length(t);
-    if (tlen > 1e-6) {
-        t = t / tlen;
+
+    // Three-layer scrolling normal map (Source MULTITEXTURE layout,
+    // reimplemented): base uv scaled by `$scale`, a 45-degree small-scale
+    // layer (0.1x) and a swapped-axis layer (0.45x), each on its own
+    // scroll offset; when `$normalmap2` is authored it supplies layer 3.
+    // Detail fades with cheap-water LOD.
+    let detail = clamp(lod, 0.0, 1.0);
+    let uv0 = uv * scale + scroll1 * time;
+    let diag = vec2<f32>(uv.x + uv.y, uv.y - uv.x) * 0.1 * scale + scroll1 * time;
+    let cross_uv = vec2<f32>(uv.y, uv.x) * 0.45 * scale + scroll2 * time;
+    let s0 = textureSample(water_normal_texture, base_sampler, uv0);
+    let n0 = raw_rgb(s0.rgb) * 2.0 - 1.0;
+    let s1 = textureSample(water_normal_texture, base_sampler, diag);
+    let n1 = raw_rgb(s1.rgb) * 2.0 - 1.0;
+    var n2: vec3<f32>;
+    if (fx.flags.y > 0.5) {
+        let s2 = textureSample(water_normal2_texture, base_sampler, cross_uv);
+        n2 = raw_rgb(s2.rgb) * 2.0 - 1.0;
     } else {
-        t = vec3<f32>(1.0, 0.0, 0.0);
+        let s2 = textureSample(water_normal_texture, base_sampler, cross_uv);
+        n2 = raw_rgb(s2.rgb) * 2.0 - 1.0;
     }
-    let b = cross(geo_n, t);
-    let nts = normalize(vec3<f32>(-dot(slope_world, t), -dot(slope_world, b), 1.0));
+    let normal_strength = 2.2 * fx.normal_scale_bump.z * mix(0.30, 1.0, detail);
+    var nxy = (n0.xy + n1.xy + n2.xy) * (1.0 / 3.0) * normal_strength;
+    // Bounded tangent slope so the normal stays above the horizon.
+    let nlen = length(nxy);
+    if (nlen > 0.92) {
+        nxy = nxy * (0.92 / nlen);
+    }
+    let combined = normalize(vec3<f32>(proc_nts.xy * 0.28 + nxy, 1.0));
+    let txy = combined.xy;
+    let tz = sqrt(max(1.0 - dot(txy, txy), 0.001));
     var out: WaterNormal;
-    out.value = normalize(t * nts.x + b * nts.y + geo_n * nts.z);
-    out.tangent_xy = nts.xy;
+    out.value = normalize(frame.t * txy.x + frame.b * txy.y + geo_n * tz);
+    out.tangent_xy = txy;
+    out.flow_xy = flow;
     return out;
 }
 
-// Schlick fresnel, F0 = 0.02, with a 0.1 floor so even a steep
-// look-down keeps a faint sky reflection (HL2 water is never quite
-// reflection-free).
+// Schlick fresnel, F0 = 0.02, with a 0.1 floor (P18 pinned; CPU mirror
+// `water_fresnel` in lib.rs).
 fn schlick_fresnel(ndv: f32) -> f32 {
     let c = clamp(ndv, 0.0, 1.0);
     let f = 0.02 + 0.98 * pow(1.0 - c, 5.0);
     return clamp(max(f, 0.1), 0.0, 1.0);
 }
 
-// Height fog amount for a vertical depth `height_depth` below the
-// water surface: over `fog.start..fog.end` scaled by max density
-// when a fog is configured, else over `0..200` unscaled. CPU mirror
-// `water_height_fog_amount` in lib.rs.
+// Procedural P18 height-fog amount (scene fog range scaled by density);
+// CPU mirror `water_height_fog_amount` in lib.rs.
 fn height_fog_amount(height_depth: f32) -> f32 {
     let use_range = uniforms.fog_max_density > 0.0 && uniforms.fog_end > uniforms.fog_start;
     let start = select(0.0, uniforms.fog_start, use_range);
@@ -300,10 +389,16 @@ fn height_fog_amount(height_depth: f32) -> f32 {
     return amt * density;
 }
 
-// Reconstruct the world position seen at screen `uv` with the
-// given view-plane depth, from the camera basis in the uniform
-// block (the unnormalised ray's forward component is 1, so the
-// view depth is its parameter directly).
+// Water-material volume fog (`$fogcolor`, `$fogstart..$fogend`): linear
+// ramp over the vertical depth of the refracted point below the surface.
+fn water_fog_amount(height_depth: f32, start: f32, end: f32) -> f32 {
+    let range = end - start;
+    if (range > 0.0001) {
+        return clamp((height_depth - start) / range, 0.0, 1.0);
+    }
+    return select(0.0, 1.0, height_depth >= end);
+}
+
 fn reconstruct_scene_world(uv: vec2<f32>, view_depth: f32) -> vec3<f32> {
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     var cam_up = cross(uniforms.cam_right, uniforms.cam_forward);
@@ -325,17 +420,60 @@ fn load_scene_depth(uv: vec2<f32>) -> f32 {
     return textureLoad(scene_depth_texture, coords, 0);
 }
 
+fn sample_scene_color(uv: vec2<f32>, exposure: f32) -> vec3<f32> {
+    return textureSampleLevel(scene_color_texture, scene_copy_sampler, uv, 0.0).rgb / exposure;
+}
+
+// Screen-space reflection against the pre-water scene colour/depth copy
+// (opaque world + sky, captured before any water draws). Marches the
+// reflected ray from the water surface in exponentially growing world
+// steps and tests each projected sample against the copied depth; a hit
+// returns (linear colour, confidence) and misses return alpha 0 so the
+// caller falls back to the sky/environment reflection. The confidence
+// fades near screen edges and with ray distance.
+fn screen_space_reflection(
+    origin: vec3<f32>,
+    dir: vec3<f32>,
+    exposure: f32,
+) -> vec4<f32> {
+    let zn = max(uniforms.znear, 1e-4);
+    let zf = max(uniforms.zfar, zn + 1e-3);
+    var t = 4.0;
+    for (var i = 0; i < 20; i = i + 1) {
+        let p = origin + dir * t;
+        let clip = uniforms.view_proj * vec4<f32>(p, 1.0);
+        if (clip.w > 0.1) {
+            let ndc = clip.xy / clip.w;
+            if (ndc.x > -0.98 && ndc.x < 0.98 && ndc.y > -0.98 && ndc.y < 0.98) {
+                let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+                let depth01 = load_scene_depth(uv);
+                let scene_depth = linearize_view_depth(depth01);
+                let ray_depth = clip.w;
+                if (scene_depth < zf * 0.99 && ray_depth > scene_depth + max(1.5, scene_depth * 0.003)) {
+                    let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+                    let edge_fade = smoothstep(0.0, 0.12, edge);
+                    let dist_fade = 1.0 - smoothstep(1200.0, 3200.0, t);
+                    let color = sample_scene_color(uv, exposure);
+                    return vec4<f32>(color, clamp(edge_fade * dist_fade, 0.0, 1.0));
+                }
+            }
+        }
+        t = t * 1.33 + 2.0;
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+}
+
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let base_texel = textureSample(base_texture, base_sampler, input.uv);
-    // Same terrain-blend mix as `textured.wgsl` (blend 0 = base only;
-    // absent texture2 is bound as the base view, a no-op mix).
-    let blend = clamp(input.blend, 0.0, 1.0);
-    var texel = base_texel;
-    if (blend > 0.0) {
-        let texel2 = textureSample(base_texture2, base_sampler, input.uv);
-        texel = mix(base_texel, texel2, blend);
-    }
+    // Resolve this chunk's WaterFx entry (entry 0 is the procedural
+    // fallback; chunk i uses i+1 via the baked fx_index attribute).
+    let fx_count = arrayLength(&water_fx);
+    let fx_slot = min(u32(max(input.fx_index, 0.0) + 0.5), fx_count - 1u);
+    let fx = water_fx[fx_slot];
+
+    // Base texture (real Water VMTs carry no $basetexture; the app wires
+    // a white 1x1 fallback so the water pipeline is selected anyway).
+    let texel = textureSample(base_texture, base_sampler, input.uv);
     if (input.alpha_test > 0.0 && texel.a < input.alpha_test) {
         discard;
     }
@@ -352,68 +490,157 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         );
     }
 
-    var geo_n = geometric_normal(input.world_pos);
     let view_vec = uniforms.camera_eye - input.world_pos;
     let view_len = length(view_vec);
     var v = vec3<f32>(0.0, 0.0, 1.0);
     if (view_len > 1e-6) {
         v = view_vec / view_len;
     }
+    var geo_n = geometric_normal(input.world_pos);
     if (dot(geo_n, v) < 0.0) {
         geo_n = -geo_n;
     }
-    // P18 ripple normal + cheap-water LOD (eye distance drives both).
-    let lod = water_lod_factor(view_len);
-    let wn = water_normal(geo_n, input.world_pos, lod);
+
+    // Cheap-water factor: 0 near, 1 far (or pinned by $forcecheap);
+    // `lod` is 1 near, 0 far and drives ripple/normal-map detail.
+    var cheap_factor = 0.0;
+    if (fx.cheap.z > 0.5) {
+        cheap_factor = 1.0;
+    } else if (fx.cheap.y > fx.cheap.x) {
+        cheap_factor = smoothstep(fx.cheap.x, fx.cheap.y, view_len);
+    } else {
+        cheap_factor = select(0.0, 1.0, view_len >= fx.cheap.y);
+    }
+    let lod = 1.0 - clamp(cheap_factor, 0.0, 1.0);
+
+    let wn = water_normal(fx, geo_n, input.world_pos, input.uv, lod);
     let n = wn.value;
     let ndv = clamp(dot(n, v), 0.0, 1.0);
-    // Water fog / reflection fallback colour: `fog_color` when a fog
-    // is configured, else the uniform's blue-grey default (lib.rs).
-    // The uniform carries linear light (CPU linearises display colours
-    // once, P7), matching the linear scene-fog mix below.
-    let water_fog_linear = clamp(uniforms.fog_color, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    // Water fog colour & height-fog amount: VMT fog when $fogenable is
+    // set, otherwise the scene fog uniforms (P18 behavior).
+    var water_fog_linear = clamp(uniforms.fog_color, vec3<f32>(0.0), vec3<f32>(1.0));
+    var fog_amount = 0.0;
     let exposure = max(uniforms.exposure, 1e-4);
+    // Screen UV from the rasterized fragment coordinate (`VertexOutput`'s
+    // `@builtin(position)` is the framebuffer pixel coord in a fragment
+    // shader), not a vertex clip-space varying: large water quads can
+    // have corners behind the camera whose negative clip.w would corrupt
+    // perspective-interpolated NDC UVs. Dividing by the scene-copy size
+    // maps row 0 to the top, matching the copy/depth texel space.
+    let screen_dims = vec2<f32>(max(textureDimensions(scene_color_texture), vec2<u32>(1u)));
+    let screen_uv = clamp(input.clip_position.xy / screen_dims, vec2<f32>(0.0), vec2<f32>(1.0));
     let water_view_depth = dot(input.world_pos - uniforms.camera_eye, uniforms.cam_forward);
-    // Undistorted depth first: the shallow/deep factor scales the
-    // refraction offset down for a backdrop just behind the surface.
-    let base_uv = clamp(input.screen_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let base_uv = screen_uv;
     let base_scene_depth = linearize_view_depth(load_scene_depth(base_uv));
     let shallow_factor = smoothstep(0.0, 48.0, max(base_scene_depth - water_view_depth, 0.0));
+    let is_material_water = fx.fog_range.z > 0.5;
+    let refract_unit = select(0.03, 0.06, is_material_water);
+    let refract_strength = clamp(fx.refract.x * refract_unit, 0.0, 0.15);
+    let flow_strength = fx.refract.x * 0.008
+        * clamp(lod * 0.75 + 0.25, 0.0, 1.0);
     var refract_uv = clamp(
-        input.screen_uv + wn.tangent_xy * 0.06 * shallow_factor,
+        screen_uv
+            + (wn.tangent_xy * refract_strength + wn.flow_xy * flow_strength) * shallow_factor,
         vec2<f32>(0.0),
         vec2<f32>(1.0),
     );
     var scene_view_depth = linearize_view_depth(load_scene_depth(refract_uv));
-    // In-front guard (noclip semantics): a distorted sample landing
-    // in front of the water falls back to the undistorted sample.
+    // In-front guard (noclip semantics): a distorted sample landing in
+    // front of the water falls back to the undistorted sample.
     if (scene_view_depth < water_view_depth) {
         refract_uv = base_uv;
         scene_view_depth = base_scene_depth;
     }
-    // Height fog: vertical depth of the refracted scene point below
-    // this fragment's water surface.
     let scene_world = reconstruct_scene_world(refract_uv, scene_view_depth);
     let height_depth = max(input.world_pos.z - scene_world.z, 0.0);
-    let fog_amount = height_fog_amount(height_depth);
-    // Undo the exposure pass 1 baked into the copy, tint weakly by
-    // the textured/lightmapped albedo, then height-fog-mix.
-    let refract_unexposed = textureSampleLevel(scene_color_texture, scene_copy_sampler, refract_uv, 0.0).rgb / exposure;
-    let tint = mix(vec3<f32>(1.0), clamp(base, vec3<f32>(0.0), vec3<f32>(1.0)), 0.3);
-    let refracted = mix(refract_unexposed * tint, water_fog_linear, fog_amount);
-    // Sky reflection along the reflected view vector (no planar
-    // reflection target — documented above); fog-colour fallback
-    // when the scene has no sky, and a far-LOD blend toward it.
+    if (fx.fog_color.w > 0.5) {
+        water_fog_linear = clamp(fx.fog_color.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        fog_amount = water_fog_amount(height_depth, fx.fog_range.x, fx.fog_range.y);
+    } else {
+        fog_amount = height_fog_amount(height_depth);
+    }
+
+    // Refraction: copy colour (optionally 5-tap blurred for
+    // $waterblurrefract), weakly tinted by base/VMT $refracttint, then
+    // depth-fogged toward the water fog colour.
+    var refract_color = sample_scene_color(refract_uv, exposure);
+    if (fx.cheap.w > 0.5) {
+        let dims = vec2<f32>(textureDimensions(scene_color_texture));
+        let texel = vec2<f32>(2.5) / max(dims, vec2<f32>(1.0, 1.0));
+        let c1 = sample_scene_color(clamp(refract_uv + vec2<f32>(texel.x, texel.y), vec2<f32>(0.0), vec2<f32>(1.0)), exposure);
+        let c2 = sample_scene_color(clamp(refract_uv + vec2<f32>(-texel.x, texel.y), vec2<f32>(0.0), vec2<f32>(1.0)), exposure);
+        let c3 = sample_scene_color(clamp(refract_uv + vec2<f32>(texel.x, -texel.y), vec2<f32>(0.0), vec2<f32>(1.0)), exposure);
+        let c4 = sample_scene_color(clamp(refract_uv + vec2<f32>(-texel.x, -texel.y), vec2<f32>(0.0), vec2<f32>(1.0)), exposure);
+        refract_color = (refract_color * 3.0 + c1 + c2 + c3 + c4) / 7.0;
+    }
+    let base_tint = mix(vec3<f32>(1.0), clamp(base, vec3<f32>(0.0), vec3<f32>(1.0)), 0.3);
+    let tint = base_tint * fx.refract.yzw;
+    let refracted = mix(refract_color * tint, water_fog_linear, clamp(fog_amount, 0.0, 1.0));
+
+    // Reflection: world-space reflected view vector. The 2D sky cube is
+    // high resolution and reflects the sky/horizon cleanly; shipped map
+    // cubemaps are only 32x32 (LDR), so the wired `$envmap` cubemap
+    // (tinted by `$envmaptint`) is preferred only when `$forceenvmap` is
+    // set or no sky cube exists. Above-water parsed water also layers
+    // screen-space reflection against the pre-water scene copy for local
+    // world reflections (planar reflection RT is out of scope).
+    let is_abovewater = fx.flow.w > 0.5;
+    let force_envmap = fx.envmap_tint.w > 0.5;
+    let envmap_available = fx.flags.w > 0.5;
     let r_raw = reflect(-v, n);
     let rlen = length(r_raw);
     var r = vec3<f32>(0.0, 0.0, 1.0);
     if (rlen > 1e-6) {
         r = r_raw / rlen;
     }
-    let sky_reflection = sample_sky_cube(r);
-    var reflection = mix(water_fog_linear, sky_reflection, clamp(uniforms.sky_enabled, 0.0, 1.0));
-    reflection = mix(reflection, water_fog_linear, (1.0 - lod) * 0.5);
-    let mixed = mix(refracted, reflection, schlick_fresnel(ndv));
+    var reflection = water_fog_linear;
+    let sky_on = clamp(uniforms.sky_enabled, 0.0, 1.0);
+    let use_envmap = envmap_available && (force_envmap || sky_on < 0.5);
+    if (use_envmap) {
+        let cube = textureSampleLevel(envmap_cube, cube_sampler, r, 0.0).rgb;
+        reflection = cube * fx.envmap_tint.rgb;
+    } else if (sky_on > 0.5) {
+        reflection = sample_sky_cube(r);
+    } else {
+        reflection = water_fog_linear;
+    }
+    if (is_material_water && is_abovewater && !force_envmap && cheap_factor < 0.75) {
+        let ssr_origin = input.world_pos + geo_n * 2.0;
+        let ssr_dir = normalize(r + geo_n * 0.02);
+        let ssr = screen_space_reflection(ssr_origin, ssr_dir, exposure);
+        let ssr_weight = ssr.a * (1.0 - smoothstep(0.35, 0.75, cheap_factor));
+        reflection = mix(reflection, ssr.rgb, ssr_weight * 0.85);
+    }
+    reflection = reflection * fx.reflect.yzw;
+    reflection = mix(reflection, water_fog_linear, cheap_factor * 0.5);
+
+    // Fresnel: procedural P18 chunks keep the pinned Schlick 0.1-floor
+    // form; parsed Water VMT chunks use HL2-style reflectance (0.2 floor,
+    // 1.0 at grazing, per Material_Water.ts reflectance 0.2) scaled
+    // slightly by $reflectamount. `fog_range.z` marks parsed params.
+    // The beneath-water (`$abovewater 0`) side dims reflection because
+    // the camera is underwater looking up at the surface.
+    let water_fresnel = 0.2 + 0.8 * pow(1.0 - ndv, 5.0);
+    let fresnel = select(schlick_fresnel(ndv), water_fresnel, is_material_water);
+    let reflect_scale = select(
+        1.0,
+        0.9 + 0.1 * clamp(fx.reflect.x, 0.0, 1.0),
+        is_material_water,
+    );
+    let abovewater_scale = select(0.5, 1.0, is_abovewater);
+    let refl_weight = clamp(fresnel * reflect_scale * abovewater_scale, 0.0, 1.0);
+    var mixed = mix(refracted, reflection, refl_weight);
+
+    // Sun glint on the reflected vector (env_sun): tight core plus a
+    // soft broad sheen.
+    if (uniforms.sun_enabled > 0.5) {
+        let sun_dir = normalize(uniforms.sun_direction);
+        let sun_dot = max(dot(r, sun_dir), 0.0);
+        let glint = pow(sun_dot, 240.0) * 1.6 + pow(sun_dot, 24.0) * 0.08;
+        mixed += uniforms.sun_color * glint * (0.35 + 0.65 * refl_weight);
+    }
+
     let fogged = apply_fog_scene(
         mixed,
         input.world_pos,

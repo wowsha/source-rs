@@ -103,12 +103,14 @@ use thiserror::Error;
 
 mod cubemap;
 mod material_fx;
+mod water;
 
 pub use cubemap::{PakEntry, PakFile};
 pub use material_fx::{
     EnvmapSettings, PhongSettings, envmap_settings, is_half_lambert, is_vertex_lit,
     parse_vmt_floats, phong_settings,
 };
+pub use water::{WaterSettings, water_settings};
 
 #[derive(Debug, Error)]
 pub enum AssetError {

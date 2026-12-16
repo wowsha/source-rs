@@ -89,6 +89,10 @@ use std::collections::HashMap;
 
 use thiserror::Error;
 
+pub mod phy;
+
+pub use phy::{PhyCollision, PhyError, PhyHull, PhyPlane};
+
 #[derive(Debug, Clone, Default)]
 pub struct ModelMesh {
     pub positions: Vec<[f32; 3]>,
