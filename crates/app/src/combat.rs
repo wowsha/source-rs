@@ -1,0 +1,442 @@
+//! App-side combat wiring (kept in its own module so parallel app changes
+//! stay small). Bridges `engine-combat` to the viewer: script loading,
+//! held mouse buttons, number keys / Q / wheel / R, respawn reset and
+//! event logging. The HUD and console can read [`AppCombat::snapshot`] and
+//! call the public control hooks; NPC runtime can switch from
+//! [`AppCombat::update_world`] to [`AppCombat::update`] with a
+//! `CombatTargets` registry.
+
+use std::path::Path;
+
+use engine_combat::{
+    AmmoType, CombatEvent, CombatSnapshot, CombatState, CombatTargets, FrameInput, WeaponCatalog,
+    WeaponId, WorldTrace,
+};
+use engine_player::PlayerController;
+use engine_world::CollisionWorld;
+use glam::Vec3;
+
+/// Load the weapon catalog from content (VPK/loose scripts) or fall back to
+/// built-in defaults when no content root is available.
+pub fn load_weapon_catalog(content: Option<&Path>) -> WeaponCatalog {
+    match content {
+        Some(root) => WeaponCatalog::load_from_content(root),
+        None => WeaponCatalog::builtin(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CombatSpawn {
+    feet: Vec3,
+    pitch_source_deg: f32,
+    yaw_deg: f32,
+}
+
+/// Per-app combat controller: owns the `CombatState`, input latches and
+/// spawn/respawn plumbing.
+pub struct AppCombat {
+    state: CombatState,
+    primary_held: bool,
+    secondary_held: bool,
+    spawn: Option<CombatSpawn>,
+    respawn_pending: bool,
+}
+
+impl AppCombat {
+    /// Build the combat controller. The sandbox default loadout grants all
+    /// four basic weapons with full clips and reserve ammo (also when
+    /// `give_all` is set, mirroring the `--give-all` testing flag).
+    pub fn new(catalog: WeaponCatalog, give_all: bool, god: bool) -> Self {
+        let mut state = CombatState::with_loadout(catalog);
+        if give_all {
+            state.give_all();
+            state.refill_all_ammo();
+        }
+        state.set_god(god);
+        // Initial WeaponGiven spam is not a gameplay event.
+        let _ = state.take_events();
+        Self {
+            state,
+            primary_held: false,
+            secondary_held: false,
+            spawn: None,
+            respawn_pending: false,
+        }
+    }
+
+    /// HUD/console snapshot (weapon, clip/reserve, health/armor, spread,
+    /// hit marker, last event).
+    #[allow(dead_code)] // public hook for HUD / console consumers
+    pub fn snapshot(&self) -> CombatSnapshot {
+        self.state.snapshot()
+    }
+
+    #[allow(dead_code)] // public hook for HUD / console consumers
+    pub fn state(&self) -> &CombatState {
+        &self.state
+    }
+
+    #[allow(dead_code)] // public hook for HUD / console / tests
+    pub fn state_mut(&mut self) -> &mut CombatState {
+        &mut self.state
+    }
+
+    pub fn set_primary_held(&mut self, held: bool) {
+        self.primary_held = held;
+    }
+
+    pub fn set_secondary_held(&mut self, held: bool) {
+        self.secondary_held = held;
+    }
+
+    /// Release both fire buttons (focus loss, Esc, camera mode toggle).
+    pub fn clear_inputs(&mut self) {
+        self.primary_held = false;
+        self.secondary_held = false;
+    }
+
+    #[allow(dead_code)] // public hook for HUD / console consumers
+    pub fn primary_held(&self) -> bool {
+        self.primary_held
+    }
+
+    #[allow(dead_code)] // public hook for HUD / console consumers
+    pub fn secondary_held(&self) -> bool {
+        self.secondary_held
+    }
+
+    pub fn request_reload(&mut self) {
+        self.state.trigger_reload();
+        self.flush_events();
+    }
+
+    pub fn select_slot(&mut self, slot: u8) {
+        self.state.select_slot(slot);
+        self.flush_events();
+    }
+
+    #[allow(dead_code)] // public hook for HUD / console consumers
+    pub fn select_weapon(&mut self, id: WeaponId) {
+        self.state.select_weapon(id);
+        self.flush_events();
+    }
+
+    pub fn select_last_weapon(&mut self) {
+        self.state.last_weapon();
+        self.flush_events();
+    }
+
+    /// Mouse wheel: `delta > 0` next higher slot, `delta < 0` previous.
+    pub fn scroll_weapon(&mut self, delta: i32) {
+        self.state.cycle_weapon(delta);
+        self.flush_events();
+    }
+
+    /// `god` cvar/flag hook.
+    #[allow(dead_code)] // public hook for console commands
+    pub fn set_god(&mut self, on: bool) {
+        self.state.set_god(on);
+    }
+
+    #[allow(dead_code)] // public hook for console commands
+    pub fn god(&self) -> bool {
+        self.state.god()
+    }
+
+    /// Console `give all` hook: all weapons, full clips and reserve ammo.
+    #[allow(dead_code)] // public hook for console commands
+    pub fn give_all_weapons(&mut self) {
+        self.state.give_all();
+        self.state.refill_all_ammo();
+        self.flush_events();
+    }
+
+    /// Console `give ammo` hook.
+    #[allow(dead_code)] // public hook for console commands
+    pub fn give_ammo(&mut self, ammo: AmmoType, amount: u32) -> u32 {
+        let added = self.state.give_ammo(ammo, amount);
+        self.flush_events();
+        added
+    }
+
+    /// Remember where the player spawned so a respawn hook can reset the
+    /// controller. `pitch_source_deg` uses Source convention (+down).
+    pub fn set_spawn(&mut self, feet: Vec3, pitch_source_deg: f32, yaw_deg: f32) {
+        self.spawn = Some(CombatSpawn {
+            feet,
+            pitch_source_deg,
+            yaw_deg,
+        });
+    }
+
+    /// If a respawn event happened since the last call, reset the player
+    /// controller to the stored spawn and return true (caller resets its
+    /// fixed-step accumulator too).
+    pub fn apply_respawn(&mut self, player: &mut PlayerController) -> bool {
+        if !self.respawn_pending {
+            return false;
+        }
+        self.respawn_pending = false;
+        let Some(spawn) = self.spawn else {
+            return false;
+        };
+        player.state.position = spawn.feet;
+        player.state.velocity = Vec3::ZERO;
+        player.yaw = spawn.yaw_deg;
+        player.pitch = spawn.pitch_source_deg.clamp(-89.0, 89.0);
+        self.clear_inputs();
+        true
+    }
+
+    /// Advance combat one frame against any world/target pair (NPC hook).
+    pub fn update<W, T>(&mut self, dt: f32, origin: Vec3, forward: Vec3, world: &W, targets: &mut T)
+    where
+        W: WorldTrace + ?Sized,
+        T: CombatTargets + ?Sized,
+    {
+        let input =
+            FrameInput::new(origin, forward).with_fire(self.primary_held, self.secondary_held);
+        self.state.step(dt, &input, world, targets);
+        self.flush_events();
+    }
+
+    /// Convenience wrapper for the current viewer (no NPC targets yet).
+    pub fn update_world(&mut self, dt: f32, origin: Vec3, forward: Vec3, world: &CollisionWorld) {
+        let mut targets = engine_combat::NoTargets;
+        self.update(dt, origin, forward, world, &mut targets);
+    }
+
+    fn flush_events(&mut self) {
+        for event in self.state.take_events() {
+            if matches!(event, CombatEvent::PlayerRespawned) {
+                self.respawn_pending = true;
+            }
+            let description = event.description();
+            match event {
+                CombatEvent::Impact { .. } => tracing::debug!("combat: {description}"),
+                _ => tracing::info!("combat: {description}"),
+            }
+        }
+    }
+
+    /// F2 / console-like one-line gameplay status.
+    pub fn log_line(&self) -> String {
+        let s = self.state.snapshot();
+        let (weapon, name) = match (s.weapon, s.weapon_classname.as_str()) {
+            (Some(id), class) => (format!("{class}#{}", id.slot()), s.weapon_name.clone()),
+            (None, _) => ("none".to_string(), "None".to_string()),
+        };
+        format!(
+            "combat: weapon={} \"{}\" clip={}/{} reserve={}/{} alt_ammo={}/{} health={}/{} armor={}/{} god={} alive={} reloading={} switching={} spread={:.2}deg punch=({:.2},{:.2}) hit_marker={:.2}{} shots={} hits={} kills={} damage={:.1} grenades={} last=\"{}\"",
+            weapon,
+            name,
+            s.clip,
+            s.clip_size,
+            s.reserve,
+            s.reserve_max,
+            s.secondary_reserve,
+            s.secondary_max,
+            s.health,
+            s.max_health,
+            s.armor,
+            s.max_armor,
+            s.god,
+            s.alive,
+            s.reloading,
+            s.switching,
+            s.crosshair_spread,
+            s.view_punch[0],
+            s.view_punch[1],
+            s.hit_marker,
+            if s.hit_marker_kill { " (kill)" } else { "" },
+            s.shots_fired,
+            s.shots_hit,
+            s.kills,
+            s.total_damage_dealt,
+            s.grenades,
+            s.last_event_text,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_combat::{NoTargets, SurfaceKind};
+    use engine_world::collision::CollisionSource;
+    use glam::Mat3;
+
+    fn synthetic_world() -> CollisionWorld {
+        let mut world = CollisionWorld::empty();
+        assert!(world.add_collision_obb(
+            Vec3::new(200.0, 0.0, 50.0),
+            Vec3::new(8.0, 64.0, 64.0),
+            Mat3::IDENTITY,
+            CollisionSource::Prop(9),
+        ));
+        world.finalize();
+        world
+    }
+
+    fn step_until_ready(
+        combat: &mut AppCombat,
+        world: &CollisionWorld,
+        origin: Vec3,
+        forward: Vec3,
+    ) {
+        for _ in 0..240 {
+            if !combat.snapshot().switching {
+                return;
+            }
+            combat.update_world(1.0 / 120.0, origin, forward, world);
+        }
+        panic!("switch never finished");
+    }
+
+    #[test]
+    fn firing_consumes_ammo_and_hits_collision_geometry() {
+        let world = synthetic_world();
+        let mut combat = AppCombat::new(WeaponCatalog::builtin(), true, false);
+        let origin = Vec3::new(0.0, 0.0, 50.0);
+        let forward = Vec3::X;
+        // Default loadout starts on the crowbar; pick the pistol (slot 2).
+        combat.select_slot(2);
+        step_until_ready(&mut combat, &world, origin, forward);
+        let snap = combat.snapshot();
+        assert_eq!(snap.weapon, Some(WeaponId::Pistol));
+        assert_eq!(snap.weapon_name, "Pistol");
+        assert_eq!(snap.clip, 18);
+        assert_eq!(snap.reserve, 150);
+        assert_eq!(snap.health, 100.0);
+        assert_eq!(snap.armor, 0.0);
+
+        combat.set_primary_held(true);
+        combat.update_world(1.0 / 120.0, origin, forward, &world);
+        combat.set_primary_held(false);
+        let snap = combat.snapshot();
+        assert_eq!(snap.clip, 17, "firing consumes one round");
+        assert_eq!(snap.shots_fired, 1);
+        assert_eq!(snap.reserve, 150);
+        match snap.last_event.as_ref().expect("impact event") {
+            CombatEvent::Impact {
+                weapon,
+                surface,
+                point,
+                normal,
+                distance,
+                ..
+            } => {
+                assert_eq!(*weapon, WeaponId::Pistol);
+                assert_eq!(*surface, SurfaceKind::Prop(9));
+                assert!((point.x - 192.0).abs() < 0.1, "point {point:?}");
+                assert!((normal - Vec3::NEG_X).length() < 1e-4);
+                assert!((distance - 192.0).abs() < 0.1);
+            }
+            other => panic!("expected Impact, got {other:?}"),
+        }
+        assert!(snap.last_event_text.contains("impact"));
+        let line = combat.log_line();
+        assert!(line.contains("weapon=weapon_pistol#2"), "{line}");
+        assert!(line.contains("clip=17/18"), "{line}");
+        assert!(line.contains("health=100/100"), "{line}");
+        assert!(line.contains("last=\"impact"), "{line}");
+    }
+
+    #[test]
+    fn reload_switch_god_and_respawn_hooks_work_through_app_wrapper() {
+        let world = synthetic_world();
+        let mut combat = AppCombat::new(WeaponCatalog::builtin(), true, false);
+        let origin = Vec3::new(0.0, 0.0, 50.0);
+        let forward = Vec3::X;
+
+        // Switch to SMG1 (slot 3), hold fire for 0.3s: automatic shots.
+        combat.select_slot(3);
+        step_until_ready(&mut combat, &world, origin, forward);
+        assert_eq!(combat.snapshot().weapon, Some(WeaponId::Smg1));
+        combat.set_primary_held(true);
+        for _ in 0..18 {
+            combat.update_world(1.0 / 60.0, origin, forward, &world);
+        }
+        combat.set_primary_held(false);
+        let snap = combat.snapshot();
+        assert!(
+            snap.shots_fired >= 4,
+            "smg burst shots {}",
+            snap.shots_fired
+        );
+        assert_eq!(snap.clip, 45 - snap.shots_fired as i32);
+        // World impacts do not count as target hits (no NPC targets here).
+        assert_eq!(snap.shots_hit, 0, "world impacts are not target hits");
+        assert!(snap.last_event_text.contains("impact"));
+
+        // Reload via R, advance past the 1.6s reload time.
+        combat.request_reload();
+        assert!(combat.snapshot().reloading);
+        for _ in 0..240 {
+            combat.update_world(1.0 / 120.0, origin, forward, &world);
+            if !combat.snapshot().reloading {
+                break;
+            }
+        }
+        let snap = combat.snapshot();
+        assert!(!snap.reloading);
+        assert_eq!(snap.clip, 45);
+        assert!(snap.reserve < 225);
+
+        // Wheel / Q / slot switching still responds.
+        combat.scroll_weapon(1);
+        step_until_ready(&mut combat, &world, origin, forward);
+        assert_eq!(combat.snapshot().weapon, Some(WeaponId::Shotgun));
+        combat.select_last_weapon();
+        step_until_ready(&mut combat, &world, origin, forward);
+        assert_eq!(combat.snapshot().weapon, Some(WeaponId::Smg1));
+
+        // God flag blocks damage; turning it off lets lethal damage kill
+        // and triggers the respawn reset hook.
+        combat.set_god(true);
+        let blocked = combat
+            .state_mut()
+            .apply_player_damage(500.0, engine_combat::DamageType::Bullet);
+        assert!(blocked.blocked);
+        assert!(combat.snapshot().alive);
+        combat.state_mut().take_events();
+        combat.set_god(false);
+        combat.set_spawn(origin, 5.0, 90.0);
+        combat
+            .state_mut()
+            .apply_player_damage(500.0, engine_combat::DamageType::Bullet);
+        // Flush events through a zero-effect update so respawn_pending is set.
+        combat.update_world(1.0 / 120.0, origin, forward, &world);
+        assert!(!combat.snapshot().alive);
+        let mut player = PlayerController::new(Vec3::new(1.0, 2.0, 3.0));
+        // Advance 2.5s automatic respawn delay.
+        for _ in 0..320 {
+            combat.update_world(1.0 / 120.0, origin, forward, &world);
+        }
+        assert!(combat.snapshot().alive);
+        assert_eq!(combat.snapshot().health, 100.0);
+        assert!(combat.apply_respawn(&mut player));
+        assert_eq!(player.state.position, origin);
+        assert_eq!(player.yaw, 90.0);
+        assert!((player.pitch - 5.0).abs() < 1e-5);
+        assert!(!combat.apply_respawn(&mut player), "respawn applies once");
+    }
+
+    #[test]
+    fn hull_damage_no_targets_typecheck() {
+        // Verifies `update` accepts a custom CombatTargets implementation
+        // (the NPC merge hook) without app changes.
+        let mut combat = AppCombat::new(WeaponCatalog::builtin(), true, true);
+        let mut targets = NoTargets;
+        combat.set_primary_held(true);
+        combat.update(
+            1.0 / 120.0,
+            Vec3::ZERO,
+            Vec3::X,
+            &engine_combat::NoWorld,
+            &mut targets,
+        );
+        assert!(combat.god());
+        assert!(combat.snapshot().shots_fired >= 1);
+    }
+}

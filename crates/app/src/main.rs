@@ -39,11 +39,12 @@ use engine_world::collision::CollisionSource;
 use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{DeviceEvent, ElementState, MouseButton, WindowEvent};
+use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
+mod combat;
 mod world_fx;
 
 /// Free-fly speed in Hammer units/second (before the 3x Shift multiplier).
@@ -161,6 +162,15 @@ struct Args {
     /// the always-printed resolution counts line.
     #[arg(long)]
     stats: bool,
+
+    /// Grant all basic weapons with full clips/reserve ammo (also the
+    /// default sandbox loadout; kept as an explicit testing flag).
+    #[arg(long)]
+    give_all: bool,
+
+    /// Start with god mode enabled (`god` flag hook).
+    #[arg(long)]
+    god: bool,
 }
 
 fn parse_f32s(s: &str, count: usize, what: &str) -> Result<Vec<f32>, String> {
@@ -2656,6 +2666,8 @@ struct App {
     last_frame_dt: f32,
     /// Map particle / sprite-card effects (PCF systems + legacy emitters).
     fx: world_fx::WorldFx,
+    /// Weapons / vitals / HUD snapshot (app combat module).
+    combat: combat::AppCombat,
     fatal: Option<String>,
 }
 
@@ -2690,6 +2702,7 @@ impl App {
         let mode = toggle_camera_mode(&mut self.mode, &mut self.fly, &mut self.player);
         self.stepper.reset();
         self.held.clear();
+        self.combat.clear_inputs();
         eprintln!(
             "camera mode: {} (F3 toggles walk/fly) eye: ({:.1}, {:.1}, {:.1})",
             mode.label(),
@@ -2813,6 +2826,7 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(false) => {
                 self.held.clear();
                 self.stepper.reset();
+                self.combat.clear_inputs();
             }
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = &mut self.renderer {
@@ -2834,6 +2848,7 @@ impl ApplicationHandler for App {
                                 // Esc releases the grab (does not exit).
                                 KeyCode::Escape => {
                                     self.held.remove(&code);
+                                    self.combat.clear_inputs();
                                     self.set_grab(false);
                                     return;
                                 }
@@ -2856,6 +2871,7 @@ impl ApplicationHandler for App {
                                         self.player.yaw,
                                         self.player.pitch
                                     );
+                                    tracing::info!("{}", self.combat.log_line());
                                     return;
                                 }
                                 // F3 toggles walk <-> fly without restarting.
@@ -2865,6 +2881,34 @@ impl ApplicationHandler for App {
                                 }
                                 _ => {}
                             }
+                            // Combat controls only while playing in walk
+                            // mode with the pointer grabbed (not menus).
+                            if self.mode == CameraMode::Walk && self.cursor_grabbed {
+                                match code {
+                                    KeyCode::KeyR => {
+                                        self.combat.request_reload();
+                                        return;
+                                    }
+                                    KeyCode::Digit1
+                                    | KeyCode::Digit2
+                                    | KeyCode::Digit3
+                                    | KeyCode::Digit4 => {
+                                        let slot = match code {
+                                            KeyCode::Digit1 => 1,
+                                            KeyCode::Digit2 => 2,
+                                            KeyCode::Digit3 => 3,
+                                            _ => 4,
+                                        };
+                                        self.combat.select_slot(slot);
+                                        return;
+                                    }
+                                    KeyCode::KeyQ => {
+                                        self.combat.select_last_weapon();
+                                        return;
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                         self.held.insert(code);
                     }
@@ -2873,13 +2917,39 @@ impl ApplicationHandler for App {
                     }
                 }
             }
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Left,
-                ..
-            } => {
-                if !self.cursor_grabbed {
-                    self.set_grab(true);
+            WindowEvent::MouseInput { state, button, .. } => match button {
+                MouseButton::Left => match state {
+                    ElementState::Pressed => {
+                        if !self.cursor_grabbed {
+                            self.set_grab(true);
+                        } else {
+                            self.combat.set_primary_held(true);
+                        }
+                    }
+                    ElementState::Released => self.combat.set_primary_held(false),
+                },
+                MouseButton::Right => {
+                    if state == ElementState::Pressed {
+                        if self.cursor_grabbed {
+                            self.combat.set_secondary_held(true);
+                        }
+                    } else {
+                        self.combat.set_secondary_held(false);
+                    }
+                }
+                _ => {}
+            },
+            WindowEvent::MouseWheel { delta, .. } => {
+                if self.mode == CameraMode::Walk && self.cursor_grabbed {
+                    let scroll = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y,
+                        MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
+                    };
+                    if scroll > 0.0 {
+                        self.combat.scroll_weapon(-1);
+                    } else if scroll < 0.0 {
+                        self.combat.scroll_weapon(1);
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -2887,6 +2957,18 @@ impl ApplicationHandler for App {
                 let dt = now.duration_since(self.last_frame).as_secs_f32();
                 self.last_frame = now;
                 self.update_movement(dt);
+                if self.mode == CameraMode::Walk {
+                    let combat_camera = self.current_camera();
+                    self.combat.update_world(
+                        dt.clamp(0.0, MAX_ACCUMULATED_DT),
+                        combat_camera.eye,
+                        combat_camera.forward,
+                        &self.collision,
+                    );
+                    if self.combat.apply_respawn(&mut self.player) {
+                        self.stepper.reset();
+                    }
+                }
 
                 if let Some(renderer) = &self.renderer {
                     let (w, h) = renderer.size();
@@ -2943,7 +3025,11 @@ impl ApplicationHandler for App {
     }
 }
 
-fn run_windowed(args: &Args, mut loaded: LoadedMap) -> anyhow::Result<()> {
+fn run_windowed(
+    args: &Args,
+    mut loaded: LoadedMap,
+    weapon_catalog: engine_combat::WeaponCatalog,
+) -> anyhow::Result<()> {
     loaded.fx.advance_to(args.particle_time);
     let aspect = args.width as f32 / args.height as f32;
     let mode = initial_camera_mode(args.fly);
@@ -2978,9 +3064,12 @@ fn run_windowed(args: &Args, mut loaded: LoadedMap) -> anyhow::Result<()> {
             player
         }
     };
+    let mut combat = combat::AppCombat::new(weapon_catalog, args.give_all, args.god);
+    combat.set_spawn(player.state.position, player.pitch, player.yaw);
     eprintln!(
-        "camera mode: {} (F3 toggles walk/fly); controls: WASD move, Space jump/up, Ctrl crouch/down, Shift sprint/fast, Alt walk (walk mode), mouse look, F1 grab, Esc release grab",
-        mode.label()
+        "camera mode: {} (F3 toggles walk/fly); controls: WASD move, Space jump/up, Ctrl crouch/down, Shift sprint/fast, Alt walk (walk mode), mouse look, F1 grab, Esc release grab; combat (walk, grab): LMB fire, RMB alt-fire, R reload, 1-4 weapons, Q last weapon, wheel cycle, F2 status; god={}",
+        mode.label(),
+        args.god
     );
     let title = format!(
         "source-rs viewer - {}",
@@ -3009,6 +3098,7 @@ fn run_windowed(args: &Args, mut loaded: LoadedMap) -> anyhow::Result<()> {
         last_frame: Instant::now(),
         last_frame_dt: 0.0,
         fx: loaded.fx,
+        combat,
         fatal: None,
     };
 
@@ -3068,6 +3158,9 @@ fn run() -> anyhow::Result<()> {
         );
     }
 
+    let weapon_catalog = combat::load_weapon_catalog(content.as_deref());
+    eprintln!("{}", weapon_catalog.log_line());
+
     let map_path = resolve_map(content.as_deref(), &args.map).map_err(|e| anyhow::anyhow!(e))?;
     let mut loaded = load_map(
         &map_path,
@@ -3084,7 +3177,7 @@ fn run() -> anyhow::Result<()> {
     if args.screenshot.is_some() {
         run_screenshot(&args, &mut loaded, triangles)
     } else {
-        run_windowed(&args, loaded)
+        run_windowed(&args, loaded, weapon_catalog)
     }
 }
 
