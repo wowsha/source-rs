@@ -28,7 +28,9 @@ use asset_bsp::BspFile;
 use clap::Parser;
 use engine_assets::AssetDb;
 use engine_core::collision::{CollisionQuery, Hull};
-use engine_core::scene::{Camera, FogParams, MeshChunk, RenderScene, SurfaceKind, TextureData};
+use engine_core::scene::{
+    Camera, FogMode, FogParams, MeshChunk, RenderScene, SurfaceKind, TextureData,
+};
 use engine_player::{MoveInput, PlayerController};
 use engine_render::{Renderer, WindowRenderer};
 use engine_world::CollisionWorld;
@@ -98,7 +100,7 @@ struct Args {
     #[arg(long, value_name = "FACTOR")]
     lightmap_scale: Option<f32>,
 
-    /// Lighting mode: `gamma` (default), `linear`, or `gamma-lm`.
+    /// Lighting mode: `linear` (default), `gamma`, or `gamma-lm`.
     #[arg(long, value_name = "MODE")]
     lighting_mode: Option<String>,
 
@@ -907,6 +909,10 @@ struct MaterialResolution {
     alpha_test: Option<f32>,
     /// `$translucent` / `$additive` / Water|Refract shader.
     translucent: bool,
+    /// `$nofog`: material opts out of scene distance fog (P7).
+    no_fog: bool,
+    /// `$additive` / additive `$rendermode`: fog toward black (P7).
+    additive: bool,
     /// The VMT itself resolved. When false the material failed to
     /// resolve: `texture` stays `None` and chunks keep their
     /// world-set `alpha_test`/`translucent` flags untouched.
@@ -922,6 +928,8 @@ struct CachedMaterial {
     /// VMT-explicit alpha threshold; `None` = preserve per-chunk value.
     alpha_test: Option<f32>,
     translucent: bool,
+    no_fog: bool,
+    additive: bool,
     material_present: bool,
 }
 
@@ -1081,6 +1089,8 @@ where
                     texture2_index,
                     alpha_test: resolution.alpha_test,
                     translucent: resolution.translucent,
+                    no_fog: resolution.no_fog,
+                    additive: resolution.additive,
                     material_present: resolution.material_present,
                 };
                 by_material.insert(key, cached);
@@ -1103,8 +1113,17 @@ where
             if cached.translucent {
                 chunk.translucent = true;
             }
+            // P7: material fog policy (`$nofog` wins over additive-black,
+            // matching a disabled USE_FOG define in noclip).
+            chunk.fog_mode = if cached.no_fog {
+                FogMode::Disabled
+            } else if cached.additive {
+                FogMode::Additive
+            } else {
+                FogMode::Normal
+            };
         }
-        // Material failed to resolve: alpha/translucent untouched.
+        // Material failed to resolve: alpha/translucent/fog untouched.
         if cached.texture_index.is_some() {
             stats.textured_chunks += 1;
         }
@@ -1262,6 +1281,8 @@ fn wire_textures(
                     )
                 }),
                 translucent: material.as_ref().is_some_and(|m| m.is_translucent()),
+                no_fog: material.as_ref().is_some_and(|m| m.is_no_fog()),
+                additive: material.as_ref().is_some_and(|m| m.is_additive()),
                 material_present: material.is_some(),
             }
         }),
@@ -1801,6 +1822,7 @@ where
                 texture2: None,
                 tint: chunk_tint,
                 vertex_light,
+                fog_mode: FogMode::Normal,
             });
         }
         stats.spawned += 1;
@@ -3108,6 +3130,65 @@ mod tests {
         let line = stats.log_line(Duration::ZERO);
         assert!(line.contains("sprite-alpha chunks: 1"), "log line: {line}");
         assert!(line.contains("translucent chunks: 2"), "log line: {line}");
+    }
+
+    /// P7 fog policy wiring: `$nofog` sets `FogMode::Disabled`, additive
+    /// materials set `FogMode::Additive` (normal materials return to
+    /// `Normal` on re-wire), `$nofog` wins over additive, and an
+    /// unresolved material preserves whatever the world set.
+    #[test]
+    fn wire_textures_maps_no_fog_and_additive_to_fog_mode() {
+        let mut unresolved = fake_chunk(Some("missing/mat"));
+        unresolved.fog_mode = FogMode::Disabled;
+        let mut scene = RenderScene {
+            chunks: vec![
+                fake_chunk(Some("props/nofog")),
+                fake_chunk(Some("glass/additive")),
+                fake_chunk(Some("props/both")),
+                fake_chunk(Some("brick/wall")),
+                unresolved,
+            ],
+            ..Default::default()
+        };
+        // Pre-set a stale mode on a resolved chunk: re-wire must reset it.
+        scene.chunks[3].fog_mode = FogMode::Additive;
+        let _stats = wire_textures_with(&mut scene, |name| match name {
+            "props/nofog" => MaterialResolution {
+                no_fog: true,
+                material_present: true,
+                ..Default::default()
+            },
+            "glass/additive" => MaterialResolution {
+                additive: true,
+                translucent: true,
+                material_present: true,
+                ..Default::default()
+            },
+            "props/both" => MaterialResolution {
+                no_fog: true,
+                additive: true,
+                material_present: true,
+                ..Default::default()
+            },
+            "brick/wall" => MaterialResolution {
+                material_present: true,
+                ..Default::default()
+            },
+            "missing/mat" => MaterialResolution::default(),
+            other => panic!("resolver must not be called for {other:?}"),
+        });
+        let modes: Vec<FogMode> = scene.chunks.iter().map(|c| c.fog_mode).collect();
+        assert_eq!(
+            modes,
+            vec![
+                FogMode::Disabled,
+                FogMode::Additive,
+                FogMode::Disabled,
+                FogMode::Normal,
+                FogMode::Disabled,
+            ]
+        );
+        assert!(scene.chunks[1].translucent, "additive is still translucent");
     }
 
     /// `$basetexture2` wiring (M7b): a `WorldVertexTransition`

@@ -35,13 +35,17 @@
 //!   (never a divide-by-zero) and counts the vertex in
 //!   [`WorldStats::uv_missing`].
 //!
-//! M3 scope notes: face lightmaps are packed into atlas pages
+//! M3/P1 scope notes: face lightmaps are packed into atlas pages
 //! (see `lightmap` module) and chunks are grouped by
 //! `(material, lightmap_page)` — a chunk carries one page index, so
 //! unlit faces form their own `None`-page chunks and lit faces split
 //! by page. `lm_uv` is parallel to `positions` exactly when the
-//! chunk has a page, empty otherwise. Animated styles and bump
-//! sample sets are not accumulated yet (style 0 only).
+//! chunk has a page, empty otherwise. Lighting prefers the HDR lump
+//! (53, noclip `BSPFile.ts:1123`) with LDR (8) fallback; **every**
+//! light style block is accumulated × its style intensity and
+//! RGBM-packed (range 0..6). BUMPLIGHT faces' extra directional
+//! slices are stepped over correctly; bumped-lightmap shading itself
+//! (P10) is not implemented yet.
 //!
 //! M5 scope notes: brush entities (models 1..n, mapped from entity
 //! `model "*N"` keys) are emitted at spawn pose in addition to
@@ -163,9 +167,12 @@
 //!   them tiles editor-only textures across the world (the
 //!   orange `TOOLS/TOOLSTRIGGER` plane bug).
 //! - **Fog**: the selected `env_fog_controller` populates
-//!   `RenderScene.fog` (master spawnflag wins, else first enabled,
-//!   else `None`; colour normalised to 0..1). `color_correction`
-//!   presence is noted only (logged, not applied).
+//!   `RenderScene.fog`: the first controller, overridden by a master
+//!   (`spawnflags` bit 0), matching noclip's player fog selection;
+//!   `fogenable` must be authored non-zero (missing = disabled, as
+//!   noclip `!!Number`), `fogmaxdensity` defaults to 1.0, colour is
+//!   `fogcolor` normalised to 0..1. `color_correction` presence is
+//!   noted only (logged, not applied).
 //! - **Sun / tonemap / light environment (M7b)**: the first present
 //!   `env_sun` populates `RenderScene.sun` per the SDK `CSun`
 //!   semantics (see [`env_sun`]): with `use_angles`, the direction
@@ -231,7 +238,7 @@ use asset_bsp::{
     BspFile, CDispTri, CDispVert, DDispInfo, DFace, DModel, DOVerlay, DetailProps, EntityEntry,
 };
 use engine_core::scene::{
-    FogParams, MeshChunk, RenderScene, SkyDesc, SunDesc, SurfaceKind, TonemapDesc,
+    FogMode, FogParams, MeshChunk, RenderScene, SkyDesc, SunDesc, SurfaceKind, TonemapDesc,
 };
 use glam::{Mat4, Vec3};
 
@@ -264,7 +271,8 @@ use crate::transform::entity_transform;
 /// whose UV had at least one component fall back to `0.0` (zero
 /// texdata dimension or unresolvable texinfo/texdata);
 /// `lightmap_pages` is the number of atlas pages built; `luxels`
-/// is the total number of style-0 luxels packed into those pages;
+/// is the total number of (all-style-accumulated) luxels packed into
+/// those pages;
 /// `lm_missing` is the number of faces that claimed samples
 /// (`lightofs >= 0`) but could not be packed (empty styles,
 /// bad/negative size, block outside the lighting lump, rect larger
@@ -960,19 +968,23 @@ fn entity_color(entity: &EntityEntry, key: &str) -> [f32; 3] {
     color
 }
 
-/// Selected fog state from `env_fog_controller` entities (M7): the
-/// first master controller (spawnflags bit 0) wins regardless of
-/// its enable flag (its `fogenable` lands in
-/// [`FogParams::enabled`]); else the first enabled controller;
-/// else `None` (no controllers, or all disabled and none master).
-/// `fogenable` defaults to 1 (enabled) when the key is absent —
-/// shipped controllers variously omit it, set `"0"` (inactive
-/// alternates) or `"1"`. `fogmaxdensity` defaults to 1.0, distances
-/// to 0.0. This is load-time selection only: per-area switching
-/// (`fog_volume`, `setfogcontroller` inputs) is later work.
+/// Selected fog state from `env_fog_controller` entities (M7 + P7),
+/// matching noclip's `player.getMasterFogController` /
+/// `env_fog_controller.fillFogParams` (`EntitySystem.ts:724,2463`):
+/// the first controller wins, overridden by a master controller
+/// (`spawnflags` bit 0); a disabled controller is still selected with
+/// `enabled = false` (noclip encodes that as maxdensity 0, a fog
+/// no-op). `fogenable` is a truthy numeric key: absent/`"0"` means
+/// disabled (noclip `!!Number(...)`; all shipped controllers author
+/// it). `fogmaxdensity` defaults to 1.0, distances to 0.0, and the
+/// colour comes from `fogcolor` (the LDR key noclip reads; authors
+/// also emit `fogcolor_hdr`, which noclip ignores). `fogcolor2` /
+/// `fogdir` / `fogblend` sky blending is not represented in
+/// [`FogParams`] (noclip leaves it TODO too). Load-time selection only:
+/// per-area switching (`fog_volume`, `setfogcontroller`) is later work.
 fn env_fog(entities: &[EntityEntry]) -> Option<FogParams> {
+    let mut first: Option<FogParams> = None;
     let mut master: Option<FogParams> = None;
-    let mut first_enabled: Option<FogParams> = None;
     for entity in entities {
         let is_fog = entity
             .classname()
@@ -980,7 +992,7 @@ fn env_fog(entities: &[EntityEntry]) -> Option<FogParams> {
         if !is_fog {
             continue;
         }
-        let enabled = entity_i32(entity, "fogenable") != Some(0);
+        let enabled = entity_f32(entity, "fogenable").is_some_and(|v| v != 0.0);
         let params = FogParams {
             enabled,
             color: fog_color(entity),
@@ -989,14 +1001,14 @@ fn env_fog(entities: &[EntityEntry]) -> Option<FogParams> {
             max_density: entity_f32(entity, "fogmaxdensity").unwrap_or(1.0),
         };
         let is_master = entity_i32(entity, "spawnflags").is_some_and(|f| f & 0x01 != 0);
+        if first.is_none() {
+            first = Some(params);
+        }
         if is_master && master.is_none() {
             master = Some(params);
         }
-        if enabled && first_enabled.is_none() {
-            first_enabled = Some(params);
-        }
     }
-    master.or(first_enabled)
+    master.or(first)
 }
 
 /// Whether `classname` matches (case-insensitive, trimmed).
@@ -1627,6 +1639,7 @@ fn emit_detail_sprites(
             vertex_light: Vec::new(),
             translucent: false,
             surface: SurfaceKind::Sprite,
+            fog_mode: FogMode::Normal,
         });
         let base = u32::try_from(chunk.positions.len()).map_err(|_| {
             geometry_error("detail sprite chunk exceeds u32 vertex indices".to_string())
@@ -2006,6 +2019,7 @@ fn emit_overlays(
                 vertex_light: Vec::new(),
                 translucent: true,
                 surface: SurfaceKind::Opaque,
+                fog_mode: FogMode::Normal,
             });
             let Ok(base) = u32::try_from(chunk.positions.len()) else {
                 continue;
@@ -2053,8 +2067,29 @@ pub fn build_scene(data: &[u8]) -> Result<RenderScene, WorldError> {
 
 /// [`build_scene`] plus [`WorldStats`] (faces considered, degenerate
 /// faces skipped, triangles/materials emitted, vertices with fallback
-/// UVs).
+/// UVs). Light styles use [`lightmap::default_style_intensities`].
 pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), WorldError> {
+    build_scene_with_stats_and_style_intensities(data, &lightmap::default_style_intensities())
+}
+
+/// [`build_scene`] with an explicit light-style intensity table (P1):
+/// each face accumulates every listed style block multiplied by
+/// `style_intensities[style_id]` before RGBM packing. Shipped HL2 maps
+/// use style 0 plus animated ids ≥ 32, whose default intensity is 1.0;
+/// passing a live table lets callers animate/flicker styles and rebuild.
+pub fn build_scene_with_style_intensities(
+    data: &[u8],
+    style_intensities: &lightmap::StyleIntensities,
+) -> Result<RenderScene, WorldError> {
+    Ok(build_scene_with_stats_and_style_intensities(data, style_intensities)?.0)
+}
+
+/// [`build_scene_with_stats`] with an explicit light-style intensity
+/// table; see [`build_scene_with_style_intensities`].
+pub fn build_scene_with_stats_and_style_intensities(
+    data: &[u8],
+    style_intensities: &lightmap::StyleIntensities,
+) -> Result<(RenderScene, WorldStats), WorldError> {
     let bsp = BspFile::parse(data)?;
     let vertices = bsp.vertices()?;
     let edges = bsp.edges()?;
@@ -2072,14 +2107,16 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
     // Unresolvable chains fall back per-texinfo (see module docs)
     // rather than failing here.
     let resolved_texinfos = resolve_texinfos(&bsp, tex_infos, tex_datas);
-    // Lighting bytes: prefer LDR (lump 8) while M3 has no HDR tonemap — HDR
-    // luxels are linear and need exposure/tonemap or they read too dark.
-    // Both lumps share the ColorRGBExp32 encoding; revisit at M7.
-    let lighting_ldr = bsp.lighting()?;
-    let lighting: &[u8] = if lighting_ldr.is_empty() {
-        bsp.lighting_hdr()?
+    // Lighting bytes: prefer HDR (lump 53) with LDR (lump 8) fallback,
+    // matching noclip (`BSPFile.ts:1123-1131`). Both lumps share the
+    // ColorRGBExp32 encoding; the HDR lump holds linear-light values
+    // (lower raw mid-tones than the gamma-ish LDR bake) ready for the
+    // linear-light renderer. Shipped v20 maps carry both.
+    let lighting_hdr = bsp.lighting_hdr()?;
+    let lighting: &[u8] = if lighting_hdr.is_empty() {
+        bsp.lighting()?
     } else {
-        lighting_ldr
+        lighting_hdr
     };
     let mut atlas = LightmapAtlas::default();
 
@@ -2305,33 +2342,46 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
             }
         }
 
-        // Lightmap: pack style-0 luxels for claimed faces
-        // (`lightofs >= 0`). Unlit faces keep `lightmap_page = None`
-        // (renderer falls back to white); claimed-but-unpackable
+        // Lightmap: pack all-style accumulated RGBM luxels for claimed
+        // faces (`lightofs >= 0`). Unlit faces keep `lightmap_page =
+        // None` (renderer falls back to white); claimed-but-unpackable
         // faces count in `lm_missing` and stay unlit.
         let mut lm_uvs: Vec<[f32; 2]> = Vec::new();
         let mut lightmap_page: Option<u32> = None;
         if face.lightofs() >= 0 {
             let packed = match resolved {
-                Some(r) => lightmap::pack_face(&mut atlas, face, lighting).map(|rect| {
-                    // Displacement grids map their (tx, ty) fractions
-                    // over the same packed rect (module docs); flat
-                    // faces project through the texinfo lm axes.
-                    let uvs = match &disp_grid {
-                        Some(grid) => {
-                            lightmap::disp_face_lm_uvs(&grid.fractions, rect, atlas.page_size())
-                        }
-                        None => lightmap::face_lm_uvs(
-                            &polygon,
-                            r.lightmap_s,
-                            r.lightmap_t,
-                            face,
-                            rect,
-                            atlas.page_size(),
-                        ),
-                    };
-                    (rect, uvs)
-                }),
+                Some(r) => {
+                    // BUMPLIGHT faces (`SURF_BUMPLIGHT` 0x800) store four
+                    // sample slices per style; step over the basis slices
+                    // when locating styles 1+ (primary slice only here).
+                    let has_bumpmap_samples = r.flags & 0x800 != 0;
+                    let rect = lightmap::pack_face_with_style(
+                        &mut atlas,
+                        face,
+                        lighting,
+                        style_intensities,
+                        has_bumpmap_samples,
+                    );
+                    rect.map(|rect| {
+                        // Displacement grids map their (tx, ty) fractions
+                        // over the same packed rect (module docs); flat
+                        // faces project through the texinfo lm axes.
+                        let uvs = match &disp_grid {
+                            Some(grid) => {
+                                lightmap::disp_face_lm_uvs(&grid.fractions, rect, atlas.page_size())
+                            }
+                            None => lightmap::face_lm_uvs(
+                                &polygon,
+                                r.lightmap_s,
+                                r.lightmap_t,
+                                face,
+                                rect,
+                                atlas.page_size(),
+                            ),
+                        };
+                        (rect, uvs)
+                    })
+                }
                 None => None,
             };
             match packed {
@@ -2371,6 +2421,7 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
                 vertex_light: Vec::new(),
                 translucent: false,
                 surface,
+                fog_mode: FogMode::Normal,
             });
         debug_assert_eq!(chunk.surface, surface);
         let base = u32::try_from(chunk.positions.len()).map_err(|_| {
@@ -3438,11 +3489,11 @@ mod tests {
 
     #[test]
     fn lit_quad_decodes_luxels_packs_and_lm_uv() {
-        // 2x2 luxels, row-major (s fastest):
-        //   (0,0) exp 0:  [255,0,0,0]     -> (255,0,0)
-        //   (1,0) exp -1: [0,255,0,255]   -> (0,128,0)  (0.5*255=127.5->128)
-        //   (0,1) exp +1: [0,0,128,1]     -> (0,0,255)  (128*2/255>1 clamps)
-        //   (1,1) exp 0:  [128,64,32,0]   -> (128,64,32)
+        // 2x2 luxels, row-major (s fastest), RGBM-packed (scale 6):
+        //   (0,0) exp 0:  [255,0,0,0]   -> linear (1,0,0)      -> [252,0,0,43]
+        //   (1,0) exp -1: [0,255,0,255] -> linear (0,0.5,0)    -> [0,246,0,22]
+        //   (0,1) exp +1: [0,0,128,1]   -> linear (0,0,1.004)  -> saturates to 1.0 [0,0,252,43]
+        //   (1,1) exp 0:  [128,64,32,0] -> linear (.502,.251,.125) -> [247,123,61,22]
         let lighting: Vec<u8> =
             [255, 0, 0, 0, 0, 255, 0, 255, 0, 0, 128, 1, 128, 64, 32, 0].to_vec();
         let bytes = lit_quad_bytes(&[(asset_bsp::LUMP_LIGHTING, lighting)]);
@@ -3475,39 +3526,159 @@ mod tests {
         let page = &scene.lightmap_pages[0];
         assert_eq!((page.width, page.height), (1024, 1024));
         assert_eq!(page.rgba8.len(), 1024 * 1024 * 4);
-        assert_eq!(page_pixel(page, 0, 0), [255, 0, 0, 255]);
-        assert_eq!(page_pixel(page, 1, 0), [0, 128, 0, 255]);
-        assert_eq!(page_pixel(page, 0, 1), [0, 0, 255, 255]);
-        assert_eq!(page_pixel(page, 1, 1), [128, 64, 32, 255]);
+        assert_eq!(page_pixel(page, 0, 0), [252, 0, 0, 43]);
+        assert_eq!(page_pixel(page, 1, 0), [0, 246, 0, 22]);
+        assert_eq!(page_pixel(page, 0, 1), [0, 0, 253, 43]);
+        assert_eq!(page_pixel(page, 1, 1), [247, 123, 61, 22]);
+        // Decoded linear values approximate the original luxels.
+        let lin = |p: [u8; 4]| lightmap::unpack_rgbm(p);
+        assert!(lin(page_pixel(page, 0, 0))[0] > 0.99);
+        assert!((lin(page_pixel(page, 1, 0))[1] - 0.5).abs() < 0.01);
+        assert!(lin(page_pixel(page, 0, 1))[2] > 0.99);
         // 1-luxel padding after the rect (right and below) is
         // edge-replicated, so edge filtering blends the face's own
         // edge colour, never black padding or a neighbour rect.
-        assert_eq!(page_pixel(page, 2, 0), [0, 128, 0, 255]);
-        assert_eq!(page_pixel(page, 0, 2), [0, 0, 255, 255]);
-        assert_eq!(page_pixel(page, 2, 2), [128, 64, 32, 255]);
+        assert_eq!(page_pixel(page, 2, 0), [0, 246, 0, 22]);
+        assert_eq!(page_pixel(page, 0, 2), [0, 0, 253, 43]);
+        assert_eq!(page_pixel(page, 2, 2), [247, 123, 61, 22]);
         assert_eq!(page_pixel(page, 3, 0), [0, 0, 0, 0]);
     }
 
     #[test]
-    fn ldr_lump_preferred_over_hdr_with_hdr_fallback() {
-        // Production policy (geometry.rs): LDR (lump 8) first while
-        // M3 has no HDR tonemap; HDR (lump 53) only as fallback.
+    fn hdr_lump_preferred_over_ldr_with_ldr_fallback() {
+        // Production policy (P1): HDR (lump 53) first, matching noclip
+        // (`BSPFile.ts:1123`); LDR (lump 8) only as fallback.
         let ldr = [255u8, 0, 0, 0].repeat(4);
         let hdr = [0u8, 255, 0, 0].repeat(4);
         let bytes = lit_quad_bytes(&[
-            (asset_bsp::LUMP_LIGHTING, ldr),
+            (asset_bsp::LUMP_LIGHTING, ldr.clone()),
             (asset_bsp::LUMP_LIGHTING_HDR, hdr.clone()),
         ]);
         let (scene, stats) = build_scene_with_stats(&bytes).expect("builds");
         assert_eq!(stats.lightmap_pages, 1);
         assert_eq!(stats.luxels, 4);
-        assert_eq!(page_pixel(&scene.lightmap_pages[0], 0, 0), [255, 0, 0, 255]);
+        assert_eq!(
+            page_pixel(&scene.lightmap_pages[0], 0, 0),
+            [0, 252, 0, 43],
+            "HDR lump wins over LDR"
+        );
 
-        // LDR absent/empty -> HDR block is used.
-        let bytes = lit_quad_bytes(&[(asset_bsp::LUMP_LIGHTING_HDR, hdr)]);
+        // HDR absent/empty -> LDR block is used.
+        let bytes = lit_quad_bytes(&[(asset_bsp::LUMP_LIGHTING, ldr)]);
         let (scene, stats) = build_scene_with_stats(&bytes).expect("builds");
         assert_eq!(stats.lightmap_pages, 1);
-        assert_eq!(page_pixel(&scene.lightmap_pages[0], 0, 0), [0, 255, 0, 255]);
+        assert_eq!(page_pixel(&scene.lightmap_pages[0], 0, 0), [252, 0, 0, 43]);
+    }
+
+    #[test]
+    fn hdr_luxel_range_and_all_styles_accumulate() {
+        // HDR luxel with exp +1 (linear > 1) plus a second style block:
+        // style 0 = 128 * 2^1 / 255 ≈ 1.004, style 37 = 255 * 2^0 / 255 = 1.0;
+        // default intensities sum to ≈ 2.004, which RGBM must preserve
+        // beyond 1.0 (old decode/pack clamped to 1 and read style 0 only).
+        let lighting = [
+            128, 0, 0, 1, // style 0: linear R ≈ 1.004
+            0, 0, 255, 0, // style 37: linear B = 1.0
+        ];
+        let (vertices, edges, surfedges) = quad_parts();
+        let bytes = make_bsp_lit(
+            &vertices,
+            &edges,
+            &surfedges,
+            &[face_record_lit(
+                0,
+                4,
+                0,
+                [0, 37, 255, 255],
+                0,
+                [0, 0],
+                [0, 0],
+            )],
+            &[(0, 1)],
+            &[texinfo_record_lm(
+                [0.25, 0.0, 0.0, 0.0],
+                [0.0, 0.25, 0.0, 0.0],
+                [1.0 / 64.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0 / 64.0, 0.0, 1.0],
+                0,
+                0,
+            )],
+            &[texdata_record(0, 64, 128)],
+            &["DEV/LIT"],
+            &[(asset_bsp::LUMP_LIGHTING_HDR, lighting.to_vec())],
+        );
+        let (scene, _) = build_scene_with_stats(&bytes).expect("builds");
+        let px = page_pixel(&scene.lightmap_pages[0], 0, 0);
+        let lin = lightmap::unpack_rgbm(px);
+        assert!(
+            lin[0] > 0.95 && lin[2] > 0.95,
+            "both styles must accumulate: {lin:?} (packed {px:?})"
+        );
+
+        // Explicit style intensities: style 37 at 0.25 keeps B ≈ 0.25
+        // while style 0 stays at 1.0; scaling both to 2 doubles R.
+        let mut styles = lightmap::default_style_intensities();
+        styles[37] = 0.25;
+        let (scene, _) = build_scene_with_stats_and_style_intensities(&bytes, &styles)
+            .expect("builds with styles");
+        let lin = lightmap::unpack_rgbm(page_pixel(&scene.lightmap_pages[0], 0, 0));
+        assert!((lin[0] - 1.004).abs() < 0.03, "R {lin:?}");
+        assert!((lin[2] - 0.25).abs() < 0.03, "B {lin:?}");
+        styles[0] = 2.0;
+        styles[37] = 0.0;
+        let (scene, _) = build_scene_with_stats_and_style_intensities(&bytes, &styles)
+            .expect("builds with styles");
+        let lin = lightmap::unpack_rgbm(page_pixel(&scene.lightmap_pages[0], 0, 0));
+        assert!(
+            (lin[0] - 2.008).abs() < 0.05,
+            "style 0 x2 must preserve HDR range: {lin:?}"
+        );
+        assert!(lin[2] < 0.01, "style 37 off: {lin:?}");
+    }
+
+    #[test]
+    fn bumplight_style_stride_skips_basis_slices() {
+        // SURF_BUMPLIGHT (0x800) face: each style has four slices.
+        // style 0 primary = red; its 3 basis slices are green poison;
+        // style 37 primary = blue. Only primary slices may be packed.
+        let lighting = [
+            255, 0, 0, 0, // style 0 slice 0 (primary): red
+            0, 255, 0, 0, // style 0 slice 1
+            0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, // style 37 slice 0 (primary): blue
+            0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0,
+        ];
+        let (vertices, edges, surfedges) = quad_parts();
+        let bytes = make_bsp_lit(
+            &vertices,
+            &edges,
+            &surfedges,
+            &[face_record_lit(
+                0,
+                4,
+                0,
+                [0, 37, 255, 255],
+                0,
+                [0, 0],
+                [0, 0],
+            )],
+            &[(0, 1)],
+            &[texinfo_record_lm(
+                [0.25, 0.0, 0.0, 0.0],
+                [0.0, 0.25, 0.0, 0.0],
+                [1.0 / 64.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0 / 64.0, 0.0, 1.0],
+                0x800,
+                0,
+            )],
+            &[texdata_record(0, 64, 128)],
+            &["DEV/LIT"],
+            &[(asset_bsp::LUMP_LIGHTING_HDR, lighting.to_vec())],
+        );
+        let (scene, _) = build_scene_with_stats(&bytes).expect("bumplight face builds");
+        let lin = lightmap::unpack_rgbm(page_pixel(&scene.lightmap_pages[0], 0, 0));
+        assert!(lin[0] > 0.95, "red primary slice: {lin:?}");
+        assert!(lin[2] > 0.95, "blue style 37 primary slice: {lin:?}");
+        assert!(lin[1] < 0.02, "basis slices must not leak: {lin:?}");
     }
 
     #[test]
@@ -4170,15 +4341,16 @@ mod tests {
     }
 
     #[test]
-    fn fog_selection_master_wins_else_first_enabled_else_none() {
+    fn fog_selection_and_defaults_match_noclip() {
         let plain = fog_entity(
             "\"spawnflags\" \"0\"\n\"fogenable\" \"1\"\n\
                         \"fogcolor\" \"255 0 0\"\n\"fogstart\" \"100\"\n\
                         \"fogend\" \"2000\"\n\"fogmaxdensity\" \"0.5\"\n",
         );
-        // Master: no fogenable key (defaults enabled), no fogmaxdensity (1.0).
+        // Master: enabled, no fogmaxdensity (defaults 1.0).
         let master = fog_entity(
-            "\"spawnflags\" \"1\"\n\"fogcolor\" \"0 128 255\"\n\
+            "\"spawnflags\" \"1\"\n\"fogenable\" \"1\"\n\
+             \"fogcolor\" \"0 128 255\"\n\
              \"fogstart\" \"512\"\n\"fogend\" \"4096\"\n",
         );
         let worldspawn = "{\n\"classname\" \"worldspawn\"\n}\n";
@@ -4186,7 +4358,7 @@ mod tests {
         // Master wins over an earlier plain enabled controller.
         let (scene, _) = env_quad_bsp(&format!("{worldspawn}{plain}{master}"));
         let fog = scene.fog.expect("master fog selected");
-        assert!(fog.enabled, "missing fogenable defaults to enabled");
+        assert!(fog.enabled, "fogenable=1 enables fog");
         assert!((fog.color[0] - 0.0).abs() < 1e-6, "color {:?}", fog.color);
         assert!(
             (fog.color[1] - 128.0 / 255.0).abs() < 1e-6,
@@ -4198,18 +4370,37 @@ mod tests {
         assert_eq!(fog.end, 4096.0);
         assert_eq!(fog.max_density, 1.0, "missing fogmaxdensity defaults to 1");
 
-        // No master: first *enabled* wins (disabled one skipped).
+        // No master: the *first* controller wins even when disabled
+        // (noclip selects by entity order and encodes disabled as
+        // maxdensity 0; the renderer treats enabled=false the same way).
         let disabled = fog_entity(
             "\"fogenable\" \"0\"\n\"fogcolor\" \"0 0 0\"\n\
              \"fogstart\" \"1\"\n\"fogend\" \"2\"\n",
         );
         let (scene, _) = env_quad_bsp(&format!("{worldspawn}{disabled}{plain}"));
-        let fog = scene.fog.expect("first enabled fog selected");
+        let fog = scene.fog.expect("first controller selected");
+        assert!(!fog.enabled, "disabled first controller disables fog");
+        assert_eq!(fog.start, 1.0);
+        assert_eq!(fog.end, 2.0);
+
+        // First controller enabled, no master: plain wins.
+        let (scene, _) = env_quad_bsp(&format!("{worldspawn}{plain}"));
+        let fog = scene.fog.expect("plain fog selected");
         assert!(fog.enabled);
         assert_eq!(fog.start, 100.0);
         assert_eq!(fog.end, 2000.0);
         assert_eq!(fog.max_density, 0.5);
         assert!((fog.color[0] - 1.0).abs() < 1e-6, "color {:?}", fog.color);
+
+        // Missing fogenable is disabled (noclip `!!Number(undefined)`).
+        let missing_enable = fog_entity(
+            "\"spawnflags\" \"0\"\n\"fogcolor\" \"0 0 0\"\n\
+             \"fogstart\" \"3\"\n\"fogend\" \"4\"\n",
+        );
+        let (scene, _) = env_quad_bsp(&format!("{worldspawn}{missing_enable}"));
+        let fog = scene.fog.expect("controller still selected");
+        assert!(!fog.enabled, "missing fogenable means disabled");
+        assert_eq!(fog.start, 3.0);
 
         // Disabled master still wins, carrying enabled=false.
         let dead_master = fog_entity(
@@ -4221,9 +4412,7 @@ mod tests {
         assert!(!fog.enabled, "master fogenable=0 lands in enabled");
         assert_eq!(fog.start, 7.0);
 
-        // All disabled (no master) and no controllers at all: None.
-        let (scene, _) = env_quad_bsp(&format!("{worldspawn}{disabled}"));
-        assert!(scene.fog.is_none(), "all disabled -> None");
+        // No controllers at all: None.
         let (scene, _) = env_quad_bsp(worldspawn);
         assert!(scene.fog.is_none(), "no controllers -> None");
     }
@@ -4860,26 +5049,45 @@ mod tests {
         let tex_infos = bsp.tex_infos().expect("texinfos");
         let tex_datas = bsp.tex_datas().expect("texdatas");
         let resolved_texinfos = resolve_texinfos(&bsp, tex_infos, tex_datas);
-        // Mirror production lump choice (geometry.rs): LDR preferred.
-        let lighting_ldr = bsp.lighting().expect("lighting");
-        let lighting: &[u8] = if lighting_ldr.is_empty() {
-            bsp.lighting_hdr().expect("lighting hdr")
+        // Mirror production lump choice (geometry.rs): HDR preferred, LDR fallback.
+        let lighting_hdr = bsp.lighting_hdr().expect("lighting hdr");
+        let lighting: &[u8] = if lighting_hdr.is_empty() {
+            bsp.lighting().expect("lighting")
         } else {
-            lighting_ldr
+            lighting_hdr
         };
         let model0 = bsp.models().expect("models")[0];
         let disp_infos = bsp.disp_infos().expect("disp infos");
         let first_face = model0.firstface as usize;
         let num_faces = model0.numfaces as usize;
 
-        // Independent luxel decode (not `lightmap::decode_luxel`):
-        // byte * 2^(signed exp) / 255, clamped, rounded.
-        let direct_decode = |luxel: [u8; 4]| -> [u8; 3] {
-            let scale = 2f32.powi(i32::from(luxel[3] as i8)) / 255.0;
+        // Independent luxel decode (not `lightmap::decode_luxel_linear`):
+        // byte * 2^(signed exp) / 255, unclamped linear f64.
+        let direct_decode = |luxel: [u8; 4]| -> [f64; 3] {
+            let scale = 2f64.powi(i32::from(luxel[3] as i8)) / 255.0;
             [
-                ((f32::from(luxel[0]) * scale).clamp(0.0, 1.0) * 255.0).round() as u8,
-                ((f32::from(luxel[1]) * scale).clamp(0.0, 1.0) * 255.0).round() as u8,
-                ((f32::from(luxel[2]) * scale).clamp(0.0, 1.0) * 255.0).round() as u8,
+                f64::from(luxel[0]) * scale,
+                f64::from(luxel[1]) * scale,
+                f64::from(luxel[2]) * scale,
+            ]
+        };
+        // Independent RGBM pack (noclip `packRGBM`, scale 6).
+        let pack_rgbm_ref = |rgb: [f64; 3]| -> [u8; 4] {
+            let sat = |v: f64| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+            let c = [sat(rgb[0] / 6.0), sat(rgb[1] / 6.0), sat(rgb[2] / 6.0)];
+            let max_c = c[0].max(c[1]).max(c[2]).max(1.0e-6);
+            let alpha = (max_c * 255.0).ceil().clamp(1.0, 255.0) as u8;
+            let mul = f64::from(alpha) / 255.0;
+            let byte = |v: f64| (sat(v / mul) * 255.0) as u8;
+            [byte(c[0]), byte(c[1]), byte(c[2]), alpha]
+        };
+        let unpack_rgbm_ref = |px: [u8; 4]| -> [f64; 3] {
+            let a = f64::from(px[3]) / 255.0;
+            let s = a * 6.0 / 255.0;
+            [
+                f64::from(px[0]) * s,
+                f64::from(px[1]) * s,
+                f64::from(px[2]) * s,
             ]
         };
         let bilinear = |get: &dyn Fn(i32, i32) -> [f64; 3], x: f32, y: f32| -> [f64; 3] {
@@ -4907,8 +5115,8 @@ mod tests {
             rect: crate::lightmap::PackedRect,
             lightofs: i32,
             style0: u8,
-            max_luxel_diff: u8,
-            max_vertex_nearest_diff: u8,
+            max_luxel_diff: f64,
+            max_vertex_nearest_diff: f64,
             max_vertex_bilinear_diff: f64,
             clamped_verts: usize,
             direct_block_mean: [f64; 3],
@@ -4917,8 +5125,8 @@ mod tests {
         let mut sim = LightmapAtlas::new(crate::lightmap::LIGHTMAP_PAGE_SIZE);
         let mut cursors: BTreeMap<(String, Option<u32>), usize> = BTreeMap::new();
         let mut reports: Vec<FaceReport> = Vec::new();
-        let mut global_max_luxel = 0u8;
-        let mut global_max_nearest = 0u8;
+        let mut global_max_luxel = 0f64;
+        let mut global_max_nearest = 0f64;
         let mut global_max_bilinear = 0f64;
         let mut page_edge_rects = 0usize;
 
@@ -4950,12 +5158,19 @@ mod tests {
             let is_sky_face = resolved.is_some_and(|r| {
                 r.flags & 0x4 != 0 || r.material.eq_ignore_ascii_case("tools/toolsskybox")
             });
-            if is_sky_face {
+            if is_sky_face || is_tool_material(&material) {
                 continue;
             }
             // Production packs only here: lightofs>=0, resolved texinfo.
             let rect_opt = if face.lightofs() >= 0 && resolved.is_some() {
-                lightmap::pack_face(&mut sim, face, lighting)
+                let has_bumpmap = resolved.is_some_and(|r| r.flags & 0x800 != 0);
+                lightmap::pack_face_with_style(
+                    &mut sim,
+                    face,
+                    lighting,
+                    &lightmap::default_style_intensities(),
+                    has_bumpmap,
+                )
             } else {
                 None
             };
@@ -5014,31 +5229,62 @@ mod tests {
             let w = rect.width as usize;
             let h = rect.height as usize;
             let start = face.lightofs() as usize;
-            let block = &lighting[start..start + w * h * 4];
-            let direct_px = |i: usize, j: usize| -> [u8; 3] {
+            let styles = face.styles();
+            let has_bumpmap = r.flags & 0x800 != 0;
+            let slices = if has_bumpmap { 4usize } else { 1usize };
+            let style_stride = w * h * 4 * slices;
+            let linear_px = |i: usize, j: usize| -> [f64; 3] {
                 let s = (j * w + i) * 4;
-                direct_decode([block[s], block[s + 1], block[s + 2], block[s + 3]])
+                let mut sum = [0f64; 3];
+                for slot in 0..styles.len() {
+                    let o = start + slot * style_stride + s;
+                    let d = direct_decode([
+                        lighting[o],
+                        lighting[o + 1],
+                        lighting[o + 2],
+                        lighting[o + 3],
+                    ]);
+                    for c in 0..3 {
+                        sum[c] += d[c];
+                    }
+                }
+                // RGBM saturates at 6.0; clamp the reference to the
+                // representable range so bilinear comparisons stay linear.
+                [sum[0].min(6.0), sum[1].min(6.0), sum[2].min(6.0)]
             };
-            // (a) Packing integrity: every luxel at its rect texel.
-            let mut face_max_luxel = 0u8;
+            // Reference packed bytes (used only to keep the independent
+            // packer exercised); comparisons below use unpacked linear
+            // values because RGBM alpha rounding can encode the same
+            // linear value two ways ([255,..,1] vs [127,..,2]).
+            let _direct_px = |i: usize, j: usize| -> [u8; 4] { pack_rgbm_ref(linear_px(i, j)) };
+            let atlas_px = |i: usize, j: usize| -> [f64; 3] {
+                let o = ((rect.y as usize + j) * pw + rect.x as usize + i) * 4;
+                unpack_rgbm_ref([
+                    page.rgba8[o],
+                    page.rgba8[o + 1],
+                    page.rgba8[o + 2],
+                    page.rgba8[o + 3],
+                ])
+            };
+            // (a) Packing integrity: every packed luxel at its rect texel
+            // matches the independently decoded all-style linear value
+            // within RGBM quantisation noise.
+            let mut face_max_luxel = 0f64;
             let mut block_sum = [0f64; 3];
             for j in 0..h {
                 for i in 0..w {
-                    let d = direct_px(i, j);
+                    let lin = linear_px(i, j);
+                    let got = atlas_px(i, j);
                     for c in 0..3 {
-                        block_sum[c] += f64::from(d[c]);
-                    }
-                    let aoff = ((rect.y as usize + j) * pw + rect.x as usize + i) * 4;
-                    for (c, &dv) in d.iter().enumerate() {
-                        let diff = dv.abs_diff(page.rgba8[aoff + c]);
-                        face_max_luxel = face_max_luxel.max(diff);
+                        block_sum[c] += lin[c];
+                        face_max_luxel = face_max_luxel.max((lin[c] - got[c]).abs());
                     }
                 }
             }
             global_max_luxel = global_max_luxel.max(face_max_luxel);
             // (b) Per-vertex sampling via the scene's lm_uv.
             let mins = face.lightmap_mins();
-            let mut face_max_nearest = 0u8;
+            let mut face_max_nearest = 0f64;
             let mut face_max_bilinear = 0f64;
             let mut clamped_verts = 0usize;
             // Flat faces only: disp grids use grid-fraction lm_uvs,
@@ -5058,12 +5304,18 @@ mod tests {
                 // Nearest direct vs nearest atlas (floor of uv*page).
                 let ix = ((ccx.floor() as i32).clamp(0, w as i32 - 1)) as usize;
                 let iy = ((ccy.floor() as i32).clamp(0, h as i32 - 1)) as usize;
-                let d = direct_px(ix, iy);
+                let d = linear_px(ix, iy);
                 let ax = ((uv[0] * pw as f32) as i32).clamp(0, pw as i32 - 1) as usize;
                 let ay = ((uv[1] * ph as f32) as i32).clamp(0, ph as i32 - 1) as usize;
                 let aoff = (ay * pw + ax) * 4;
-                for (c, &dv) in d.iter().enumerate() {
-                    face_max_nearest = face_max_nearest.max(dv.abs_diff(page.rgba8[aoff + c]));
+                let a = unpack_rgbm_ref([
+                    page.rgba8[aoff],
+                    page.rgba8[aoff + 1],
+                    page.rgba8[aoff + 2],
+                    page.rgba8[aoff + 3],
+                ]);
+                for c in 0..3 {
+                    face_max_nearest = face_max_nearest.max((d[c] - a[c]).abs());
                 }
                 // Bilinear over the block vs bilinear over the atlas,
                 // only where the footprint stays inside the rect.
@@ -5082,11 +5334,10 @@ mod tests {
                 if in_rect {
                     let direct_b = bilinear(
                         &|x, y| {
-                            let v = direct_px(
+                            linear_px(
                                 x.clamp(0, w as i32 - 1) as usize,
                                 y.clamp(0, h as i32 - 1) as usize,
-                            );
-                            [f64::from(v[0]), f64::from(v[1]), f64::from(v[2])]
+                            )
                         },
                         bx,
                         by,
@@ -5096,11 +5347,12 @@ mod tests {
                             let xx = x.clamp(0, pw as i32 - 1) as usize;
                             let yy = y.clamp(0, ph as i32 - 1) as usize;
                             let o = (yy * pw + xx) * 4;
-                            [
-                                f64::from(page.rgba8[o]),
-                                f64::from(page.rgba8[o + 1]),
-                                f64::from(page.rgba8[o + 2]),
-                            ]
+                            unpack_rgbm_ref([
+                                page.rgba8[o],
+                                page.rgba8[o + 1],
+                                page.rgba8[o + 2],
+                                page.rgba8[o + 3],
+                            ])
                         },
                         axf,
                         ayf,
@@ -5144,11 +5396,14 @@ mod tests {
         }
 
         reports.sort_by_key(|r| {
-            std::cmp::Reverse((r.max_vertex_nearest_diff, r.max_vertex_bilinear_diff as i64))
+            std::cmp::Reverse((
+                (r.max_vertex_nearest_diff * 1000.0) as i64,
+                (r.max_vertex_bilinear_diff * 1000.0) as i64,
+            ))
         });
         eprintln!(
-            "direct-vs-atlas: lit_faces={} max_luxel_diff={} max_vertex_nearest_diff={} \
-             max_vertex_bilinear_diff(interior)={:.2}",
+            "direct-vs-atlas: lit_faces={} max_luxel_diff={:.4} max_vertex_nearest_diff={:.4} \
+             max_vertex_bilinear_diff(interior)={:.4}",
             reports.len(),
             global_max_luxel,
             global_max_nearest,
@@ -5157,8 +5412,8 @@ mod tests {
         for r in reports.iter().take(10) {
             eprintln!(
                 "  worst face {} mat={} page={} rect=({},{},{}x{}) lightofs={} style0={} \
-                 luxel_diff={} nearest_diff={} bilinear_diff={:.2} clamped_verts={} \
-                 direct_mean={:.1}/{:.1}/{:.1}",
+                 luxel_diff={:.4} nearest_diff={:.4} bilinear_diff={:.4} clamped_verts={} \
+                 direct_mean={:.3}/{:.3}/{:.3}",
                 r.face,
                 r.material,
                 r.rect.page,
@@ -5185,8 +5440,8 @@ mod tests {
             gate_faces += 1;
             eprintln!(
                 "  gate face {} page={} rect=({},{},{}x{}) lightofs={} style0={} \
-                 direct_mean={:.2}/{:.2}/{:.2} (bytes) luxel_diff={} nearest_diff={} \
-                 bilinear_diff={:.2} clamped_verts={}",
+                 direct_mean={:.3}/{:.3}/{:.3} (linear) luxel_diff={:.4} nearest_diff={:.4} \
+                 bilinear_diff={:.4} clamped_verts={}",
                 r.face,
                 r.rect.page,
                 r.rect.x,
@@ -5204,19 +5459,21 @@ mod tests {
                 r.clamped_verts
             );
             assert!(
-                r.max_luxel_diff <= 1 && r.max_vertex_bilinear_diff <= 1.0,
-                "gate face {} direct-vs-atlas mismatch",
-                r.face
+                r.max_luxel_diff <= 0.04 && r.max_vertex_bilinear_diff <= 0.05,
+                "gate face {} direct-vs-atlas mismatch (luxel diff {:.4}, bilinear {:.4})",
+                r.face,
+                r.max_luxel_diff,
+                r.max_vertex_bilinear_diff
             );
         }
         assert!(gate_faces > 0, "gate faces found");
         assert!(
-            global_max_luxel <= 1,
-            "packing integrity: max luxel diff {global_max_luxel}"
+            global_max_luxel <= 0.04,
+            "packing integrity: max RGBM luxel diff {global_max_luxel:.4}"
         );
         assert!(
-            global_max_bilinear <= 1.0,
-            "interior bilinear direct-vs-atlas max diff {global_max_bilinear}"
+            global_max_bilinear <= 0.05,
+            "interior bilinear direct-vs-atlas max diff {global_max_bilinear:.4}"
         );
         eprintln!(
             "direct-vs-atlas summary: stats pages={} luxels={} lm_missing={} gate_faces={} \
@@ -5400,27 +5657,31 @@ mod tests {
         // Brightness sanity: sample every lit vertex's nearest texel
         // through lm_uv — interior samples must be neither pure white
         // nor pure black overall (and vary).
+        // Brightness sanity in linear RGBM-unpacked units (0..6): every
+        // lit vertex's nearest texel through lm_uv must be neither pure
+        // black nor saturated overall (and vary).
         let (page_min, page_mean, page_max) = {
-            let mut sum = 0u64;
+            let mut sum = 0f64;
             let mut n = 0u64;
-            let mut lo = 255u8;
-            let mut hi = 0u8;
+            let mut lo = f64::INFINITY;
+            let mut hi = 0f64;
             for page in &scene.lightmap_pages {
                 for px in page.rgba8.chunks_exact(4) {
-                    for &v in &px[..3] {
-                        sum += u64::from(v);
+                    let lin = lightmap::unpack_rgbm([px[0], px[1], px[2], px[3]]);
+                    for v in lin {
+                        sum += f64::from(v);
                         n += 1;
-                        lo = lo.min(v);
-                        hi = hi.max(v);
+                        lo = lo.min(f64::from(v));
+                        hi = hi.max(f64::from(v));
                     }
                 }
             }
-            (lo, sum as f64 / n.max(1) as f64, hi)
+            (lo, sum / n.max(1) as f64, hi)
         };
-        let mut sum = 0u64;
+        let mut sum = 0f64;
         let mut n = 0u64;
-        let mut lo = 255u8;
-        let mut hi = 0u8;
+        let mut lo = f64::INFINITY;
+        let mut hi = 0f64;
         let mut black = 0u64;
         let mut white = 0u64;
         for chunk in &scene.chunks {
@@ -5432,21 +5693,27 @@ mod tests {
                     let y = ((uv[1] * page.height as f32) as i32).clamp(0, page.height as i32 - 1)
                         as usize;
                     let base = (y * page.width as usize + x) * 4;
-                    for &v in &page.rgba8[base..base + 3] {
-                        sum += u64::from(v);
+                    let lin = lightmap::unpack_rgbm([
+                        page.rgba8[base],
+                        page.rgba8[base + 1],
+                        page.rgba8[base + 2],
+                        page.rgba8[base + 3],
+                    ]);
+                    for v in lin {
+                        sum += f64::from(v);
                         n += 1;
-                        lo = lo.min(v);
-                        hi = hi.max(v);
-                        black += u64::from(v == 0);
-                        white += u64::from(v == 255);
+                        lo = lo.min(f64::from(v));
+                        hi = hi.max(f64::from(v));
+                        black += u64::from(v <= 0.002);
+                        white += u64::from(v >= 5.9);
                     }
                 }
             }
         }
-        let sampled_mean = sum as f64 / n.max(1) as f64;
+        let sampled_mean = sum / n.max(1) as f64;
         eprintln!(
-            "lightmap brightness: pages(global) min={} mean={:.2} max={}; \
-             sampled(via lm_uv) n={} min={} mean={:.2} max={} black={:.1}% white={:.1}%",
+            "lightmap brightness (linear RGBM): pages(global) min={:.3} mean={:.3} max={:.3}; \
+             sampled(via lm_uv) n={} min={:.3} mean={:.3} max={:.3} black={:.1}% saturated={:.1}%",
             page_min,
             page_mean,
             page_max,
@@ -5459,13 +5726,13 @@ mod tests {
         );
         assert!(n > 0, "no lit vertices sampled");
         assert!(
-            (1.0..254.0).contains(&sampled_mean),
-            "sampled mean {sampled_mean} looks pure black/white"
+            sampled_mean > 0.001 && sampled_mean < 5.9,
+            "sampled mean {sampled_mean} looks pure black/saturated"
         );
         assert!(hi > lo, "sampled lightmap has no variation");
         assert!(
-            (black as f64) < 0.9 * n as f64 && (white as f64) < 0.9 * n as f64,
-            "sampled lightmap almost all black or white"
+            (black as f64) < 0.5 * n as f64 && (white as f64) < 0.5 * n as f64,
+            "sampled lightmap almost all black or saturated"
         );
     }
 
