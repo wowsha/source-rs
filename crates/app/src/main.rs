@@ -44,6 +44,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
+mod combat;
 mod ui_host;
 mod world_fx;
 
@@ -168,6 +169,15 @@ struct Args {
     /// the always-printed resolution counts line.
     #[arg(long)]
     stats: bool,
+
+    /// Grant all basic weapons with full clips/reserve ammo (also the
+    /// default sandbox loadout; kept as an explicit testing flag).
+    #[arg(long)]
+    give_all: bool,
+
+    /// Start with god mode enabled (`god` flag hook).
+    #[arg(long)]
+    god: bool,
 }
 
 fn parse_f32s(s: &str, count: usize, what: &str) -> Result<Vec<f32>, String> {
@@ -2695,6 +2705,8 @@ struct App {
     last_frame_dt: f32,
     /// Map particle / sprite-card effects (PCF systems + legacy emitters).
     fx: world_fx::WorldFx,
+    /// Weapons / vitals / HUD snapshot (app combat module).
+    combat: combat::AppCombat,
     fatal: Option<String>,
     // ---- UI integration (menu / console / HUD) ----
     ui: ui_host::UiHost,
@@ -2740,6 +2752,7 @@ impl App {
         self.ui.noclip = mode == CameraMode::Fly;
         self.stepper.reset();
         self.held.clear();
+        self.combat.clear_inputs();
         eprintln!(
             "camera mode: {} (F3 toggles walk/fly) eye: ({:.1}, {:.1}, {:.1})",
             mode.label(),
@@ -3157,6 +3170,7 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(false) => {
                 self.held.clear();
                 self.stepper.reset();
+                self.combat.clear_inputs();
             }
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = &mut self.renderer {
@@ -3235,6 +3249,7 @@ impl ApplicationHandler for App {
                                 KeyCode::Escape => {
                                     self.held.clear();
                                     self.stepper.reset();
+                                    self.combat.clear_inputs();
                                     self.ui.open_pause_menu();
                                     self.sync_cursor_capture();
                                     return;
@@ -3258,6 +3273,7 @@ impl ApplicationHandler for App {
                                         self.player.yaw,
                                         self.player.pitch
                                     );
+                                    tracing::info!("{}", self.combat.log_line());
                                     return;
                                 }
                                 // F3 toggles walk <-> fly without restarting.
@@ -3266,6 +3282,34 @@ impl ApplicationHandler for App {
                                     return;
                                 }
                                 _ => {}
+                            }
+                            // Combat controls only while playing in walk
+                            // mode with the pointer grabbed (not menus).
+                            if self.mode == CameraMode::Walk && self.cursor_grabbed {
+                                match code {
+                                    KeyCode::KeyR => {
+                                        self.combat.request_reload();
+                                        return;
+                                    }
+                                    KeyCode::Digit1
+                                    | KeyCode::Digit2
+                                    | KeyCode::Digit3
+                                    | KeyCode::Digit4 => {
+                                        let slot = match code {
+                                            KeyCode::Digit1 => 1,
+                                            KeyCode::Digit2 => 2,
+                                            KeyCode::Digit3 => 3,
+                                            _ => 4,
+                                        };
+                                        self.combat.select_slot(slot);
+                                        return;
+                                    }
+                                    KeyCode::KeyQ => {
+                                        self.combat.select_last_weapon();
+                                        return;
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                         self.held.insert(code);
@@ -3280,28 +3324,59 @@ impl ApplicationHandler for App {
                     if let MouseScrollDelta::LineDelta(_, lines) = delta {
                         self.ui.menu_scroll(lines);
                     }
+                } else if self.mode == CameraMode::Walk
+                    && self.cursor_grabbed
+                    && !self.ui.blocks_gameplay()
+                    && !self.in_main_menu
+                {
+                    let scroll = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y,
+                        MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
+                    };
+                    if scroll > 0.0 {
+                        self.combat.scroll_weapon(-1);
+                    } else if scroll < 0.0 {
+                        self.combat.scroll_weapon(1);
+                    }
                 }
             }
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Left,
-                ..
-            } => {
-                if self.ui.console.open {
-                    return;
+            WindowEvent::MouseInput { state, button, .. } => match button {
+                MouseButton::Left => match state {
+                    ElementState::Pressed => {
+                        if self.ui.console.open {
+                            return;
+                        }
+                        if self.ui.menu.active {
+                            let (w, h) = self.viewport_size();
+                            self.ui.menu_click(
+                                self.cursor_pos.0 as f32,
+                                self.cursor_pos.1 as f32,
+                                w,
+                                h,
+                            );
+                            self.process_ui_actions(event_loop);
+                            self.sync_cursor_capture();
+                            return;
+                        }
+                        if !self.cursor_grabbed {
+                            self.set_grab(true);
+                        } else if !self.ui.blocks_gameplay() && !self.in_main_menu {
+                            self.combat.set_primary_held(true);
+                        }
+                    }
+                    ElementState::Released => self.combat.set_primary_held(false),
+                },
+                MouseButton::Right => {
+                    if state == ElementState::Pressed {
+                        if self.cursor_grabbed && !self.ui.blocks_gameplay() && !self.in_main_menu {
+                            self.combat.set_secondary_held(true);
+                        }
+                    } else {
+                        self.combat.set_secondary_held(false);
+                    }
                 }
-                if self.ui.menu.active {
-                    let (w, h) = self.viewport_size();
-                    self.ui
-                        .menu_click(self.cursor_pos.0 as f32, self.cursor_pos.1 as f32, w, h);
-                    self.process_ui_actions(event_loop);
-                    self.sync_cursor_capture();
-                    return;
-                }
-                if !self.cursor_grabbed {
-                    self.set_grab(true);
-                }
-            }
+                _ => {}
+            },
             WindowEvent::RedrawRequested => {
                 let now = Instant::now();
                 let dt = now.duration_since(self.last_frame).as_secs_f32();
@@ -3347,6 +3422,7 @@ impl ApplicationHandler for App {
                         .unwrap_or_default();
                 } else if self.ui.blocks_gameplay() {
                     // Paused menu or open console: freeze movement and FX.
+                    self.combat.clear_inputs();
                     self.ui.hud.tick(dt);
                     camera = self.current_camera();
                     status_mode = self.mode.label();
@@ -3357,6 +3433,18 @@ impl ApplicationHandler for App {
                     }
                 } else {
                     self.update_movement(dt);
+                    if self.mode == CameraMode::Walk {
+                        let combat_camera = self.current_camera();
+                        self.combat.update_world(
+                            dt.clamp(0.0, MAX_ACCUMULATED_DT),
+                            combat_camera.eye,
+                            combat_camera.forward,
+                            &self.collision,
+                        );
+                        if self.combat.apply_respawn(&mut self.player) {
+                            self.stepper.reset();
+                        }
+                    }
                     self.fx.advance_sim(dt.clamp(0.0, MAX_ACCUMULATED_DT));
                     self.ui.hud.tick(dt);
                     camera = self.current_camera();
@@ -3367,6 +3455,22 @@ impl ApplicationHandler for App {
                         on_ground = self.player.state.on_ground;
                     }
                 }
+
+                // Sync the console `god` cvar with combat and feed the HUD
+                // from the combat snapshot.
+                if self.combat.god() != self.ui.god {
+                    self.combat.set_god(self.ui.god);
+                }
+                let combat_snapshot = self.combat.snapshot();
+                self.ui.hud.health = combat_snapshot.health.max(0.0).round() as i32;
+                self.ui.hud.ammo = combat_snapshot.clip.max(0);
+                self.ui.hud.ammo_reserve = if combat_snapshot.clip >= 0 {
+                    Some(i32::try_from(combat_snapshot.reserve).unwrap_or(i32::MAX))
+                } else {
+                    None
+                };
+                self.ui.hud.weapon = combat_snapshot.weapon_name.clone();
+                self.ui.hud.crosshair = combat_snapshot.alive;
 
                 // Feed live state to the console `status`/`pos`/`fps` commands.
                 let fwd = camera.forward;
@@ -3440,6 +3544,7 @@ fn run_windowed(
     mut loaded: LoadedMap,
     content: Option<PathBuf>,
     startup: WindowStartup,
+    weapon_catalog: engine_combat::WeaponCatalog,
 ) -> anyhow::Result<()> {
     loaded.fx.advance_to(args.particle_time);
     let aspect = args.width as f32 / args.height as f32;
@@ -3475,9 +3580,12 @@ fn run_windowed(
             player
         }
     };
+    let mut combat = combat::AppCombat::new(weapon_catalog, args.give_all, args.god);
+    combat.set_spawn(player.state.position, player.pitch, player.yaw);
     eprintln!(
-        "camera mode: {} (F3 toggles walk/fly); controls: WASD move, Space jump/up, Ctrl crouch/down, Shift sprint/fast, Alt walk (walk mode), mouse look, F1 grab, Esc pause menu, ` / F10 console",
-        mode.label()
+        "camera mode: {} (F3 toggles walk/fly); controls: WASD move, Space jump/up, Ctrl crouch/down, Shift sprint/fast, Alt walk (walk mode), mouse look, F1 grab, Esc pause menu, ` / F10 console; combat (walk, grab): LMB fire, RMB alt-fire, R reload, 1-4 weapons, Q last weapon, wheel cycle, F2 status; god={}",
+        mode.label(),
+        args.god
     );
 
     // UI settings seeded from the existing renderer CLI flags.
@@ -3499,6 +3607,7 @@ fn run_windowed(
         };
     }
     let mut ui = ui_host::UiHost::new(settings);
+    ui.god = args.god;
     ui.set_map_list(ui_host::discover_maps(content.as_deref()));
     ui.log_info("source-rs viewer ready - press ` or F10 for console");
 
@@ -3574,6 +3683,7 @@ fn run_windowed(
         last_frame: Instant::now(),
         last_frame_dt: 0.0,
         fx: loaded.fx,
+        combat,
         fatal: None,
         ui,
         in_main_menu,
@@ -3735,6 +3845,9 @@ fn run() -> anyhow::Result<()> {
         );
     }
 
+    let weapon_catalog = combat::load_weapon_catalog(content.as_deref());
+    eprintln!("{}", weapon_catalog.log_line());
+
     // Default launch (no `--map`) or `--menu`: main menu over live background
     // maps from `$HL2_DIR/hl2/maps/background01..07.bsp`, falling back to
     // d2_coast_01 when a background map fails.
@@ -3804,6 +3917,7 @@ fn run() -> anyhow::Result<()> {
                 background_names: cycle_names,
                 background_index: cycle_index,
             },
+            weapon_catalog,
         );
     }
 
@@ -3824,7 +3938,7 @@ fn run() -> anyhow::Result<()> {
     if args.screenshot.is_some() {
         run_screenshot(&args, &mut loaded, triangles)
     } else {
-        run_windowed(&args, loaded, content, WindowStartup::Game)
+        run_windowed(&args, loaded, content, WindowStartup::Game, weapon_catalog)
     }
 }
 
