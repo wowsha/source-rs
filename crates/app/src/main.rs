@@ -30,7 +30,7 @@ use engine_assets::AssetDb;
 use engine_core::collision::{CollisionQuery, Hull};
 use engine_core::scene::{
     Camera, CubemapData, CubemapSample, EnvmapParams, FogMode, FogParams, MeshChunk, PhongParams,
-    RenderScene, SurfaceKind, TextureData,
+    RenderScene, SurfaceKind, TextureData, TonemapDesc,
 };
 use engine_player::{MoveInput, PlayerController};
 use engine_render::{Renderer, WindowRenderer};
@@ -39,11 +39,12 @@ use engine_world::collision::CollisionSource;
 use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{DeviceEvent, ElementState, MouseButton, WindowEvent};
+use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
+mod ui_host;
 mod world_fx;
 
 /// Free-fly speed in Hammer units/second (before the 3x Shift multiplier).
@@ -79,9 +80,15 @@ struct Args {
     #[arg(long, value_name = "DIR")]
     content: Option<PathBuf>,
 
-    /// Map name (with or without `.bsp`) or path to a `.bsp` file.
+    /// Map name (with or without `.bsp`) or path to a `.bsp` file. When
+    /// omitted (or when `--menu` is passed) the main menu is shown over the
+    /// shipped background maps instead.
     #[arg(long, value_name = "NAME_OR_PATH")]
-    map: String,
+    map: Option<String>,
+
+    /// Start in the main menu even if `--map` is given.
+    #[arg(long)]
+    menu: bool,
 
     /// Window / screenshot width in pixels.
     #[arg(long, default_value_t = 1280)]
@@ -2634,6 +2641,38 @@ fn run_screenshot(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyh
 // Windowed mode (winit 0.30 ApplicationHandler, free-fly)
 // ---------------------------------------------------------------------------
 
+/// Arguments needed to (re)load maps at runtime from the menu / console.
+#[derive(Debug, Clone)]
+struct LoadConfig {
+    content: Option<PathBuf>,
+    no_textures: bool,
+    no_sky: bool,
+    no_fog: bool,
+    detailed_stats: bool,
+    particle_time: f32,
+}
+
+/// Live main-menu background state (cycles shipped background maps).
+struct MenuBackground {
+    names: Vec<String>,
+    index: usize,
+    /// Seconds the current background has been displayed (cycle timer).
+    elapsed: f32,
+    /// Total menu time driving the slow camera drift/pan.
+    clock: f32,
+    camera: ui_host::BackgroundCamera,
+}
+
+/// How the windowed app starts: straight into gameplay (`--map`) or in the
+/// main menu over a live background map.
+enum WindowStartup {
+    Game,
+    Menu {
+        background_names: Vec<String>,
+        background_index: usize,
+    },
+}
+
 struct App {
     title: String,
     width: u32,
@@ -2657,6 +2696,16 @@ struct App {
     /// Map particle / sprite-card effects (PCF systems + legacy emitters).
     fx: world_fx::WorldFx,
     fatal: Option<String>,
+    // ---- UI integration (menu / console / HUD) ----
+    ui: ui_host::UiHost,
+    in_main_menu: bool,
+    load_cfg: LoadConfig,
+    /// Map-authored tonemap before the exposure override is applied.
+    base_tonemap: Option<TonemapDesc>,
+    menu_bg: Option<MenuBackground>,
+    cursor_pos: (f64, f64),
+    ui_blocked_prev: bool,
+    fps_smoothed: f32,
 }
 
 impl App {
@@ -2688,6 +2737,7 @@ impl App {
     /// switch itself cannot lurch.
     fn toggle_camera_mode(&mut self) {
         let mode = toggle_camera_mode(&mut self.mode, &mut self.fly, &mut self.player);
+        self.ui.noclip = mode == CameraMode::Fly;
         self.stepper.reset();
         self.held.clear();
         eprintln!(
@@ -2760,6 +2810,292 @@ impl App {
             }
         }
     }
+
+    /// Current render-target size in physical pixels (falls back to the
+    /// requested window size before the renderer exists).
+    fn viewport_size(&self) -> (u32, u32) {
+        self.renderer
+            .as_ref()
+            .map(|r| r.size())
+            .filter(|(w, h)| *w > 0 && *h > 0)
+            .unwrap_or((self.width, self.height))
+    }
+
+    /// Capture/release the mouse according to UI state: menu/console modes
+    /// show the cursor and release the grab; returning to gameplay recaptures
+    /// it.
+    fn sync_cursor_capture(&mut self) {
+        let blocked = self.ui.blocks_gameplay();
+        if blocked {
+            if self.cursor_grabbed {
+                self.set_grab(false);
+            } else if let Some(window) = &self.window {
+                let _ = window.set_cursor_grab(CursorGrabMode::None);
+                window.set_cursor_visible(true);
+            }
+        } else if self.ui_blocked_prev && !self.in_main_menu {
+            self.set_grab(true);
+        }
+        self.ui_blocked_prev = blocked;
+    }
+
+    /// Push UI settings (Options screen / console cvars) into the renderer,
+    /// the live FX flags and the scene tonemap override.
+    fn apply_ui_settings(&mut self) {
+        let settings = self.ui.settings;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_lightmap_scale(settings.lightmap_scale);
+            renderer.set_lighting_mode(settings.lighting_mode());
+        }
+        self.fx.set_particles_enabled(settings.particles);
+        self.fx.set_sprites_enabled(settings.sprites);
+        self.scene.tonemap = match (self.base_tonemap, settings.exposure_override) {
+            (base, None) => base,
+            (Some(mut tonemap), Some(exposure)) => {
+                tonemap.exposure = exposure;
+                Some(tonemap)
+            }
+            (None, Some(exposure)) => Some(TonemapDesc {
+                exposure,
+                percent_target: 0.5,
+                min_log_lum: -8.0,
+                max_log_lum: -1.0,
+                rate: 1.0,
+            }),
+        };
+    }
+
+    /// Load a map by name/path at runtime (menu PLAY / map select / console
+    /// `map`), replacing the live scene, collision, FX and spawn state.
+    fn load_runtime_map(&mut self, name: &str) -> Result<(), String> {
+        let path = resolve_map(self.load_cfg.content.as_deref(), name)?;
+        let loaded = load_map(
+            &path,
+            self.load_cfg.content.as_deref(),
+            self.load_cfg.no_textures,
+            self.load_cfg.no_sky,
+            self.load_cfg.no_fog,
+            !self.ui.settings.particles,
+            !self.ui.settings.sprites,
+            self.load_cfg.detailed_stats,
+        )
+        .map_err(|e| format!("failed to load map `{name}`: {e:#}"))?;
+        let map_label = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| name.to_string());
+        self.apply_loaded_map(loaded, &map_label);
+        Ok(())
+    }
+
+    /// Install a freshly loaded map as the live gameplay map and reset the
+    /// camera/player to its spawn.
+    fn apply_loaded_map(&mut self, mut loaded: LoadedMap, map_label: &str) {
+        loaded.fx.advance_to(self.load_cfg.particle_time);
+        let aspect = self.aspect;
+        let mode = if self.ui.noclip {
+            CameraMode::Fly
+        } else {
+            CameraMode::Walk
+        };
+        let mut fly = initial_fly_camera(
+            &loaded.scene,
+            &loaded.bytes,
+            None,
+            None,
+            self.fov_y_deg,
+            aspect,
+        );
+        let player = match mode {
+            CameraMode::Walk => {
+                let spawn = resolve_player_spawn(
+                    &loaded.scene,
+                    &loaded.bytes,
+                    Some(&loaded.collision),
+                    None,
+                    None,
+                );
+                eprintln!("{}", player_spawn_log_line(mode, &spawn));
+                let player = player_from_spawn(&spawn);
+                sync_fly_from_player(&mut fly, &player);
+                player
+            }
+            CameraMode::Fly => {
+                let mut player = PlayerController::new(fly.eye - Vec3::Z * EYE_HEIGHT);
+                sync_player_from_fly(&mut player, &fly);
+                player
+            }
+        };
+        self.base_tonemap = loaded.scene.tonemap;
+        self.scene = loaded.scene;
+        self.collision = loaded.collision;
+        self.fx = loaded.fx;
+        self.mode = mode;
+        self.fly = fly;
+        self.player = player;
+        self.stepper.reset();
+        self.held.clear();
+        self.last_frame = Instant::now();
+        self.title = format!("source-rs viewer - {map_label}.bsp");
+        if let Some(window) = &self.window {
+            window.set_title(&self.title);
+        }
+        self.ui.set_map_name(Some(map_label.to_string()));
+        let tris = self.scene.triangle_count();
+        self.ui
+            .log_info(format!("loaded map {map_label} ({tris} triangles)"));
+        self.apply_ui_settings();
+    }
+
+    /// Load a menu background map from `names` starting at `start_index`
+    /// (rotating through the list and finally `d2_coast_01` on failures).
+    fn load_menu_background(&mut self, names: Vec<String>, start_index: usize) {
+        let content = self.load_cfg.content.clone();
+        let mut candidates = names.clone();
+        if !candidates
+            .iter()
+            .any(|n| n == ui_host::BACKGROUND_FALLBACK_MAP)
+        {
+            candidates.push(ui_host::BACKGROUND_FALLBACK_MAP.to_string());
+        }
+        let count = candidates.len();
+        for offset in 0..count {
+            let idx = (start_index + offset) % count;
+            let name = candidates[idx].clone();
+            let path = match resolve_map(content.as_deref(), &name) {
+                Ok(path) => path,
+                Err(e) => {
+                    eprintln!("warning: menu background {name}: {e}");
+                    continue;
+                }
+            };
+            match load_map(
+                &path,
+                content.as_deref(),
+                self.load_cfg.no_textures,
+                self.load_cfg.no_sky,
+                self.load_cfg.no_fog,
+                !self.ui.settings.particles,
+                !self.ui.settings.sprites,
+                false,
+            ) {
+                Ok(mut loaded) => {
+                    loaded.fx.advance_to(self.load_cfg.particle_time);
+                    let camera =
+                        ui_host::background_camera(&loaded.scene, &loaded.bytes, self.fov_y_deg);
+                    self.base_tonemap = loaded.scene.tonemap;
+                    self.scene = loaded.scene;
+                    self.collision = loaded.collision;
+                    self.fx = loaded.fx;
+                    self.stepper.reset();
+                    self.held.clear();
+                    let (cycle_names, cycle_index) = if idx < names.len() {
+                        (names.clone(), idx)
+                    } else {
+                        (vec![candidates[idx].clone()], 0)
+                    };
+                    self.menu_bg = Some(MenuBackground {
+                        names: cycle_names,
+                        index: cycle_index,
+                        elapsed: 0.0,
+                        clock: 0.0,
+                        camera,
+                    });
+                    eprintln!("menu background: {name}");
+                    self.ui.log_info(format!("menu background: {name}"));
+                    self.apply_ui_settings();
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("warning: failed to load menu background {name}: {e:#}");
+                }
+            }
+        }
+        eprintln!("error: no menu background map could be loaded");
+        self.ui.log_error("no menu background map could be loaded");
+        if let Some(bg) = &mut self.menu_bg {
+            bg.elapsed = 0.0;
+        }
+    }
+
+    /// Advance the menu background clock and cycle to the next background
+    /// map every [`ui_host::BACKGROUND_CYCLE_SECS`] seconds.
+    fn advance_menu_background(&mut self, dt: f32) {
+        let dt = dt.clamp(0.0, MAX_ACCUMULATED_DT);
+        let cycle = match &mut self.menu_bg {
+            Some(bg) => {
+                bg.clock += dt;
+                bg.elapsed += dt;
+                if bg.elapsed >= ui_host::BACKGROUND_CYCLE_SECS && bg.names.len() > 1 {
+                    Some((bg.names.clone(), (bg.index + 1) % bg.names.len()))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        if let Some((names, next)) = cycle {
+            self.load_menu_background(names, next);
+        }
+    }
+
+    /// Switch to the main menu over a live background map.
+    fn enter_main_menu(&mut self) {
+        self.in_main_menu = true;
+        self.ui.in_main_menu = true;
+        self.ui.menu.open_main();
+        self.ui.set_map_name(None);
+        self.held.clear();
+        self.stepper.reset();
+        let names = ui_host::background_map_candidates(self.load_cfg.content.as_deref());
+        self.load_menu_background(names, 0);
+        self.title = "source-rs viewer - main menu".to_string();
+        if let Some(window) = &self.window {
+            window.set_title(&self.title);
+            window.request_redraw();
+        }
+    }
+
+    /// Carry out queued UI actions (map loads, quit, camera-mode switches).
+    fn process_ui_actions(&mut self, event_loop: &ActiveEventLoop) {
+        let actions = std::mem::take(&mut self.ui.actions);
+        for action in actions {
+            match action {
+                ui_host::UiAction::LoadMap(name) => match self.load_runtime_map(&name) {
+                    Ok(()) => {
+                        self.in_main_menu = false;
+                        self.ui.in_main_menu = false;
+                        self.ui.menu.close();
+                        self.ui.hud.visible = true;
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        self.ui.log_error(e);
+                        if self.ui.menu.active {
+                            // Surface load errors immediately from the menu.
+                            self.ui.open_console();
+                        }
+                    }
+                },
+                ui_host::UiAction::Quit => event_loop.exit(),
+                ui_host::UiAction::QuitToMenu => self.enter_main_menu(),
+                ui_host::UiAction::SetCameraFly(fly) => {
+                    if !self.in_main_menu && !self.ui.menu.active {
+                        let target = if fly {
+                            CameraMode::Fly
+                        } else {
+                            CameraMode::Walk
+                        };
+                        if self.mode != target {
+                            self.toggle_camera_mode();
+                            self.ui
+                                .log_info(format!("camera mode: {}", self.mode.label()));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl ApplicationHandler for App {
@@ -2791,6 +3127,14 @@ impl ApplicationHandler for App {
                 // Do not grab the pointer at startup: on Windows this can
                 // freeze the cursor before the window has focus. The first
                 // left click inside the window grabs it (see MouseInput).
+                // Menu/console modes keep the cursor visible and ungrabbed.
+                if self.ui.blocks_gameplay() {
+                    if let Some(window) = &self.window {
+                        let _ = window.set_cursor_grab(CursorGrabMode::None);
+                        window.set_cursor_visible(true);
+                    }
+                    self.ui_blocked_prev = true;
+                }
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
@@ -2823,18 +3167,76 @@ impl ApplicationHandler for App {
                     self.fly.aspect = self.aspect;
                 }
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_pos = (position.x, position.y);
+                if self.ui.menu.active && !self.ui.console.open {
+                    let (w, h) = self.viewport_size();
+                    self.ui
+                        .menu_mouse_move(position.x as f32, position.y as f32, w, h);
+                }
+            }
             WindowEvent::KeyboardInput { event: key, .. } => {
                 let PhysicalKey::Code(code) = key.physical_key else {
                     return;
                 };
+
+                // 1. Open console captures all keyboard input (line editing).
+                if self.ui.console.open {
+                    if key.state == ElementState::Pressed {
+                        if ui_host::is_console_toggle_key(code) {
+                            if !key.repeat {
+                                self.ui.console.close();
+                                self.sync_cursor_capture();
+                            }
+                            return;
+                        }
+                        if let Some(console_key) =
+                            ui_host::console_key_for(code, key.text.as_deref())
+                        {
+                            self.ui.console_key(console_key);
+                            self.process_ui_actions(event_loop);
+                            self.sync_cursor_capture();
+                        }
+                    }
+                    return;
+                }
+
+                // 2. Console toggle works from gameplay, pause menu and main menu.
+                if key.state == ElementState::Pressed
+                    && !key.repeat
+                    && ui_host::is_console_toggle_key(code)
+                {
+                    self.held.clear();
+                    self.stepper.reset();
+                    self.ui.open_console();
+                    self.sync_cursor_capture();
+                    return;
+                }
+
+                // 3. Active menu captures navigation keys.
+                if self.ui.menu.active {
+                    if key.state == ElementState::Pressed && !key.repeat {
+                        if let Some(menu_key) = ui_host::menu_key_for(code) {
+                            self.ui.menu_key(menu_key);
+                            self.process_ui_actions(event_loop);
+                            self.sync_cursor_capture();
+                        }
+                    }
+                    self.held.remove(&code);
+                    return;
+                }
+
+                // 4. Gameplay input.
                 match key.state {
                     ElementState::Pressed => {
                         if !key.repeat {
                             match code {
-                                // Esc releases the grab (does not exit).
+                                // Esc opens the pause menu (cursor visible).
                                 KeyCode::Escape => {
-                                    self.held.remove(&code);
-                                    self.set_grab(false);
+                                    self.held.clear();
+                                    self.stepper.reset();
+                                    self.ui.open_pause_menu();
+                                    self.sync_cursor_capture();
                                     return;
                                 }
                                 KeyCode::F1 => {
@@ -2873,11 +3275,29 @@ impl ApplicationHandler for App {
                     }
                 }
             }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if self.ui.menu.active && !self.ui.console.open {
+                    if let MouseScrollDelta::LineDelta(_, lines) = delta {
+                        self.ui.menu_scroll(lines);
+                    }
+                }
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
             } => {
+                if self.ui.console.open {
+                    return;
+                }
+                if self.ui.menu.active {
+                    let (w, h) = self.viewport_size();
+                    self.ui
+                        .menu_click(self.cursor_pos.0 as f32, self.cursor_pos.1 as f32, w, h);
+                    self.process_ui_actions(event_loop);
+                    self.sync_cursor_capture();
+                    return;
+                }
                 if !self.cursor_grabbed {
                     self.set_grab(true);
                 }
@@ -2886,23 +3306,95 @@ impl ApplicationHandler for App {
                 let now = Instant::now();
                 let dt = now.duration_since(self.last_frame).as_secs_f32();
                 self.last_frame = now;
-                self.update_movement(dt);
+                self.ui.drain_captured_logs();
 
-                if let Some(renderer) = &self.renderer {
-                    let (w, h) = renderer.size();
-                    if h > 0 {
-                        self.aspect = w as f32 / h as f32;
-                        self.fly.aspect = self.aspect;
+                let (w, h) = self.viewport_size();
+                if h > 0 {
+                    self.aspect = w as f32 / h as f32;
+                    self.fly.aspect = self.aspect;
+                }
+                if dt > 0.0 && dt < 1.0 {
+                    let inst = 1.0 / dt;
+                    self.fps_smoothed = if self.fps_smoothed <= 0.0 {
+                        inst
+                    } else {
+                        self.fps_smoothed * 0.9 + inst * 0.1
+                    };
+                }
+
+                let camera;
+                let status_mode: &'static str;
+                let mut velocity = Vec3::ZERO;
+                let mut on_ground = false;
+                let map_label;
+
+                if self.in_main_menu {
+                    // Main menu: live background map, slow camera drift, cycle
+                    // backgrounds every ~16s. Gameplay simulation is paused.
+                    self.advance_menu_background(dt);
+                    self.fx.advance_sim(dt.clamp(0.0, MAX_ACCUMULATED_DT));
+                    self.ui.hud.tick(dt);
+                    let clock = self.menu_bg.as_ref().map(|b| b.clock).unwrap_or(0.0);
+                    camera = match &self.menu_bg {
+                        Some(bg) => bg.camera.camera_at(clock, self.aspect),
+                        None => self.current_camera(),
+                    };
+                    status_mode = "menu";
+                    map_label = self
+                        .menu_bg
+                        .as_ref()
+                        .and_then(|b| b.names.get(b.index).cloned())
+                        .unwrap_or_default();
+                } else if self.ui.blocks_gameplay() {
+                    // Paused menu or open console: freeze movement and FX.
+                    self.ui.hud.tick(dt);
+                    camera = self.current_camera();
+                    status_mode = self.mode.label();
+                    map_label = self.ui.menu.map_name.clone().unwrap_or_default();
+                    if self.mode == CameraMode::Walk {
+                        velocity = self.player.state.velocity;
+                        on_ground = self.player.state.on_ground;
+                    }
+                } else {
+                    self.update_movement(dt);
+                    self.fx.advance_sim(dt.clamp(0.0, MAX_ACCUMULATED_DT));
+                    self.ui.hud.tick(dt);
+                    camera = self.current_camera();
+                    status_mode = self.mode.label();
+                    map_label = self.ui.menu.map_name.clone().unwrap_or_default();
+                    if self.mode == CameraMode::Walk {
+                        velocity = self.player.state.velocity;
+                        on_ground = self.player.state.on_ground;
                     }
                 }
-                self.fx.advance_sim(dt.clamp(0.0, MAX_ACCUMULATED_DT));
-                let camera = self.current_camera();
+
+                // Feed live state to the console `status`/`pos`/`fps` commands.
+                let fwd = camera.forward;
+                let yaw_deg = fwd.y.atan2(fwd.x).to_degrees();
+                let pitch_down_deg = (-fwd.z).clamp(-1.0, 1.0).asin().to_degrees();
+                self.ui.set_status(ui_host::RuntimeInfo {
+                    map: map_label,
+                    mode: status_mode,
+                    triangles: self.scene.triangle_count(),
+                    eye: [camera.eye.x, camera.eye.y, camera.eye.z],
+                    yaw_deg,
+                    pitch_down_deg,
+                    velocity: [velocity.x, velocity.y, velocity.z],
+                    on_ground,
+                    fps: self.fps_smoothed,
+                });
+                self.apply_ui_settings();
+
+                let ui_draw = self
+                    .ui
+                    .draw(w, h, !self.in_main_menu && !self.ui.menu.active);
                 let Some(renderer) = &mut self.renderer else {
                     return;
                 };
                 let (materials, draws) = self.fx.frame(camera.eye);
                 let particle_frame = engine_render::particles::ParticleFrame { materials, draws };
-                match renderer.render_with_particles(&self.scene, &camera, &particle_frame) {
+                match renderer.render_with_ui(&self.scene, &camera, &particle_frame, Some(&ui_draw))
+                {
                     Ok(()) => {}
                     Err(e) => {
                         self.fatal = Some(format!("render failed: {e}"));
@@ -2924,7 +3416,7 @@ impl ApplicationHandler for App {
         _device_id: winit::event::DeviceId,
         event: DeviceEvent,
     ) {
-        if self.cursor_grabbed {
+        if self.cursor_grabbed && !self.ui.blocks_gameplay() && !self.in_main_menu {
             if let DeviceEvent::MouseMotion { delta } = event {
                 match self.mode {
                     CameraMode::Fly => self.fly.apply_mouse(delta.0, delta.1),
@@ -2943,7 +3435,12 @@ impl ApplicationHandler for App {
     }
 }
 
-fn run_windowed(args: &Args, mut loaded: LoadedMap) -> anyhow::Result<()> {
+fn run_windowed(
+    args: &Args,
+    mut loaded: LoadedMap,
+    content: Option<PathBuf>,
+    startup: WindowStartup,
+) -> anyhow::Result<()> {
     loaded.fx.advance_to(args.particle_time);
     let aspect = args.width as f32 / args.height as f32;
     let mode = initial_camera_mode(args.fly);
@@ -2979,17 +3476,85 @@ fn run_windowed(args: &Args, mut loaded: LoadedMap) -> anyhow::Result<()> {
         }
     };
     eprintln!(
-        "camera mode: {} (F3 toggles walk/fly); controls: WASD move, Space jump/up, Ctrl crouch/down, Shift sprint/fast, Alt walk (walk mode), mouse look, F1 grab, Esc release grab",
+        "camera mode: {} (F3 toggles walk/fly); controls: WASD move, Space jump/up, Ctrl crouch/down, Shift sprint/fast, Alt walk (walk mode), mouse look, F1 grab, Esc pause menu, ` / F10 console",
         mode.label()
     );
-    let title = format!(
-        "source-rs viewer - {}",
-        loaded
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| loaded.path.display().to_string())
-    );
+
+    // UI settings seeded from the existing renderer CLI flags.
+    let mut settings = ui_host::Settings {
+        particles: !args.no_particles,
+        sprites: !args.no_sprites,
+        exposure_override: args.exposure,
+        ..Default::default()
+    };
+    if let Some(scale) = args.lightmap_scale {
+        settings.lightmap_scale = scale;
+    }
+    if let Some(mode_name) = args.lighting_mode.as_deref() {
+        settings.lighting_mode = match mode_name.to_ascii_lowercase().as_str() {
+            "linear" => 0,
+            "gamma" | "gamma-space" | "gammaspace" => 1,
+            "gamma-lm" | "gammalightmap" => 2,
+            other => bail!("unknown --lighting-mode {other:?} (gamma|linear|gamma-lm)"),
+        };
+    }
+    let mut ui = ui_host::UiHost::new(settings);
+    ui.set_map_list(ui_host::discover_maps(content.as_deref()));
+    ui.log_info("source-rs viewer ready - press ` or F10 for console");
+
+    let base_tonemap = loaded.scene.tonemap;
+    let map_label = loaded
+        .path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| loaded.path.display().to_string());
+    ui.log_info(format!(
+        "loaded {} ({} triangles, {} textured chunks, {} props)",
+        map_label,
+        loaded.scene.triangle_count(),
+        loaded.material_stats.textured_chunks,
+        loaded.prop_stats.spawned
+    ));
+    let (in_main_menu, menu_bg, title) = match startup {
+        WindowStartup::Game => {
+            ui.set_map_name(Some(map_label.clone()));
+            let title = format!(
+                "source-rs viewer - {}",
+                loaded
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| loaded.path.display().to_string())
+            );
+            (false, None, title)
+        }
+        WindowStartup::Menu {
+            background_names,
+            background_index,
+        } => {
+            let camera = ui_host::background_camera(&loaded.scene, &loaded.bytes, args.fov);
+            let name = background_names
+                .get(background_index)
+                .cloned()
+                .unwrap_or_default();
+            ui.menu.open_main();
+            ui.in_main_menu = true;
+            ui.set_map_name(None);
+            ui.log_info(format!("menu background: {name}"));
+            (
+                true,
+                Some(MenuBackground {
+                    names: background_names,
+                    index: background_index,
+                    elapsed: 0.0,
+                    clock: 0.0,
+                    camera,
+                }),
+                "source-rs viewer - main menu".to_string(),
+            )
+        }
+    };
+    let ui_blocked_prev = in_main_menu;
     let mut app = App {
         title,
         width: args.width,
@@ -3010,6 +3575,21 @@ fn run_windowed(args: &Args, mut loaded: LoadedMap) -> anyhow::Result<()> {
         last_frame_dt: 0.0,
         fx: loaded.fx,
         fatal: None,
+        ui,
+        in_main_menu,
+        load_cfg: LoadConfig {
+            content,
+            no_textures: args.no_textures,
+            no_sky: args.no_sky,
+            no_fog: args.no_fog,
+            detailed_stats: args.stats,
+            particle_time: args.particle_time,
+        },
+        base_tonemap,
+        menu_bg,
+        cursor_pos: (0.0, 0.0),
+        ui_blocked_prev,
+        fps_smoothed: 0.0,
     };
 
     let event_loop = EventLoop::new().context("failed to create event loop")?;
@@ -3019,6 +3599,92 @@ fn run_windowed(args: &Args, mut loaded: LoadedMap) -> anyhow::Result<()> {
         Some(msg) => bail!("{msg}"),
         None => Ok(()),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Main-menu screenshot mode (headless menu evidence)
+// ---------------------------------------------------------------------------
+
+fn run_menu_screenshot(
+    args: &Args,
+    loaded: &mut LoadedMap,
+    content: Option<&Path>,
+    background_name: &str,
+) -> anyhow::Result<()> {
+    let out = args
+        .screenshot
+        .as_ref()
+        .expect("caller checked screenshot is set");
+    let aspect = args.width as f32 / args.height as f32;
+    let camera =
+        ui_host::background_camera(&loaded.scene, &loaded.bytes, args.fov).camera_at(0.0, aspect);
+
+    let mut renderer = Renderer::new_headless()
+        .map_err(|e| anyhow::anyhow!("headless renderer creation failed: {e}"))?;
+    if let Some(scale) = args.lightmap_scale {
+        renderer.set_lightmap_scale(scale);
+    }
+    if let Some(mode) = args.lighting_mode.as_deref() {
+        let code = match mode.to_ascii_lowercase().as_str() {
+            "linear" => 0,
+            "gamma" | "gamma-space" | "gammaspace" => 1,
+            "gamma-lm" | "gammalightmap" => 2,
+            other => anyhow::bail!("unknown --lighting-mode {other:?} (gamma|linear|gamma-lm)"),
+        };
+        if let Some(mode) = engine_render::LightingMode::from_code(code) {
+            renderer.set_lighting_mode(mode);
+        }
+    }
+    let mut scene = loaded.scene.clone();
+    if let Some(exposure) = args.exposure {
+        let mut tonemap = scene.tonemap.unwrap_or(TonemapDesc {
+            exposure: 1.0,
+            percent_target: 0.5,
+            min_log_lum: -8.0,
+            max_log_lum: -1.0,
+            rate: 1.0,
+        });
+        tonemap.exposure = exposure;
+        scene.tonemap = Some(tonemap);
+    }
+    let mut ui = ui_host::UiHost::default();
+    ui.set_map_list(ui_host::discover_maps(content));
+    ui.menu.open_main();
+    ui.in_main_menu = true;
+    ui.log_info(format!("menu background: {background_name}"));
+    let draw_list = ui.draw(args.width, args.height, false);
+    loaded.fx.advance_to(args.particle_time);
+    let (materials, draws) = loaded.fx.frame(camera.eye);
+    let particle_frame = engine_render::particles::ParticleFrame { materials, draws };
+    let rgba = renderer
+        .render_rgba_with_ui(
+            &scene,
+            &camera,
+            args.width,
+            args.height,
+            &particle_frame,
+            Some(&draw_list),
+        )
+        .map_err(|e| anyhow::anyhow!("headless render failed: {e}"))?;
+    let ppm = ppm_bytes(&rgba, args.width, args.height)
+        .map_err(|e| anyhow::anyhow!("screenshot encode failed: {e}"))?;
+    std::fs::write(out, &ppm)
+        .with_context(|| format!("failed to write screenshot {}", out.display()))?;
+    println!(
+        "screenshot: {} {}x{} {} tris ({} textured chunks, {} textures, {} props) mode: menu ({}) eye: ({:.1}, {:.1}, {:.1})",
+        out.display(),
+        args.width,
+        args.height,
+        loaded.scene.triangle_count(),
+        loaded.material_stats.textured_chunks,
+        loaded.material_stats.textures,
+        loaded.prop_stats.spawned,
+        background_name,
+        camera.eye.x,
+        camera.eye.y,
+        camera.eye.z,
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -3033,6 +3699,7 @@ fn run() -> anyhow::Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
+        .with_writer(ui_host::MakeLogTee)
         .init();
 
     if args.width == 0 || args.height == 0 {
@@ -3068,7 +3735,80 @@ fn run() -> anyhow::Result<()> {
         );
     }
 
-    let map_path = resolve_map(content.as_deref(), &args.map).map_err(|e| anyhow::anyhow!(e))?;
+    // Default launch (no `--map`) or `--menu`: main menu over live background
+    // maps from `$HL2_DIR/hl2/maps/background01..07.bsp`, falling back to
+    // d2_coast_01 when a background map fails.
+    if args.menu || args.map.is_none() {
+        let background_names = ui_host::background_map_candidates(content.as_deref());
+        let mut attempt_names = background_names.clone();
+        if !attempt_names
+            .iter()
+            .any(|n| n == ui_host::BACKGROUND_FALLBACK_MAP)
+        {
+            attempt_names.push(ui_host::BACKGROUND_FALLBACK_MAP.to_string());
+        }
+        let mut loaded: Option<LoadedMap> = None;
+        let mut cycle_names = background_names.clone();
+        let mut cycle_index = 0usize;
+        let mut loaded_name = String::new();
+        for (index, name) in attempt_names.iter().enumerate() {
+            let path = match resolve_map(content.as_deref(), name) {
+                Ok(path) => path,
+                Err(e) => {
+                    eprintln!("warning: menu background {name}: {e}");
+                    continue;
+                }
+            };
+            match load_map(
+                &path,
+                content.as_deref(),
+                args.no_textures,
+                args.no_sky,
+                args.no_fog,
+                args.no_particles,
+                args.no_sprites,
+                args.stats,
+            ) {
+                Ok(map) => {
+                    eprintln!("menu background: {name} ({})", path.display());
+                    if index < background_names.len() {
+                        cycle_index = index;
+                        cycle_names = background_names.clone();
+                    } else {
+                        cycle_index = 0;
+                        cycle_names = vec![attempt_names[index].clone()];
+                    }
+                    loaded_name = name.clone();
+                    loaded = Some(map);
+                    break;
+                }
+                Err(e) => {
+                    eprintln!("warning: failed to load menu background {name}: {e:#}");
+                }
+            }
+        }
+        let Some(mut loaded) = loaded else {
+            bail!(
+                "failed to load any menu background map; tried: {}",
+                attempt_names.join(", ")
+            );
+        };
+        if args.screenshot.is_some() {
+            return run_menu_screenshot(&args, &mut loaded, content.as_deref(), &loaded_name);
+        }
+        return run_windowed(
+            &args,
+            loaded,
+            content,
+            WindowStartup::Menu {
+                background_names: cycle_names,
+                background_index: cycle_index,
+            },
+        );
+    }
+
+    let map_name = args.map.as_deref().unwrap_or("");
+    let map_path = resolve_map(content.as_deref(), map_name).map_err(|e| anyhow::anyhow!(e))?;
     let mut loaded = load_map(
         &map_path,
         content.as_deref(),
@@ -3084,7 +3824,7 @@ fn run() -> anyhow::Result<()> {
     if args.screenshot.is_some() {
         run_screenshot(&args, &mut loaded, triangles)
     } else {
-        run_windowed(&args, loaded)
+        run_windowed(&args, loaded, content, WindowStartup::Game)
     }
 }
 
