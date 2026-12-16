@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 engine-core.workspace = true
 engine-particles.workspace = true
+engine-ui.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 glam.workspace = true
