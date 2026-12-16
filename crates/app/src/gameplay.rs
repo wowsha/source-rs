@@ -10,17 +10,18 @@
 //! real MDL LOD0 static meshes when the content DB is available, otherwise
 //! coloured placeholder boxes derived from each class's collision hull.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use engine_ai::{
     AiTickInput, AttackKind, DamageInfo, NavGraph, NpcClass, NpcEvent, NpcWorld, PlayerTarget,
     config_for,
 };
-use engine_core::collision::Hull;
+use engine_core::collision::{CollisionQuery, Hull, Trace};
 use engine_core::ids::EntityId;
 use engine_core::scene::TextureData;
 use engine_entities::{
-    EntityEvent, EntityState, EntitySystem, NpcActor, PLAYER_ENTITY, PlayerActor, TickContext,
+    DoorState, EntityEvent, EntityState, EntitySystem, NpcActor, PLAYER_ENTITY, PlayerActor,
+    TickContext,
 };
 use engine_interact::{InteractEvent, Vitals};
 use engine_render::{DynamicModel, DynamicModelFrame, DynamicModelInstance, DynamicModelMesh};
@@ -43,6 +44,199 @@ pub struct PlayerView {
     pub velocity: Vec3,
     pub eye: Vec3,
     pub hull: Hull,
+}
+
+/// Gameplay construction options.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GameplayOptions {
+    /// Skip detected map intro sequences (e.g. d1_trainstation_01's train
+    /// arrival) and leave the player at the map's `info_player_start` with
+    /// controls unlocked from frame zero.
+    pub skip_intro: bool,
+}
+
+/// Exact player start pose (feet origin + Source angles) used by the intro.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IntroPose {
+    pub feet: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+/// Phases of the train-arrival intro vertical slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntroPhase {
+    Inactive,
+    FadeIn,
+    Riding,
+    DoorsOpening,
+    Done,
+}
+
+impl IntroPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Inactive => "inactive",
+            Self::FadeIn => "fade_in",
+            Self::Riding => "riding",
+            Self::DoorsOpening => "doors_opening",
+            Self::Done => "done",
+        }
+    }
+}
+
+/// One axis-aligned dynamic collision box (world space), used for the
+/// stationary train car interior after the intro unlocks player control and
+/// other runtime movers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DynamicBox {
+    pub mins: Vec3,
+    pub maxs: Vec3,
+}
+
+/// Collision query combining the static `CollisionWorld` with a small list
+/// of dynamic axis-aligned boxes (train car floor/walls while exiting).
+pub struct GameplayCollision<'a> {
+    base: &'a CollisionWorld,
+    boxes: &'a [DynamicBox],
+}
+
+impl<'a> GameplayCollision<'a> {
+    pub fn new(base: &'a CollisionWorld, boxes: &'a [DynamicBox]) -> Self {
+        Self { base, boxes }
+    }
+}
+
+impl CollisionQuery for GameplayCollision<'_> {
+    fn sweep(&self, hull: Hull, start: Vec3, end: Vec3) -> Trace {
+        let mut best = self.base.sweep(hull, start, end);
+        if best.startsolid {
+            return best;
+        }
+        for dynamic_box in self.boxes {
+            if let Some((fraction, normal, startsolid)) =
+                sweep_box(hull, start, end, dynamic_box.mins, dynamic_box.maxs)
+            {
+                if startsolid {
+                    return Trace {
+                        fraction: 0.0,
+                        end: start,
+                        normal: Vec3::ZERO,
+                        startsolid: true,
+                        allsolid: false,
+                    };
+                }
+                if fraction < best.fraction {
+                    best = Trace {
+                        fraction,
+                        end: start + (end - start) * fraction,
+                        normal,
+                        startsolid: false,
+                        allsolid: false,
+                    };
+                }
+            }
+        }
+        best
+    }
+
+    fn terrain_height(&self, x: f32, y: f32) -> Option<f32> {
+        self.base.terrain_height_at(x, y)
+    }
+}
+
+/// Swept hull (hull offsets relative to the sweep reference point, matching
+/// `CollisionQuery`) against an axis-aligned box. Returns
+/// `(fraction, normal, startsolid)`. Touching faces are contact, not
+/// startsolid.
+fn sweep_box(
+    hull: Hull,
+    start: Vec3,
+    end: Vec3,
+    mins: Vec3,
+    maxs: Vec3,
+) -> Option<(f32, Vec3, bool)> {
+    let hull_mins = hull.mins.min(hull.maxs);
+    let hull_maxs = hull.mins.max(hull.maxs);
+    // Reference-point range for which the hull overlaps the box.
+    let emin = mins - hull_maxs;
+    let emax = maxs - hull_mins;
+    let eps = 1e-4;
+    let inside_eps = 1e-3;
+    let strictly_inside = (0..3)
+        .all(|axis| start[axis] > emin[axis] + inside_eps && start[axis] < emax[axis] - inside_eps);
+    if strictly_inside {
+        return Some((0.0, Vec3::ZERO, true));
+    }
+    let d = end - start;
+    let mut t_enter = 0.0f32;
+    let mut t_exit = 1.0f32;
+    let mut hit_axis: Option<usize> = None;
+    let mut hit_sign = 0.0f32;
+    for axis in 0..3 {
+        let s = start[axis];
+        let delta = d[axis];
+        let lo = emin[axis];
+        let hi = emax[axis];
+        if delta.abs() < 1e-8 {
+            if s < lo - eps || s > hi + eps {
+                return None;
+            }
+            continue;
+        }
+        let (t_near, t_far, near_sign) = if delta > 0.0 {
+            ((lo - s) / delta, (hi - s) / delta, -1.0)
+        } else {
+            ((hi - s) / delta, (lo - s) / delta, 1.0)
+        };
+        if t_near > t_enter + eps {
+            t_enter = t_near;
+            hit_axis = Some(axis);
+            hit_sign = near_sign;
+        } else if hit_axis.is_none()
+            && t_near >= -eps
+            && t_near <= t_enter + eps
+            && t_far > t_enter + eps
+        {
+            // Entering exactly at the start boundary (resting/touching).
+            hit_axis = Some(axis);
+            hit_sign = near_sign;
+        }
+        if t_far < t_exit {
+            t_exit = t_far;
+        }
+        if t_enter > t_exit + eps {
+            return None;
+        }
+    }
+    if t_exit < -eps || t_enter > 1.0 + eps {
+        return None;
+    }
+    let axis = hit_axis?;
+    let fraction = t_enter.clamp(0.0, 1.0);
+    let mut normal = Vec3::ZERO;
+    normal[axis] = hit_sign;
+    Some((fraction, normal, false))
+}
+
+struct DynamicRenderEntity {
+    entity: EntityId,
+    model: u32,
+}
+
+struct TrainIntro {
+    phase: IntroPhase,
+    time: f32,
+    fade_duration: f32,
+    spawn_pose: IntroPose,
+    train_id: EntityId,
+    local_offset: Vec3,
+    initial_train_yaw: f32,
+    station_relay: EntityId,
+    door_ids: Vec<EntityId>,
+    station_reached: bool,
+    station_reached_time: Option<f32>,
+    unlocked_time: Option<f32>,
 }
 
 /// Console/UI-facing event log entries.
@@ -152,6 +346,13 @@ pub struct GameplaySnapshot {
     pub interact_breakable_brushes: usize,
     pub interact_props_broken: usize,
     pub interact_brushes_broken: usize,
+    pub intro_phase: Option<String>,
+    pub intro_time: f32,
+    pub intro_fade: f32,
+    pub intro_locks_controls: bool,
+    pub intro_spawn: Option<[f32; 3]>,
+    pub dynamic_world_entities: usize,
+    pub dynamic_colliders: usize,
 }
 
 #[allow(dead_code)]
@@ -165,10 +366,11 @@ pub struct Gameplay {
     io_log_lines: usize,
     map_spawn_outputs: usize,
     ai_graph_nodes: usize,
-    // Dynamic-model rendering assets for NPCs.
+    // Dynamic-model rendering assets for NPCs + dynamic world brush/prop entities.
     model_assets: Vec<DynamicModel>,
     placeholder_indices: [u32; 4],
     npc_model_indices: Vec<u32>,
+    dynamic_render_entities: Vec<DynamicRenderEntity>,
     model_instances: Vec<DynamicModelInstance>,
     loaded_real_models: usize,
     placeholder_models_used: usize,
@@ -181,6 +383,11 @@ pub struct Gameplay {
     combat_health: f32,
     combat_armor: f32,
     pending_player_push: Vec3,
+    dynamic_brush_meshes: usize,
+    dynamic_prop_models: usize,
+    intro: Option<TrainIntro>,
+    dynamic_colliders: Vec<DynamicBox>,
+    pending_player_teleport: Option<IntroPose>,
 }
 
 #[allow(dead_code)]
@@ -192,6 +399,16 @@ impl Gameplay {
         map_bytes: &[u8],
         db: Option<&engine_assets::AssetDb>,
         map_name: &str,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_options(map_bytes, db, map_name, GameplayOptions::default())
+    }
+
+    /// Like [`Self::new`] with explicit options (e.g. `skip_intro`).
+    pub fn new_with_options(
+        map_bytes: &[u8],
+        db: Option<&engine_assets::AssetDb>,
+        map_name: &str,
+        options: GameplayOptions,
     ) -> anyhow::Result<Self> {
         let entities = EntitySystem::from_map_bytes(map_bytes)?;
         let mut npc_world = NpcWorld::new();
@@ -345,6 +562,7 @@ impl Gameplay {
             model_assets,
             placeholder_indices,
             npc_model_indices,
+            dynamic_render_entities: Vec::new(),
             model_instances: Vec::new(),
             loaded_real_models,
             placeholder_models_used,
@@ -356,18 +574,319 @@ impl Gameplay {
             combat_health: PLAYER_MAX_HEALTH,
             combat_armor: 0.0,
             pending_player_push: Vec3::ZERO,
+            dynamic_brush_meshes: 0,
+            dynamic_prop_models: 0,
+            intro: None,
+            dynamic_colliders: Vec::new(),
+            pending_player_teleport: None,
         };
         // Spawn-time map logic: logic_auto fires OnNewGame/OnMapSpawn on its
-        // first think (time 0).
+        // first think (time 0). Train path initialization and parent
+        // transforms also run on this first think.
         let empty_ctx = TickContext::default();
         game.entities.tick(0.0, &empty_ctx);
         let empty_world = CollisionWorld::empty();
         game.pump_events(&empty_world);
+
+        // Train-arrival intro vertical slice (d1_trainstation_01): take over
+        // the map's opening script, spawn at Valve's point_teleport
+        // destination inside intro_train_2 and drive the ride through the
+        // map's actual logic_relay/path_track/func_door outputs.
+        game.setup_train_intro(options.skip_intro);
+        game.build_dynamic_world_assets(map_bytes, db);
+        game.rebuild_dynamic_colliders();
+
         eprintln!(
-            "[gameplay] story slice ready: {} map-spawn outputs, graph nodes={}, npcs={}, health={:.0}",
-            game.startup_outputs_fired, game.ai_graph_nodes, npc_count, game.player_health
+            "[gameplay] story slice ready: {} map-spawn outputs, graph nodes={}, npcs={}, health={:.0}, dynamic_world={} ({} brush meshes, {} prop models), intro={}",
+            game.startup_outputs_fired,
+            game.ai_graph_nodes,
+            npc_count,
+            game.player_health,
+            game.dynamic_render_entities.len(),
+            game.dynamic_brush_meshes,
+            game.dynamic_prop_models,
+            game.intro
+                .as_ref()
+                .map_or(IntroPhase::Inactive, |intro| intro.phase)
+                .label(),
         );
         Ok(game)
+    }
+
+    fn setup_train_intro(&mut self, skip_intro: bool) {
+        let teleport_id = self
+            .entities
+            .find_by_name("point_teleport_destination")
+            .into_iter()
+            .find(|id| {
+                self.entities
+                    .entity(*id)
+                    .is_some_and(|e| e.classname == "point_teleport")
+            });
+        let start_train_id = self
+            .entities
+            .find_by_name("logic_start_train")
+            .into_iter()
+            .find(|id| {
+                self.entities
+                    .entity(*id)
+                    .is_some_and(|e| e.classname == "logic_relay")
+            });
+        let train_id = self
+            .entities
+            .find_by_name("intro_train_2")
+            .into_iter()
+            .find(|id| self.entities.track_train_state(*id).is_some());
+        let station_relay = self
+            .entities
+            .find_by_name("relay_train_reached_station")
+            .into_iter()
+            .find(|id| {
+                self.entities
+                    .entity(*id)
+                    .is_some_and(|e| e.classname == "logic_relay")
+            });
+        let door_ids: Vec<EntityId> = self
+            .entities
+            .find_by_name("train_door_2")
+            .into_iter()
+            .filter(|id| {
+                self.entities
+                    .entity(*id)
+                    .is_some_and(|e| matches!(e.state, EntityState::Door(_)))
+            })
+            .collect();
+        let has_trains = self.entities.track_train_entities().len() >= 2;
+        let (Some(teleport_id), Some(start_train_id), Some(train_id), Some(station_relay)) =
+            (teleport_id, start_train_id, train_id, station_relay)
+        else {
+            return;
+        };
+        if !has_trains || door_ids.is_empty() {
+            return;
+        }
+        if skip_intro {
+            // Suppress the map's delayed opening cinematic chain too: with
+            // --skip-intro the player explores directly and the train should
+            // not start/teleport them when the 25s cinematic trigger lands.
+            self.entities.cancel_all_pending();
+            eprintln!("[gameplay] intro: skipped (--skip-intro); spawning at info_player_start");
+            return;
+        }
+        let Some(teleport) = self.entities.entity(teleport_id) else {
+            return;
+        };
+        let spawn_pose = IntroPose {
+            feet: teleport.world_origin,
+            yaw: teleport.angles[1],
+            pitch: teleport.angles[0],
+        };
+        let Some(train) = self.entities.entity(train_id) else {
+            return;
+        };
+        let initial_train_transform = train.transform;
+        let initial_train_yaw = self
+            .entities
+            .track_train_snapshot(train_id)
+            .map(|snap| snap.current_yaw)
+            .unwrap_or(0.0);
+        if initial_train_transform.determinant().abs() < 1e-8 {
+            return;
+        }
+        let local_offset = initial_train_transform
+            .inverse()
+            .transform_point3(spawn_pose.feet);
+        // Suppress the G-man/HL1 opening cinematic relay chain (and any other
+        // delayed spawn-time outputs) that the map's OnNewGame logic queued:
+        // this vertical slice keeps the map-spawn immediate outputs but
+        // starts directly at the playable train-arrival sequence.
+        self.entities.cancel_all_pending();
+        let mut intro = TrainIntro {
+            phase: IntroPhase::FadeIn,
+            time: 0.0,
+            fade_duration: 1.5,
+            spawn_pose,
+            train_id,
+            local_offset,
+            initial_train_yaw,
+            station_relay,
+            door_ids,
+            station_reached: false,
+            station_reached_time: None,
+            unlocked_time: None,
+        };
+        eprintln!(
+            "[gameplay] intro: spawn at Valve point_teleport_destination ({:.2}, {:.2}, {:.2}) yaw {:.1} pitch {:.1} (inside intro_train_2, local offset {:.1},{:.1},{:.1})",
+            spawn_pose.feet.x,
+            spawn_pose.feet.y,
+            spawn_pose.feet.z,
+            spawn_pose.yaw,
+            spawn_pose.pitch,
+            local_offset.x,
+            local_offset.y,
+            local_offset.z,
+        );
+        eprintln!("[gameplay] intro: phase fade_in (controls locked)");
+        // Start the map's own train-arrival logic: teleports the player to
+        // the Valve spawn point (0.1s), starts the train speed schedule
+        // (SetSpeed 0.01 now, 0.6 at +0.6s) and enables the movement hint
+        // timer. Path OnPass outputs drive the braking profile and station
+        // arrival door chain.
+        self.entities
+            .accept_input(start_train_id, "Trigger", "", PLAYER_ENTITY, PLAYER_ENTITY);
+        intro.time = 0.0;
+        self.intro = Some(intro);
+    }
+
+    fn build_dynamic_world_assets(
+        &mut self,
+        map_bytes: &[u8],
+        db: Option<&engine_assets::AssetDb>,
+    ) {
+        let candidates: Vec<(EntityId, String, Option<String>)> = self
+            .entities
+            .entities()
+            .iter()
+            .filter_map(|entity| {
+                let is_train = matches!(entity.state, EntityState::TrackTrain(_));
+                let is_hinged = matches!(entity.state, EntityState::HingedBox(_));
+                let has_train_ancestor = self
+                    .entities
+                    .has_ancestor_with_class(entity.id, "func_tracktrain");
+                let is_model = entity
+                    .model
+                    .as_deref()
+                    .is_some_and(|m| m.trim().starts_with('*'));
+                let take = is_train
+                    || is_hinged
+                    || (has_train_ancestor && is_model)
+                    || (entity.classname == "prop_dynamic" && has_train_ancestor);
+                if !take {
+                    return None;
+                }
+                Some((entity.id, entity.classname.clone(), entity.model.clone()))
+            })
+            .collect();
+        let mut brush_cache: HashMap<usize, Option<u32>> = HashMap::new();
+        let mut prop_cache: HashMap<String, Option<u32>> = HashMap::new();
+        for (entity_id, _classname, model) in candidates {
+            let Some(model) = model else {
+                continue;
+            };
+            let model = model.trim();
+            if let Some(index_str) = model.strip_prefix('*') {
+                let Ok(model_index) = index_str.trim().parse::<usize>() else {
+                    continue;
+                };
+                let asset = *brush_cache.entry(model_index).or_insert_with(|| {
+                    let chunks = engine_world::build_brush_model_meshes(map_bytes, model_index)
+                        .unwrap_or_else(|e| {
+                            eprintln!(
+                                "[gameplay] warning: failed to build dynamic brush mesh *{model_index}: {e}"
+                            );
+                            Vec::new()
+                        });
+                    if chunks.is_empty() {
+                        return None;
+                    }
+                    // Brush-entity faces carry VRAD-baked synthetic material
+                    // names (`maps/<map>/<base>_x_y_z`); retarget them to the
+                    // base material (same rule as `wire_textures`) and merge
+                    // per material before resolving textures, otherwise each
+                    // face would be a separate untextured pastel chunk.
+                    let mut by_material: BTreeMap<String, DynamicModelMesh> = BTreeMap::new();
+                    for chunk in chunks {
+                        let raw_material =
+                            chunk.material.clone().unwrap_or_else(|| "tool".into());
+                        let material = match crate::synthetic_base_material(&raw_material) {
+                            Some(base) => base.to_string(),
+                            None => raw_material,
+                        };
+                        if let Some(existing) = by_material.get_mut(&material) {
+                            let base = existing.positions.len() as u32;
+                            existing.positions.extend_from_slice(&chunk.positions);
+                            existing.normals.extend_from_slice(&chunk.normals);
+                            existing.uv.extend_from_slice(&chunk.uv);
+                            existing
+                                .indices
+                                .extend(chunk.indices.into_iter().map(|i| base + i));
+                        } else {
+                            by_material.insert(
+                                material.clone(),
+                                DynamicModelMesh {
+                                    material,
+                                    positions: chunk.positions,
+                                    normals: chunk.normals,
+                                    uv: chunk.uv,
+                                    indices: chunk.indices,
+                                    texture: None,
+                                    color: chunk.color,
+                                },
+                            );
+                        }
+                    }
+                    let meshes: Vec<DynamicModelMesh> = by_material
+                        .into_values()
+                        .map(|mut mesh| {
+                            let texture = db.and_then(|db| {
+                                db.texture_data(&mesh.material).ok().flatten()
+                            });
+                            if texture.is_some() {
+                                mesh.color = [1.0, 1.0, 1.0];
+                            }
+                            mesh.texture = texture;
+                            mesh
+                        })
+                        .collect();
+                    if meshes.is_empty() {
+                        return None;
+                    }
+                    let index = self.model_assets.len() as u32;
+                    self.model_assets.push(DynamicModel {
+                        key: format!("brush:{model_index}"),
+                        revision: 1,
+                        meshes,
+                    });
+                    self.dynamic_brush_meshes += 1;
+                    Some(index)
+                });
+                if let Some(model_asset) = asset {
+                    self.dynamic_render_entities.push(DynamicRenderEntity {
+                        entity: entity_id,
+                        model: model_asset,
+                    });
+                }
+            } else if self
+                .entities
+                .entity(entity_id)
+                .is_some_and(|e| e.classname == "prop_dynamic")
+            {
+                let key = normalize_model_key(model);
+                let asset = *prop_cache.entry(key).or_insert_with(|| {
+                    let built = db.and_then(|db| build_real_model(db, model));
+                    match built {
+                        Some(model) => {
+                            let index = self.model_assets.len() as u32;
+                            self.model_assets.push(model);
+                            self.dynamic_prop_models += 1;
+                            Some(index)
+                        }
+                        None => {
+                            eprintln!(
+                                "[gameplay] warning: dynamic prop model '{model}' unavailable; skipping child render"
+                            );
+                            None
+                        }
+                    }
+                });
+                if let Some(model_asset) = asset {
+                    self.dynamic_render_entities.push(DynamicRenderEntity {
+                        entity: entity_id,
+                        model: model_asset,
+                    });
+                }
+            }
+        }
     }
 
     pub fn time(&self) -> f32 {
@@ -456,12 +975,94 @@ impl Gameplay {
         self.placeholder_models_used
     }
 
+    /// Whether a map intro sequence (d1_trainstation_01 train arrival) is
+    /// active for this gameplay session.
+    pub fn intro_active(&self) -> bool {
+        self.intro.is_some()
+    }
+
+    pub fn intro_phase(&self) -> IntroPhase {
+        self.intro
+            .as_ref()
+            .map_or(IntroPhase::Inactive, |intro| intro.phase)
+    }
+
+    /// Controls are locked during the fade-in, train ride and door opening;
+    /// they unlock when the train has stopped and its doors are fully open.
+    pub fn intro_locks_controls(&self) -> bool {
+        self.intro
+            .as_ref()
+            .is_some_and(|intro| intro.phase != IntroPhase::Done)
+    }
+
+    /// Current fade overlay alpha (1 = black, 0 = clear).
+    pub fn intro_fade(&self) -> f32 {
+        let Some(intro) = &self.intro else {
+            return 0.0;
+        };
+        if intro.phase == IntroPhase::FadeIn && intro.fade_duration > 0.0 {
+            (1.0 - intro.time / intro.fade_duration).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn intro_time(&self) -> f32 {
+        self.intro.as_ref().map_or(0.0, |intro| intro.time)
+    }
+
+    /// Valve's exact spawn pose (feet origin + Source yaw/pitch) inside the
+    /// train (`point_teleport_destination`), available while the intro is
+    /// active.
+    pub fn intro_spawn_pose(&self) -> Option<IntroPose> {
+        self.intro.as_ref().map(|intro| intro.spawn_pose)
+    }
+
+    /// Live intro player pose: the Valve spawn point attached to
+    /// `intro_train_2`'s current transform (rotates/translates with the car).
+    pub fn intro_player_pose(&self) -> Option<IntroPose> {
+        let intro = self.intro.as_ref()?;
+        if self.entities.time() <= 0.0 {
+            return Some(intro.spawn_pose);
+        }
+        let Some(train) = self.entities.entity(intro.train_id) else {
+            return Some(intro.spawn_pose);
+        };
+        let feet = train.transform.transform_point3(intro.local_offset);
+        let current_yaw = self
+            .entities
+            .track_train_snapshot(intro.train_id)
+            .map(|snap| snap.current_yaw)
+            .unwrap_or(intro.initial_train_yaw);
+        let yaw = normalize_yaw(intro.spawn_pose.yaw + (current_yaw - intro.initial_train_yaw));
+        Some(IntroPose {
+            feet,
+            yaw,
+            pitch: intro.spawn_pose.pitch,
+        })
+    }
+
+    /// World-space dynamic collision boxes (stationary train car interior
+    /// after the intro doors open).
+    pub fn dynamic_colliders(&self) -> &[DynamicBox] {
+        &self.dynamic_colliders
+    }
+
+    /// A pending `point_teleport` request that should move the player
+    /// controller (outside the intro sequence).
+    pub fn take_pending_player_teleport(&mut self) -> Option<IntroPose> {
+        self.pending_player_teleport.take()
+    }
+
     /// Advance the gameplay simulation by one fixed step. Callers should
     /// use a fixed dt (the app uses 1/120s matching the player controller).
     pub fn step(&mut self, dt: f32, player: PlayerView, collision: &CollisionWorld) {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
+        // Player pushing through a hinged prop (the turnstile) applies an
+        // angular impulse before movers integrate this step.
+        self.apply_turnstile_forces(&player, dt);
         let player_actor = PlayerActor {
             position: player.position,
             hull: player.hull,
@@ -484,6 +1085,8 @@ impl Gameplay {
         };
         self.entities.tick(dt, &ctx);
         self.pump_events(collision);
+        self.advance_intro(dt);
+        self.rebuild_dynamic_colliders();
 
         let input = AiTickInput {
             player: Some(PlayerTarget {
@@ -633,6 +1236,144 @@ impl Gameplay {
         }
     }
 
+    fn apply_turnstile_forces(&mut self, player: &PlayerView, dt: f32) {
+        let ids = self.entities.hinged_box_entities();
+        for id in ids {
+            let Some(snapshot) = self.entities.hinged_box_snapshot(id) else {
+                continue;
+            };
+            // Horizontal radius = bar sweep (~57 for model *61) + player half
+            // width + a small approach margin.
+            let pivot = snapshot.pivot;
+            let dx = player.position.x - pivot.x;
+            let dy = player.position.y - pivot.y;
+            let r2 = dx * dx + dy * dy;
+            if r2 > 85.0 * 85.0 {
+                continue;
+            }
+            let (box_mins, box_maxs) =
+                transform_aabb(snapshot.transform, snapshot.local_mins, snapshot.local_maxs);
+            let player_top = player.position.z + player.hull.maxs.max(player.hull.mins).z;
+            if player_top < box_mins.z || player.position.z > box_maxs.z {
+                continue;
+            }
+            let vx = player.velocity.x;
+            let vy = player.velocity.y;
+            let speed = (vx * vx + vy * vy).sqrt();
+            if speed < 4.0 {
+                continue;
+            }
+            // Player angular velocity around the vertical axle (CCW +Z).
+            let cross = dx * vy - dy * vx;
+            let player_omega = cross / r2.max(625.0);
+            let target = (player_omega * 2.2).clamp(-10.0, 10.0);
+            let gain = (dt * 16.0).clamp(0.0, 1.0);
+            let impulse = (target - snapshot.angular_velocity) * gain;
+            self.entities.apply_hinge_angular_impulse(id, impulse);
+        }
+    }
+
+    fn advance_intro(&mut self, dt: f32) {
+        let mut logs: Vec<String> = Vec::new();
+        if let Some(intro) = self.intro.as_mut() {
+            intro.time += dt;
+            let time = intro.time;
+            if intro.phase == IntroPhase::FadeIn && time >= intro.fade_duration {
+                intro.phase = IntroPhase::Riding;
+                logs.push(format!("fade-in complete, riding train at t={time:.2}"));
+            }
+            if intro.station_reached
+                && !matches!(intro.phase, IntroPhase::DoorsOpening | IntroPhase::Done)
+            {
+                intro.phase = IntroPhase::DoorsOpening;
+                intro.station_reached_time = Some(time);
+                logs.push(format!(
+                    "phase doors_opening: station reached at t={time:.2}, doors opening (controls locked)"
+                ));
+            }
+            if intro.phase == IntroPhase::DoorsOpening {
+                let doors_open = intro.door_ids.iter().all(|id| {
+                    matches!(
+                        self.entities.entity(*id).map(|e| &e.state),
+                        Some(EntityState::Door(door))
+                            if door.state == DoorState::Open && door.open_amount >= 0.99
+                    )
+                });
+                let trains_stopped = ["intro_train_1", "intro_train_2", "intro_train_3"]
+                    .iter()
+                    .all(|name| self.entities.all_named_trains_stopped(name));
+                if doors_open && trains_stopped {
+                    intro.phase = IntroPhase::Done;
+                    intro.unlocked_time = Some(time);
+                    logs.push(format!(
+                        "phase done: train doors open, control unlocked at t={time:.2}"
+                    ));
+                }
+            }
+        }
+        for line in logs {
+            eprintln!("[gameplay] intro: {line}");
+        }
+    }
+
+    fn rebuild_dynamic_colliders(&mut self) {
+        self.dynamic_colliders.clear();
+        let Some(intro) = self.intro.as_ref() else {
+            return;
+        };
+        if intro.phase != IntroPhase::Done {
+            return;
+        }
+        let Some(train) = self.entities.entity(intro.train_id) else {
+            return;
+        };
+        let Some((local_mins, local_maxs)) = train.model_bounds else {
+            return;
+        };
+        let transform = train.transform;
+        let floor_top = intro.local_offset.z;
+        let wall_top = floor_top + 100.0;
+        let door_half = 56.0f32;
+        let wall = 4.0f32;
+        let slabs: [(Vec3, Vec3); 6] = [
+            // Floor slab (top at the Valve spawn feet height).
+            (
+                Vec3::new(local_mins.x, local_mins.y, floor_top - 8.0),
+                Vec3::new(local_maxs.x, local_maxs.y, floor_top),
+            ),
+            // North wall (solid side).
+            (
+                Vec3::new(local_mins.x, local_maxs.y - wall, floor_top),
+                Vec3::new(local_maxs.x, local_maxs.y, wall_top),
+            ),
+            // South wall left/right of the door opening.
+            (
+                Vec3::new(local_mins.x, local_mins.y, floor_top),
+                Vec3::new(-door_half, local_mins.y + wall, wall_top),
+            ),
+            (
+                Vec3::new(door_half, local_mins.y, floor_top),
+                Vec3::new(local_maxs.x, local_mins.y + wall, wall_top),
+            ),
+            // End walls.
+            (
+                Vec3::new(local_mins.x, local_mins.y, floor_top),
+                Vec3::new(local_mins.x + wall, local_maxs.y, wall_top),
+            ),
+            (
+                Vec3::new(local_maxs.x - wall, local_mins.y, floor_top),
+                Vec3::new(local_maxs.x, local_maxs.y, wall_top),
+            ),
+        ];
+        for (mins, maxs) in slabs {
+            let (world_mins, world_maxs) = transform_aabb(transform, mins, maxs);
+            self.dynamic_colliders.push(DynamicBox {
+                mins: world_mins,
+                maxs: world_maxs,
+            });
+        }
+    }
+
     /// Process queued entity + NPC events, applying damage and forwarding
     /// NPC outputs (`OnDeath`) into the entity system, until both queues are
     /// drained (bounded to avoid cascading output loops).
@@ -713,6 +1454,18 @@ impl Gameplay {
                 let caller_name = self.entity_display_name(caller);
                 if output == "OnMapSpawn" || output == "OnNewGame" {
                     self.startup_outputs_fired += 1;
+                }
+                if let Some(intro) = self.intro.as_mut() {
+                    if caller == intro.station_relay
+                        && output == "OnTrigger"
+                        && !intro.station_reached
+                    {
+                        intro.station_reached = true;
+                        eprintln!(
+                            "[gameplay] intro: station relay fired at t={:.2} (train arrived)",
+                            intro.time
+                        );
+                    }
                 }
                 let is_map_spawn = output == "OnMapSpawn" || output == "OnNewGame";
                 if self.io_log_lines < MAX_IO_LOG_LINES || is_map_spawn && self.io_log_lines < 60 {
@@ -832,6 +1585,29 @@ impl Gameplay {
                         }
                     }
                     _ => {}
+                }
+            }
+            EntityEvent::TeleportPlayer {
+                position,
+                yaw_deg,
+                pitch_deg,
+                source,
+            } => {
+                let pose = IntroPose {
+                    feet: position,
+                    yaw: yaw_deg,
+                    pitch: pitch_deg,
+                };
+                if self.intro.is_some() {
+                    // logic_start_train teleports the player to the same
+                    // Valve spawn point we attached to the train at t=0.
+                    eprintln!(
+                        "[gameplay] intro: map teleport -> ({:.1}, {:.1}, {:.1}) yaw {:.1} (already attached to train)",
+                        position.x, position.y, position.z, yaw_deg
+                    );
+                } else {
+                    let _ = source;
+                    self.pending_player_teleport = Some(pose);
                 }
             }
             EntityEvent::PlayerInput { input, param } => {
@@ -958,6 +1734,7 @@ impl Gameplay {
         DynamicModelFrame {
             models: &self.model_assets,
             instances: &self.model_instances,
+            fade: self.intro_fade(),
         }
     }
 
@@ -969,6 +1746,7 @@ impl Gameplay {
         DynamicModelFrame {
             models: &self.model_assets,
             instances: &self.model_instances,
+            fade: self.intro_fade(),
         }
     }
 
@@ -995,6 +1773,19 @@ impl Gameplay {
         }
         if include_interact && let Some(runtime) = &self.interact {
             runtime.append_instances(&mut self.model_instances);
+        }
+        // Dynamic world entities (train cars/doors, interior props, turnstile)
+        // rendered from their live entity transforms.
+        let dynamic_entities = &self.dynamic_render_entities;
+        let entities = &self.entities;
+        for dynamic_entity in dynamic_entities {
+            if let Some(entity) = entities.entity(dynamic_entity.entity) {
+                self.model_instances.push(DynamicModelInstance {
+                    model: dynamic_entity.model,
+                    transform: entity.transform,
+                    tint: [1.0, 1.0, 1.0],
+                });
+            }
         }
     }
 
@@ -1051,6 +1842,19 @@ impl Gameplay {
             interact_breakable_brushes: interact_summary.breakable_brushes,
             interact_props_broken: interact_summary.props_broken,
             interact_brushes_broken: interact_summary.breakable_brushes_broken,
+            intro_phase: self
+                .intro
+                .as_ref()
+                .map(|intro| intro.phase.label().to_string()),
+            intro_time: self.intro_time(),
+            intro_fade: self.intro_fade(),
+            intro_locks_controls: self.intro_locks_controls(),
+            intro_spawn: self
+                .intro
+                .as_ref()
+                .map(|intro| intro.spawn_pose.feet.to_array()),
+            dynamic_world_entities: self.dynamic_render_entities.len(),
+            dynamic_colliders: self.dynamic_colliders.len(),
         }
     }
 
@@ -1058,7 +1862,7 @@ impl Gameplay {
     pub fn snapshot_line(&self) -> String {
         let snap = self.snapshot();
         format!(
-            "[gameplay] t={:.2} hp={:.0} alive={} ents={} triggers={} doors={} npcs={}/{} graph_nodes={} map_spawn_outputs={} events={} props={}/{} pickups={} stations={} broken={} objective={:?}",
+            "[gameplay] t={:.2} hp={:.0} alive={} ents={} triggers={} doors={} npcs={}/{} graph_nodes={} map_spawn_outputs={} events={} props={}/{} pickups={} stations={} broken={} intro={} intro_t={:.2} fade={:.2} controls_locked={} dyn_world={} dyn_colliders={} objective={:?}",
             snap.time,
             snap.player_health,
             snap.player_alive,
@@ -1075,7 +1879,13 @@ impl Gameplay {
             snap.interact_pickups_alive,
             snap.interact_stations,
             snap.interact_props_broken + snap.interact_brushes_broken,
-            snap.objective
+            snap.intro_phase.as_deref().unwrap_or("inactive"),
+            snap.intro_time,
+            snap.intro_fade,
+            snap.intro_locks_controls,
+            snap.dynamic_world_entities,
+            snap.dynamic_colliders,
+            snap.objective,
         )
     }
 
@@ -1131,6 +1941,33 @@ impl Gameplay {
         }
         out
     }
+}
+
+fn normalize_yaw(yaw: f32) -> f32 {
+    if !yaw.is_finite() {
+        return 0.0;
+    }
+    let mut yaw = (yaw + 180.0).rem_euclid(360.0) - 180.0;
+    if yaw <= -180.0 {
+        yaw += 360.0;
+    }
+    yaw
+}
+
+/// World-space AABB of a local-space box transformed by `transform`.
+fn transform_aabb(transform: Mat4, mins: Vec3, maxs: Vec3) -> (Vec3, Vec3) {
+    let mut world_min = Vec3::splat(f32::INFINITY);
+    let mut world_max = Vec3::splat(f32::NEG_INFINITY);
+    for &x in &[mins.x, maxs.x] {
+        for &y in &[mins.y, maxs.y] {
+            for &z in &[mins.z, maxs.z] {
+                let p = transform.transform_point3(Vec3::new(x, y, z));
+                world_min = world_min.min(p);
+                world_max = world_max.max(p);
+            }
+        }
+    }
+    (world_min, world_max)
 }
 
 fn all_classes() -> [NpcClass; 4] {
@@ -1383,6 +2220,631 @@ mod tests {
             return None;
         }
         engine_assets::AssetDb::open(&root).ok()
+    }
+
+    fn id_by_name(system: &EntitySystem, name: &str) -> EntityId {
+        system
+            .find_by_name(name)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("missing entity {name}"))
+    }
+
+    fn intro_view(pose: IntroPose) -> PlayerView {
+        PlayerView {
+            position: pose.feet,
+            velocity: Vec3::ZERO,
+            eye: pose.feet + Vec3::Z * 64.0,
+            hull: FEET_HULL,
+        }
+    }
+
+    fn train_door_2_states(gameplay: &Gameplay) -> Vec<(DoorState, f32)> {
+        gameplay
+            .entities()
+            .entities()
+            .iter()
+            .filter(|e| e.targetname.eq_ignore_ascii_case("train_door_2"))
+            .filter_map(|e| match &e.state {
+                EntityState::Door(d) => Some((d.state, d.open_amount)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn real_map_trainstation_01_dynamic_brush_meshes_resolve_textures() {
+        let Some((_path, bytes)) = load_map_bytes("d1_trainstation_01") else {
+            eprintln!("HL2_DIR unset: skipping dynamic brush texture test");
+            return;
+        };
+        let Some(db) = open_db() else {
+            eprintln!("HL2_DIR unavailable: skipping dynamic brush texture test");
+            return;
+        };
+        let gameplay = Gameplay::new_with_options(
+            &bytes,
+            Some(&db),
+            "d1_trainstation_01",
+            GameplayOptions { skip_intro: true },
+        )
+        .expect("gameplay");
+        for key in ["brush:61", "brush:28", "brush:71"] {
+            let model = gameplay
+                .model_assets
+                .iter()
+                .find(|model| model.key == key)
+                .unwrap_or_else(|| panic!("missing dynamic brush model {key}"));
+            assert!(!model.meshes.is_empty(), "{key} should have meshes");
+            let untextured: Vec<&str> = model
+                .meshes
+                .iter()
+                .filter(|mesh| mesh.texture.is_none())
+                .map(|mesh| mesh.material.as_str())
+                .collect();
+            assert!(
+                untextured.is_empty(),
+                "{key} has untextured dynamic brush materials: {untextured:?}"
+            );
+            assert!(
+                model
+                    .meshes
+                    .iter()
+                    .all(|mesh| !mesh.material.starts_with("maps/")),
+                "{key} materials should be retargeted off synthetic VRAD names"
+            );
+        }
+    }
+
+    #[test]
+    fn real_map_trainstation_01_intro_spawn_and_timeline() {
+        let Some((_path, bytes)) = load_map_bytes("d1_trainstation_01") else {
+            eprintln!("HL2_DIR unset: skipping intro timeline test");
+            return;
+        };
+        let mut gameplay = Gameplay::new(&bytes, None, "d1_trainstation_01").expect("gameplay");
+        assert!(gameplay.intro_active());
+        assert_eq!(gameplay.intro_phase(), IntroPhase::FadeIn);
+        assert!(gameplay.intro_locks_controls());
+        assert!(gameplay.intro_fade() > 0.999);
+
+        // Valve's intended spawn: point_teleport_destination inside
+        // intro_train_2, exact origin/angles (no nudge).
+        let spawn = gameplay.intro_spawn_pose().expect("intro spawn pose");
+        assert!(
+            (spawn.feet - Vec3::new(-9419.0, -2483.0, 22.0)).length() < 1e-4,
+            "spawn feet {:?}",
+            spawn.feet
+        );
+        assert!((spawn.yaw - 15.0).abs() < 1e-4, "spawn yaw {}", spawn.yaw);
+        assert!(spawn.pitch.abs() < 1e-4, "spawn pitch {}", spawn.pitch);
+        let pose0 = gameplay.intro_player_pose().expect("pose");
+        assert!((pose0.feet - spawn.feet).length() < 1e-4);
+        assert!((pose0.yaw - spawn.yaw).abs() < 1e-4);
+
+        // Dynamic brush world entities are prepared for the dynamic render
+        // pass and the fade overlay starts fully black.
+        let snap0 = gameplay.snapshot();
+        assert!(
+            snap0.dynamic_world_entities >= 5,
+            "dynamic_world_entities={}",
+            snap0.dynamic_world_entities
+        );
+        let frame = gameplay.dynamic_frame();
+        assert!(
+            (frame.fade - 1.0).abs() < 1e-3,
+            "initial frame fade={}",
+            frame.fade
+        );
+        assert!(frame.instances.len() >= snap0.dynamic_world_entities);
+
+        let collision = CollisionWorld::empty();
+        let dt = 1.0 / 120.0;
+        let mut last_fade = 1.0f32;
+        let mut fade_monotonic = true;
+        let mut locked_before_done = true;
+        let mut riding_time = None;
+        let mut ride_start = None;
+        let mut moved_on_ride = false;
+        let mut saw_doors_opening = false;
+        let mut saw_door_partial = false;
+        let mut done_time = None;
+        for step in 1..=(120 * 40) {
+            let t = step as f32 * dt;
+            let phase_before = gameplay.intro_phase();
+            if phase_before != IntroPhase::Done && !gameplay.intro_locks_controls() {
+                locked_before_done = false;
+            }
+            if phase_before == IntroPhase::FadeIn {
+                let fade = gameplay.intro_fade();
+                if fade > last_fade + 1e-5 {
+                    fade_monotonic = false;
+                }
+                last_fade = fade;
+            }
+            let pose = gameplay.intro_player_pose().expect("pose");
+            gameplay.step(dt, intro_view(pose), &collision);
+            let phase = gameplay.intro_phase();
+            if phase == IntroPhase::Riding && riding_time.is_none() {
+                riding_time = Some(t);
+                assert_eq!(
+                    gameplay.intro_fade(),
+                    0.0,
+                    "fade-in must complete on entering Riding"
+                );
+                ride_start = gameplay.intro_player_pose().map(|p| p.feet);
+            }
+            if phase == IntroPhase::Riding {
+                if let (Some(start), Some(now)) =
+                    (ride_start, gameplay.intro_player_pose().map(|p| p.feet))
+                {
+                    let moved = (now.truncate() - start.truncate()).length();
+                    if moved > 150.0 {
+                        moved_on_ride = true;
+                    }
+                }
+            }
+            if phase == IntroPhase::DoorsOpening {
+                saw_doors_opening = true;
+                assert!(
+                    gameplay.intro_locks_controls(),
+                    "controls stay locked while doors open"
+                );
+                if train_door_2_states(&gameplay)
+                    .iter()
+                    .any(|(_, amount)| *amount > 0.05 && *amount < 0.95)
+                {
+                    saw_door_partial = true;
+                }
+            }
+            if phase == IntroPhase::Done {
+                done_time = Some(t);
+                break;
+            }
+        }
+        assert!(
+            fade_monotonic,
+            "fade-in alpha should decrease monotonically"
+        );
+        let riding_time = riding_time.expect("intro should reach Riding");
+        assert!(
+            riding_time > 1.2 && riding_time < 1.8,
+            "fade-in duration expected ~1.5s, got {riding_time}"
+        );
+        assert!(moved_on_ride, "train must carry the player during Riding");
+        assert!(saw_doors_opening, "intro should open the train doors");
+        assert!(saw_door_partial, "doors should animate while opening");
+        let done_time = done_time.expect("intro should finish within 40s");
+        assert!(
+            done_time > 29.0 && done_time < 36.0,
+            "unlock time expected around 33.3s, got {done_time}"
+        );
+        assert!(locked_before_done);
+
+        assert_eq!(gameplay.intro_phase(), IntroPhase::Done);
+        assert!(!gameplay.intro_locks_controls());
+        assert_eq!(gameplay.intro_fade(), 0.0);
+        assert_eq!(gameplay.dynamic_colliders().len(), 6);
+        let done_pose = gameplay.intro_player_pose().expect("final pose");
+        assert!(
+            (done_pose.feet - Vec3::new(-5518.63, -1852.97, 22.0)).length() < 1.5,
+            "final intro pose {:?}",
+            done_pose.feet
+        );
+        assert!(
+            (done_pose.yaw - (-3.934)).abs() < 0.2,
+            "attached player yaw should follow the car's final straight heading: {}",
+            done_pose.yaw
+        );
+        assert_eq!(done_pose.pitch, 0.0);
+
+        // Doors are fully open and all three intro cars are stopped at the
+        // station platform.
+        let doors = train_door_2_states(&gameplay);
+        assert_eq!(doors.len(), 2);
+        for (state, amount) in doors {
+            assert_eq!(state, DoorState::Open);
+            assert!(amount >= 0.99, "door open_amount={amount}");
+        }
+        for name in ["intro_train_1", "intro_train_2", "intro_train_3"] {
+            let id = id_by_name(gameplay.entities(), name);
+            let snap = gameplay
+                .entities()
+                .track_train_snapshot(id)
+                .unwrap_or_else(|| panic!("{name} snapshot"));
+            assert!(snap.initialized);
+            assert!(snap.speed.abs() < 1e-4, "{name} speed={}", snap.speed);
+        }
+        let train2 = gameplay
+            .entities()
+            .track_train_snapshot(id_by_name(gameplay.entities(), "intro_train_2"))
+            .unwrap();
+        assert!(
+            (train2.current_origin - Vec3::new(-5353.0, -1856.0, -31.0)).length() < 3.0,
+            "intro_train_2 final stop {:?}",
+            train2.current_origin
+        );
+        let relay = id_by_name(gameplay.entities(), "relay_train_reached_station");
+        assert!(gameplay.event_log().iter().any(|e| matches!(
+            e,
+            GameplayEvent::EntityOutput { caller, output, .. }
+                if *caller == relay && output == "OnTrigger"
+        )));
+
+        let snap = gameplay.snapshot();
+        assert_eq!(snap.intro_phase.as_deref(), Some("done"));
+        assert!(!snap.intro_locks_controls);
+        assert_eq!(snap.intro_spawn, Some([-9419.0, -2483.0, 22.0]));
+        assert!(gameplay.snapshot_line().contains("intro=done"));
+        assert!(gameplay.snapshot_line().contains("controls_locked=false"));
+
+        // --skip-intro: no intro, controls free, train stays parked and no
+        // delayed cinematic trigger teleports/starts it later.
+        let mut skipped = Gameplay::new_with_options(
+            &bytes,
+            None,
+            "d1_trainstation_01",
+            GameplayOptions { skip_intro: true },
+        )
+        .expect("skip-intro gameplay");
+        assert!(!skipped.intro_active());
+        assert_eq!(skipped.intro_phase(), IntroPhase::Inactive);
+        assert!(!skipped.intro_locks_controls());
+        assert_eq!(skipped.intro_fade(), 0.0);
+        assert!(skipped.intro_spawn_pose().is_none());
+        assert!(skipped.intro_player_pose().is_none());
+        assert!(skipped.dynamic_colliders().is_empty());
+        let train_id = id_by_name(skipped.entities(), "intro_train_2");
+        let far = player_view_at(Vec3::new(100000.0, 100000.0, 100000.0));
+        for _ in 0..(120 * 26) {
+            skipped.step(1.0 / 60.0, far, &collision);
+        }
+        let train = skipped
+            .entities()
+            .track_train_snapshot(train_id)
+            .expect("train snapshot");
+        assert!(train.speed.abs() < 1e-6);
+        assert!(
+            (train.current_origin - Vec3::new(-9261.0, -2432.0, -31.0)).length() < 1e-3,
+            "skip-intro train must stay parked at path_0: {:?}",
+            train.current_origin
+        );
+    }
+
+    #[test]
+    fn real_map_trainstation_01_intro_unlocks_and_player_exits_train_car() {
+        use engine_player::{MoveInput, PlayerController};
+
+        let Some((_path, bytes)) = load_map_bytes("d1_trainstation_01") else {
+            eprintln!("HL2_DIR unset: skipping intro exit test");
+            return;
+        };
+        let skip = engine_world::dynamic_brush_model_indices_from_bytes(&bytes).unwrap();
+        assert!(skip.contains(&61) && skip.contains(&28));
+        let collision = CollisionWorld::from_bytes_excluding(&bytes, &skip).unwrap();
+        let mut gameplay = Gameplay::new(&bytes, None, "d1_trainstation_01").expect("gameplay");
+        let dt = 1.0 / 120.0;
+        let mut player = PlayerController::new(Vec3::ZERO);
+        // Locked intro: the player is carried at Valve's pose attached to the
+        // train; dynamic colliders are not active until the doors open.
+        let mut locked_frames = 0usize;
+        for _ in 0..(120 * 36) {
+            let pose = gameplay.intro_player_pose().expect("pose");
+            if gameplay.intro_locks_controls() {
+                locked_frames += 1;
+                assert!(gameplay.dynamic_colliders().is_empty());
+                player.state.position = pose.feet;
+                player.state.velocity = Vec3::ZERO;
+            }
+            gameplay.step(dt, intro_view(pose), &collision);
+            if gameplay.intro_phase() == IntroPhase::Done {
+                break;
+            }
+        }
+        assert!(locked_frames > 120 * 30);
+        assert_eq!(gameplay.intro_phase(), IntroPhase::Done);
+        assert_eq!(gameplay.dynamic_colliders().len(), 6);
+        let spawn_pose = gameplay.intro_player_pose().expect("final pose");
+        assert!(
+            spawn_pose.feet.y > -1920.0 && spawn_pose.feet.y < -1792.0,
+            "final pose should still be inside intro_train_2: {:?}",
+            spawn_pose.feet
+        );
+
+        // World-space dynamic boxes should block the car's solid north wall
+        // once the player has control.
+        player.state.position = spawn_pose.feet;
+        player.state.velocity = Vec3::ZERO;
+        player.state.on_ground = true;
+        player.yaw = 90.0; // +Y (north wall / window side)
+        player.pitch = 0.0;
+        for _ in 0..60 {
+            let input = MoveInput {
+                forward: 1.0,
+                ..Default::default()
+            };
+            let world = GameplayCollision::new(&collision, gameplay.dynamic_colliders());
+            player.step(&input, dt, &world);
+        }
+        assert!(
+            player.state.position.y < -1805.0,
+            "north car wall should block: {:?}",
+            player.state.position
+        );
+        assert!(
+            (player.state.position.z - 22.0).abs() < 0.2,
+            "player should stand on the car floor: {:?}",
+            player.state.position
+        );
+
+        // Exit script: east to the doorway centre, south through the open
+        // door onto the boarding platform, east down the ramp to the station
+        // floor, then south into the station interior.
+        player.state.position = spawn_pose.feet;
+        player.state.velocity = Vec3::ZERO;
+        player.state.on_ground = true;
+        player.yaw = 0.0;
+        player.pitch = 0.0;
+        let mut stage = 0;
+        let mut doorway_pos = None;
+        let mut platform_pos = None;
+        let mut ramp_bottom_pos = None;
+        let mut reached_station = false;
+        for _ in 0..(120 * 10) {
+            if stage == 0 && player.state.position.x >= -5360.0 {
+                stage = 1;
+                player.yaw = -90.0; // south
+                player.state.velocity = Vec3::ZERO;
+                doorway_pos = Some(player.state.position);
+            } else if stage == 1 && player.state.position.y <= -1955.0 {
+                stage = 2;
+                player.yaw = 0.0; // east
+                player.state.velocity = Vec3::ZERO;
+                platform_pos = Some(player.state.position);
+            } else if stage == 2 && player.state.position.x >= -5210.0 {
+                stage = 3;
+                player.yaw = -90.0; // south into station
+                player.state.velocity = Vec3::ZERO;
+                ramp_bottom_pos = Some(player.state.position);
+            } else if stage == 3 && player.state.position.y <= -2050.0 {
+                reached_station = true;
+                break;
+            }
+            let input = MoveInput {
+                forward: 1.0,
+                ..Default::default()
+            };
+            let world = GameplayCollision::new(&collision, gameplay.dynamic_colliders());
+            player.step(&input, dt, &world);
+            let view = PlayerView {
+                position: player.state.position,
+                velocity: player.state.velocity,
+                eye: player.state.position + Vec3::Z * 64.0,
+                hull: FEET_HULL,
+            };
+            gameplay.step(dt, view, &collision);
+        }
+        let doorway = doorway_pos.expect("reached doorway");
+        assert!(
+            (doorway.z - 22.0).abs() < 0.2 && doorway.y < -1840.0,
+            "doorway {doorway:?}"
+        );
+        let platform = platform_pos.expect("stepped onto platform");
+        assert!(
+            platform.y < -1925.0 && (platform.z - 16.0).abs() < 0.5,
+            "platform {platform:?}"
+        );
+        let ramp = ramp_bottom_pos.expect("ramp bottom");
+        assert!(
+            (ramp.z - (-31.97)).abs() < 0.5,
+            "ramp bottom should reach station floor: {ramp:?}"
+        );
+        assert!(reached_station, "player should walk out into the station");
+        let end = player.state.position;
+        assert!(
+            end.y < -2000.0 && (end.z - (-31.97)).abs() < 0.5 && player.state.on_ground,
+            "station exit end state {:?} on_ground={}",
+            end,
+            player.state.on_ground
+        );
+    }
+
+    #[test]
+    fn real_map_trainstation_01_turnstile_spins_and_player_passes() {
+        use engine_player::{MoveInput, PlayerController};
+
+        let Some((_path, bytes)) = load_map_bytes("d1_trainstation_01") else {
+            eprintln!("HL2_DIR unset: skipping turnstile test");
+            return;
+        };
+        let skip = engine_world::dynamic_brush_model_indices_from_bytes(&bytes).unwrap();
+        assert!(skip.contains(&61), "turnstile *61 must be dynamic");
+        let collision = CollisionWorld::from_bytes_excluding(&bytes, &skip).unwrap();
+        let mut gameplay = Gameplay::new_with_options(
+            &bytes,
+            None,
+            "d1_trainstation_01",
+            GameplayOptions { skip_intro: true },
+        )
+        .expect("gameplay");
+
+        let turnstile = id_by_name(gameplay.entities(), "turnstyle_1");
+        let initial = gameplay
+            .entities()
+            .snapshot(turnstile)
+            .expect("turnstile snapshot");
+        let hinged0 = initial.hinged_box.expect("hinged box state");
+        assert!((hinged0.pivot.x - (-4086.0)).abs() < 1e-4);
+        assert!((hinged0.pivot.y - (-1452.0)).abs() < 1e-4);
+        assert!((hinged0.axis - Vec3::Z).length() < 1e-6);
+        assert!(
+            (initial.transform.w_axis.truncate() - Vec3::new(-4086.0, -1452.0, 12.0)).length()
+                < 1e-4
+        );
+        // The turnstile brush model is rendered dynamically (once) and its
+        // static model index was excluded from the baked world.
+        assert_eq!(
+            gameplay
+                .dynamic_render_entities
+                .iter()
+                .filter(|entry| entry.entity == turnstile)
+                .count(),
+            1
+        );
+        let turnstile_asset = gameplay
+            .dynamic_render_entities
+            .iter()
+            .find(|entry| entry.entity == turnstile)
+            .map(|entry| &gameplay.model_assets[entry.model as usize])
+            .expect("turnstile model asset");
+        assert_eq!(turnstile_asset.key, "brush:61");
+        assert!(!turnstile_asset.meshes.is_empty());
+
+        let mut player = PlayerController::new(Vec3::new(-4102.31, -1395.97, -31.97));
+        player.yaw = -82.2;
+        player.pitch = 10.0;
+        let dt = 1.0 / 120.0;
+        let mut prev_transform = initial.transform;
+        let mut prev_angle = 0.0f32;
+        let mut rotation_ticks = 0usize;
+        let mut max_omega = 0.0f32;
+        let mut max_angle = 0.0f32;
+        let mut crossed_turnstile = false;
+        let mut settled_on_ground = false;
+        for _ in 0..240 {
+            let input = MoveInput {
+                forward: 1.0,
+                ..Default::default()
+            };
+            let world = GameplayCollision::new(&collision, gameplay.dynamic_colliders());
+            player.step(&input, dt, &world);
+            let view = PlayerView {
+                position: player.state.position,
+                velocity: player.state.velocity,
+                eye: player.state.position + Vec3::Z * 64.0,
+                hull: FEET_HULL,
+            };
+            gameplay.step(dt, view, &collision);
+            let snap = gameplay
+                .entities()
+                .snapshot(turnstile)
+                .expect("turnstile snapshot");
+            let hinged = snap.hinged_box.expect("hinged box");
+            let transform = snap.transform;
+            assert!(
+                (transform.w_axis - initial.transform.w_axis)
+                    .abs()
+                    .max_element()
+                    < 2e-3,
+                "hinge pivot must stay fixed: {:?}",
+                transform.w_axis
+            );
+            assert!(
+                (transform.z_axis.truncate() - Vec3::Z).length() < 2e-3,
+                "turnstile must rotate around vertical Z axis: {:?}",
+                transform.z_axis
+            );
+            assert!(transform.x_axis.z.abs() < 2e-3 && transform.y_axis.z.abs() < 2e-3);
+            if hinged.angle > prev_angle + 1e-6 {
+                rotation_ticks += 1;
+                assert!(
+                    (transform.x_axis - prev_transform.x_axis).length() > 1e-6,
+                    "turnstile transform must change each spinning tick"
+                );
+                assert!(
+                    (transform.y_axis - prev_transform.y_axis).length() > 1e-6,
+                    "turnstile Y basis must rotate each spinning tick"
+                );
+            }
+            max_omega = max_omega.max(hinged.angular_velocity);
+            max_angle = max_angle.max(hinged.angle);
+            if player.state.position.y < -1475.0 {
+                crossed_turnstile = true;
+            }
+            if player.state.on_ground && (player.state.position.z - (-31.97)).abs() < 0.2 {
+                settled_on_ground = true;
+            }
+            prev_transform = transform;
+            prev_angle = hinged.angle;
+        }
+        assert!(
+            settled_on_ground,
+            "player should stand on the station floor"
+        );
+        assert!(
+            rotation_ticks >= 20,
+            "turnstile should spin over many ticks, got {rotation_ticks}"
+        );
+        assert!(
+            max_omega > 2.0,
+            "turnstile angular velocity should be visible, max={max_omega}"
+        );
+        assert!(
+            max_angle > 1.2,
+            "turnstile should rotate well past 90 degrees, max={max_angle}"
+        );
+        assert!(
+            crossed_turnstile && player.state.position.y < -1600.0,
+            "player should pass through the spinning turnstile: {:?}",
+            player.state.position
+        );
+        assert!(
+            player.state.position.z > -32.5 && player.state.position.z < -31.5,
+            "player stays on station floor: {:?}",
+            player.state.position
+        );
+
+        // Release input: damping/friction brings the spin to rest.
+        let spin_snapshot = gameplay.entities().snapshot(turnstile).unwrap();
+        let spin_hinged = spin_snapshot.hinged_box.unwrap();
+        for _ in 0..180 {
+            let input = MoveInput::default();
+            let world = GameplayCollision::new(&collision, gameplay.dynamic_colliders());
+            player.step(&input, dt, &world);
+            let view = PlayerView {
+                position: player.state.position,
+                velocity: player.state.velocity,
+                eye: player.state.position + Vec3::Z * 64.0,
+                hull: FEET_HULL,
+            };
+            gameplay.step(dt, view, &collision);
+        }
+        let rest_snapshot = gameplay.entities().snapshot(turnstile).unwrap();
+        let rest_hinged = rest_snapshot.hinged_box.unwrap();
+        assert!(
+            spin_hinged.angular_velocity > 0.0
+                && spin_hinged.angular_velocity > rest_hinged.angular_velocity.abs(),
+            "spin should decay from {} to {}",
+            spin_hinged.angular_velocity,
+            rest_hinged.angular_velocity
+        );
+        assert!(
+            rest_hinged.angular_velocity.abs() < 0.05,
+            "turnstile should settle: omega={}",
+            rest_hinged.angular_velocity
+        );
+        assert!(rest_hinged.angle >= spin_hinged.angle - 1e-4);
+
+        // Dynamic render frame uses the live rotated transform.
+        let expected_transform = rest_snapshot.transform;
+        let dynamic_entity_count = gameplay.dynamic_render_entities.len();
+        let index = gameplay
+            .dynamic_render_entities
+            .iter()
+            .position(|entry| entry.entity == turnstile)
+            .unwrap();
+        let frame = gameplay.dynamic_frame();
+        assert_eq!(frame.instances.len(), dynamic_entity_count);
+        assert_eq!(frame.fade, 0.0);
+        let instance = frame.instances[index];
+        assert!(
+            (instance.transform.x_axis - expected_transform.x_axis).length() < 1e-5,
+            "render instance must use live turnstile transform"
+        );
+        assert!(
+            (instance.transform.x_axis - initial.transform.x_axis).length() > 0.1,
+            "render instance must have rotated away from spawn pose"
+        );
     }
 
     #[test]

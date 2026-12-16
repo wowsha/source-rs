@@ -3305,6 +3305,7 @@ fn encode_scene(
         particles,
     );
     skinned.encode_viewmodel_pass(encoder, color_view, depth_view, &uniforms.bind_group);
+    dynamic::encode_fade_pass(encoder, color_view, dynamic);
     stats
 }
 
@@ -9815,6 +9816,7 @@ mod tests {
         let model_frame = DynamicModelFrame {
             models: &models,
             instances: &instances,
+            fade: 0.0,
         };
         let image = renderer
             .render_rgba_with_particles_and_models(
@@ -9833,7 +9835,47 @@ mod tests {
             px[0] > 120 && px[1] < 70 && px[2] < 70,
             "expected red dynamic quad at centre, got {px:?}"
         );
-        // An empty dynamic frame clears the instance buffer.
+        // Screen-space fade overlay blends the whole frame toward black.
+        let half_frame = DynamicModelFrame {
+            fade: 0.5,
+            ..model_frame
+        };
+        let half_image = renderer
+            .render_rgba_with_particles_and_models(
+                &RenderScene::default(),
+                &camera,
+                SIZE,
+                SIZE,
+                &particles::ParticleFrame::default(),
+                &half_frame,
+            )
+            .expect("half fade render");
+        let half_px = center(&half_image);
+        assert!(
+            half_px[0] < px[0] - 20 && half_px[1] < 70 && half_px[2] < 70,
+            "half fade should darken the red quad: full={px:?} half={half_px:?}"
+        );
+        let black_frame = DynamicModelFrame {
+            fade: 1.0,
+            ..model_frame
+        };
+        let black_image = renderer
+            .render_rgba_with_particles_and_models(
+                &RenderScene::default(),
+                &camera,
+                SIZE,
+                SIZE,
+                &particles::ParticleFrame::default(),
+                &black_frame,
+            )
+            .expect("black fade render");
+        let black_px = center(&black_image);
+        assert!(
+            black_px[0] <= 4 && black_px[1] <= 4 && black_px[2] <= 4,
+            "fade 1.0 must cover the frame in black, got {black_px:?}"
+        );
+        // An empty dynamic frame clears the instance buffer and fade returns
+        // to clear once the frame has no fade.
         let image = renderer
             .render_rgba(&RenderScene::default(), &camera, SIZE, SIZE)
             .expect("plain render");

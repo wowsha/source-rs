@@ -10,7 +10,8 @@ use crate::EntityError;
 use crate::parse;
 use crate::types::{
     ButtonStateData, CaseState, CounterState, DoorState, DoorStateData, Entity, EntityEvent,
-    EntitySnapshot, MoverSnapshot, PLAYER_ENTITY, PlayerActor, TickContext, TriggerKind, is_player,
+    EntitySnapshot, HingedBoxSnapshot, HingedBoxState, MoverSnapshot, PLAYER_ENTITY, PlayerActor,
+    TickContext, TrackTrainSnapshot, TrackTrainState, TriggerKind, is_player,
 };
 
 /// Hard cap on output actions executed in one tick (guards output loops).
@@ -80,6 +81,7 @@ impl EntitySystem {
     pub fn from_bsp(bsp: &BspFile) -> Result<Self, EntityError> {
         let mut entities = parse::parse_map(bsp)?;
         let by_name = parse::index_entities(&mut entities);
+        parse::resolve_hinged_boxes(&mut entities);
         Ok(Self {
             entities,
             by_name,
@@ -110,6 +112,7 @@ impl EntitySystem {
         }
         let mut entities = parse::parse_entries(&entries, &[]);
         let by_name = parse::index_entities(&mut entities);
+        parse::resolve_hinged_boxes(&mut entities);
         Ok(Self {
             entities,
             by_name,
@@ -160,6 +163,140 @@ impl EntitySystem {
     /// Drain queued events (call once per tick/frame from the host).
     pub fn drain_events(&mut self) -> Vec<EntityEvent> {
         std::mem::take(&mut self.events)
+    }
+
+    /// Cancel every queued delayed output/relay action (used by intro
+    /// sequences that take over a map's default opening script, and by
+    /// tests to reset pending I/O).
+    pub fn cancel_all_pending(&mut self) {
+        self.pending.clear();
+    }
+
+    /// Number of queued delayed actions (tests/diagnostics).
+    pub fn pending_action_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// All entities of `classname` (case-insensitive), in entity order.
+    pub fn entities_of_class(&self, classname: &str) -> Vec<EntityId> {
+        self.entities
+            .iter()
+            .filter(|e| e.classname.eq_ignore_ascii_case(classname))
+            .map(|e| e.id)
+            .collect()
+    }
+
+    /// Whether `entity`'s `parentname` chain reaches an entity of
+    /// `classname` (cycle-safe). Used to find train-parented props/doors.
+    pub fn has_ancestor_with_class(&self, entity: EntityId, classname: &str) -> bool {
+        let mut cursor = self.entity(entity).and_then(|e| e.parent);
+        for _ in 0..16 {
+            let Some(parent_id) = cursor else {
+                return false;
+            };
+            let Some(parent) = self.entity(parent_id) else {
+                return false;
+            };
+            if parent.classname.eq_ignore_ascii_case(classname) {
+                return true;
+            }
+            cursor = parent.parent;
+        }
+        false
+    }
+
+    /// All hinged physbox entity ids.
+    pub fn hinged_box_entities(&self) -> Vec<EntityId> {
+        self.entities
+            .iter()
+            .filter(|e| matches!(e.state, crate::types::EntityState::HingedBox(_)))
+            .map(|e| e.id)
+            .collect()
+    }
+
+    /// Current hinged box state snapshot.
+    pub fn hinged_box_snapshot(&self, id: EntityId) -> Option<HingedBoxSnapshot> {
+        let entity = self.entity(id)?;
+        let crate::types::EntityState::HingedBox(box_state) = &entity.state else {
+            return None;
+        };
+        Some(hinged_box_snapshot_of(entity.transform, box_state))
+    }
+
+    /// Read-only access to a hinged box state.
+    pub fn hinged_box_state(&self, id: EntityId) -> Option<&HingedBoxState> {
+        match &self.entity(id)?.state {
+            crate::types::EntityState::HingedBox(state) => Some(state),
+            _ => None,
+        }
+    }
+
+    /// Apply an angular velocity impulse (rad/s, positive = CCW around the
+    /// hinge axis / +Z) to a hinged physbox. Typical torque comes from a
+    /// player pushing through the turnstile bars.
+    pub fn apply_hinge_angular_impulse(
+        &mut self,
+        id: EntityId,
+        delta_radians_per_sec: f32,
+    ) -> bool {
+        if !delta_radians_per_sec.is_finite() {
+            return false;
+        }
+        let Some(entity) = self.entities.get_mut(id.0 as usize) else {
+            return false;
+        };
+        let crate::types::EntityState::HingedBox(state) = &mut entity.state else {
+            return false;
+        };
+        state.angular_velocity = (state.angular_velocity + delta_radians_per_sec)
+            .clamp(-state.max_angular_speed, state.max_angular_speed);
+        true
+    }
+
+    /// All tracktrain entity ids.
+    pub fn track_train_entities(&self) -> Vec<EntityId> {
+        self.entities
+            .iter()
+            .filter(|e| matches!(e.state, crate::types::EntityState::TrackTrain(_)))
+            .map(|e| e.id)
+            .collect()
+    }
+
+    /// Snapshot of a tracktrain's current path state.
+    pub fn track_train_snapshot(&self, id: EntityId) -> Option<TrackTrainSnapshot> {
+        let entity = self.entity(id)?;
+        let crate::types::EntityState::TrackTrain(train) = &entity.state else {
+            return None;
+        };
+        Some(TrackTrainSnapshot {
+            current_origin: train.current_origin,
+            current_yaw: train.current_yaw,
+            speed: train.speed,
+            max_speed: train.max_speed,
+            current_node: train.current_node,
+            next_node: train.next_node,
+            initialized: train.initialized,
+            transform: entity.transform,
+        })
+    }
+
+    /// Read-only access to a tracktrain state.
+    pub fn track_train_state(&self, id: EntityId) -> Option<&TrackTrainState> {
+        match &self.entity(id)?.state {
+            crate::types::EntityState::TrackTrain(state) => Some(state),
+            _ => None,
+        }
+    }
+
+    /// Whether all `entity_name` tracktrains are stopped (including
+    /// zero-speed/never-started) — intro-sequence helpers.
+    pub fn all_named_trains_stopped(&self, name: &str) -> bool {
+        let ids = self.find_by_name(name);
+        !ids.is_empty()
+            && ids.iter().all(|id| {
+                self.track_train_state(*id)
+                    .is_some_and(|train| train.initialized && train.speed.abs() < 1e-3)
+            })
     }
 
     /// Resolve an output `target` string to concrete entity ids, handling
@@ -416,6 +553,7 @@ impl EntitySystem {
         let mut fires: Vec<(String, Option<String>)> = Vec::new();
         let mut relay_reenable: Option<(EntityId, f32)> = None;
         let mut cancel_pending = false;
+        let mut teleport_event: Option<(Vec3, f32, f32)> = None;
         let activator_for_fire = activator;
 
         {
@@ -524,10 +662,29 @@ impl EntitySystem {
                 crate::types::EntityState::Button(button) => {
                     handle_button_input(button, &lower, param, &mut fires);
                 }
-                crate::types::EntityState::Inert => {}
+                crate::types::EntityState::TrackTrain(train) => {
+                    handle_train_input(train, &lower, param, entity_id, &mut fires);
+                }
+                crate::types::EntityState::PointTeleport(_) => {
+                    if lower == "teleport" {
+                        teleport_event =
+                            Some((entity.world_origin, entity.angles[1], entity.angles[0]));
+                    }
+                }
+                crate::types::EntityState::PathTrack(_)
+                | crate::types::EntityState::HingedBox(_)
+                | crate::types::EntityState::Inert => {}
             }
         }
 
+        if let Some((position, yaw_deg, pitch_deg)) = teleport_event {
+            self.events.push(EntityEvent::TeleportPlayer {
+                position,
+                yaw_deg,
+                pitch_deg,
+                source: target,
+            });
+        }
         if cancel_pending {
             self.cancel_pending_for(target);
         }
@@ -564,9 +721,11 @@ impl EntitySystem {
         }
 
         self.update_timers(dt);
+        self.update_tracktrains(dt);
         self.update_movers(dt);
+        self.update_hinged_boxes(dt);
+        self.recompute_transforms();
         self.update_triggers(ctx);
-        self.update_parented_entities();
 
         self.in_pump = false;
         self.pump_pending();
@@ -625,9 +784,6 @@ impl EntitySystem {
     fn update_movers(&mut self, dt: f32) {
         let mut fires: Vec<(EntityId, &'static str)> = Vec::new();
         for entity in &mut self.entities {
-            let origin = entity.origin;
-            let world_origin = entity.world_origin;
-            let base_transform = entity.base_transform;
             match &mut entity.state {
                 crate::types::EntityState::Door(door) => {
                     let rate =
@@ -663,7 +819,6 @@ impl EntitySystem {
                         }
                         DoorState::Closed => {}
                     }
-                    entity.transform = door_transform(door, origin, world_origin, base_transform);
                 }
                 crate::types::EntityState::Button(button) => {
                     let rate = mover_rate(false, button.travel, 0.0, button.speed);
@@ -695,10 +850,6 @@ impl EntitySystem {
                         // Defensive: settle residual travel back to 0.
                         button.returning = true;
                     }
-
-                    let delta = button.move_dir * button.travel * button.press_amount;
-                    entity.transform =
-                        Mat4::from_translation(delta + (world_origin - origin)) * base_transform;
                 }
                 _ => {}
             }
@@ -708,38 +859,225 @@ impl EntitySystem {
         }
     }
 
-    fn update_parented_entities(&mut self) {
-        // Basic parentname support: children follow the parent's current
-        // origin, including linear mover translation (door/button motion
-        // shows up as a translation delta between base and current
-        // transform). Parent rotation is not propagated (documented limit).
-        let parent_origins: Vec<Vec3> = self
-            .entities
+    fn update_hinged_boxes(&mut self, dt: f32) {
+        for entity in &mut self.entities {
+            if let crate::types::EntityState::HingedBox(state) = &mut entity.state {
+                state.angle += state.angular_velocity * dt;
+                // Exponential angular damping (hinge friction + air drag).
+                if state.angular_damping > 0.0 {
+                    state.angular_velocity *= (-state.angular_damping * dt).exp();
+                }
+                if state.angular_velocity.abs() < 0.02 {
+                    state.angular_velocity = 0.0;
+                }
+                if !state.angle.is_finite() {
+                    state.angle = 0.0;
+                    state.angular_velocity = 0.0;
+                }
+            }
+        }
+    }
+
+    fn update_tracktrains(&mut self, dt: f32) {
+        // Snapshot path_track origins/targets and targetname lookup once.
+        let mut path_info: HashMap<EntityId, (Vec3, Option<EntityId>, String)> = HashMap::new();
+        let mut path_by_name: HashMap<String, EntityId> = HashMap::new();
+        for entity in &self.entities {
+            if let crate::types::EntityState::PathTrack(track) = &entity.state {
+                if !entity.targetname.is_empty() {
+                    path_by_name
+                        .entry(entity.targetname.trim().to_ascii_lowercase())
+                        .or_insert(entity.id);
+                }
+                // Next node is resolved in the second pass below.
+                path_info.insert(entity.id, (entity.origin, None, track.target_name.clone()));
+            }
+        }
+        // Second pass: resolve next path ids (path_track target keys).
+        let names: Vec<(EntityId, String)> = path_info
             .iter()
-            .map(|entity| {
-                let mover_delta =
-                    entity.transform.w_axis.truncate() - entity.base_transform.w_axis.truncate();
-                entity.world_origin + mover_delta
+            .filter_map(|(&id, (_, _, target))| {
+                (!target.is_empty()).then_some((id, target.to_ascii_lowercase()))
             })
             .collect();
-        let spawn_origins: Vec<Vec3> = self.entities.iter().map(|e| e.origin).collect();
-        for entity in &mut self.entities {
-            let Some(parent_id) = entity.parent else {
+        for (id, target) in names {
+            if let Some(next_id) = path_by_name.get(&target).copied() {
+                if let Some(entry) = path_info.get_mut(&id) {
+                    entry.1 = Some(next_id);
+                }
+            }
+        }
+
+        let train_ids: Vec<EntityId> = self
+            .entities
+            .iter()
+            .filter(|e| matches!(e.state, crate::types::EntityState::TrackTrain(_)))
+            .map(|e| e.id)
+            .collect();
+        let mut pass_nodes: Vec<(EntityId, EntityId)> = Vec::new();
+
+        for train_id in train_ids {
+            let Some(index) = usize::try_from(train_id.0).ok() else {
                 continue;
             };
-            let Some(parent_origin) = parent_origins.get(parent_id.0 as usize).copied() else {
+            let Some(entity) = self.entities.get_mut(index) else {
                 continue;
             };
-            let new_origin = parent_origin + entity.parent_offset;
-            entity.world_origin = new_origin;
-            // Door/button transforms are recomputed from their state above;
-            // other parented entities just follow the translation delta.
-            if !matches!(
-                entity.state,
-                crate::types::EntityState::Door(_) | crate::types::EntityState::Button(_)
-            ) {
-                let delta = new_origin - spawn_origins[entity.id.0 as usize];
-                entity.transform = Mat4::from_translation(delta) * entity.base_transform;
+            let crate::types::EntityState::TrackTrain(train) = &mut entity.state else {
+                continue;
+            };
+            if !train.initialized {
+                train.initialized = true;
+                train.current_origin = entity.origin;
+                train.current_yaw = entity.angles[1];
+                let target_key = train.target_name.trim().to_ascii_lowercase();
+                if let Some(&node_id) = path_by_name.get(&target_key) {
+                    let (node_pos, next_node, _) = path_info.get(&node_id).cloned().unwrap_or((
+                        entity.origin,
+                        None,
+                        String::new(),
+                    ));
+                    train.current_node = Some(node_id);
+                    train.next_node = next_node;
+                    train.current_origin = node_pos + Vec3::Z * train.height;
+                    if let Some(next_id) = next_node {
+                        if let Some((next_pos, _, _)) = path_info.get(&next_id) {
+                            let dir = *next_pos - node_pos;
+                            if dir.x * dir.x + dir.y * dir.y > 1e-6 {
+                                train.current_yaw = dir.y.atan2(dir.x).to_degrees();
+                            }
+                        }
+                    }
+                    pass_nodes.push((node_id, train_id));
+                } else {
+                    train.current_node = None;
+                    train.next_node = None;
+                }
+            }
+            if train.speed.abs() <= 1e-6 {
+                continue;
+            }
+            let mut remaining_distance = train.speed.abs() * dt;
+            let direction_sign = if train.speed < 0.0 { -1.0 } else { 1.0 };
+            let mut guard = 0;
+            while remaining_distance > 1e-5 && guard < 16 {
+                guard += 1;
+                let Some(next_id) = train.next_node else {
+                    train.speed = 0.0;
+                    break;
+                };
+                let Some((target_pos, _, _)) = path_info.get(&next_id) else {
+                    train.speed = 0.0;
+                    break;
+                };
+                let target = *target_pos + Vec3::Z * train.height;
+                let delta = target - train.current_origin;
+                let dist = delta.length();
+                if dist <= 1e-4 {
+                    // Already at the node: arrive immediately.
+                    train.current_node = Some(next_id);
+                    pass_nodes.push((next_id, train_id));
+                    train.next_node = path_info.get(&next_id).and_then(|(_, n, _)| *n);
+                    continue;
+                }
+                if remaining_distance < dist {
+                    train.current_origin += delta / dist * (remaining_distance * direction_sign);
+                    train.distance_travelled += remaining_distance;
+                    remaining_distance = 0.0;
+                } else {
+                    train.current_origin = target;
+                    train.distance_travelled += dist;
+                    remaining_distance -= dist;
+                    train.current_node = Some(next_id);
+                    pass_nodes.push((next_id, train_id));
+                    let next_next = path_info.get(&next_id).and_then(|(_, n, _)| *n);
+                    train.next_node = next_next;
+                    // Update facing yaw along the outgoing path direction
+                    // (look ahead `wheels` units where available).
+                    let look_dist = train.wheels.max(100.0);
+                    let look_point = look_ahead_path(target, next_id, look_dist, &path_info);
+                    let dir = look_point - target;
+                    if dir.x * dir.x + dir.y * dir.y > 1e-4 {
+                        train.current_yaw = dir.y.atan2(dir.x).to_degrees();
+                    }
+                    if next_next.is_none() {
+                        // Dead end: stop when reaching end of track.
+                        train.old_speed = train.speed;
+                        train.speed = 0.0;
+                        break;
+                    }
+                }
+            }
+        }
+        for (node_id, train_id) in pass_nodes {
+            self.fire_output(node_id, "OnPass", train_id);
+        }
+    }
+
+    /// Recompute every entity's world transform from its own state and
+    /// parentname hierarchy:
+    /// `final = parent_delta * own_transform`,
+    /// `parent_delta = parent_final * parent_base^-1`.
+    fn recompute_transforms(&mut self) {
+        let count = self.entities.len();
+        let mut own: Vec<Mat4> = Vec::with_capacity(count);
+        for entity in &self.entities {
+            let transform = match &entity.state {
+                crate::types::EntityState::Door(door) => {
+                    door_own_transform(door, entity.origin, entity.base_transform)
+                }
+                crate::types::EntityState::Button(button) => {
+                    let delta = button.move_dir * button.travel * button.press_amount;
+                    Mat4::from_translation(delta) * entity.base_transform
+                }
+                crate::types::EntityState::TrackTrain(train) => {
+                    if train.initialized {
+                        Mat4::from_translation(train.current_origin)
+                            * Mat4::from_rotation_z(train.current_yaw.to_radians())
+                    } else {
+                        entity.base_transform
+                    }
+                }
+                crate::types::EntityState::HingedBox(hinged) => {
+                    let axis = if hinged.axis.length_squared() > 1e-8 {
+                        hinged.axis.normalize()
+                    } else {
+                        Vec3::Z
+                    };
+                    let rotation = Mat4::from_axis_angle(axis, hinged.angle);
+                    let pivot = hinged.pivot;
+                    Mat4::from_translation(pivot)
+                        * rotation
+                        * Mat4::from_translation(-pivot)
+                        * entity.base_transform
+                }
+                _ => entity.base_transform,
+            };
+            own.push(transform);
+        }
+        let parents: Vec<Option<EntityId>> = self.entities.iter().map(|e| e.parent).collect();
+        let bases: Vec<Mat4> = self.entities.iter().map(|e| e.base_transform).collect();
+        let mut final_transforms: Vec<Option<Mat4>> = vec![None; count];
+        let mut visiting = vec![false; count];
+        for index in 0..count {
+            let transform = resolve_entity_transform(
+                index,
+                &own,
+                &parents,
+                &bases,
+                &mut final_transforms,
+                &mut visiting,
+            );
+            if let Some(entity) = self.entities.get_mut(index) {
+                entity.transform = transform;
+                entity.world_origin = transform.transform_point3(Vec3::ZERO);
+                // Parented triggers follow their parent's live transform.
+                if let crate::types::EntityState::Trigger(trigger) = &mut entity.state {
+                    if let Some((mins, maxs)) = entity.model_bounds {
+                        trigger.volume =
+                            Some(crate::types::Obb::from_local_aabb(mins, maxs, transform));
+                    }
+                }
             }
         }
     }
@@ -944,6 +1282,25 @@ impl EntitySystem {
             }
             _ => None,
         };
+        let hinged_box = match &entity.state {
+            crate::types::EntityState::HingedBox(state) => {
+                Some(hinged_box_snapshot_of(entity.transform, state))
+            }
+            _ => None,
+        };
+        let track_train = match &entity.state {
+            crate::types::EntityState::TrackTrain(train) => Some(TrackTrainSnapshot {
+                current_origin: train.current_origin,
+                current_yaw: train.current_yaw,
+                speed: train.speed,
+                max_speed: train.max_speed,
+                current_node: train.current_node,
+                next_node: train.next_node,
+                initialized: train.initialized,
+                transform: entity.transform,
+            }),
+            _ => None,
+        };
         Some(EntitySnapshot {
             id: entity.id,
             classname: entity.classname.clone(),
@@ -953,6 +1310,8 @@ impl EntitySystem {
             mover,
             trigger_volume,
             enabled: entity.state.is_enabled(),
+            hinged_box,
+            track_train,
         })
     }
 
@@ -1006,13 +1365,7 @@ fn mover_rate(rotating: bool, travel: f32, distance_deg: f32, speed: f32) -> f32
     (speed / span).max(0.0)
 }
 
-fn door_transform(
-    door: &DoorStateData,
-    origin: Vec3,
-    world_origin: Vec3,
-    base_transform: Mat4,
-) -> Mat4 {
-    let parent_delta = world_origin - origin;
+fn door_own_transform(door: &DoorStateData, origin: Vec3, base_transform: Mat4) -> Mat4 {
     if door.rotating {
         let angle = door.distance_deg.to_radians() * door.open_amount;
         let rotation = if door.axis == Vec3::X {
@@ -1022,12 +1375,178 @@ fn door_transform(
         } else {
             Mat4::from_rotation_z(angle)
         };
-        let base_world = Mat4::from_translation(parent_delta) * base_transform;
-        let pivot = world_origin;
-        Mat4::from_translation(pivot) * rotation * Mat4::from_translation(-pivot) * base_world
+        let pivot = origin;
+        Mat4::from_translation(pivot) * rotation * Mat4::from_translation(-pivot) * base_transform
     } else {
-        let delta = door.move_dir * door.travel * door.open_amount + parent_delta;
+        let delta = door.move_dir * door.travel * door.open_amount;
         Mat4::from_translation(delta) * base_transform
+    }
+}
+
+fn hinged_box_snapshot_of(transform: Mat4, state: &HingedBoxState) -> HingedBoxSnapshot {
+    HingedBoxSnapshot {
+        angle: state.angle,
+        angular_velocity: state.angular_velocity,
+        pivot: state.pivot,
+        axis: state.axis,
+        local_mins: state.local_mins,
+        local_maxs: state.local_maxs,
+        transform,
+    }
+}
+
+fn resolve_entity_transform(
+    index: usize,
+    own: &[Mat4],
+    parents: &[Option<EntityId>],
+    bases: &[Mat4],
+    memo: &mut [Option<Mat4>],
+    visiting: &mut [bool],
+) -> Mat4 {
+    if let Some(transform) = memo[index] {
+        return transform;
+    }
+    let own_transform = own[index];
+    if visiting[index] {
+        // Parentname cycle: break it by treating this node as unparented.
+        return own_transform;
+    }
+    visiting[index] = true;
+    let result = match parents.get(index).copied().flatten() {
+        Some(parent_id) => {
+            let parent_index = parent_id.0 as usize;
+            if parent_index != index && parent_index < own.len() {
+                let parent_final =
+                    resolve_entity_transform(parent_index, own, parents, bases, memo, visiting);
+                let parent_base_inv = bases[parent_index].inverse();
+                parent_final * parent_base_inv * own_transform
+            } else {
+                own_transform
+            }
+        }
+        None => own_transform,
+    };
+    visiting[index] = false;
+    memo[index] = Some(result);
+    result
+}
+
+/// Walk upcoming path_track segments from `start_pos`/`node_id` up to
+/// `distance` units and return the point reached (used for train yaw).
+fn look_ahead_path(
+    start_pos: Vec3,
+    node_id: EntityId,
+    distance: f32,
+    path_info: &HashMap<EntityId, (Vec3, Option<EntityId>, String)>,
+) -> Vec3 {
+    let mut current = start_pos;
+    let mut remaining = distance.max(0.0);
+    let mut next = path_info.get(&node_id).and_then(|(_, n, _)| *n);
+    let mut guard = 0;
+    while remaining > 1e-4 && guard < 16 {
+        guard += 1;
+        let Some(next_id) = next else {
+            break;
+        };
+        let Some((next_pos, next_next, _)) = path_info.get(&next_id) else {
+            break;
+        };
+        let delta = *next_pos - current;
+        let dist = delta.length();
+        if dist <= 1e-4 {
+            next = *next_next;
+            continue;
+        }
+        if remaining <= dist {
+            current += delta / dist * remaining;
+            break;
+        }
+        current = *next_pos;
+        remaining -= dist;
+        next = *next_next;
+    }
+    if (current - start_pos).length_squared() < 1e-6 {
+        // Fall back to the immediate next node position (or start itself).
+        path_info
+            .get(&node_id)
+            .and_then(|(_, n, _)| *n)
+            .and_then(|id| path_info.get(&id))
+            .map(|(pos, _, _)| *pos)
+            .unwrap_or(start_pos)
+    } else {
+        current
+    }
+}
+
+fn handle_train_input(
+    train: &mut TrackTrainState,
+    input: &str,
+    param: &str,
+    train_id: EntityId,
+    fires: &mut Vec<(String, Option<String>)>,
+) {
+    let _ = train_id;
+    let clamp_speed = |speed: f32| speed.clamp(0.0, train.max_speed);
+    match input {
+        "setspeed" => {
+            let scale = parse_f32_param(param, 0.0).clamp(0.0, 1.0);
+            let new_speed = train.max_speed * scale;
+            if new_speed != train.speed {
+                if train.speed == 0.0 && new_speed != 0.0 {
+                    fires.push(("OnStart".to_string(), None));
+                }
+                train.speed = new_speed;
+            }
+        }
+        "setspeedreal" => {
+            let new_speed = clamp_speed(parse_f32_param(param, 0.0).abs());
+            if train.speed == 0.0 && new_speed != 0.0 {
+                fires.push(("OnStart".to_string(), None));
+            }
+            train.speed = new_speed;
+        }
+        "setspeeddir" | "setspeeddiraccel" => {
+            let value = parse_f32_param(param, 0.0);
+            let new_speed = train.max_speed * value.abs().clamp(0.0, 1.0);
+            if train.speed == 0.0 && new_speed != 0.0 {
+                fires.push(("OnStart".to_string(), None));
+            }
+            train.speed = new_speed;
+        }
+        "startforward" => {
+            if train.speed == 0.0 {
+                fires.push(("OnStart".to_string(), None));
+            }
+            train.speed = train.max_speed;
+        }
+        "startbackward" => {
+            if train.speed == 0.0 {
+                fires.push(("OnStart".to_string(), None));
+            }
+            train.speed = train.max_speed;
+        }
+        "stop" => {
+            train.old_speed = train.speed;
+            train.speed = 0.0;
+        }
+        "resume" => {
+            if train.old_speed.abs() > 0.0 {
+                train.speed = train.old_speed.abs();
+            }
+        }
+        "toggle" => {
+            if train.speed == 0.0 {
+                train.speed = train.max_speed;
+            } else {
+                train.old_speed = train.speed;
+                train.speed = 0.0;
+            }
+        }
+        "reverse" => {
+            // Backward traversal requires previous-link tracking; this
+            // slice keeps forward-only path movement (documented).
+        }
+        _ => {}
     }
 }
 

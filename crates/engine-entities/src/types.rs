@@ -277,6 +277,90 @@ pub struct CounterState {
     pub enabled: bool,
 }
 
+/// `path_track` runtime state: the next path node's targetname.
+#[derive(Debug, Clone)]
+pub struct PathTrackState {
+    pub target_name: String,
+}
+
+/// `point_teleport` runtime state (used by map intro sequences).
+#[derive(Debug, Clone)]
+pub struct PointTeleportState {
+    pub target_name: String,
+}
+
+/// `func_tracktrain` runtime state: path following with map-driven speed.
+#[derive(Debug, Clone)]
+pub struct TrackTrainState {
+    /// Initial `target` path_track name.
+    pub target_name: String,
+    /// `startspeed` key (maximum speed in units/s; default 100).
+    pub max_speed: f32,
+    /// Current signed speed magnitude in units/s (`SetSpeed` scales max speed).
+    pub speed: f32,
+    pub old_speed: f32,
+    /// `wheels` key (look-ahead distance for orientation and path "length").
+    pub wheels: f32,
+    /// `height` key (vertical offset above path tracks).
+    pub height: f32,
+    pub orientation_type: i32,
+    pub velocity_type: i32,
+    pub current_node: Option<EntityId>,
+    pub next_node: Option<EntityId>,
+    /// World origin of the train along the path.
+    pub current_origin: Vec3,
+    /// Facing yaw in degrees (Source yaw, 0 = +X).
+    pub current_yaw: f32,
+    pub initialized: bool,
+    pub distance_travelled: f32,
+}
+
+/// `func_physbox` attached to a `phys_hinge`: a rotating hinged box.
+#[derive(Debug, Clone)]
+pub struct HingedBoxState {
+    pub local_mins: Vec3,
+    pub local_maxs: Vec3,
+    /// World-space pivot point of the hinge (rotation axis passes through it).
+    pub pivot: Vec3,
+    /// Unit rotation axis (vertical Z for the trainstation turnstile).
+    pub axis: Vec3,
+    /// Current rotation angle in radians.
+    pub angle: f32,
+    /// Angular velocity in radians/second.
+    pub angular_velocity: f32,
+    /// Exponential angular damping per second (e.g. 1.5).
+    pub angular_damping: f32,
+    /// Maximum angular speed magnitude in radians/second.
+    pub max_angular_speed: f32,
+    /// Collision/hull footprint scale (currently informational).
+    pub inertia: f32,
+}
+
+/// Snapshot of a hinged box state for gameplay/collision/rendering.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HingedBoxSnapshot {
+    pub angle: f32,
+    pub angular_velocity: f32,
+    pub pivot: Vec3,
+    pub axis: Vec3,
+    pub local_mins: Vec3,
+    pub local_maxs: Vec3,
+    pub transform: Mat4,
+}
+
+/// Snapshot of a tracktrain state for gameplay/tests.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrackTrainSnapshot {
+    pub current_origin: Vec3,
+    pub current_yaw: f32,
+    pub speed: f32,
+    pub max_speed: f32,
+    pub current_node: Option<EntityId>,
+    pub next_node: Option<EntityId>,
+    pub initialized: bool,
+    pub transform: Mat4,
+}
+
 /// Case runtime state.
 #[derive(Debug, Clone)]
 pub struct CaseState {
@@ -297,6 +381,10 @@ pub enum EntityState {
     Trigger(TriggerState),
     Door(DoorStateData),
     Button(ButtonStateData),
+    TrackTrain(TrackTrainState),
+    PathTrack(PathTrackState),
+    PointTeleport(PointTeleportState),
+    HingedBox(HingedBoxState),
 }
 
 impl EntityState {
@@ -464,6 +552,14 @@ pub enum EntityEvent {
         damage_type: i32,
         source: EntityId,
     },
+    /// `point_teleport` `Teleport` input: move the player to the entity's
+    /// origin/angles (used by map intro sequences; `-4102...` style).
+    TeleportPlayer {
+        position: Vec3,
+        yaw_deg: f32,
+        pitch_deg: f32,
+        source: EntityId,
+    },
     /// An input targeting an NPC entity (e.g. `Kill`); the app forwards it
     /// to the AI world.
     NpcInput {
@@ -499,4 +595,6 @@ pub struct EntitySnapshot {
     pub mover: Option<MoverSnapshot>,
     pub trigger_volume: Option<(Vec3, Vec3)>,
     pub enabled: bool,
+    pub hinged_box: Option<HingedBoxSnapshot>,
+    pub track_train: Option<TrackTrainSnapshot>,
 }

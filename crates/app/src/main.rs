@@ -219,6 +219,12 @@ struct Args {
     /// NPC rendering); useful for regression screenshots of the static map.
     #[arg(long)]
     no_entities: bool,
+
+    /// Skip scripted map intro sequences (e.g. the d1_trainstation_01 train
+    /// arrival) and spawn directly at `info_player_start` with controls
+    /// unlocked. Implied by --fly / --position / --angles.
+    #[arg(long)]
+    skip_intro: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -703,6 +709,9 @@ fn initial_camera_mode(fly_flag: bool) -> CameraMode {
 enum SpawnSource {
     /// `--position` (an eye position; feet = eye - 64 standing).
     ExplicitPosition,
+    /// Valve's `point_teleport_destination` inside the intro train
+    /// (d1_trainstation_01 train-arrival gameplay sequence).
+    GameplayIntro,
     /// First `info_player_start` entity origin (feet).
     InfoPlayerStart,
     /// No spawn entity: bbox centre in x/y on the bbox floor in z.
@@ -713,6 +722,7 @@ impl SpawnSource {
     fn label(self) -> &'static str {
         match self {
             SpawnSource::ExplicitPosition => "explicit --position",
+            SpawnSource::GameplayIntro => "gameplay intro (Valve point_teleport_destination)",
             SpawnSource::InfoPlayerStart => "info_player_start",
             SpawnSource::BboxFloorCentre => "bbox centre (fallback)",
         }
@@ -813,6 +823,19 @@ fn player_spawn_log_line(mode: CameraMode, spawn: &PlayerSpawn) -> String {
         spawn.yaw_deg,
         spawn.nudges,
     )
+}
+
+/// Walk spawn from an active gameplay intro (Valve's exact train interior
+/// spawn: no collision nudges applied).
+fn gameplay_intro_spawn(gameplay: &gameplay::Gameplay) -> Option<PlayerSpawn> {
+    let pose = gameplay.intro_spawn_pose()?;
+    Some(PlayerSpawn {
+        feet: pose.feet,
+        pitch_source_deg: pose.pitch,
+        yaw_deg: pose.yaw,
+        source: SpawnSource::GameplayIntro,
+        nudges: 0,
+    })
 }
 
 /// Build the controller for a resolved spawn (feet origin, Source angles).
@@ -2691,6 +2714,7 @@ fn load_map(
         detailed_stats,
         enable_cull,
         false,
+        false,
     )
 }
 
@@ -2711,6 +2735,7 @@ fn load_map_with_entities(
     detailed_stats: bool,
     enable_cull: bool,
     no_entities: bool,
+    skip_intro: bool,
 ) -> anyhow::Result<LoadedMap> {
     let load_start = Instant::now();
     let bytes =
@@ -2719,14 +2744,36 @@ fn load_map_with_entities(
         bail!("map {} is empty (0 bytes)", path.display());
     }
     let version = BspFile::parse(&bytes).map(|bsp| bsp.version).unwrap_or(0);
+    // Brush entities simulated at runtime (train cars/doors, hinged
+    // turnstile) are excluded from the static scene/collision and rendered
+    // through the dynamic model pass from their live entity transforms.
+    let dynamic_brush_models: HashSet<usize> = if no_entities {
+        HashSet::new()
+    } else {
+        match engine_world::dynamic_brush_model_indices_from_bytes(&bytes) {
+            Ok(models) => models,
+            Err(e) => {
+                eprintln!("warning: failed to classify dynamic brush entities ({e})");
+                HashSet::new()
+            }
+        }
+    };
+    if !dynamic_brush_models.is_empty() {
+        eprintln!(
+            "[gameplay] dynamic brush entities: {} model(s) excluded from static scene/collision",
+            dynamic_brush_models.len()
+        );
+    }
     let start = Instant::now();
     let (mut scene, stats, mut cull) = if enable_cull {
-        let (scene, stats, cull) = engine_world::build_scene_with_culling(&bytes)
-            .with_context(|| format!("failed to build geometry from {}", path.display()))?;
+        let (scene, stats, cull) =
+            engine_world::build_scene_with_culling_excluding(&bytes, &dynamic_brush_models)
+                .with_context(|| format!("failed to build geometry from {}", path.display()))?;
         (scene, stats, Some(cull))
     } else {
-        let (scene, stats) = engine_world::build_scene_with_stats(&bytes)
-            .with_context(|| format!("failed to build geometry from {}", path.display()))?;
+        let (scene, stats) =
+            engine_world::build_scene_with_stats_excluding(&bytes, &dynamic_brush_models)
+                .with_context(|| format!("failed to build geometry from {}", path.display()))?;
         (scene, stats, None)
     };
     let elapsed = start.elapsed();
@@ -2767,7 +2814,7 @@ fn load_map_with_entities(
     // fine), so static-prop triangles below can be added to it
     // before the spatial grid is finalized.
     let collision_start = Instant::now();
-    let mut collision = match CollisionWorld::from_bytes(&bytes) {
+    let mut collision = match CollisionWorld::from_bytes_excluding(&bytes, &dynamic_brush_models) {
         Ok(world) => {
             let cstats = world.stats();
             eprintln!(
@@ -2910,7 +2957,8 @@ fn load_map_with_entities(
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("unknown");
-        match gameplay::Gameplay::new(&bytes, db.as_ref(), map_name) {
+        let options = gameplay::GameplayOptions { skip_intro };
+        match gameplay::Gameplay::new_with_options(&bytes, db.as_ref(), map_name, options) {
             Ok(gameplay) => Some(gameplay),
             Err(e) => {
                 eprintln!(
@@ -2946,9 +2994,32 @@ fn load_map_with_entities(
 
 /// Resolve the screenshot/benchmark camera exactly like the windowed path
 /// (walk spawn or `--fly` camera => deterministic eye/angles).
-fn resolve_view_camera(args: &Args, loaded: &LoadedMap) -> (CameraMode, Camera) {
+fn resolve_view_camera(args: &Args, loaded: &mut LoadedMap) -> (CameraMode, Camera) {
     let aspect = args.width as f32 / args.height as f32;
     let mode = initial_camera_mode(args.fly);
+    // Deterministic intro pre-roll for screenshots: advance an active map
+    // intro (e.g. train arrival) by --particle-time seconds so the shot
+    // shows the train/station state at that time instead of frame zero.
+    if mode == CameraMode::Walk {
+        if let Some(gameplay) = loaded.gameplay.as_mut() {
+            if gameplay.intro_active() {
+                let dt = 1.0 / 120.0;
+                let steps = (args.particle_time.max(0.0) / dt).round() as usize;
+                for _ in 0..steps {
+                    let Some(pose) = gameplay.intro_player_pose() else {
+                        break;
+                    };
+                    let view = gameplay::PlayerView {
+                        position: pose.feet,
+                        velocity: Vec3::ZERO,
+                        eye: pose.feet + Vec3::Z * EYE_HEIGHT,
+                        hull: FEET_HULL_STANDING,
+                    };
+                    gameplay.step(dt, view, &loaded.collision);
+                }
+            }
+        }
+    }
     let camera = match mode {
         CameraMode::Fly => initial_fly_camera(
             &loaded.scene,
@@ -2960,13 +3031,27 @@ fn resolve_view_camera(args: &Args, loaded: &LoadedMap) -> (CameraMode, Camera) 
         )
         .to_camera(),
         CameraMode::Walk => {
-            let spawn = resolve_player_spawn(
-                &loaded.scene,
-                &loaded.bytes,
-                Some(&loaded.collision),
-                args.position,
-                args.angles,
-            );
+            let intro_pose = loaded
+                .gameplay
+                .as_ref()
+                .and_then(|gameplay| gameplay.intro_player_pose());
+            let spawn = if let Some(pose) = intro_pose {
+                PlayerSpawn {
+                    feet: pose.feet,
+                    pitch_source_deg: pose.pitch,
+                    yaw_deg: pose.yaw,
+                    source: SpawnSource::GameplayIntro,
+                    nudges: 0,
+                }
+            } else {
+                resolve_player_spawn(
+                    &loaded.scene,
+                    &loaded.bytes,
+                    Some(&loaded.collision),
+                    args.position,
+                    args.angles,
+                )
+            };
             eprintln!("{}", player_spawn_log_line(mode, &spawn));
             player_camera(&player_from_spawn(&spawn), args.fov, aspect)
         }
@@ -3600,18 +3685,48 @@ impl App {
                 let input = walk_input(&self.held);
                 let steps = self.stepper.consume(dt_secs);
                 for _ in 0..steps {
-                    self.player.step(&input, STEP_DT, &self.collision);
-                    let push = {
-                        if let Some(gameplay) = self.gameplay.as_mut() {
-                            let view = gameplay_player_from_controller(&self.player);
-                            gameplay.step(STEP_DT, view, &self.collision);
-                            gameplay.take_player_push()
-                        } else {
-                            Vec3::ZERO
+                    // Intro/cinematic controls: while locked the player is
+                    // attached to the moving train car at Valve's spawn pose
+                    // (no player-controller stepping); once unlocked the
+                    // player walks normally with dynamic train-car collision.
+                    let intro_locked = self.gameplay.as_ref().is_some_and(|gameplay| {
+                        gameplay.intro_active() && gameplay.intro_locks_controls()
+                    });
+                    if intro_locked {
+                        if let Some(gameplay) = &self.gameplay {
+                            if let Some(pose) = gameplay.intro_player_pose() {
+                                self.player.state.position = pose.feet;
+                                self.player.state.velocity = Vec3::ZERO;
+                                self.player.state.on_ground = true;
+                                self.player.yaw = pose.yaw;
+                                self.player.pitch = pose.pitch;
+                            }
                         }
-                    };
+                    } else if let Some(gameplay) = &self.gameplay {
+                        let world = gameplay::GameplayCollision::new(
+                            &self.collision,
+                            gameplay.dynamic_colliders(),
+                        );
+                        self.player.step(&input, STEP_DT, &world);
+                    } else {
+                        self.player.step(&input, STEP_DT, &self.collision);
+                    }
+                    let view = gameplay_player_from_controller(&self.player);
+                    let mut pending_teleport = None;
+                    let mut push = Vec3::ZERO;
+                    if let Some(gameplay) = self.gameplay.as_mut() {
+                        gameplay.step(STEP_DT, view, &self.collision);
+                        pending_teleport = gameplay.take_pending_player_teleport();
+                        push = gameplay.take_player_push();
+                    }
                     if push.is_finite() && push.length_squared() > 0.0 {
                         self.player.state.position += push;
+                    }
+                    if let Some(pose) = pending_teleport {
+                        self.player.state.position = pose.feet;
+                        self.player.state.velocity = Vec3::ZERO;
+                        self.player.yaw = pose.yaw;
+                        self.player.pitch = pose.pitch;
                     }
                 }
             }
@@ -3697,6 +3812,7 @@ impl App {
             self.load_cfg.detailed_stats,
             !self.load_cfg.no_cull,
             self.load_cfg.no_entities,
+            false,
         )
         .map_err(|e| format!("failed to load map `{name}`: {e:#}"))?;
         let map_label = path
@@ -3806,6 +3922,7 @@ impl App {
                 !self.ui.settings.sprites,
                 false,
                 !self.load_cfg.no_cull,
+                true,
                 true,
             ) {
                 Ok(mut loaded) => {
@@ -4524,14 +4641,27 @@ fn run_windowed(
     // fly starts at the fly camera (player derived from its eye).
     let player = match mode {
         CameraMode::Walk => {
-            let spawn = resolve_player_spawn(
-                &loaded.scene,
-                &loaded.bytes,
-                Some(&loaded.collision),
-                args.position,
-                args.angles,
-            );
+            let spawn = loaded
+                .gameplay
+                .as_ref()
+                .and_then(gameplay_intro_spawn)
+                .unwrap_or_else(|| {
+                    resolve_player_spawn(
+                        &loaded.scene,
+                        &loaded.bytes,
+                        Some(&loaded.collision),
+                        args.position,
+                        args.angles,
+                    )
+                });
             eprintln!("{}", player_spawn_log_line(mode, &spawn));
+            if let Some(gameplay) = loaded.gameplay.as_ref() {
+                if gameplay.intro_active() {
+                    eprintln!(
+                        "[gameplay] intro active: spawn attached to intro_train_2; controls locked until train doors open (--skip-intro to bypass)"
+                    );
+                }
+            }
             let player = player_from_spawn(&spawn);
             sync_fly_from_player(&mut fly, &player);
             player
@@ -4872,6 +5002,7 @@ fn run() -> anyhow::Result<()> {
                 args.stats,
                 !args.no_cull,
                 true,
+                true,
             ) {
                 Ok(map) => {
                     eprintln!("menu background: {name} ({})", path.display());
@@ -4925,6 +5056,7 @@ fn run() -> anyhow::Result<()> {
         args.stats,
         !args.no_cull,
         args.no_entities,
+        args.skip_intro || args.fly || args.position.is_some() || args.angles.is_some(),
     )?;
     let triangles = loaded.scene.triangle_count();
 

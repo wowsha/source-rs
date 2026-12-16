@@ -756,6 +756,7 @@ impl App {
             self.load_cfg.detailed_stats,
             !self.load_cfg.no_cull,
             self.load_cfg.no_entities,
+            false,
         )
         .map_err(|e| format!("failed to load map `{map}`: {e:#}"))?;
         let map_label = path
@@ -1265,7 +1266,7 @@ mod tests {
     fn make_test_app(map: &str, content: Option<&Path>) -> crate::App {
         let path = crate::resolve_map(content, map).expect("resolve map");
         let mut loaded = crate::load_map_with_entities(
-            &path, content, true, true, true, true, true, false, true, false,
+            &path, content, true, true, true, true, true, false, true, false, false,
         )
         .expect("load map");
         loaded.fx.advance_to(0.0);
@@ -1518,7 +1519,7 @@ mod tests {
             return;
         }
         let loaded = crate::load_map_with_entities(
-            &path, None, true, true, true, true, true, false, false, true,
+            &path, None, true, true, true, true, true, false, false, true, false,
         )
         .expect("load with no_entities");
         assert!(
