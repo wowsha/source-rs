@@ -45,9 +45,9 @@ pub mod weapon;
 
 pub use rng::{CombatRng, spread_direction, view_basis};
 pub use state::{
-    CombatEvent, CombatSnapshot, CombatState, DRY_FIRE_DELAY, FrameInput, GRENADE_FRICTION,
-    GRENADE_GRAVITY, GRENADE_RESTITUTION, Grenade, HIT_MARKER_TIME, KILL_MARKER_TIME,
-    MAX_CATCHUP_DT, MAX_GRENADES,
+    CombatCarry, CombatEvent, CombatSnapshot, CombatState, DRY_FIRE_DELAY, FrameInput,
+    GRENADE_FRICTION, GRENADE_GRAVITY, GRENADE_RESTITUTION, Grenade, HIT_MARKER_TIME,
+    KILL_MARKER_TIME, MAX_CATCHUP_DT, MAX_GRENADES,
 };
 pub use trace::{
     CombatTargets, DamageEvent, DamageResult, DamageType, NoTargets, NoWorld, SurfaceKind,

@@ -46,6 +46,7 @@ use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
 mod combat;
 mod gameplay;
+mod interact;
 mod ui_host;
 mod world_fx;
 
@@ -3060,7 +3061,7 @@ fn run_screenshot(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyh
     let model_frame = loaded
         .gameplay
         .as_mut()
-        .map(|gameplay| gameplay.dynamic_frame());
+        .map(|gameplay| gameplay.dynamic_frame_with_interact());
     let rgba = match model_frame.as_ref() {
         Some(model_frame) => renderer.render_rgba_with_particles_and_models_culled_ui(
             &scene,
@@ -3303,6 +3304,8 @@ struct App {
     cull: Option<SceneCull>,
     visible_mask: Vec<bool>,
     last_cull: CullFrameStats,
+    /// Active `trigger_changelevel` fade transition (destination + phase).
+    transition: Option<interact::TransitionFade>,
     /// Periodic perf log window (fps/frame time/CPU/draws).
     perf_window_start: Instant,
     perf_frames: u32,
@@ -3490,6 +3493,10 @@ impl App {
     /// render then shows the latest stepped state.
     fn update_movement(&mut self, dt_secs: f32) {
         self.last_frame_dt = dt_secs;
+        let use_held = self.mode == CameraMode::Walk && self.held.contains(&KeyCode::KeyE);
+        if let Some(gameplay) = self.gameplay.as_mut() {
+            gameplay.set_use_held(use_held);
+        }
         match self.mode {
             CameraMode::Fly => {
                 let dt = dt_secs.clamp(0.0, MAX_ACCUMULATED_DT);
@@ -3536,9 +3543,17 @@ impl App {
                 let steps = self.stepper.consume(dt_secs);
                 for _ in 0..steps {
                     self.player.step(&input, STEP_DT, &self.collision);
-                    if let Some(gameplay) = self.gameplay.as_mut() {
-                        let view = gameplay_player_from_controller(&self.player);
-                        gameplay.step(STEP_DT, view, &self.collision);
+                    let push = {
+                        if let Some(gameplay) = self.gameplay.as_mut() {
+                            let view = gameplay_player_from_controller(&self.player);
+                            gameplay.step(STEP_DT, view, &self.collision);
+                            gameplay.take_player_push()
+                        } else {
+                            Vec3::ZERO
+                        }
+                    };
+                    if push.is_finite() && push.length_squared() > 0.0 {
+                        self.player.state.position += push;
                     }
                 }
             }
@@ -4104,6 +4119,10 @@ impl ApplicationHandler for App {
                                         self.combat.select_last_weapon();
                                         return;
                                     }
+                                    KeyCode::KeyG => {
+                                        self.interact_push_prop();
+                                        return;
+                                    }
                                     _ => {}
                                 }
                             }
@@ -4232,20 +4251,30 @@ impl ApplicationHandler for App {
                         velocity = self.player.state.velocity;
                         on_ground = self.player.state.on_ground;
                     }
+                } else if self.transition_active() {
+                    // Changelevel fade in/out: freeze player input while the
+                    // overlay fades; the destination map loads at full black.
+                    self.combat.clear_inputs();
+                    self.advance_transition(dt);
+                    self.fx.advance_sim(dt.clamp(0.0, MAX_ACCUMULATED_DT));
+                    self.ui.hud.tick(dt);
+                    camera = self.current_camera();
+                    status_mode = self.mode.label();
+                    map_label = self.ui.menu.map_name.clone().unwrap_or_default();
+                    if self.mode == CameraMode::Walk {
+                        velocity = self.player.state.velocity;
+                        on_ground = self.player.state.on_ground;
+                    }
                 } else {
+                    self.sync_interact_vitals();
                     self.update_movement(dt);
                     if self.mode == CameraMode::Walk {
-                        let combat_camera = self.current_camera();
-                        self.combat.update_world(
-                            dt.clamp(0.0, MAX_ACCUMULATED_DT),
-                            combat_camera.eye,
-                            combat_camera.forward,
-                            &self.collision,
-                        );
+                        self.update_combat_with_targets(dt);
                         if self.combat.apply_respawn(&mut self.player) {
                             self.stepper.reset();
                         }
                     }
+                    self.process_interact_events(dt);
                     self.fx.advance_sim(dt.clamp(0.0, MAX_ACCUMULATED_DT));
                     self.ui.hud.tick(dt);
                     camera = self.current_camera();
@@ -4301,9 +4330,12 @@ impl ApplicationHandler for App {
                 self.last_cull = cull_stats;
                 let cull_enabled = self.cull.is_some();
 
-                let ui_draw = self
+                let mut ui_draw = self
                     .ui
                     .draw(w, h, !self.in_main_menu && !self.ui.menu.active);
+                if let Some(alpha) = self.transition_alpha() {
+                    interact::draw_transition_fade(&mut ui_draw, w, h, alpha);
+                }
                 let Some(renderer) = &mut self.renderer else {
                     return;
                 };
@@ -4312,7 +4344,7 @@ impl ApplicationHandler for App {
                 let model_frame = self
                     .gameplay
                     .as_mut()
-                    .map(|gameplay| gameplay.dynamic_frame());
+                    .map(|gameplay| gameplay.dynamic_frame_with_interact());
                 let visible = cull_enabled.then_some(self.visible_mask.as_slice());
                 let render_result = match model_frame.as_ref() {
                     Some(model_frame) => renderer.render_with_ui_culled_models(
@@ -4432,7 +4464,7 @@ fn run_windowed(
     let mut combat = combat::AppCombat::new(weapon_catalog, args.give_all, args.god);
     combat.set_spawn(player.state.position, player.pitch, player.yaw);
     eprintln!(
-        "camera mode: {} (F3 toggles walk/fly); controls: WASD move, Space jump/up, Ctrl crouch/down, Shift sprint/fast, Alt walk (walk mode), mouse look, F1 grab, Esc pause menu, ` / F10 console; combat (walk, grab): LMB fire, RMB alt-fire, R reload, 1-4 weapons, Q last weapon, wheel cycle, F2 status, F4 entity/NPC dump; god={}",
+        "camera mode: {} (F3 toggles walk/fly); controls: WASD move, Space jump/up, Ctrl crouch/down, Shift sprint/fast, Alt walk (walk mode), mouse look, F1 grab, Esc pause menu, ` / F10 console; combat (walk, grab): LMB fire, RMB alt-fire, R reload, 1-4 weapons, Q last weapon, wheel cycle, E hold use (chargers/ammo crates), G push prop, F2 status, F4 entity/NPC/interactable dump; god={}",
         mode.label(),
         args.god
     );
@@ -4563,6 +4595,7 @@ fn run_windowed(
         cull: loaded.cull,
         visible_mask: Vec::new(),
         last_cull: CullFrameStats::default(),
+        transition: None,
         perf_window_start: now,
         perf_frames: 0,
         perf_frame_ms_sum: 0.0,

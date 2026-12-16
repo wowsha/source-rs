@@ -1,0 +1,767 @@
+use super::*;
+use crate::apply_pickup;
+use engine_combat::{CombatState, DamageEvent, DamageType, WeaponCatalog, WeaponId};
+use engine_core::collision::Hull;
+use engine_core::ids::EntityId;
+use engine_world::collision::CollisionSource;
+use glam::Vec3;
+
+const FEET_HULL: Hull = Hull {
+    mins: Vec3::new(-16.0, -16.0, 0.0),
+    maxs: Vec3::new(16.0, 16.0, 72.0),
+};
+
+fn floor_world() -> CollisionWorld {
+    let mut world = CollisionWorld::empty();
+    assert!(world.add_collision_obb(
+        Vec3::new(0.0, 0.0, -50.0),
+        Vec3::new(500.0, 500.0, 50.0),
+        glam::Mat3::IDENTITY,
+        CollisionSource::Prop(0),
+    ));
+    world.finalize();
+    world
+}
+
+fn player_at(position: Vec3, velocity: Vec3) -> PlayerContact {
+    PlayerContact {
+        position,
+        velocity,
+        eye: position + Vec3::Z * 64.0,
+        hull: FEET_HULL,
+    }
+}
+
+fn lookup_for(models: &[(&str, (Vec3, Vec3))]) -> impl Fn(&str) -> Option<(Vec3, Vec3)> + use<> {
+    let map: std::collections::HashMap<String, (Vec3, Vec3)> = models
+        .iter()
+        .map(|(name, bounds)| (name.to_string(), *bounds))
+        .collect();
+    move |model: &str| map.get(model).copied()
+}
+
+fn crate_bounds() -> (Vec3, Vec3) {
+    (Vec3::new(-16.0, -16.0, 0.0), Vec3::new(16.0, 16.0, 32.0))
+}
+
+#[test]
+fn prop_falls_rests_and_sleeps_on_synthetic_floor() {
+    let world = floor_world();
+    let entities = EntitySystem::from_entity_lump_text(
+        r#"
+        {
+            "classname" "prop_physics"
+            "origin" "0 0 100"
+            "angles" "0 0 0"
+            "model" "models/props_junk/wood_crate001a.mdl"
+        }
+        "#,
+    )
+    .expect("entities");
+    let bounds = lookup_for(&[("models/props_junk/wood_crate001a.mdl", crate_bounds())]);
+    let mut interact = InteractWorld::new(&entities, &bounds);
+    assert_eq!(interact.props.len(), 1);
+    let prop = &interact.props[0];
+    assert!(prop.asleep, "map props start asleep");
+    // Spawn origin z=100, local center z=16 -> center z=116.
+    assert!(
+        (prop.center.z - 116.0).abs() < 1e-4,
+        "center {:?}",
+        prop.center
+    );
+    let start_z = prop.center.z;
+    interact.wake_all_props();
+    let mut vitals = Vitals::default();
+    let mut fell = false;
+    for _ in 0..300 {
+        interact.step(1.0 / 60.0, None, &world, false, &mut vitals);
+        let z = interact.props[0].center.z;
+        if z < start_z - 1.0 {
+            fell = true;
+        }
+        if interact.props[0].asleep {
+            break;
+        }
+    }
+    let prop = &interact.props[0];
+    assert!(fell, "prop must fall under gravity");
+    assert!(prop.asleep, "prop should settle asleep");
+    // Center rests one local half height (16) above floor z=0.
+    assert!(
+        (prop.center.z - 16.0).abs() < 0.5,
+        "rest z {}",
+        prop.center.z
+    );
+    assert!(prop.velocity.length() < 0.01, "vel {:?}", prop.velocity);
+    // Render transform maps the model origin back to the floor.
+    let origin = prop.render_transform().transform_point3(Vec3::ZERO);
+    assert!((origin.z - 0.0).abs() < 0.5, "model origin z {}", origin.z);
+    assert!(prop.on_ground);
+}
+
+#[test]
+fn player_push_and_impulse_move_prop_and_correct_player() {
+    let world = floor_world();
+    let entities = EntitySystem::from_entity_lump_text(
+        r#"
+        {
+            "classname" "prop_physics"
+            "origin" "0 0 0"
+            "model" "models/props_junk/wood_crate001a.mdl"
+        }
+        "#,
+    )
+    .expect("entities");
+    let bounds = lookup_for(&[("models/props_junk/wood_crate001a.mdl", crate_bounds())]);
+    let mut interact = InteractWorld::new(&entities, &bounds);
+    let mut vitals = Vitals::default();
+
+    // Player hull at x=-28 spans [-44, -12]; crate spans [-16, 16]: 4u overlap.
+    let player = player_at(Vec3::new(-28.0, 0.0, 0.0), Vec3::new(140.0, 0.0, 0.0));
+    let correction = interact.step(1.0 / 60.0, Some(player), &world, false, &mut vitals);
+    assert!(
+        correction.x < -0.5,
+        "player should be pushed back from the crate, got {correction:?}"
+    );
+    assert!(
+        interact.props[0].velocity.x > 0.0,
+        "crate should be pushed +X, vel {:?}",
+        interact.props[0].velocity
+    );
+    assert!(!interact.props[0].asleep);
+    let start_x = interact.props[0].center.x;
+    for _ in 0..60 {
+        interact.step(1.0 / 60.0, None, &world, false, &mut vitals);
+    }
+    assert!(
+        interact.props[0].center.x > start_x + 0.2,
+        "crate should move after push: {} -> {}",
+        start_x,
+        interact.props[0].center.x
+    );
+
+    // Explicit impulse (G/attack style) wakes and moves a sleeping prop.
+    interact.props[0].asleep = true;
+    let before = interact.props[0].center;
+    interact.apply_impulse(
+        0,
+        Vec3::new(600.0, 0.0, 50.0),
+        Some(interact.props[0].center),
+    );
+    assert!(!interact.props[0].asleep);
+    for _ in 0..90 {
+        interact.step(1.0 / 60.0, None, &world, false, &mut vitals);
+    }
+    let after = interact.props[0].center;
+    assert!(
+        (after - before).length() > 1.0,
+        "impulse should move prop: {before:?} -> {after:?}"
+    );
+    // push_prop_in_front finds a prop along the player's eye ray.
+    let eye = interact.props[0].center - Vec3::X * 80.0;
+    let hit = interact.push_prop_in_front(eye, Vec3::X, 200.0, 500.0);
+    assert_eq!(hit, Some(0));
+    assert!(interact.props[0].velocity.x > 0.0);
+}
+
+#[test]
+fn player_standing_below_prop_is_not_pushed_horizontally() {
+    let world = floor_world();
+    let entities = EntitySystem::from_entity_lump_text(
+        r#"
+        {
+            "classname" "prop_physics"
+            "origin" "0 0 100"
+            "model" "models/props_junk/wood_crate001a.mdl"
+        }
+        "#,
+    )
+    .expect("entities");
+    let bounds = lookup_for(&[("models/props_junk/wood_crate001a.mdl", crate_bounds())]);
+    let mut interact = InteractWorld::new(&entities, &bounds);
+    let mut vitals = Vitals::default();
+    // Prop center z=116, bottom 100, top 132. Player feet 0 -> top 72: no overlap.
+    let correction = interact.step(
+        1.0 / 60.0,
+        Some(player_at(Vec3::new(0.0, 0.0, 0.0), Vec3::ZERO)),
+        &world,
+        false,
+        &mut vitals,
+    );
+    assert_eq!(correction, Vec3::ZERO);
+}
+
+#[test]
+fn pickup_proximity_requests_apply_and_reject_when_full() {
+    let world = floor_world();
+    let entities = EntitySystem::from_entity_lump_text(
+        r#"
+        {
+            "classname" "item_healthkit"
+            "origin" "0 0 0"
+        }
+        {
+            "classname" "item_battery"
+            "origin" "400 0 0"
+        }
+        {
+            "classname" "weapon_pistol"
+            "origin" "0 400 0"
+        }
+        {
+            "classname" "item_dynamic_resupply"
+            "origin" "0 0 0"
+        }
+        "#,
+    )
+    .expect("entities");
+    let bounds = lookup_for(&[]);
+    let mut interact = InteractWorld::new(&entities, &bounds);
+    assert_eq!(interact.pickups.len(), 3, "spawner markers are not pickups");
+    assert_eq!(interact.pickups[0].kind, PickupKind::HealthKit);
+    assert_eq!(
+        interact.pickups[2].kind,
+        PickupKind::Weapon(WeaponId::Pistol)
+    );
+
+    let mut state = CombatState::new(WeaponCatalog::builtin());
+    state.apply_player_damage(40.0, DamageType::Bullet);
+    let mut vitals = Vitals::default();
+    let player = player_at(Vec3::ZERO, Vec3::ZERO);
+
+    // Step with the player standing on the medkit: request emitted, pickup
+    // stays until resolved.
+    interact.step(1.0 / 60.0, Some(player), &world, false, &mut vitals);
+    let events = interact.drain_events();
+    let request = events
+        .iter()
+        .find_map(|e| match e {
+            InteractEvent::PickupRequest {
+                pickup_id, kind, ..
+            } => Some((*pickup_id, *kind)),
+            _ => None,
+        })
+        .expect("medkit pickup request");
+    assert_eq!(request.1, PickupKind::HealthKit);
+    assert!(interact.pickups[0].alive && interact.pickups[0].request_pending);
+
+    let outcome = apply_pickup(request.1, &mut state).expect("heals");
+    assert!(outcome.text.contains("HEALTH"), "{}", outcome.text);
+    assert!((state.vitals().health - 85.0).abs() < 1e-4);
+    interact.resolve_pickup(request.0, true);
+    assert!(!interact.pickups[0].alive);
+    assert_eq!(interact.summary().pickups_collected, 1);
+
+    // No pending duplicate request on the following step.
+    interact.step(1.0 / 60.0, Some(player), &world, false, &mut vitals);
+    assert!(interact.drain_events().is_empty());
+
+    // Full health refuses the next medkit and retries after cooldown.
+    interact.spawn_pickup(PickupKind::HealthKit, Vec3::ZERO, [0.0, 0.0, 0.0]);
+    let full_state = CombatState::new(WeaponCatalog::builtin());
+    let mut state = full_state;
+    interact.step(1.0 / 60.0, Some(player), &world, false, &mut vitals);
+    let request = interact
+        .drain_events()
+        .into_iter()
+        .find_map(|e| match e {
+            InteractEvent::PickupRequest {
+                pickup_id, kind, ..
+            } => Some((pickup_id, kind)),
+            _ => None,
+        })
+        .expect("request even at full health");
+    assert!(apply_pickup(request.1, &mut state).is_none());
+    interact.resolve_pickup(request.0, false);
+    let rejected = interact
+        .pickups
+        .iter()
+        .find(|p| p.id == request.0)
+        .expect("pickup kept");
+    assert!(rejected.alive && !rejected.request_pending && rejected.cooldown > 0.0);
+    interact.step(1.0 / 60.0, Some(player), &world, false, &mut vitals);
+    assert!(interact.drain_events().is_empty(), "cooldown prevents spam");
+    // Battery and weapon at their locations require the player to walk there.
+    let far = player_at(Vec3::new(400.0, 0.0, 0.0), Vec3::ZERO);
+    interact.step(1.0 / 60.0, Some(far), &world, false, &mut vitals);
+    let events = interact.drain_events();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        InteractEvent::PickupRequest {
+            kind: PickupKind::Battery,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn stations_require_hold_use_and_drain_supply_to_cap() {
+    let world = floor_world();
+    let entities = EntitySystem::from_entity_lump_text(
+        r#"
+        {
+            "classname" "item_healthcharger"
+            "origin" "0 0 36"
+            "angles" "0 180 0"
+            "Adjustment" "0.5"
+            "MaxSupply" "20"
+        }
+        "#,
+    )
+    .expect("entities");
+    let bounds = lookup_for(&[]);
+    let mut interact = InteractWorld::new(&entities, &bounds);
+    assert_eq!(interact.stations.len(), 1);
+    assert_eq!(interact.stations[0].kind, StationKind::HealthCharger);
+    assert!((interact.stations[0].rate - 12.5).abs() < 1e-3);
+    let mut vitals = Vitals {
+        health: 40.0,
+        ..Vitals::default()
+    };
+    let player = player_at(Vec3::ZERO, Vec3::ZERO);
+
+    // Holding nothing does nothing.
+    interact.step(1.0 / 60.0, Some(player), &world, false, &mut vitals);
+    assert!(interact.drain_events().is_empty());
+    assert!((vitals.health - 40.0).abs() < 1e-4);
+
+    // Hold Use for 1.0s: 12.5 health delivered, supply 20 -> 7.5.
+    let mut pulse_total = 0.0;
+    let mut notices = 0;
+    for _ in 0..60 {
+        interact.step(1.0 / 60.0, Some(player), &world, true, &mut vitals);
+        for event in interact.drain_events() {
+            match event {
+                InteractEvent::StationPulse { health, .. } => pulse_total += health,
+                InteractEvent::Notice { .. } => notices += 1,
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        (pulse_total - 12.5).abs() < 0.2,
+        "pulse total {pulse_total}"
+    );
+    assert!(
+        (vitals.health - 52.5).abs() < 0.2,
+        "health {}",
+        vitals.health
+    );
+    assert!((interact.stations[0].supply - 7.5).abs() < 0.2);
+    assert_eq!(notices, 1, "start notice emitted once per hold");
+    assert!(interact.stations[0].using);
+
+    // Release stops use; no further pulses.
+    interact.step(1.0 / 60.0, Some(player), &world, false, &mut vitals);
+    interact.drain_events();
+    assert!(!interact.stations[0].using);
+
+    // Out of range does nothing even while held.
+    let far = player_at(Vec3::new(600.0, 0.0, 0.0), Vec3::ZERO);
+    interact.step(1.0 / 60.0, Some(far), &world, true, &mut vitals);
+    assert!(interact.drain_events().is_empty());
+    assert!((vitals.health - 52.5).abs() < 0.2);
+
+    // Hold again until the remaining supply drains; empty notice fires once.
+    let mut empty_noticed = false;
+    for _ in 0..120 {
+        interact.step(1.0 / 60.0, Some(player), &world, true, &mut vitals);
+        for event in interact.drain_events() {
+            if let InteractEvent::Notice { text, .. } = event
+                && text.contains("empty")
+            {
+                empty_noticed = true;
+            }
+        }
+    }
+    assert!(
+        (vitals.health - 60.0).abs() < 0.2,
+        "health {}",
+        vitals.health
+    );
+    assert!(interact.stations[0].supply <= 1e-4);
+    assert!(empty_noticed, "empty notice");
+    assert!(interact.stations[0].is_depleted());
+}
+
+#[test]
+fn suit_charger_caps_at_max_armor_and_ammo_crate_dispenses_with_cooldown() {
+    let world = floor_world();
+    let entities = EntitySystem::from_entity_lump_text(
+        r#"
+        {
+            "classname" "item_suitcharger"
+            "origin" "0 0 36"
+            "Adjustment" "1.0"
+        }
+        {
+            "classname" "item_ammo_crate"
+            "origin" "1000 0 0"
+            "AmmoType" "3"
+        }
+        "#,
+    )
+    .expect("entities");
+    let bounds = lookup_for(&[]);
+    let mut interact = InteractWorld::new(&entities, &bounds);
+    assert_eq!(interact.stations.len(), 2);
+    assert_eq!(interact.stations[1].kind, StationKind::AmmoCrate);
+    assert_eq!(interact.stations[1].ammo, Some((AmmoType::Smg1, 60)));
+    let mut vitals = Vitals {
+        health: 10.0,
+        armor: 90.0,
+        ..Vitals::default()
+    };
+    let player = player_at(Vec3::ZERO, Vec3::ZERO);
+    let mut pulse_armor = 0.0;
+    for _ in 0..60 {
+        interact.step(1.0 / 60.0, Some(player), &world, true, &mut vitals);
+        for event in interact.drain_events() {
+            if let InteractEvent::StationPulse { armor, health, .. } = event {
+                assert_eq!(health, 0.0);
+                pulse_armor += armor;
+            }
+        }
+    }
+    // Armor was 10 short of the cap: only 10 dispensed, supply only -10.
+    assert!((vitals.armor - 100.0).abs() < 1e-3);
+    assert!((pulse_armor - 10.0).abs() < 0.2, "armor {pulse_armor}");
+    assert!((interact.stations[0].supply - 90.0).abs() < 0.2);
+
+    // Ammo crate: use held near it emits one batch immediately, then waits
+    // for the cooldown before another pulse.
+    let crate_player = player_at(Vec3::new(1000.0, 0.0, 0.0), Vec3::ZERO);
+    interact.step(1.0 / 60.0, Some(crate_player), &world, true, &mut vitals);
+    let events = interact.drain_events();
+    let ammo_pulse = events.iter().find_map(|e| match e {
+        InteractEvent::StationPulse { ammo, .. } => *ammo,
+        _ => None,
+    });
+    assert_eq!(ammo_pulse, Some((AmmoType::Smg1, 60)));
+    // Within cooldown no new pulse.
+    interact.step(1.0 / 60.0, Some(crate_player), &world, true, &mut vitals);
+    assert!(
+        !interact
+            .drain_events()
+            .iter()
+            .any(|e| matches!(e, InteractEvent::StationPulse { .. }))
+    );
+    // After cooldown, another batch.
+    for _ in 0..60 {
+        interact.step(1.0 / 60.0, Some(crate_player), &world, true, &mut vitals);
+    }
+    assert!(interact.drain_events().iter().any(|e| matches!(
+        e,
+        InteractEvent::StationPulse {
+            ammo: Some((AmmoType::Smg1, 60)),
+            ..
+        }
+    )));
+    assert!(interact.stations[1].uses >= 2);
+}
+
+#[test]
+fn item_crate_breaks_into_loot_and_debris_via_target_damage() {
+    let world = floor_world();
+    let entities = EntitySystem::from_entity_lump_text(
+        r#"
+        {
+            "classname" "item_item_crate"
+            "origin" "0 0 0"
+            "ItemClass" "item_healthkit"
+            "ItemCount" "2"
+        }
+        {
+            "classname" "prop_physics"
+            "origin" "300 0 0"
+            "model" "models/props_junk/wood_crate001a.mdl"
+            "health" "5"
+        }
+        {
+            "classname" "prop_physics"
+            "origin" "600 0 0"
+            "model" "models/props_junk/oildrum001.mdl"
+        }
+        "#,
+    )
+    .expect("entities");
+    let bounds = lookup_for(&[
+        ("models/items/item_item_crate.mdl", crate_bounds()),
+        ("models/props_junk/wood_crate001a.mdl", crate_bounds()),
+        (
+            "models/props_junk/oildrum001.mdl",
+            (Vec3::new(-14.0, -14.0, 0.0), Vec3::new(14.0, 14.0, 47.0)),
+        ),
+    ]);
+    let mut interact = InteractWorld::new(&entities, &bounds);
+    assert_eq!(interact.props.len(), 3);
+
+    // Raycast hits the crate's OBB and maps to an interact target id.
+    let hit = interact
+        .raycast_target(Vec3::new(-100.0, 0.0, 16.0), Vec3::X, 300.0)
+        .expect("ray hits crate");
+    assert_eq!(
+        decode_interact_target(hit.target),
+        Some((TargetCategory::Prop, 0))
+    );
+    assert!((hit.point.x + 16.0).abs() < 0.1 || (hit.point.x - 16.0).abs() < 0.1);
+
+    let make_event = |target: TargetId, damage: f32, weapon: WeaponId| DamageEvent {
+        target,
+        attacker_weapon: weapon,
+        damage_type: DamageType::Club,
+        damage,
+        position: Vec3::new(hit.point.x, hit.point.y, hit.point.z),
+        direction: Vec3::X,
+        normal: Vec3::NEG_X,
+        distance: hit.distance,
+        secondary: false,
+        explosive: false,
+    };
+    let result = interact.apply_target_damage(&make_event(hit.target, 4.0, WeaponId::Crowbar));
+    assert!(!result.killed && result.damage_dealt == 4.0);
+    let health = interact.props[0].breakable.expect("breakable").health;
+    assert!((health - 6.0).abs() < 1e-4);
+    assert!(
+        !interact.props[0].asleep,
+        "hit crate wakes and gets impulse"
+    );
+    let result = interact.apply_target_damage(&make_event(hit.target, 25.0, WeaponId::Crowbar));
+    assert!(result.killed);
+    assert!(!interact.props[0].alive);
+    let events = interact.drain_events();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        InteractEvent::BreakableBroken {
+            is_crate: true,
+            brush: false,
+            ..
+        }
+    )));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, InteractEvent::BreakableDamaged { .. }))
+    );
+    // Loot: 2 healthkits spawned; debris chunks spawned.
+    let loot: Vec<&Pickup> = interact
+        .pickups
+        .iter()
+        .filter(|p| p.alive && p.kind == PickupKind::HealthKit)
+        .collect();
+    assert_eq!(loot.len(), 2, "ItemCount=2 healthkits");
+    assert!(!interact.debris.is_empty());
+    assert_eq!(interact.summary().props_broken, 1);
+
+    // Walking over the dropped loot sends requests that heal the player.
+    let mut state = CombatState::new(WeaponCatalog::builtin());
+    state.apply_player_damage(80.0, DamageType::Bullet);
+    let mut vitals = Vitals::default();
+    let player = player_at(Vec3::ZERO, Vec3::ZERO);
+    interact.step(1.0 / 60.0, Some(player), &world, false, &mut vitals);
+    let mut healed = 0.0;
+    for event in interact.drain_events() {
+        if let InteractEvent::PickupRequest {
+            pickup_id, kind, ..
+        } = event
+            && let Some(outcome) = apply_pickup(kind, &mut state)
+        {
+            healed += 1.0;
+            assert!(outcome.text.contains("HEALTH"));
+            interact.resolve_pickup(pickup_id, true);
+        }
+    }
+    assert!(healed >= 1.0, "loot healthkits should be picked up");
+    assert!(state.vitals().health > 20.0);
+
+    // Second prop has breakable health; breaking a wooden crate drops loot.
+    let crate2 = interact
+        .raycast_target(Vec3::new(300.0 - 100.0, 0.0, 16.0), Vec3::X, 300.0)
+        .expect("crate2");
+    let mut ev = make_event(crate2.target, 6.0, WeaponId::Crowbar);
+    ev.position = crate2.point;
+    let res = interact.apply_target_damage(&ev);
+    assert!(res.killed);
+    let events = interact.drain_events();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        InteractEvent::BreakableBroken {
+            is_crate: false,
+            brush: false,
+            ..
+        }
+    )));
+    assert!(
+        interact
+            .pickups
+            .iter()
+            .any(|p| p.alive && p.kind == PickupKind::HealthKit)
+    );
+    // Non-breakable barrel takes impulse but no damage.
+    let barrel = interact
+        .raycast_target(Vec3::new(500.0, 0.0, 16.0), Vec3::X, 300.0)
+        .expect("barrel");
+    let mut ev = make_event(barrel.target, 30.0, WeaponId::Pistol);
+    ev.position = barrel.point;
+    let res = interact.apply_target_damage(&ev);
+    assert_eq!(res.damage_dealt, 0.0);
+    assert!(!res.killed);
+    assert!(interact.props[2].alive);
+    assert!(interact.props[2].velocity.length() > 0.0);
+
+    // Debris expires after its lifetime.
+    for _ in 0..80 {
+        interact.step(0.1, None, &world, false, &mut vitals);
+    }
+    assert!(interact.debris.is_empty(), "debris expires");
+}
+
+#[test]
+fn breakable_brush_damage_break_event_and_explosive_barrel() {
+    let mut entities = EntitySystem::from_entity_lump_text(
+        r#"
+        {
+            "classname" "func_breakable"
+            "targetname" "window_1_breakable"
+            "model" "*1"
+            "health" "17"
+            "material" "0"
+        }
+        {
+            "classname" "prop_physics_multiplayer"
+            "origin" "500 0 0"
+            "model" "models/props_c17/oildrum001_explosive.mdl"
+            "health" "1"
+        }
+        "#,
+    )
+    .expect("entities");
+    let brush_id = entities
+        .entities()
+        .iter()
+        .find(|e| e.classname == "func_breakable")
+        .expect("func_breakable")
+        .id;
+    let ent = entities.entity_mut(brush_id).expect("entity");
+    ent.model_bounds = Some((Vec3::new(-10.0, -50.0, 0.0), Vec3::new(10.0, 50.0, 100.0)));
+    ent.base_transform = glam::Mat4::IDENTITY;
+    ent.transform = glam::Mat4::IDENTITY;
+    let bounds = lookup_for(&[(
+        "models/props_c17/oildrum001_explosive.mdl",
+        (Vec3::new(-14.0, -14.0, 0.0), Vec3::new(14.0, 14.0, 47.0)),
+    )]);
+    let mut interact = InteractWorld::new(&entities, &bounds);
+    assert_eq!(interact.breakables.len(), 1);
+    let hit = interact
+        .raycast_target(Vec3::new(-100.0, 0.0, 50.0), Vec3::X, 200.0)
+        .expect("ray hits brush");
+    assert_eq!(
+        decode_interact_target(hit.target),
+        Some((TargetCategory::BreakableBrush, 0))
+    );
+    let event = DamageEvent {
+        target: hit.target,
+        attacker_weapon: WeaponId::Pistol,
+        damage_type: DamageType::Bullet,
+        damage: 10.0,
+        position: hit.point,
+        direction: Vec3::X,
+        normal: Vec3::NEG_X,
+        distance: hit.distance,
+        secondary: false,
+        explosive: false,
+    };
+    let res = interact.apply_target_damage(&event);
+    assert!(!res.killed);
+    assert_eq!(interact.breakables[0].health, 7.0);
+    let res = interact.apply_target_damage(&event);
+    assert!(res.killed);
+    assert!(interact.breakables[0].broken);
+    let events = interact.drain_events();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, InteractEvent::BreakableBroken { brush: true, .. }))
+    );
+    assert!(
+        interact
+            .raycast_target(Vec3::new(-100.0, 0.0, 50.0), Vec3::X, 200.0)
+            .is_none(),
+        "broken brush is no longer targetable"
+    );
+
+    // Explosive barrel: one point of damage breaks it and emits Explosion.
+    let barrel = interact
+        .raycast_target(Vec3::new(400.0, 0.0, 16.0), Vec3::X, 300.0)
+        .expect("barrel");
+    let ev = DamageEvent {
+        target: barrel.target,
+        attacker_weapon: WeaponId::Pistol,
+        damage_type: DamageType::Bullet,
+        damage: 5.0,
+        position: barrel.point,
+        direction: Vec3::X,
+        normal: Vec3::NEG_X,
+        distance: barrel.distance,
+        secondary: false,
+        explosive: false,
+    };
+    let res = interact.apply_target_damage(&ev);
+    assert!(res.killed);
+    let events = interact.drain_events();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        InteractEvent::Explosion { source, .. } if *source == interact.props[0].entity
+    )));
+    // Explosion radius query finds nearby live targets.
+    let _ = EntityId(0);
+    assert!(
+        interact
+            .targets_in_radius(Vec3::new(-500.0, 0.0, 50.0), 10.0)
+            .is_empty()
+    );
+}
+
+#[test]
+fn required_models_lists_props_pickups_stations_and_crate_loot() {
+    let entities = EntitySystem::from_entity_lump_text(
+        r#"
+        {
+            "classname" "prop_physics"
+            "origin" "0 0 0"
+            "model" "models/props_junk/wood_crate001a.mdl"
+        }
+        {
+            "classname" "item_item_crate"
+            "origin" "0 0 0"
+            "ItemClass" "item_battery"
+        }
+        {
+            "classname" "item_healthcharger"
+            "origin" "0 0 0"
+        }
+        {
+            "classname" "item_ammo_crate"
+            "origin" "0 0 0"
+            "AmmoType" "3"
+        }
+        {
+            "classname" "item_healthkit"
+            "origin" "0 0 0"
+        }
+        {
+            "classname" "item_dynamic_resupply"
+            "origin" "0 0 0"
+        }
+        "#,
+    )
+    .expect("entities");
+    let models = required_models(&entities);
+    assert!(models.iter().any(|m| m == DEBRIS_MODEL));
+    assert!(models.contains(&"models/props_junk/wood_crate001a.mdl".to_string()));
+    assert!(models.contains(&"models/items/item_item_crate.mdl".to_string()));
+    assert!(models.contains(&"models/items/battery.mdl".to_string()));
+    assert!(models.contains(&"models/items/healthkit.mdl".to_string()));
+    assert!(models.contains(&"models/props_combine/health_charger001.mdl".to_string()));
+    assert!(models.contains(&"models/items/ammocrate_smg1.mdl".to_string()));
+}

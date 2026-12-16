@@ -9,8 +9,8 @@
 use std::path::Path;
 
 use engine_combat::{
-    AmmoType, CombatEvent, CombatSnapshot, CombatState, CombatTargets, FrameInput, WeaponCatalog,
-    WeaponId, WorldTrace,
+    AmmoType, CombatCarry, CombatEvent, CombatSnapshot, CombatState, CombatTargets, FrameInput,
+    WeaponCatalog, WeaponId, WorldTrace,
 };
 use engine_player::PlayerController;
 use engine_world::CollisionWorld;
@@ -151,10 +151,46 @@ impl AppCombat {
         self.flush_events();
     }
 
-    /// Console `give ammo` hook.
-    #[allow(dead_code)] // public hook for console commands
+    /// Console `give ammo` hook + ammo-crate dispense.
     pub fn give_ammo(&mut self, ammo: AmmoType, amount: u32) -> u32 {
         let added = self.state.give_ammo(ammo, amount);
+        self.flush_events();
+        added
+    }
+
+    /// Capture persistent combat state (weapons, clips, ammo, health, armor)
+    /// for a map transition.
+    pub fn export_carry(&self) -> CombatCarry {
+        self.state.export_carry()
+    }
+
+    /// Restore a carry snapshot after loading the destination map.
+    pub fn apply_carry(&mut self, carry: &CombatCarry) {
+        self.state.apply_carry(carry);
+        self.flush_events();
+    }
+
+    /// Apply an item pickup from the interactable world to combat state and
+    /// flush any resulting combat events.
+    pub fn apply_pickup(
+        &mut self,
+        kind: engine_interact::PickupKind,
+    ) -> Option<engine_interact::PickupOutcome> {
+        let outcome = engine_interact::apply_pickup(kind, &mut self.state);
+        self.flush_events();
+        outcome
+    }
+
+    /// Heal the player via station/direct effects, flushing events.
+    pub fn heal_player(&mut self, amount: f32) -> f32 {
+        let healed = self.state.heal_player(amount);
+        self.flush_events();
+        healed
+    }
+
+    /// Add suit armor via station/direct effects, flushing events.
+    pub fn give_player_armor(&mut self, amount: f32) -> f32 {
+        let added = self.state.give_player_armor(amount);
         self.flush_events();
         added
     }

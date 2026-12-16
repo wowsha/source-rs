@@ -11,6 +11,7 @@ members = [
     "crates/asset-ain",
     "crates/testkit",
     "crates/engine-entities",
+    "crates/engine-interact",
     "crates/engine-ai",
     "crates/engine-world",
     "crates/engine-particles",
@@ -40,6 +41,7 @@ asset-vmt = { path = "crates/asset-vmt" }
 asset-mdl = { path = "crates/asset-mdl" }
 asset-ain = { path = "crates/asset-ain" }
 engine-entities = { path = "crates/engine-entities" }
+engine-interact = { path = "crates/engine-interact" }
 engine-ai = { path = "crates/engine-ai" }
 engine-world = { path = "crates/engine-world" }
 engine-particles = { path = "crates/engine-particles" }
