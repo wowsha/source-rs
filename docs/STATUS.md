@@ -77,6 +77,7 @@ Envmap reflections (P11/P12), 3D skybox world geometry (P21), particles/sprites 
 | W6 | Detail textures (P9) + bump normals/ssbump (P10) + self-illum (P14) | asset-vmt, engine-core, engine-world, engine-render |
 | W7 | Refract (P19), HDR sky (P20), 3D-sky props, camera-facing grass (P29), water planar reflection | engine-render, engine-world, app |
 | W8 | Prop `.vhv` (P5), dynamic world lights (P6), skins (P25), movers (P30) as needed | engine-assets, asset-mdl, engine-world, app |
+| W9 (deferred) | **Audio TODO (requested 2026-12-16, do NOT start yet):** spatial sound, weapon/NPC/footstep/world sound events, voice lines/dialogue, music, soundscapes, DSP-lite reverb, `.wav`/`.mp3`/`soundscript`/`soundscape` parsing from HL2 content | new audio crate + engine-assets + app |
 
 ## 5. How to verify on return
 

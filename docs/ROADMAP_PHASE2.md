@@ -100,6 +100,8 @@ Effort is sequential plan units (reality compresses with parallel agents; see Ph
 - **Exit:** the trainstation intro sequence plays; doors/openings behave.
 
 ### P7 — Audio + UI (10)
+
+> **TODO / deferred (user, 2026-12-16):** Audio is explicitly queued for later — do **not** implement audio yet. When started: spatial sound, weapon/NPC/footstep/world sound events, voice lines, music, soundscapes, DSP-lite reverb, and HL2 soundscript/soundscape/content parsing. UI/menu/console/HUD basics are already in progress separately.
 - Spatial sound, voice lines, music, DSP-lite (reverb zones), soundscapes.
 - VGUI-like menu/HUD, save/load UI, map browser, options.
 - **Exit:** playable with sound and menus; save/restore mid-map.
