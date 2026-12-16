@@ -82,6 +82,11 @@ struct VertexInput {
     @location(7) light: vec3<f32>,
     // P7 fog policy: 0 normal, 1 $nofog, 2 additive-black.
     @location(8) fog_mode: f32,
+    // Detail-sprite billboard descriptor (location 11): (corner_x,
+    // corner_y, half_width, height); zero on flat non-sprite vertices.
+    // Shares `billboard_vertical_offset` with the textured shader so flat
+    // fallback sprites billboard identically.
+    @location(11) sprite: vec4<f32>,
 };
 
 struct VertexOutput {
@@ -103,7 +108,11 @@ struct VertexOutput {
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
     var output: VertexOutput;
-    output.clip_position = uniforms.view_proj * vec4<f32>(input.position, 1.0);
+    var world_pos = input.position;
+    if (input.sprite.z > 0.0 || input.sprite.w > 0.0) {
+        world_pos += billboard_vertical_offset(input.sprite, uniforms.cam_right);
+    }
+    output.clip_position = uniforms.view_proj * vec4<f32>(world_pos, 1.0);
     let ndc = output.clip_position.xy / max(output.clip_position.w, 1e-6);
     output.screen_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     output.color = input.color;
@@ -111,7 +120,7 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     output.lm_uv = input.lm_uv;
     output.lm_enabled = input.lm_enabled;
     output.alpha_test = input.alpha_test;
-    output.world_pos = input.position;
+    output.world_pos = world_pos;
     output.blend = input.blend;
     output.light = input.light;
     output.fog_mode = input.fog_mode;

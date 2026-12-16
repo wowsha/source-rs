@@ -102,41 +102,47 @@
 //! abort with [`WorldError::Geometry`].
 //!
 //! M6 scope notes — detail sprites (`docs/FORMATS.md` §6A.3): each
-//! `prpd` sprite record becomes one upright quad in its own chunk
-//! (material = worldspawn `detailmaterial`, default
+//! `prpd` sprite record becomes one upright descriptor quad in its own
+//! chunk (material = worldspawn `detailmaterial`, default
 //! `detail/detailsprites`; `alpha_test = Some(0.5)`;
 //! `lightmap_page = None`; UVs = the sprite-dict atlas rect). The
-//! quad is **yaw-free** in v1: width along world +X, height along
-//! world +Z from the record origin (the sprite's planted base),
-//! scaled by the record `scale`. Source's true orientation is
-//! camera-facing (SCREEN_ALIGNED_VERTICAL, per-record sway
-//! included) — a per-frame billboard the static scene cannot
-//! express; expanding sprites camera-facing (or re-emitting with
-//! camera yaw) remains renderer work. The chunks are tagged
-//! [`SurfaceKind::Sprite`] (M7b) so the renderer can camera-face
-//! them per frame from this same static data. Two cheap v1 fixes on
-//! top of the yaw-free quad: the origin is lifted 0.5u along the
-//! paired surface normal (face plane via the record's leaf +
-//! LEAFFACES; +Z fallback) so quads do not z-fight the surface,
-//! and each sprite is tinted by the nearest luxel of its face's
-//! packed lightmap at the record origin (fallback mid-grey, never
-//! forced white), with chunks split into 8-levels-per-channel
-//! tint buckets carrying the bucket-centre colour in
-//! `MeshChunk.tint` (`color` stays the debug colour, `vertex_light`
-//! stays empty).
+//! stored quad is a static yaw-free descriptor: width along world +X,
+//! height along world +Z from the record origin (the sprite's planted
+//! base), scaled by the record `scale`, vertices in canonical
+//! `BL, BR, TR, TL` order (the 0.5u normal lift and lightmap tint are
+//! applied to the descriptor). Chunks are tagged
+//! [`SurfaceKind::Sprite`] (M7b): the renderer's billboard pass
+//! (`engine-render/src/billboards.rs`) reinterprets each four-vertex
+//! descriptor as a per-frame `SCREEN_ALIGNED_VERTICAL` billboard —
+//! planted base anchor fixed, width along the horizontal camera right
+//! vector, world +Z up — so geometry stays static/cached while sprites
+//! rotate with the camera and never go edge-on. The descriptor quad
+//! doubles as the static culling AABB and tint-sampling source. Each
+//! sprite is tinted by the nearest luxel of its paired face's packed
+//! lightmap at the record origin (fallback mid-grey, never forced
+//! white), with chunks split into 8-levels-per-channel tint buckets
+//! carrying the bucket-centre colour in `MeshChunk.tint` (`color` stays
+//! the debug colour, `vertex_light` stays empty).
 //! Records with non-finite origin/scale, a bad sprite index, or an
 //! atlas rect outside `[0, 1]` (`SpriteDef::atlas_rect_inside`) are
 //! skipped and counted; model-type records (`type == 0`) are
 //! skipped and counted in `detail_model_skipped` (MDL loading is
 //! outside this crate's geometry builder), as are shape types 2/3.
-//! Atlas-rect audit (DEFECT 1): decoding the shipped
-//! `detail/detailsprites.vtf` (512²) and cropping every coast
-//! rect confirms the dict index, 0..1 UV units and UL/LR order
-//! already match the SDK client, VBSP's `detail.vbsp` coastline
-//! sets and noclip — 7 of coast's 8 distinct rects are grass
-//! tufts/shrubs and the 8th (tile 288,288, 589 placements) is the
-//! pale seed-head tuft `coastline_redgrass01` Model7 genuinely
-//! compiles in. No remapping is applied; regression tests in
+//! Atlas-rect audit (DEFECT 1): the base HL2
+//! `materials/detail/detailsprites.vtf` is 512x512 and every coast dict
+//! rect samples a grass/weed/shrub tuft inside it; 7 of coast's 8
+//! distinct rects are grass tufts/shrubs and the 8th (tile 288,288,
+//! 589 placements) is the pale seed-head grass tuft
+//! `coastline_redgrass01` Model7 genuinely compiles in. The earlier
+//! "all sunflowers instead of grass" symptom was an asset-mount bug, not
+//! a UV remap: Lost Coast ships a different 1024x1024 detailsprites
+//! atlas (sunflowers/reeds) and `engine-assets` mounted `lostcoast/`
+//! above `hl2/` for every map, so coast's normalized dict UVs sampled
+//! the wrong atlas. Mounts are now game-aware (`engine-assets`
+//! `AssetDb::open` = base `hl2` + `platform`; `open_for_map` adds a
+//! campaign only for maps under it), and the `engine-assets` gated test
+//! `hl2_detail_sprite_atlas_is_base_game_grass_not_lost_coast_sunflowers`
+//! pins the resolved 512 atlas/coast rect coverage. Regression tests in
 //! `asset-bsp` and below pin the coast rect set and bounds.
 //!
 //! M7 scope notes — sky/fog/water/overlays (`docs/WORLD.md` §7–§10):
@@ -1606,19 +1612,24 @@ fn tint_bucket(color: [f32; 3]) -> ((u8, u8, u8), [f32; 3]) {
     (key, [centre(key.0), centre(key.1), centre(key.2)])
 }
 
-/// Emit `prpd` sprite records as upright yaw-free quads grouped
-/// into tint-bucket chunks (see module docs for the v1
+/// Emit `prpd` sprite records as static upright descriptor quads
+/// grouped into tint-bucket chunks (see module docs for the
 /// convention, the 0.5u normal lift, and tint sampling), updating
 /// the `detail_*` counters in `stats` (including `triangles`,
 /// which grows by the emitted sprite triangles). Returns one
 /// chunk per tint bucket (empty when no sprite was emitted).
 /// `alpha_test = Some(0.5)`, `translucent = false`,
-/// `surface = SurfaceKind::Sprite` (M7b: the renderer camera-faces
-/// these) throughout. Sprite chunks are emitted separately from the
-/// face chunks (whose map key already carries the surface kind), so
-/// they can never merge with opaque chunks of the same material.
+/// `surface = SurfaceKind::Sprite` throughout: the renderer's
+/// billboard pass (`engine-render/src/billboards.rs`) converts each
+/// four-vertex descriptor quad into a per-frame camera-facing
+/// `SCREEN_ALIGNED_VERTICAL` billboard (fixed planted base anchor,
+/// width along the horizontal camera right vector, world +Z up)
+/// without re-emitting scene geometry. Sprite chunks are emitted
+/// separately from the face chunks (whose map key already carries
+/// the surface kind), so they can never merge with opaque chunks of
+/// the same material.
 ///
-/// Quad per sprite, lifted origin = planted base centre:
+/// Descriptor quad per sprite, lifted origin = planted base centre:
 /// `BL=(ox-hw, oy, oz)`, `BR=(ox+hw, oy, oz)`,
 /// `TR=(ox+hw, oy, oz+h)`, `TL=(ox-hw, oy, oz+h)` with
 /// `hw = |sprite.half_width| * scale`, `h = |sprite.height| *
@@ -1626,13 +1637,17 @@ fn tint_bucket(color: [f32; 3]) -> ((u8, u8, u8), [f32; 3]) {
 /// the TL/LR field order, hence the magnitude), triangles
 /// `(BL,BR,TR)`, `(BL,TR,TL)`, UVs `(u0,v1)`, `(u1,v1)`,
 /// `(u1,v0)`, `(u0,v0)` — top verts take `v0`, matching noclip's
-/// sprite texcoords. Per-record `angles` are ignored in this
-/// yaw-free convention (camera-facing expansion and sway remain
-/// M7b). Model records (`type == 0`) cannot be emitted here —
-/// they need MDL loading outside this builder — and are counted in
-/// `detail_model_skipped`; shape records (2/3) and records with a
-/// bad sprite index or non-finite/non-positive placement are
-/// counted in `detail_skipped` (model records count in both).
+/// sprite texcoords. The renderer derives anchor `((BL+BR)/2)`,
+/// half-width `|BR-BL|/2` and height `|TL-BL|` from these four
+/// positions (canonical `BL,BR,TR,TL` order is part of the
+/// `SurfaceKind::Sprite` contract). Per-record `angles` and
+/// `sway_amount` are ignored in v1 (vertical billboards face the
+/// camera; sway is not emitted yet). Model records (`type == 0`)
+/// cannot be emitted here — they need MDL loading outside this
+/// builder — and are counted in `detail_model_skipped`; shape
+/// records (2/3) and records with a bad sprite index or
+/// non-finite/non-positive placement are counted in
+/// `detail_skipped` (model records count in both).
 fn emit_detail_sprites(
     ctx: &DetailSpriteContext,
     detail_props: &DetailProps,
@@ -2720,8 +2735,30 @@ fn build_scene_impl(
         debug_assert_eq!(chunk.uv.len(), chunk.positions.len());
     }
     for chunk in sprite_chunks {
-        let meta = split_for_culling
-            .then(|| ChunkCull::from_positions(&chunk.positions).always_visible_pvs());
+        let meta = split_for_culling.then(|| {
+            let mut meta = ChunkCull::from_positions(&chunk.positions).always_visible_pvs();
+            // Detail sprites are yaw billboards expanded per frame by the
+            // renderer (width along camera-right, not fixed world +X): the
+            // descriptor quad only spans X, so widen the horizontal AABB by
+            // the largest sprite half-width to keep frustum culling safe
+            // for any camera yaw.
+            if meta.has_bounds {
+                let max_half_width = chunk
+                    .positions
+                    .chunks_exact(4)
+                    .map(|q| {
+                        let dx = q[1][0] - q[0][0];
+                        let dy = q[1][1] - q[0][1];
+                        let dz = q[1][2] - q[0][2];
+                        ((dx * dx + dy * dy + dz * dz).sqrt() * 0.5).max(0.0)
+                    })
+                    .filter(|v| v.is_finite())
+                    .fold(0.0f32, f32::max);
+                meta.bounds_min[1] -= max_half_width;
+                meta.bounds_max[1] += max_half_width;
+            }
+            meta
+        });
         entries.push((chunk, meta));
     }
     // Overlays (lump 45): translucent chunks after all faces, in
@@ -4419,10 +4456,15 @@ mod tests {
         assert!(chunk.lm_uv.is_empty());
         assert_eq!(chunk.positions.len(), 8);
         assert_eq!(chunk.indices.len(), 12);
-        // Sprite 0: hw=8, h=16, scale 2 at (10,20,30), yaw-free XZ quad.
-        // Sprite 1: hw=4, h=8, scale 1 at (100,0,0). This BSP has no
-        // leaves/planes, so pairing falls back to the +Z lift (+0.5)
-        // and the mid-grey tint bucket (centre 4.5/8 per channel).
+        // Sprite 0: hw=8, h=16, scale 2 at (10,20,30). The emitted
+        // positions are the canonical static descriptor quad (`BL, BR, TR,
+        // TL`: width along +X, height along +Z from the planted base) that
+        // `engine-render` converts into a per-frame camera-facing vertical
+        // billboard (`billboards.rs`); `anchor` is derived as `(BL+BR)/2`,
+        // `half_width = |BR-BL|/2`, `height = |TL-BL|`. Sprite 1: hw=4,
+        // h=8, scale 1 at (100,0,0). This BSP has no leaves/planes, so
+        // pairing falls back to the +Z lift (+0.5) and the mid-grey tint
+        // bucket (centre 4.5/8 per channel).
         assert_eq!(
             chunk.positions,
             vec![
@@ -7063,11 +7105,14 @@ mod tests {
     /// HL2-gated (DEFECT 1 regression, geometry half): coast's
     /// emitted sprite UV rects must be exactly the 8 distinct
     /// `detail/detailsprites` rects from the shipped dict
-    /// (identified via atlas crops + `detail.vbsp` coastline sets;
-    /// see the asset-bsp audit test), inside `[0, 1]`, with the
-    /// shipped per-rect placement counts. The
-    /// (0.563477,0.563477) seed-head tile (589) is genuine shipped
-    /// `coastline_redgrass01` Model7 content, not a remapping bug.
+    /// (identified via base-HL2 512² atlas crops + `detail.vbsp`
+    /// coastline sets; see the asset-bsp audit test), inside `[0, 1]`,
+    /// with the shipped per-rect placement counts. The
+    /// (0.563477,0.563477) seed-head grass tile (589) is genuine shipped
+    /// `coastline_redgrass01` Model7 content, not a remapping bug; the
+    /// earlier sunflower appearance came from Lost Coast's 1024² atlas
+    /// overriding base HL2 in `engine-assets` (fixed by game-aware mounts,
+    /// pinned by the `engine-assets` gated atlas test).
     #[test]
     fn hl2_coast_sprite_rects_match_dict_and_bounds() {
         let Some(maps) = hl2_maps_dir() else {

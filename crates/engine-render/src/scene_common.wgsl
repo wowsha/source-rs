@@ -101,3 +101,28 @@ fn apply_fog_scene(
     }
     return mix(color, fog_target, factor);
 }
+
+// Detail-sprite vertical billboard expansion (SCREEN_ALIGNED_VERTICAL).
+// `corner_dims` = (corner_x, corner_y, half_width, height), matching the
+// location-11 vertex attribute and `billboards.rs`. The horizontal axis is
+// the camera's right vector projected onto the world XY plane and
+// normalized (yaw billboard; falls back to world +X when the camera looks
+// straight up/down and the projection vanishes), and the vertical axis is
+// world +Z so sprites stay upright with no camera pitch. `corner_y = 0`
+// keeps the planted base fixed on the terrain. CPU mirror:
+// `billboard_vertical_offset` in `billboards.rs`.
+fn billboard_vertical_offset(corner_dims: vec4<f32>, cam_right: vec3<f32>) -> vec3<f32> {
+    var right = vec2<f32>(cam_right.x, cam_right.y);
+    let len_sq = dot(right, right);
+    if (len_sq > 1e-8) {
+        right = right / sqrt(len_sq);
+    } else {
+        right = vec2<f32>(1.0, 0.0);
+    }
+    let horizontal = corner_dims.x * corner_dims.z;
+    return vec3<f32>(
+        right.x * horizontal,
+        right.y * horizontal,
+        corner_dims.y * corner_dims.w,
+    );
+}

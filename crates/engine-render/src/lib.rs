@@ -46,6 +46,7 @@ use engine_core::scene::{
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 
+mod billboards;
 mod dynamic;
 mod material_fx;
 pub mod particles;
@@ -257,6 +258,11 @@ struct Vertex {
     /// Index into the scene's material-fx storage buffer (location 10),
     /// chunk-constant, replicated per vertex.
     fx_index: f32,
+    /// Detail-sprite billboard descriptor (location 11):
+    /// `(corner_x, corner_y, half_width, height)` for `SurfaceKind::Sprite`
+    /// vertices (their `position` is the planted base anchor); all-zero on
+    /// every other vertex (see `billboards.rs`).
+    sprite: [f32; 4],
 }
 
 /// Per-chunk fog-policy code baked into `Vertex::fog_mode` (matches
@@ -1401,6 +1407,13 @@ fn make_pipeline(
                 format: wgpu::VertexFormat::Float32,
                 offset: std::mem::offset_of!(Vertex, fx_index) as wgpu::BufferAddress,
                 shader_location: 10,
+            },
+            // Detail-sprite billboard descriptor (location 11); see
+            // `Vertex::sprite` / `billboards.rs`.
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: std::mem::offset_of!(Vertex, sprite) as wgpu::BufferAddress,
+                shader_location: 11,
             },
         ],
     };
@@ -2552,23 +2565,37 @@ fn build_chunk_buffers(
     };
     let alpha_test = alpha_test_value(chunk);
     let fog_mode = fog_mode_code(chunk.fog_mode);
+    // Detail sprites: reinterpret the four static descriptor quad corners
+    // (BL, BR, TR, TL) as a planted base anchor + per-vertex billboard
+    // corner/dims; the vertex shader expands them camera-facing per frame
+    // (see `billboards.rs`). Non-sprite/malformed chunks keep static
+    // vertices with a zero sprite attribute.
+    let billboards = billboards::sprite_billboards(chunk);
 
     let vertices: Vec<Vertex> = chunk
         .positions
         .iter()
         .enumerate()
-        .map(|(index, &position)| Vertex {
-            position,
-            uv: chunk.uv.get(index).copied().unwrap_or([0.0, 0.0]),
-            color,
-            lm_uv: chunk.lm_uv.get(index).copied().unwrap_or([0.0, 0.0]),
-            lm_enabled,
-            alpha_test,
-            blend: blend_value(chunk, index),
-            light: baked_light(chunk, index, textured),
-            fog_mode,
-            normal: chunk_vertex_normal(chunk, index),
-            fx_index,
+        .map(|(index, &position)| {
+            let (position, sprite) =
+                match billboards.as_ref().and_then(|vertices| vertices.get(index)) {
+                    Some(billboard) => (billboard.anchor, billboard.corner_dims),
+                    None => (position, [0.0; 4]),
+                };
+            Vertex {
+                position,
+                uv: chunk.uv.get(index).copied().unwrap_or([0.0, 0.0]),
+                color,
+                lm_uv: chunk.lm_uv.get(index).copied().unwrap_or([0.0, 0.0]),
+                lm_enabled,
+                alpha_test,
+                blend: blend_value(chunk, index),
+                light: baked_light(chunk, index, textured),
+                fog_mode,
+                normal: chunk_vertex_normal(chunk, index),
+                fx_index,
+                sprite,
+            }
         })
         .collect();
     let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
