@@ -30,7 +30,7 @@ use engine_assets::AssetDb;
 use engine_core::collision::{CollisionQuery, Hull};
 use engine_core::scene::{
     Camera, CubemapData, CubemapSample, EnvmapParams, FogMode, FogParams, MeshChunk, PhongParams,
-    RenderScene, SurfaceKind, TextureData, TonemapDesc,
+    RenderScene, SurfaceKind, TextureData, TonemapDesc, WaterParams,
 };
 use engine_player::{MoveInput, PlayerController};
 use engine_render::{FrameStats, Renderer, WindowRenderer};
@@ -1230,6 +1230,21 @@ struct MaterialResolution {
     half_lambert: bool,
     /// Vertex-lit shader (`VertexLitGeneric`/Skin): apply direct sun.
     vertex_lit: bool,
+    /// Resolved `Water` shader parameters (`$normalmap`, flowmap, amounts,
+    /// tints, fog, scrolls, cheap-water distances); `None` for non-water
+    /// materials or unparseable water VMTs.
+    water: Option<WaterResolution>,
+}
+
+/// Raw water wiring result for one material (textures not yet deduped
+/// into the scene texture pool).
+#[derive(Debug)]
+struct WaterResolution {
+    normal_map: Option<TextureData>,
+    normal_map2: Option<TextureData>,
+    flow_map: Option<TextureData>,
+    /// Shader parameters with texture-index fields unset until dedupe.
+    params: WaterParams,
 }
 
 /// Raw envmap wiring result for one material (textures not yet deduped
@@ -1309,6 +1324,9 @@ struct CachedMaterial {
     phong: Option<CachedPhong>,
     half_lambert: bool,
     vertex_lit: bool,
+    /// Water shader parameters with texture indices resolved into the
+    /// scene texture pool.
+    water: Option<WaterParams>,
 }
 
 /// Dedupe `tex` into the scene texture pool by normalized name, returning
@@ -1453,6 +1471,7 @@ where
         chunk.phong = None;
         chunk.half_lambert = false;
         chunk.vertex_lit = false;
+        chunk.water = None;
         // `alpha_test`/`translucent` deliberately not cleared: world-set
         // values (sprite cutout, overlays) are preserved unless the
         // resolved VMT explicitly overrides them below.
@@ -1600,6 +1619,22 @@ where
                 if phong.is_some() {
                     stats.phong_materials += 1;
                 }
+                let water = resolution.water.map(|mut water| {
+                    let mut dedupe = |tex: Option<TextureData>, role: &str| {
+                        tex.map(|tex| {
+                            scene_texture_index(
+                                &mut *textures,
+                                &mut index_by_texture_name,
+                                &format!("{key}#{role}"),
+                                tex,
+                            )
+                        })
+                    };
+                    water.params.normal_map = dedupe(water.normal_map, "water_normal");
+                    water.params.normal_map2 = dedupe(water.normal_map2, "water_normal2");
+                    water.params.flow_map = dedupe(water.flow_map, "water_flow");
+                    water.params
+                });
                 let cached = CachedMaterial {
                     texture_index,
                     texture2_index,
@@ -1612,6 +1647,7 @@ where
                     phong,
                     half_lambert: resolution.half_lambert,
                     vertex_lit: resolution.vertex_lit,
+                    water,
                 };
                 by_material.insert(key, cached);
                 cached
@@ -1621,6 +1657,7 @@ where
         chunk.texture2 = cached.texture2_index;
         chunk.half_lambert = cached.half_lambert;
         chunk.vertex_lit = cached.vertex_lit;
+        chunk.water = cached.water;
         if cached.texture2_index.is_some() {
             stats.texture2_resolved_chunks += 1;
         }
@@ -1657,9 +1694,7 @@ where
             } else {
                 env.explicit_cubemap
             };
-            if let Some(cubemap) = cubemap
-                && chunk.surface != SurfaceKind::Water
-            {
+            if let Some(cubemap) = cubemap {
                 chunk.envmap = Some(EnvmapParams {
                     cubemap,
                     mask_texture: env.mask_texture,
@@ -1812,6 +1847,7 @@ fn wire_textures(
             chunk.phong = None;
             chunk.half_lambert = false;
             chunk.vertex_lit = false;
+            chunk.water = None;
         }
         // Blend weights are producer data, not texture wiring: the
         // counts still describe the scene even in the flat look.
@@ -1844,8 +1880,22 @@ fn wire_textures(
             // material name exactly once, flags included.
             // `is_translucent()` covers `$translucent`/`$additive` and
             // the Water/Refract shader kinds.
-            let texture = db.texture_data(name).ok().flatten();
             let material = db.material(name).ok().flatten();
+            let is_water_shader = material
+                .as_ref()
+                .is_some_and(|m| m.shader_kind() == asset_vmt::ShaderKind::Water);
+            // Source Water VMTs carry no `$basetexture` (their look comes
+            // from the scene refraction copy + fog + reflections). Wire a
+            // 1x1 white fallback so water chunks take the textured water
+            // pipeline (water.wgsl) instead of the flat P18 fallback.
+            let texture = db.texture_data(name).ok().flatten().or_else(|| {
+                is_water_shader.then(|| TextureData {
+                    name: "materials/__water_white.vtf".to_string(),
+                    width: 1,
+                    height: 1,
+                    rgba8: vec![255, 255, 255, 255],
+                })
+            });
             // Blend target: the (cached) VMT's `$basetexture2`, resolved
             // once per distinct material like everything else here.
             let texture2 = material.as_ref().and_then(|material| {
@@ -1907,6 +1957,48 @@ fn wire_textures(
                 .as_ref()
                 .is_some_and(engine_assets::is_half_lambert);
             let vertex_lit = material.as_ref().is_some_and(engine_assets::is_vertex_lit);
+            let water = material
+                .as_ref()
+                .and_then(engine_assets::water_settings)
+                .map(|settings| {
+                    let load = |path: Option<String>| {
+                        path.and_then(|path| {
+                            let image = db.texture(&path).ok().flatten()?;
+                            Some(texture_data_from_vtf_image(&path, &image))
+                        })
+                    };
+                    let params = WaterParams {
+                        normal_map: None,
+                        normal_map2: None,
+                        flow_map: None,
+                        refract_amount: settings.refract_amount,
+                        refract_tint: settings.refract_tint,
+                        reflect_amount: settings.reflect_amount,
+                        reflect_tint: settings.reflect_tint,
+                        fog_enabled: settings.fog_enabled,
+                        fog_color: settings.fog_color,
+                        fog_start: settings.fog_start,
+                        fog_end: settings.fog_end,
+                        scroll1: settings.scroll1.unwrap_or([0.015, 0.011]),
+                        scroll2: settings.scroll2.unwrap_or([-0.012, 0.017]),
+                        normal_scale: settings.normal_scale,
+                        cheap_start: settings.cheap_start,
+                        cheap_end: settings.cheap_end,
+                        force_cheap: settings.force_cheap,
+                        force_envmap: settings.force_envmap,
+                        blur_refract: settings.blur_refract,
+                        above_water: settings.above_water,
+                        flow_bump_strength: settings.flow_bump_strength,
+                        flow_time_interval: settings.flow_time_interval,
+                        flow_scroll_distance: settings.flow_scroll_distance,
+                    };
+                    WaterResolution {
+                        normal_map: load(settings.normal_map),
+                        normal_map2: load(settings.normal_map2),
+                        flow_map: load(settings.flow_map),
+                        params,
+                    }
+                });
             MaterialResolution {
                 texture,
                 texture2,
@@ -1924,6 +2016,7 @@ fn wire_textures(
                 phong,
                 half_lambert,
                 vertex_lit,
+                water,
             }
         }),
         None => wire_textures_with(scene, |_| MaterialResolution::default()),
@@ -2200,9 +2293,18 @@ struct PropStats {
     distinct_models: usize,
     /// Triangles appended by spawned props.
     triangles: usize,
-    /// Prop instances given an OBB collider in the collision
-    /// world (one per spawned prop with finite model bounds).
+    /// Prop instances given an OBB collider in the collision world
+    /// (fallback only: solid props with neither `.phy` hulls nor render
+    /// triangles).
     collision_obbs: usize,
+    /// Convex collision hulls added from `.phy` VPHY compact surfaces
+    /// (one collider per convex ledge; props may contribute many).
+    collision_hulls: usize,
+    /// Solid prop instances that fell back to render-mesh triangle
+    /// collision because no `.phy` hulls were available.
+    collision_mesh_props: usize,
+    /// Triangles added to the collision world from those fallback props.
+    collision_mesh_triangles: usize,
     /// Props carrying nonzero `flags` or fade distances (logged only:
     /// fade/shadow flag handling is not implemented).
     flagged: usize,
@@ -2255,6 +2357,17 @@ fn load_prop_model(db: &AssetDb, model: &str) -> Option<Vec<asset_mdl::ModelMesh
         .iter()
         .find_map(|candidate| db.read(candidate).ok())?;
     asset_mdl::load_meshes(&mdl, &vvd, &vtx).ok()
+}
+
+/// Load one prop's Source VPhysics collision model (`<stem>.phy`),
+/// parsed into convex hulls in Source model space. `None` when the file
+/// is absent or not a supported VPHY/IVP compact surface; callers then
+/// fall back to render-mesh triangle collision (or a tight box).
+fn load_prop_phy(db: &AssetDb, model: &str) -> Option<asset_mdl::PhyCollision> {
+    let (mdl_path, _, _) = prop_model_paths(model)?;
+    let stem = mdl_path.strip_suffix(".mdl")?;
+    let phy_bytes = db.read(&format!("{stem}.phy")).ok()?;
+    asset_mdl::phy::parse(&phy_bytes).ok()
 }
 
 /// Local-space AABB over every vertex of a model's meshes
@@ -2313,47 +2426,75 @@ where
     F: FnMut(&str) -> Option<Vec<asset_mdl::ModelMesh>>,
     T: Fn(&asset_bsp::StaticProp) -> ([f32; 3], Option<engine_world::lighting::AmbientCube>),
 {
-    spawn_static_props_with_sun(scene, collision, prps, load_model, lighting, None)
+    spawn_static_props_with_loaders(
+        scene,
+        collision,
+        prps,
+        load_model,
+        |_| None,
+        lighting,
+        None,
+        None,
+    )
 }
+
 #[cfg(test)]
+#[allow(dead_code)]
 fn spawn_static_props_with_sun<F, T>(
     scene: &mut RenderScene,
     collision: Option<&mut CollisionWorld>,
     prps: &asset_bsp::StaticProps,
     load_model: F,
     lighting: T,
-    sun: Option<([f32; 3], [f32; 3])>,
-) -> PropStats
-where
-    F: FnMut(&str) -> Option<Vec<asset_mdl::ModelMesh>>,
-    T: Fn(&asset_bsp::StaticProp) -> ([f32; 3], Option<engine_world::lighting::AmbientCube>),
-{
-    spawn_static_props_with_sun_impl(scene, collision, prps, load_model, lighting, sun, None)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_static_props_with_sun_impl<F, T>(
-    scene: &mut RenderScene,
-    mut collision: Option<&mut CollisionWorld>,
-    prps: &asset_bsp::StaticProps,
-    mut load_model: F,
-    lighting: T,
     // Kept in the signature for callers/tests; the renderer now applies
     // direct sun per fragment from the scene's env_sun using each
     // vertex's normal (normal·sun / half-Lambert) instead of baking an
     // orientation-independent term into the prop's ambient tint.
     _sun: Option<([f32; 3], [f32; 3])>,
-    mut cull: Option<&mut SceneCull>,
 ) -> PropStats
 where
     F: FnMut(&str) -> Option<Vec<asset_mdl::ModelMesh>>,
     T: Fn(&asset_bsp::StaticProp) -> ([f32; 3], Option<engine_world::lighting::AmbientCube>),
 {
+    spawn_static_props_with_loaders(
+        scene,
+        collision,
+        prps,
+        load_model,
+        |_| None,
+        lighting,
+        _sun,
+        None,
+    )
+}
+
+/// Internal prop spawner with separate render-mesh and `.phy` loaders.
+/// Cached by normalized model key so each model's MDL trio and `.phy`
+/// parse at most once.
+#[allow(clippy::too_many_arguments)]
+fn spawn_static_props_with_loaders<F, P, T>(
+    scene: &mut RenderScene,
+    mut collision: Option<&mut CollisionWorld>,
+    prps: &asset_bsp::StaticProps,
+    mut load_model: F,
+    mut load_phy: P,
+    lighting: T,
+    _sun: Option<([f32; 3], [f32; 3])>,
+    mut cull: Option<&mut SceneCull>,
+) -> PropStats
+where
+    F: FnMut(&str) -> Option<Vec<asset_mdl::ModelMesh>>,
+    P: FnMut(&str) -> Option<asset_mdl::PhyCollision>,
+    T: Fn(&asset_bsp::StaticProp) -> ([f32; 3], Option<engine_world::lighting::AmbientCube>),
+{
     let mut stats = PropStats::default();
     let mut cache: HashMap<String, Option<Vec<asset_mdl::ModelMesh>>> = HashMap::new();
-    // Per-model local AABB for the OBB collider, computed once
+    // Per-model local AABB for the final OBB fallback, computed once
     // from the parsed meshes (aligned with `cache` by model key).
     let mut bounds_cache: HashMap<String, Option<(Vec3, Vec3)>> = HashMap::new();
+    // Per-model parsed `.phy` hulls (None = absent/unparseable -> render
+    // mesh triangle fallback).
+    let mut phy_cache: HashMap<String, Option<asset_mdl::PhyCollision>> = HashMap::new();
     for (prop_index, prop) in prps.props.iter().enumerate() {
         if prop.flags != 0 || prop.fade_min_dist != 0.0 || prop.fade_max_dist != 0.0 {
             stats.flagged += 1;
@@ -2378,32 +2519,77 @@ where
             let bounds = loaded.as_deref().and_then(model_local_bounds);
             bounds_cache.insert(key.clone(), bounds);
             cache.insert(key.clone(), loaded);
+            phy_cache.insert(key.clone(), load_phy(model_name));
         }
         let Some(meshes) = cache.get(&key).and_then(Option::as_ref) else {
             stats.missing += 1;
             continue;
         };
         let rotation = engine_world::entity_angle_matrix(prop.angles);
+        let rotation3 = glam::Mat3::from_mat4(rotation);
         let origin = Vec3::from_array(prop.origin);
-        // One convex OBB collider per prop instance (Source
-        // VPhysics-style), from the model's cached local AABB:
-        // center/half-extents rotated into world space by the
-        // prop pose. Render triangles are not collided (concave
-        // creases in the soup wedged the player).
-        if let Some(world) = collision.as_deref_mut()
-            && let Some(bounds) = bounds_cache.get(&key).copied().flatten()
+        // Collision: Source skips props placed with `solid 0` (SOLID_NONE);
+        // solid props use their `.phy` convex hulls (one collider per
+        // convex ledge, exact for doorways/ship interiors), falling back to
+        // the render mesh triangles when no `.phy` data parses, and only
+        // then to a single tight model OBB.
+        let source = CollisionSource::Prop(u32::try_from(prop_index).unwrap_or(u32::MAX));
+        if prop.solid != 0
+            && let Some(world) = collision.as_deref_mut()
         {
-            let (local_mins, local_maxs) = bounds;
-            let local_center = (local_mins + local_maxs) * 0.5;
-            let half_extents = (local_maxs - local_mins) * 0.5;
-            let center = rotation.transform_point3(local_center) + origin;
-            if world.add_collision_obb(
-                center,
-                half_extents,
-                glam::Mat3::from_mat4(rotation),
-                CollisionSource::Prop(u32::try_from(prop_index).unwrap_or(u32::MAX)),
-            ) {
-                stats.collision_obbs += 1;
+            let mut added_hulls = 0usize;
+            if let Some(phy) = phy_cache.get(&key).and_then(Option::as_ref) {
+                for hull in &phy.hulls {
+                    let points: Vec<[f32; 3]> = hull
+                        .points
+                        .iter()
+                        .map(|p| {
+                            (rotation.transform_point3(Vec3::from_array(*p)) + origin).to_array()
+                        })
+                        .collect();
+                    let planes: Vec<([f32; 3], f32)> = hull
+                        .planes
+                        .iter()
+                        .map(|plane| {
+                            let normal_world = rotation3 * Vec3::from_array(plane.normal);
+                            let dist_world = plane.dist + normal_world.dot(origin);
+                            (normal_world.to_array(), dist_world)
+                        })
+                        .collect();
+                    if world.add_collision_hull(&planes, &points, source) {
+                        added_hulls += 1;
+                    }
+                }
+            }
+            stats.collision_hulls += added_hulls;
+            if added_hulls == 0 {
+                // Fallback 1: render mesh triangles (accurate shell, grid
+                // accelerated). Concatenate all meshes sharing one positions
+                // array so a multi-material model stays one prop collider.
+                let mut positions: Vec<[f32; 3]> = Vec::new();
+                let mut indices: Vec<u32> = Vec::new();
+                for mesh in meshes {
+                    let base = u32::try_from(positions.len()).unwrap_or(u32::MAX);
+                    positions.extend(mesh.positions.iter().map(|p| {
+                        (rotation.transform_point3(Vec3::from_array(*p)) + origin).to_array()
+                    }));
+                    indices.extend(mesh.indices.iter().map(|i| i.saturating_add(base)));
+                }
+                let added = world.add_collision_mesh(&positions, &indices, source);
+                if added > 0 {
+                    stats.collision_mesh_props += 1;
+                    stats.collision_mesh_triangles += added;
+                } else if let Some(bounds) = bounds_cache.get(&key).copied().flatten() {
+                    // Fallback 2: tight single OBB when the model has no
+                    // usable mesh triangles at all.
+                    let (local_mins, local_maxs) = bounds;
+                    let local_center = (local_mins + local_maxs) * 0.5;
+                    let half_extents = (local_maxs - local_mins) * 0.5;
+                    let center = rotation.transform_point3(local_center) + origin;
+                    if world.add_collision_obb(center, half_extents, rotation3, source) {
+                        stats.collision_obbs += 1;
+                    }
+                }
             }
         }
         // Leaf ambient at the baked lighting origin (flag 0x02) or
@@ -2429,7 +2615,6 @@ where
         let prop_clusters = cull
             .as_ref()
             .and_then(|cull| cull.world.clusters_for_leaves(prop.leaves(&prps.leaves)));
-        let rotation3 = glam::Mat3::from_mat4(rotation);
         for mesh in meshes {
             let positions: Vec<[f32; 3]> = mesh
                 .positions
@@ -2499,6 +2684,7 @@ where
                 half_lambert: false,
                 vertex_lit: false,
                 lighting_origin: Some(light_origin),
+                water: None,
             });
             if let (Some(cull), Some(meta)) = (cull.as_deref_mut(), cull_meta) {
                 cull.chunks.push(meta);
@@ -2554,11 +2740,12 @@ fn spawn_static_props_impl(
             return PropStats::default();
         }
     };
-    spawn_static_props_with_sun_impl(
+    spawn_static_props_with_loaders(
         scene,
         collision,
         &prps,
         |model| db.and_then(|db| load_prop_model(db, model)),
+        |model| db.and_then(|db| load_prop_phy(db, model)),
         |prop| {
             // Baked lighting origin (flag 0x02) or the prop origin.
             let light_origin = if prop.flags & 0x02 != 0 {
@@ -2858,12 +3045,15 @@ fn load_map_with_entities(
     };
     eprintln!("{}", prop_stats.log_line(props_start.elapsed()));
 
-    // Build the spatial grids once, now that terrain and every
-    // prop OBB are in.
+    // Build the spatial grids once, now that terrain, prop hulls and
+    // fallback colliders are in.
     let grid_start = Instant::now();
     let grid_cells = collision.finalize();
     eprintln!(
-        "collision: +{} prop OBBs, grid cells {}, build {:.1}ms",
+        "collision: +{} prop hulls, {} fallback mesh props ({} tris), {} fallback OBBs, grid cells {}, build {:.1}ms",
+        prop_stats.collision_hulls,
+        prop_stats.collision_mesh_props,
+        prop_stats.collision_mesh_triangles,
         prop_stats.collision_obbs,
         grid_cells,
         grid_start.elapsed().as_secs_f64() * 1000.0,
@@ -5873,8 +6063,8 @@ mod tests {
     /// Synthetic envmap/phong wiring: local `env_cubemap` picks the
     /// nearest resolved lump-42 sample (synthetic origin > prop lighting
     /// origin > centroid), explicit cubemaps dedupe into `scene.cubemaps`,
-    /// mask/exponent textures dedupe into `scene.textures`, water skips
-    /// envmap, and re-wiring is idempotent.
+    /// mask/exponent textures dedupe into `scene.textures`, water keeps
+    /// its envmap for cubemap reflection, and re-wiring is idempotent.
     #[test]
     fn wire_textures_wires_envmap_phong_and_cubemap_selection() {
         let material_texture = |name: &str| TextureData {
@@ -6004,8 +6194,9 @@ mod tests {
         assert_eq!(scene.chunks[3].envmap.map(|env| env.cubemap), Some(3));
         assert_eq!(scene.cubemaps.len(), 4);
         assert_eq!(scene.cubemaps[3].name, "materials/env/my_cube.vtf");
-        // Water and missing material get no envmap.
-        assert!(scene.chunks[4].envmap.is_none());
+        // Water now keeps its envmap (used as the water cubemap
+        // reflection); missing material gets none.
+        assert_eq!(scene.chunks[4].envmap.map(|env| env.cubemap), Some(0));
         assert!(scene.chunks[5].envmap.is_none());
 
         let env = scene.chunks[0].envmap.expect("world envmap");
@@ -6050,13 +6241,13 @@ mod tests {
         assert_eq!(scene.chunks[0].texture, Some(0));
 
         assert_eq!(stats.envmap_materials, 4);
-        assert_eq!(stats.envmap_chunks, 4);
+        assert_eq!(stats.envmap_chunks, 5);
         assert_eq!(stats.phong_materials, 1);
         assert_eq!(stats.phong_chunks, 2);
         assert_eq!(stats.half_lambert_chunks, 3);
         assert_eq!(stats.vertex_lit_chunks, 3);
         let line = stats.log_line(Duration::ZERO);
-        assert!(line.contains("envmap: 4 chunks (4 materials)"), "{line}");
+        assert!(line.contains("envmap: 5 chunks (4 materials)"), "{line}");
         assert!(line.contains("phong: 2 chunks (1 materials)"), "{line}");
         assert!(line.contains("half-lambert: 3 chunks"), "{line}");
 
@@ -6743,7 +6934,7 @@ mod tests {
             prop_type,
             first_leaf: 0,
             leaf_count: 0,
-            solid: 0,
+            solid: 6,
             flags: 0,
             skin: 0,
             fade_min_dist: 0.0,
@@ -6819,6 +7010,9 @@ mod tests {
                 distinct_models: 1,
                 triangles: 1,
                 collision_obbs: 0,
+                collision_hulls: 0,
+                collision_mesh_props: 0,
+                collision_mesh_triangles: 0,
                 flagged: 0,
             }
         );
@@ -7045,12 +7239,10 @@ mod tests {
         );
     }
 
-    /// With a collision world supplied, each spawned prop instance
-    /// gets ONE OBB collider (the model's local AABB, tagged by
-    /// prop index) regardless of mesh/chunk count, and the height
-    /// query sees its top.
+    /// Without `.phy` data a solid prop falls back to its render mesh
+    /// triangles (grid-accelerated), not one full-model OBB.
     #[test]
-    fn prop_spawn_adds_one_obb_per_instance() {
+    fn prop_spawn_without_phy_falls_back_to_mesh_triangles() {
         let prps = asset_bsp::StaticProps {
             version: 6,
             dict: vec!["models/props_test/tri.mdl".to_string()],
@@ -7071,18 +7263,21 @@ mod tests {
             |_| ([0.6, 0.6, 0.6], None),
         );
         assert_eq!(stats.spawned, 1);
-        assert_eq!(stats.collision_obbs, 1, "one OBB per prop instance");
-        assert_eq!(world.obb_count(), 1);
-        assert_eq!(world.stats().prop_obbs, 1);
-        assert_eq!(world.prop_triangle_count(), 0, "no triangle-soup collision");
+        assert_eq!(stats.collision_hulls, 0);
+        assert_eq!(stats.collision_obbs, 0);
+        assert_eq!(stats.collision_mesh_props, 1);
+        assert_eq!(stats.collision_mesh_triangles, 1);
+        assert_eq!(world.obb_count(), 0);
+        assert_eq!(world.hull_count(), 0);
+        assert_eq!(world.prop_triangle_count(), 1);
+        assert_eq!(world.stats().prop_meshes, 1);
         assert!(world.finalize() > 0);
         assert_eq!(world.grid_cell_count(), world.finalize());
-        // Fake meshes span local [0,1]^3, so the OBB top is z=1
-        // over the unit footprint; off it there is no surface.
+        // Fake tri mesh is the plane x+y+z=1 over x,y>=0.
         let height = world.terrain_height_at(0.2, 0.2);
         assert!(
-            height.is_some_and(|z| (z - 1.0).abs() < 1e-5),
-            "prop OBB top height: {height:?}"
+            height.is_some_and(|z| (z - 0.6).abs() < 1e-5),
+            "fallback prop triangle height: {height:?}"
         );
         assert_eq!(world.terrain_height_at(5.0, 5.0), None);
         let hits = world.debug_hits(
@@ -7095,6 +7290,149 @@ mod tests {
                 && h.model_index == engine_world::collision::TERRAIN_MODEL_INDEX),
             "prop debug hit: {hits:?}"
         );
+    }
+
+    /// With no `.phy` and no render triangles, the final fallback is one
+    /// tight model OBB; non-solid props (`solid 0`) get no collider.
+    #[test]
+    fn prop_spawn_triangleless_falls_back_to_obb_and_solid_zero_is_skipped() {
+        let mut prps = asset_bsp::StaticProps {
+            version: 6,
+            dict: vec!["models/props_test/tri.mdl".to_string()],
+            leaves: vec![],
+            props: vec![fake_static_prop(0, [0.0, 0.0, 0.0], [0.0; 3])],
+        };
+        let mut scene = RenderScene::default();
+        let mut world = CollisionWorld::empty();
+        let stats = spawn_static_props_with(
+            &mut scene,
+            Some(&mut world),
+            &prps,
+            |_| {
+                let mut empty_mesh = fake_model_mesh("models/props_test/tri");
+                empty_mesh.indices = Vec::new();
+                Some(vec![empty_mesh])
+            },
+            |_| ([0.6, 0.6, 0.6], None),
+        );
+        assert_eq!(stats.spawned, 1);
+        assert_eq!(stats.collision_obbs, 1);
+        assert_eq!(stats.collision_hulls, 0);
+        assert_eq!(stats.collision_mesh_triangles, 0);
+        assert_eq!(world.obb_count(), 1);
+        assert_eq!(world.stats().prop_obbs, 1);
+        assert!(world.finalize() > 0);
+        let height = world.terrain_height_at(0.2, 0.2);
+        assert!(
+            height.is_some_and(|z| (z - 1.0).abs() < 1e-5),
+            "fallback OBB top height: {height:?}"
+        );
+        // solid 0 (SOLID_NONE): prop renders but contributes no collision.
+        prps.props[0].solid = 0;
+        let mut scene = RenderScene::default();
+        let mut non_solid = CollisionWorld::empty();
+        let stats = spawn_static_props_with(
+            &mut scene,
+            Some(&mut non_solid),
+            &prps,
+            |_| Some(vec![fake_model_mesh("models/props_test/tri")]),
+            |_| ([0.6, 0.6, 0.6], None),
+        );
+        assert_eq!(stats.spawned, 1);
+        assert_eq!(stats.collision_hulls, 0);
+        assert_eq!(stats.collision_obbs, 0);
+        assert_eq!(stats.collision_mesh_triangles, 0);
+        assert!(non_solid.is_empty());
+    }
+
+    /// `.phy` convex hulls are used when available: one collision collider
+    /// per hull (tagged Prop(index)), no fallback mesh/OBB.
+    #[test]
+    fn prop_spawn_uses_phy_hulls_per_convex_ledge() {
+        let hull_planes = |lo: Vec3, hi: Vec3| {
+            vec![
+                ([1.0, 0.0, 0.0], hi.x),
+                ([-1.0, 0.0, 0.0], -lo.x),
+                ([0.0, 1.0, 0.0], hi.y),
+                ([0.0, -1.0, 0.0], -lo.y),
+                ([0.0, 0.0, 1.0], hi.z),
+                ([0.0, 0.0, -1.0], -lo.z),
+            ]
+        };
+        let cube_points = |lo: Vec3, hi: Vec3| -> Vec<[f32; 3]> {
+            let mut pts = Vec::new();
+            for x in [lo.x, hi.x] {
+                for y in [lo.y, hi.y] {
+                    for z in [lo.z, hi.z] {
+                        pts.push([x, y, z]);
+                    }
+                }
+            }
+            pts
+        };
+        let phy = asset_mdl::PhyCollision {
+            solid_count: 1,
+            hulls: vec![
+                asset_mdl::PhyHull {
+                    points: cube_points(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)),
+                    planes: hull_planes(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0))
+                        .into_iter()
+                        .map(|(n, d)| asset_mdl::PhyPlane { normal: n, dist: d })
+                        .collect(),
+                    triangles: Vec::new(),
+                    bone: 0,
+                },
+                asset_mdl::PhyHull {
+                    points: cube_points(Vec3::new(3.0, 0.0, 0.0), Vec3::new(4.0, 1.0, 1.0)),
+                    planes: hull_planes(Vec3::new(3.0, 0.0, 0.0), Vec3::new(4.0, 1.0, 1.0))
+                        .into_iter()
+                        .map(|(n, d)| asset_mdl::PhyPlane { normal: n, dist: d })
+                        .collect(),
+                    triangles: Vec::new(),
+                    bone: 0,
+                },
+            ],
+        };
+        let prps = asset_bsp::StaticProps {
+            version: 6,
+            dict: vec!["models/props_test/two.mdl".to_string()],
+            leaves: vec![],
+            props: vec![fake_static_prop(0, [10.0, 20.0, 30.0], [0.0; 3])],
+        };
+        let mut scene = RenderScene::default();
+        let mut world = CollisionWorld::empty();
+        let stats = spawn_static_props_with_loaders(
+            &mut scene,
+            Some(&mut world),
+            &prps,
+            |_| Some(vec![fake_model_mesh("models/props_test/two")]),
+            |_| Some(phy.clone()),
+            |_| ([0.6, 0.6, 0.6], None),
+            None,
+            None,
+        );
+        assert_eq!(stats.spawned, 1);
+        assert_eq!(stats.collision_hulls, 2);
+        assert_eq!(stats.collision_obbs, 0);
+        assert_eq!(stats.collision_mesh_triangles, 0);
+        assert_eq!(world.hull_count(), 2);
+        assert_eq!(world.obb_count(), 0);
+        assert_eq!(world.prop_triangle_count(), 0);
+        assert_eq!(world.stats().prop_hulls, 2);
+        assert!(world.finalize() > 0);
+        // Hull 0 is translated to (10,20,30): top z=31 at (10.3,20.2);
+        // the gap x 11..13 between the two hulls has no surface.
+        let top = world.terrain_height_at(10.3, 20.2);
+        assert!(
+            top.is_some_and(|z| (z - 31.0).abs() < 1e-4),
+            "hull top height: {top:?}"
+        );
+        assert_eq!(world.terrain_height_at(12.0, 20.2), None);
+        let inside = Vec3::new(10.5, 20.5, 30.5);
+        let hit = world.sweep(Hull::POINT, inside, inside);
+        assert!(hit.startsolid);
+        let hits = world.debug_hits(Hull::POINT, inside, inside);
+        assert!(hits.iter().any(|h| h.source == CollisionSource::Prop(0)));
     }
 
     /// HL2_DIR-gated: `d1_trainstation_01` carries 300 baked `prps` props;
@@ -7385,14 +7723,17 @@ mod tests {
         );
     }
 
-    /// HL2_DIR-gated: `d2_coast_01` static props collide as convex
-    /// OBBs (one per prop instance). The ship (prop 50) is a solid
-    /// volume: its OBB top is the height at F2-covered points and
-    /// a drop from 200u above lands on it. A rock prop (28; coast
-    /// has no crate prps) blocks a horizontal sweep through its
-    /// origin. At the reported wedge F2 (-7447.05,-6684.10,554.95)
-    /// the player must not be stuck: no direction startsolid and
-    /// a 64u move succeeds. Grid build + 100 sweeps stay cheap.
+    /// HL2_DIR-gated: `d2_coast_01` static props collide with their `.phy`
+    /// convex hulls (one collider per convex ledge), not one full-model
+    /// OBB. The tug prop 50 has 20 hulls: a drop from 200u above its deck
+    /// lands on a hull, its old F2 OBB volume (where the player used to be
+    /// wedged) is now open, and a standing player hull walks 200u through
+    /// the ship/under-deck interior space. A rock prop (28) still blocks a
+    /// horizontal sweep through its origin; the crane-frame interior prop
+    /// (162) is also crossable through its slanted-wall opening that the
+    /// old OBB made solid. At the reported wedge F2
+    /// (-7447.05,-6684.10,554.95) no direction startsolid and a 64u move
+    /// succeeds. Grid build + 100 sweeps stay cheap.
     #[test]
     fn hl2_coast_prop_collision_ship_f2_and_rock() {
         let Some(hl2_dir) = std::env::var_os("HL2_DIR") else {
@@ -7416,19 +7757,47 @@ mod tests {
         .expect("coast loads with prop collision");
         let collision = &loaded.collision;
         println!(
-            "coast prop collision: spawned {} props, {} prop OBBs, {} prop triangles, \
-             {} terrain triangles, grid cells {}",
+            "coast prop collision: spawned {} props, {} prop hulls, {} prop OBBs, {} fallback \
+             mesh tris, {} prop triangles, {} terrain triangles, grid cells {}",
             loaded.prop_stats.spawned,
+            collision.hull_count(),
             collision.obb_count(),
+            loaded.prop_stats.collision_mesh_triangles,
             collision.prop_triangle_count(),
             collision.terrain_triangle_count(),
             collision.grid_cell_count(),
         );
-        assert_eq!(collision.obb_count(), loaded.prop_stats.collision_obbs);
+        assert_eq!(
+            loaded.prop_stats.spawned, 181,
+            "coast still spawns all 181 props"
+        );
+        assert_eq!(
+            collision.hull_count(),
+            loaded.prop_stats.collision_hulls,
+            "every hull counted in PropStats is in the collision world"
+        );
+        assert!(
+            collision.hull_count() > 900,
+            "coast solid props are covered by .phy hulls, got {}",
+            collision.hull_count()
+        );
+        assert_eq!(
+            collision.obb_count(),
+            loaded.prop_stats.collision_obbs,
+            "no fallback OBBs expected when every solid model has .phy"
+        );
+        assert_eq!(
+            loaded.prop_stats.collision_obbs, 0,
+            "all coast solid props parsed .phy hulls"
+        );
+        assert_eq!(
+            loaded.prop_stats.collision_mesh_props, 0,
+            "no coast solid prop needed the render-mesh fallback"
+        );
         assert_eq!(
             collision.prop_triangle_count(),
             0,
-            "props must not be triangle-soup collided"
+            "fallback triangle collision is empty on coast"
         );
         assert!(
             collision.grid_cell_count() > 0,
@@ -7437,40 +7806,39 @@ mod tests {
         let terrain_only = CollisionWorld::from_bytes(&loaded.bytes).expect("terrain-only world");
         let (fx, fy, fz) = (-5893.76f32, -2745.81f32, 513.33f32);
 
-        // Ship (prop 50) heights: the OBB top is the full-model
-        // AABB top (mast), not the triangle surface (~852.72 at
-        // +64x under the old triangle soup): 1047.7 at +64x and
-        // 1041.3 at the exact F2 centre, both far above terrain.
+        // Ship (prop 50, tugtop001) now reports the highest actual hull at
+        // the probe XY rather than its full-model AABB top (the old pinned
+        // OBB values were 1047.7 / 1041.3): the deck geometry sits lower.
         let (sx, sy) = (fx + 64.0, fy);
         let ship_before = terrain_only
             .terrain_height_at(sx, sy)
             .expect("terrain covers the ship point");
         let ship_after = collision
             .terrain_height_at(sx, sy)
-            .expect("ship OBB covers the ship point");
+            .expect("ship hulls cover the ship point");
         let f2_after = collision
             .terrain_height_at(fx, fy)
-            .expect("ship OBB covers the F2 point");
+            .expect("ship hulls cover the F2 point");
         println!(
-            "coast ship OBB heights: F2 centre terrain {:?} with OBBs {f2_after};              +64x terrain {ship_before} with OBBs {ship_after}",
+            "coast ship hull heights: F2 centre terrain {:?} with hulls {f2_after}; +64x terrain {ship_before} with hulls {ship_after}",
             terrain_only.terrain_height_at(fx, fy)
         );
         assert!(
             ship_after > ship_before + 400.0,
-            "ship OBB top {ship_after} must be far above terrain beneath ({ship_before})"
+            "ship hull top {ship_after} must be far above terrain beneath ({ship_before})"
         );
         assert!(
-            (ship_after - 1047.7).abs() < 5.0,
-            "pinned ship OBB top at +64x: {ship_after}"
+            (ship_after - 1038.69).abs() < 5.0,
+            "pinned ship hull top at +64x: {ship_after}"
         );
         assert!(
-            (f2_after - 1041.3).abs() < 5.0,
-            "pinned ship OBB top at F2 centre: {f2_after}"
+            (f2_after - 1031.03).abs() < 5.0,
+            "pinned ship hull top at F2 centre: {f2_after}"
         );
 
-        // Drop from 200u above the ship OBB top at +64x: lands on
-        // the slanted top face (hull corner contact a few units
-        // above the centre top), earliest hit Prop(50).
+        // Drop from 200u above the ship top at +64x: lands on an
+        // actual .phy hull face (not the AABB mast top), earliest hit
+        // from prop 50 (one of its 20 convex pieces).
         let ship_start = Vec3::new(sx, sy, ship_after + 200.0);
         let ship_end = Vec3::new(sx, sy, ship_after - 400.0);
         let ship_trace = collision.sweep(FEET_HULL_STANDING, ship_start, ship_end);
@@ -7480,7 +7848,7 @@ mod tests {
             .filter(|h| matches!(h.source, CollisionSource::Prop(_)))
             .min_by(|a, b| a.fraction.total_cmp(&b.fraction));
         println!(
-            "coast ship OBB drop: fraction {:.4} end {:?} normal {:?} startsolid {}; prop hit {:?}",
+            "coast ship hull drop: fraction {:.4} end {:?} normal {:?} startsolid {}; prop hit {:?}",
             ship_trace.fraction,
             ship_trace.end,
             ship_trace.normal,
@@ -7492,64 +7860,106 @@ mod tests {
             "ship drop must land from air: {ship_trace:?}"
         );
         assert!(
-            (ship_trace.fraction - 0.3207).abs() < 0.005,
-            "pinned ship top-plane fraction: {}",
-            ship_trace.fraction
-        );
-        assert!(
             ship_trace.end.z > ship_before + 400.0,
             "must land on the ship volume above the terrain ({ship_before}), got {}",
             ship_trace.end.z
         );
-        let ship_prop_hit = ship_prop_hit.expect("ship drop must hit the ship OBB");
+        let ship_prop_hit = ship_prop_hit.expect("ship drop must hit a ship hull");
         assert_eq!(ship_prop_hit.source, CollisionSource::Prop(50));
-        assert_eq!(
-            ship_prop_hit.brush_index, 50,
-            "OBB index is the prop index here"
-        );
         assert!(
             (ship_prop_hit.fraction - ship_trace.fraction).abs() < 1e-4,
-            "earliest hit must be the ship OBB (hit {}, sweep {})",
+            "earliest hit must be the ship hull (hit {}, sweep {})",
             ship_prop_hit.fraction,
             ship_trace.fraction
         );
 
-        // The ship is a solid convex volume now: a hull starting
-        // deep inside it (the old F2 interior position) reports
-        // startsolid from Prop(50), in zero and horizontal sweeps.
-        let f2_zero = collision.sweep(
-            FEET_HULL_STANDING,
-            Vec3::new(fx, fy, fz),
-            Vec3::new(fx, fy, fz),
-        );
-        let mid_from = Vec3::new(fx, fy, fz + 64.0);
-        let mid_trace = collision.sweep(FEET_HULL_STANDING, mid_from, mid_from + Vec3::Y * 200.0);
-        let mid_hits =
-            collision.debug_hits(FEET_HULL_STANDING, mid_from, mid_from + Vec3::Y * 200.0);
+        // Old F2 interior point: the single full-model OBB made the
+        // whole ship box solid (zero sweep startsolid, old test pinned
+        // both cases). With per-ledge `.phy` hulls the same spot is open
+        // under/beside the hull pieces; a 200u standing-hull sweep along
+        // +Y crosses the old ship volume without hitting any hull.
+        let f2 = Vec3::new(fx, fy, fz);
+        let f2_zero = collision.sweep(FEET_HULL_STANDING, f2, f2);
+        let f2_mid_from = Vec3::new(fx, fy - 100.0, 514.0);
+        let f2_mid_to = Vec3::new(fx, fy + 100.0, 514.0);
+        let f2_mid = collision.sweep(FEET_HULL_STANDING, f2_mid_from, f2_mid_to);
+        let f2_mid_hits = collision.debug_hits(FEET_HULL_STANDING, f2_mid_from, f2_mid_to);
         println!(
-            "coast F2 inside ship OBB: zero startsolid {} allsolid {}; mid-hull+Y fraction {:.4} startsolid {}; hits {:?}",
+            "coast F2 with hulls: zero startsolid {} fraction {:.4}; +Y 200u fraction {:.4} startsolid {}; prop hits {:?}",
             f2_zero.startsolid,
-            f2_zero.allsolid,
-            mid_trace.fraction,
-            mid_trace.startsolid,
-            mid_hits
+            f2_zero.fraction,
+            f2_mid.fraction,
+            f2_mid.startsolid,
+            f2_mid_hits
                 .iter()
                 .filter(|h| matches!(h.source, CollisionSource::Prop(_)))
                 .collect::<Vec<_>>()
         );
         assert!(
-            f2_zero.startsolid && f2_zero.fraction == 0.0,
-            "F2 centre is inside the solid ship OBB: {f2_zero:?}"
+            !f2_zero.startsolid && f2_zero.fraction == 1.0,
+            "F2 point must be free of the old ship OBB: {f2_zero:?}"
         );
         assert!(
-            mid_trace.startsolid && mid_trace.fraction == 0.0,
-            "mid-hull sweep starts inside the ship OBB: {mid_trace:?}"
+            !f2_mid.startsolid && f2_mid.fraction == 1.0,
+            "200u walk through the old ship volume must be clear: {f2_mid:?}"
         );
         assert!(
-            mid_hits
+            !f2_mid_hits
                 .iter()
-                .any(|h| h.source == CollisionSource::Prop(50) && h.fraction == 0.0),
-            "mid-hull startsolid must attribute to Prop(50): {mid_hits:?}"
+                .any(|h| matches!(h.source, CollisionSource::Prop(_))),
+            "no prop hull blocks the +Y path through F2: {f2_mid_hits:?}"
+        );
+
+        // The ship's real hull walls still block: sweeping across the
+        // tug from the F2 approach side hits prop 50's hull almost
+        // immediately instead of passing through.
+        let tug_wall_from = Vec3::new(-5770.0, -2737.0, 514.65);
+        let tug_wall_to = Vec3::new(-5530.0, -2737.0, 514.65);
+        let tug_wall = collision.sweep(FEET_HULL_STANDING, tug_wall_from, tug_wall_to);
+        let tug_wall_hit = collision
+            .debug_hits(FEET_HULL_STANDING, tug_wall_from, tug_wall_to)
+            .into_iter()
+            .filter(|h| matches!(h.source, CollisionSource::Prop(_)))
+            .min_by(|a, b| a.fraction.total_cmp(&b.fraction));
+        println!(
+            "coast tug wall block: fraction {:.4} startsolid {}; hit {:?}",
+            tug_wall.fraction, tug_wall.startsolid, tug_wall_hit
+        );
+        assert!(
+            tug_wall.fraction < 0.2 && !tug_wall.startsolid,
+            "ship hull must block the sweep into its wall: {tug_wall:?}"
+        );
+        assert_eq!(
+            tug_wall_hit.expect("ship wall hit").source,
+            CollisionSource::Prop(50)
+        );
+
+        // Crane-frame interior (prop 162): the old OBB made the whole
+        // slanted-frame box solid (old sweep blocked at fraction 0.0).
+        // Its `.phy` hulls leave the interior/doorway path at feet
+        // z~808 clear across the full 375u span along world Y.
+        let crane_from = Vec3::new(-8531.652, -8455.965, 808.1312);
+        let crane_to = Vec3::new(-8531.652, -8830.715, 808.1312);
+        let crane_trace = collision.sweep(FEET_HULL_STANDING, crane_from, crane_to);
+        let crane_hits = collision.debug_hits(FEET_HULL_STANDING, crane_from, crane_to);
+        println!(
+            "coast crane interior path: fraction {:.4} startsolid {}; prop hits {:?}",
+            crane_trace.fraction,
+            crane_trace.startsolid,
+            crane_hits
+                .iter()
+                .filter(|h| matches!(h.source, CollisionSource::Prop(_)))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !crane_trace.startsolid && crane_trace.fraction == 1.0,
+            "crane interior/doorway path must be passable through hulls: {crane_trace:?}"
+        );
+        assert!(
+            !crane_hits
+                .iter()
+                .any(|h| matches!(h.source, CollisionSource::Prop(_))),
+            "no prop hull blocks the crane interior path: {crane_hits:?}"
         );
 
         // A known rock prop blocks a horizontal sweep through its
@@ -7670,10 +8080,11 @@ mod tests {
         }
         let per_sweep = sweep_start.elapsed() / 100;
         println!(
-            "coast prop collision perf: grid build {:?} over {} cells ({} triangles); 100-sweep mean {:?}",
+            "coast prop collision perf: grid build {:?} over {} cells ({} triangles, {} hulls); 100-sweep mean {:?}",
             build,
             cells,
             collision.triangle_count(),
+            collision.hull_count(),
             per_sweep
         );
         assert!(
@@ -7865,6 +8276,122 @@ mod tests {
             image.chunks_exact(4).any(|px| px != first),
             "640x360 coast render must not be a single flat colour"
         );
+    }
+
+    /// HL2_DIR-gated (water VMT wiring): real coast and canal maps carry
+    /// parsed `Water` parameters on their water chunks, real decoded
+    /// normal/flow textures in the scene pool (a white 1x1 fallback base
+    /// texture so they take `water.wgsl`), fog/tint/scroll values from
+    /// the VMTs, and envmap cubemaps for the above-water materials.
+    #[test]
+    fn hl2_water_materials_wire_params_textures_and_envmap() {
+        let Some(hl2_dir) = std::env::var_os("HL2_DIR") else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let content = PathBuf::from(hl2_dir);
+        for map in ["d2_coast_01", "d1_canals_01"] {
+            let path = resolve_map(Some(&content), map).expect("resolve map under HL2_DIR");
+            let loaded = load_map(
+                &path,
+                Some(&content),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+            )
+            .expect("map loads");
+            let mut water_chunks = 0usize;
+            let mut with_params = 0usize;
+            let mut with_normal = 0usize;
+            let mut with_flow = 0usize;
+            let mut with_envmap = 0usize;
+            let mut above_true = 0usize;
+            let mut above_false = 0usize;
+            for (index, chunk) in loaded.scene.chunks.iter().enumerate() {
+                if chunk.surface != SurfaceKind::Water {
+                    continue;
+                }
+                water_chunks += 1;
+                let texture_name = chunk
+                    .texture
+                    .and_then(|tex| loaded.scene.textures.get(tex as usize))
+                    .map(|tex| tex.name.as_str());
+                println!(
+                    "{map} water chunk {index}: material {:?} texture {:?} translucent {} envmap {:?} params {:?}",
+                    chunk.material, texture_name, chunk.translucent, chunk.envmap, chunk.water
+                );
+                assert!(
+                    chunk.texture.is_some(),
+                    "{map} water chunk {index} must have a base texture (white fallback)"
+                );
+                let Some(params) = chunk.water else {
+                    continue;
+                };
+                with_params += 1;
+                if params.above_water {
+                    above_true += 1;
+                } else {
+                    above_false += 1;
+                }
+                for (label, tex) in [("normal", params.normal_map), ("flow", params.flow_map)] {
+                    if let Some(tex) = tex {
+                        let entry = loaded
+                            .scene
+                            .textures
+                            .get(tex as usize)
+                            .unwrap_or_else(|| panic!("{label} texture index {tex} in range"));
+                        assert!(
+                            entry.name.to_ascii_lowercase().ends_with(".vtf"),
+                            "{map} {label} texture name {:?}",
+                            entry.name
+                        );
+                        assert!(entry.width > 0 && entry.height > 0);
+                        assert_eq!(
+                            entry.rgba8.len(),
+                            entry.width as usize * entry.height as usize * 4,
+                            "{map} {label} texture {:?} RGBA size",
+                            entry.name
+                        );
+                    }
+                }
+                if params.normal_map.is_some() {
+                    with_normal += 1;
+                }
+                if params.flow_map.is_some() {
+                    with_flow += 1;
+                }
+                if chunk.envmap.is_some() {
+                    with_envmap += 1;
+                }
+                assert!(params.fog_enabled, "{map} water VMT has $fogenable 1");
+                assert!(params.fog_end > params.fog_start);
+                assert!(params.refract_amount.is_finite());
+                assert!(params.reflect_amount.is_finite());
+                assert!(params.normal_scale[0] > 0.0 && params.normal_scale[1] > 0.0);
+            }
+            println!(
+                "{map} water wiring summary: chunks {water_chunks}, params {with_params}, \
+                 normal {with_normal}, flow {with_flow}, envmap {with_envmap}, \
+                 above {above_true}, beneath {above_false}"
+            );
+            assert!(water_chunks > 0, "{map} must have water chunks");
+            assert_eq!(
+                with_params, water_chunks,
+                "{map} Water-shader chunks must all take the textured water pipeline"
+            );
+            assert!(with_normal > 0, "{map} water chunks must wire $normalmap");
+            assert!(with_flow > 0, "{map} water chunks must wire flow/DUDV map");
+            assert!(with_envmap > 0, "{map} above water must keep envmap");
+            assert!(above_true > 0, "{map} must have an above-water material");
+            assert!(
+                above_false > 0,
+                "{map} must pair its above-water material with a beneath material"
+            );
+        }
     }
 
     /// HL2_DIR-gated (W3 P11/P12/P13): trainstation's 79 lump-42 cubemaps
@@ -8244,6 +8771,125 @@ mod tests {
             culled_stats.chunks_total,
             culled_stats.triangles_drawn,
             culled_stats.triangles_total
+        );
+    }
+
+    /// HL2_DIR-gated: `d1_trainstation_01` solid static props collide with
+    /// their `.phy` convex hulls (one per convex ledge), so thin wires,
+    /// arches and frames no longer become full bounding-box walls. The
+    /// combine-room doorway corridor at feet z ~ -31.87 (start
+    /// (-3909.88,-72.59), end (-4091.33,-72.59)) was blocked at fraction
+    /// 0.005 by the old OBB of prop 185 (`Combine_Room/combine_wire002`);
+    /// with its actual hulls it is fully passable. A real solid prop (the
+    /// bench, prop 13) still blocks a horizontal sweep through its hull.
+    #[test]
+    fn hl2_trainstation_prop_hull_doorway_passable_and_solid_blocks() {
+        let Some(hl2_dir) = std::env::var_os("HL2_DIR") else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let content = PathBuf::from(hl2_dir);
+        let path = resolve_map(Some(&content), "d1_trainstation_01")
+            .expect("d1_trainstation_01 resolves under HL2_DIR");
+        let loaded = load_map(
+            &path,
+            Some(&content),
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect("trainstation loads with prop collision");
+        let collision = &loaded.collision;
+        println!(
+            "trainstation prop collision: spawned {} props, {} prop hulls, {} prop OBBs, {} \
+             fallback mesh tris, {} terrain triangles, grid cells {}",
+            loaded.prop_stats.spawned,
+            collision.hull_count(),
+            collision.obb_count(),
+            loaded.prop_stats.collision_mesh_triangles,
+            collision.terrain_triangle_count(),
+            collision.grid_cell_count(),
+        );
+        assert_eq!(loaded.prop_stats.spawned, 300);
+        assert_eq!(
+            collision.hull_count(),
+            loaded.prop_stats.collision_hulls,
+            "every hull counted in PropStats is in the collision world"
+        );
+        assert!(
+            collision.hull_count() > 1300,
+            "trainstation solid props are covered by .phy hulls, got {}",
+            collision.hull_count()
+        );
+        assert_eq!(loaded.prop_stats.collision_obbs, 0);
+        assert_eq!(loaded.prop_stats.collision_mesh_props, 0);
+        assert_eq!(collision.obb_count(), 0);
+        assert_eq!(collision.prop_triangle_count(), 0);
+        assert!(collision.grid_cell_count() > 0);
+
+        // Doorway/corridor path through the combine room props.
+        let doorway_from = Vec3::new(-3909.8816, -72.58538, -31.86875);
+        let doorway_to = Vec3::new(-4091.3281, -72.58538, -31.86875);
+        let zero = collision.sweep(FEET_HULL_STANDING, doorway_from, doorway_from);
+        let doorway_trace = collision.sweep(FEET_HULL_STANDING, doorway_from, doorway_to);
+        let doorway_hits = collision.debug_hits(FEET_HULL_STANDING, doorway_from, doorway_to);
+        println!(
+            "trainstation doorway path: zero startsolid {}; sweep fraction {:.4} startsolid {}; prop hits {:?}",
+            zero.startsolid,
+            doorway_trace.fraction,
+            doorway_trace.startsolid,
+            doorway_hits
+                .iter()
+                .filter(|h| matches!(h.source, CollisionSource::Prop(_)))
+                .collect::<Vec<_>>()
+        );
+        assert!(!zero.startsolid, "doorway start must be free: {zero:?}");
+        assert!(
+            !doorway_trace.startsolid && doorway_trace.fraction == 1.0,
+            "doorway path must be fully passable with hulls: {doorway_trace:?}"
+        );
+        assert!(
+            !doorway_hits
+                .iter()
+                .any(|h| matches!(h.source, CollisionSource::Prop(_))),
+            "no prop hull may block the doorway path: {doorway_hits:?}"
+        );
+
+        // Arch prop 121 (`Column_Arch001a`, 6 `.phy` ledges) still blocks
+        // on a real diagonal beam, while a point inside its old AABB but
+        // in the open space between the slanted beams is free: the old
+        // single OBB filled the entire 13x224x106 box.
+        let arch_origin = Vec3::new(-4760.0, -2641.5, 267.0);
+        let arch_rot = engine_world::entity_angle_matrix([0.0, 270.0, 0.0]);
+        let beam_point = arch_rot.transform_point3(Vec3::new(1.0, 50.0, -7.0)) + arch_origin;
+        let opening_point = arch_rot.transform_point3(Vec3::new(0.0, 0.0, 40.0)) + arch_origin;
+        let beam_zero = collision.sweep(Hull::POINT, beam_point, beam_point);
+        let beam_hits = collision.debug_hits(Hull::POINT, beam_point, beam_point);
+        let opening_zero = collision.sweep(Hull::POINT, opening_point, opening_point);
+        println!(
+            "trainstation arch prop 121: beam point {beam_point:?} startsolid {} (prop hits {:?}); opening point {opening_point:?} startsolid {}",
+            beam_zero.startsolid,
+            beam_hits
+                .iter()
+                .filter(|h| matches!(h.source, CollisionSource::Prop(_)))
+                .map(|h| h.source)
+                .collect::<Vec<_>>(),
+            opening_zero.startsolid
+        );
+        assert!(
+            beam_zero.startsolid
+                && beam_hits
+                    .iter()
+                    .any(|h| h.source == CollisionSource::Prop(121)),
+            "arch beam must still be solid Prop(121)"
+        );
+        assert!(
+            !opening_zero.startsolid,
+            "open space between arch beams must be free: {opening_zero:?}"
         );
     }
 }

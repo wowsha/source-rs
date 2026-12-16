@@ -57,13 +57,17 @@
 //! and their conservatism. Terrain triangles are world-space
 //! (brush-model placements applied), with per-triangle AABBs.
 //!
-//! Static props collide as one oriented bounding box (OBB) per
-//! instance ([`CollisionWorld::add_collision_obb`], from the
-//! model's local AABB transformed by the prop pose), tagged
-//! [`CollisionSource::Prop`] — convex solids like Source's
-//! VPhysics prop collision, not the concave render triangle
-//! soup (whose interior creases wedged the player). `add_collision_mesh`
-//! remains for synthetic callers. Triangle and OBB broadphase is
+//! Static props collide with the convex hulls parsed from their Source
+//! `.phy` VPHY/IVP compact surfaces ([`CollisionWorld::add_collision_hull`],
+//! one collider per convex ledge, transformed by the prop pose and tagged
+//! [`CollisionSource::Prop`]). Hulls use the same plane-sweep as brushes
+//! (`sweep_planes`), so compound prop collision stays convex and exact
+//! through doorways/arches/ship interiors. The single-OBB per prop helper
+//! ([`CollisionWorld::add_collision_obb`]) remains for synthetic callers
+//! and as the final fallback when a solid prop model has neither `.phy`
+//! hulls nor render triangles. Models without `.phy` collision data fall
+//! back to their render mesh triangles via `add_collision_mesh` (spatial
+//! grid accelerated). Triangle, OBB and hull broadphase is
 //! a uniform XY spatial grid ([`GRID_CELL_SIZE`] units): each
 //! entry is indexed into every cell its XY AABB overlaps, the
 //! grids are built by [`CollisionWorld::finalize`] (once, after
@@ -132,6 +136,8 @@ pub struct CollisionStats {
     pub prop_meshes: usize,
     /// Prop-sourced OBB colliders added via `add_collision_obb`.
     pub prop_obbs: usize,
+    /// Prop-sourced convex hulls added via `add_collision_hull`.
+    pub prop_hulls: usize,
 }
 
 /// Returns a reason when a brush entity must not contribute player collision.
@@ -275,6 +281,45 @@ impl ObbCollider {
     }
 }
 
+/// One convex solid collider (one `.phy` convex ledge of a static
+/// prop instance): world-space outward half-space planes `n·x <= dist`,
+/// swept with the exact brush clip. Bounds are the world AABB of the
+/// hull vertices for grid broadphase.
+#[derive(Debug, Clone, PartialEq)]
+struct ConvexHullCollider {
+    planes: Vec<BrushPlane>,
+    mins: Vec3,
+    maxs: Vec3,
+    source: CollisionSource,
+}
+
+impl ConvexHullCollider {
+    /// Highest world Z of the convex hull along the vertical line
+    /// `(x, y)`: clip the line's Z interval against every half-space.
+    /// `None` when the line misses the hull.
+    fn top_at(&self, x: f32, y: f32) -> Option<f32> {
+        let mut lo = f32::NEG_INFINITY;
+        let mut hi = f32::INFINITY;
+        for plane in &self.planes {
+            let n = plane.normal;
+            let rhs = plane.dist - n.x * x - n.y * y;
+            if n.z.abs() < 1e-9 {
+                if rhs < -0.01 {
+                    return None;
+                }
+                continue;
+            }
+            let z = rhs / n.z;
+            if n.z > 0.0 {
+                hi = hi.min(z);
+            } else {
+                lo = lo.max(z);
+            }
+        }
+        (hi.is_finite() && lo <= hi + 0.01).then_some(hi)
+    }
+}
+
 /// One brush that a diagnostic sweep touched (used by tests/tools to map an
 /// invisible blocker back to its owning entity). For triangle and
 /// OBB hits `model_index == TERRAIN_MODEL_INDEX` and `brush_index`
@@ -393,11 +438,15 @@ pub struct CollisionWorld {
     /// Spatial grid over `triangles`; `None` until `finalize`
     /// (queries then fall back to a linear scan).
     grid: Option<TriangleGrid>,
-    /// Static-prop OBB colliders (one per prop instance).
+    /// Static-prop OBB colliders (synthetic/fallback, one per box).
     obbs: Vec<ObbCollider>,
     /// Spatial grid over `obbs` by world AABB; `None` until
     /// `finalize` (queries then fall back to a linear scan).
     obb_grid: Option<TriangleGrid>,
+    /// Static-prop convex hull colliders (one per `.phy` convex ledge).
+    hulls: Vec<ConvexHullCollider>,
+    /// Spatial grid over `hulls` by world AABB; `None` until `finalize`.
+    hull_grid: Option<TriangleGrid>,
     stats: CollisionStats,
 }
 
@@ -1080,7 +1129,10 @@ impl CollisionWorld {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.brushes.is_empty() && self.triangles.is_empty() && self.obbs.is_empty()
+        self.brushes.is_empty()
+            && self.triangles.is_empty()
+            && self.obbs.is_empty()
+            && self.hulls.is_empty()
     }
 
     /// Number of solid brushes kept for tracing.
@@ -1111,17 +1163,23 @@ impl CollisionWorld {
         self.triangles.len()
     }
 
-    /// Number of OBB colliders stored (one per prop instance).
+    /// Number of OBB colliders stored (synthetic/fallback boxes).
     pub fn obb_count(&self) -> usize {
         self.obbs.len()
     }
 
+    /// Number of convex hull colliders stored (one per `.phy` ledge).
+    pub fn hull_count(&self) -> usize {
+        self.hulls.len()
+    }
+
     /// Number of XY grid cells in the finalized spatial grids
-    /// (triangle + OBB; 0 when unfinalized).
+    /// (triangle + OBB + hull; 0 when unfinalized).
     pub fn grid_cell_count(&self) -> usize {
         let tris = self.grid.as_ref().map_or(0, |grid| grid.cells.len());
         let obbs = self.obb_grid.as_ref().map_or(0, |grid| grid.cells.len());
-        tris + obbs
+        let hulls = self.hull_grid.as_ref().map_or(0, |grid| grid.cells.len());
+        tris + obbs + hulls
     }
 
     /// Append a world-space triangle mesh (e.g. one static-prop
@@ -1284,8 +1342,76 @@ impl CollisionWorld {
         true
     }
 
-    /// (Re)build the XY spatial grids over every triangle and OBB
-    /// currently stored and return the occupied cell count.
+    /// Add one convex hull collider from world-space outward planes
+    /// `normal·x <= dist` and world-space hull vertices (for the AABB).
+    /// Planes are normalized and deduplicated; the input is rejected
+    /// (adding nothing) when non-finite, degenerate (fewer than 4
+    /// effective planes, no finite bounds), or otherwise malformed.
+    pub fn add_collision_hull(
+        &mut self,
+        planes: &[([f32; 3], f32)],
+        points: &[[f32; 3]],
+        source: CollisionSource,
+    ) -> bool {
+        if points.is_empty() {
+            return false;
+        }
+        let mut mins = Vec3::splat(f32::INFINITY);
+        let mut maxs = Vec3::splat(f32::NEG_INFINITY);
+        for point in points {
+            let p = Vec3::from_array(*point);
+            if !p.is_finite() {
+                return false;
+            }
+            mins = mins.min(p);
+            maxs = maxs.max(p);
+        }
+        if !mins.is_finite() || !maxs.is_finite() {
+            return false;
+        }
+        let mut world_planes: Vec<BrushPlane> = Vec::with_capacity(planes.len());
+        for &(normal_raw, dist) in planes {
+            let raw = Vec3::from_array(normal_raw);
+            let len = raw.length();
+            if !raw.is_finite() || !dist.is_finite() || len < 1e-6 {
+                return false;
+            }
+            let n = raw / len;
+            let d = dist / len;
+            if world_planes
+                .iter()
+                .any(|existing| existing.normal.dot(n) > 0.9995 && (existing.dist - d).abs() < 0.05)
+            {
+                continue;
+            }
+            world_planes.push(BrushPlane {
+                normal: n,
+                dist: d,
+                bevel: false,
+            });
+        }
+        if world_planes.len() < 4 {
+            return false;
+        }
+        let pad = Vec3::splat(0.05);
+        let index = self.hulls.len() as u32;
+        self.hulls.push(ConvexHullCollider {
+            planes: world_planes,
+            mins: mins - pad,
+            maxs: maxs + pad,
+            source,
+        });
+        if let Some(grid) = &mut self.hull_grid {
+            grid.insert_box(index, mins - pad, maxs + pad);
+        }
+        if matches!(source, CollisionSource::Prop(_)) {
+            self.stats.prop_hulls += 1;
+        }
+        true
+    }
+
+    /// (Re)build the XY spatial grids over every triangle, OBB and
+    /// convex hull currently stored and return the occupied cell count.
     /// `from_bsp` calls this internally; callers appending props
     /// should call it once afterwards so queries inspect only
     /// cells overlapped by the swept hull / query point.
@@ -1296,6 +1422,11 @@ impl CollisionWorld {
             obb_grid.insert_box(index as u32, obb.mins, obb.maxs);
         }
         self.obb_grid = Some(obb_grid);
+        let mut hull_grid = TriangleGrid::default();
+        for (index, hull) in self.hulls.iter().enumerate() {
+            hull_grid.insert_box(index as u32, hull.mins, hull.maxs);
+        }
+        self.hull_grid = Some(hull_grid);
         self.grid_cell_count()
     }
 
@@ -1315,6 +1446,15 @@ impl CollisionWorld {
         match &self.obb_grid {
             Some(grid) => grid.candidates(mins, maxs),
             None => (0..self.obbs.len() as u32).collect(),
+        }
+    }
+
+    /// Convex hull indices to test for a query box: grid candidates when
+    /// finalized, otherwise every hull (linear fallback).
+    fn hull_candidates(&self, mins: Vec3, maxs: Vec3) -> Vec<u32> {
+        match &self.hull_grid {
+            Some(grid) => grid.candidates(mins, maxs),
+            None => (0..self.hulls.len() as u32).collect(),
         }
     }
 
@@ -1385,6 +1525,26 @@ impl CollisionWorld {
                 continue;
             };
             if let Some(z) = obb.top_at(x, y)
+                && z.is_finite()
+            {
+                best = Some(best.map_or(z, |current| current.max(z)));
+            }
+        }
+        // Prop convex hull tops at this XY (one convex solid per .phy
+        // ledge; the vertical line clip is exact for convex solids).
+        let owned_hulls: Vec<u32>;
+        let hull_indices: &[u32] = match &self.hull_grid {
+            Some(grid) => grid.at(x, y),
+            None => {
+                owned_hulls = (0..self.hulls.len() as u32).collect();
+                &owned_hulls
+            }
+        };
+        for &index in hull_indices {
+            let Some(hull) = self.hulls.get(index as usize) else {
+                continue;
+            };
+            if let Some(z) = hull.top_at(x, y)
                 && z.is_finite()
             {
                 best = Some(best.map_or(z, |current| current.max(z)));
@@ -1533,6 +1693,39 @@ impl CollisionWorld {
                 }
             }
         }
+        // Convex hull hits after OBB hits, in hull order, sentinel-tagged
+        // like OBBs (`brush_index` is the hull index).
+        if !self.hulls.is_empty() {
+            for index in self.hull_candidates(swept_mins, swept_maxs) {
+                let Some(hull) = self.hulls.get(index as usize) else {
+                    continue;
+                };
+                if !aabb_overlap(hull.mins, hull.maxs, swept_mins, swept_maxs) {
+                    continue;
+                }
+                match sweep_planes(&hull.planes, hull_mins, hull_maxs, point_hull, start, end) {
+                    BrushOutcome::None => {}
+                    BrushOutcome::StartSolid { .. } => hits.push(DebugHit {
+                        brush_index: index,
+                        model_index: TERRAIN_MODEL_INDEX,
+                        fraction: 0.0,
+                        normal: Vec3::ZERO,
+                        mins: hull.mins,
+                        maxs: hull.maxs,
+                        source: hull.source,
+                    }),
+                    BrushOutcome::Hit { fraction, normal } => hits.push(DebugHit {
+                        brush_index: index,
+                        model_index: TERRAIN_MODEL_INDEX,
+                        fraction,
+                        normal,
+                        mins: hull.mins,
+                        maxs: hull.maxs,
+                        source: hull.source,
+                    }),
+                }
+            }
+        }
         hits
     }
 
@@ -1574,6 +1767,8 @@ impl CollisionWorld {
                 grid: None,
                 obbs: Vec::new(),
                 obb_grid: None,
+                hulls: Vec::new(),
+                hull_grid: None,
                 stats,
             });
         }
@@ -1762,6 +1957,8 @@ impl CollisionWorld {
             grid: None,
             obbs: Vec::new(),
             obb_grid: None,
+            hulls: Vec::new(),
+            hull_grid: None,
             stats,
         };
         // Build the spatial grid once, here, so BSP worlds are
@@ -1808,6 +2005,8 @@ impl CollisionWorld {
             grid: None,
             obbs: Vec::new(),
             obb_grid: None,
+            hulls: Vec::new(),
+            hull_grid: None,
             stats,
         }
     }
@@ -1930,6 +2129,37 @@ impl CollisionQuery for CollisionWorld {
                     } => {
                         startsolid = true;
                         allsolid |= obb_allsolid;
+                        best_fraction = 0.0;
+                        best_normal = Vec3::ZERO;
+                    }
+                    BrushOutcome::Hit { fraction, normal } => {
+                        if !startsolid && fraction < best_fraction {
+                            best_fraction = fraction;
+                            best_normal = normal;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Static-prop convex hulls: exact sweep per convex ledge (one
+        // collider per `.phy` convex piece; compound props test each).
+        if !self.hulls.is_empty() {
+            for index in self.hull_candidates(swept_mins, swept_maxs) {
+                let Some(hull) = self.hulls.get(index as usize) else {
+                    continue;
+                };
+                if !aabb_overlap(hull.mins, hull.maxs, swept_mins, swept_maxs) {
+                    continue;
+                }
+                match sweep_planes(&hull.planes, hull_mins, hull_maxs, point_hull, start, end) {
+                    BrushOutcome::None => {}
+                    BrushOutcome::StartSolid {
+                        allsolid: hull_allsolid,
+                        ..
+                    } => {
+                        startsolid = true;
+                        allsolid |= hull_allsolid;
                         best_fraction = 0.0;
                         best_normal = Vec3::ZERO;
                     }

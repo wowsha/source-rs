@@ -218,6 +218,93 @@ pub struct LightmapPage {
     pub rgba8: Vec<u8>,
 }
 
+/// Parsed `Water` shader parameters for one [`MeshChunk`] (see
+/// `engine-assets::water_settings` and the shipped water VMTs).
+///
+/// Colours are linear-light RGB (display VMT colours are gamma-linearised
+/// by the producer before they reach shaders). Texture fields are indices
+/// into `RenderScene::textures`; `None` leaves the corresponding shader
+/// branch disabled. Distances/amounts are in Source units / VMT units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WaterParams {
+    /// `$normalmap` normal map (tangent-space RGB).
+    pub normal_map: Option<u32>,
+    /// `$normalmap2` optional second normal map (dual-layer scrolling).
+    pub normal_map2: Option<u32>,
+    /// `$flowmap` / `$bumpmap` flow/DUDV map (RG displacement).
+    pub flow_map: Option<u32>,
+    /// `$refractamount` (distortion scale; Source default 0).
+    pub refract_amount: f32,
+    /// `$refracttint` (linear).
+    pub refract_tint: [f32; 3],
+    /// `$reflectamount` (reflection strength/distortion scale, VMT default 0.8).
+    pub reflect_amount: f32,
+    /// `$reflecttint` (linear).
+    pub reflect_tint: [f32; 3],
+    /// `$fogenable` (water-volume fog on/off).
+    pub fog_enabled: bool,
+    /// `$fogcolor` (linear).
+    pub fog_color: [f32; 3],
+    /// `$fogstart` / `$fognear`.
+    pub fog_start: f32,
+    /// `$fogend` / `$fogfar`.
+    pub fog_end: f32,
+    /// `$scroll1` xy UV scroll velocity (UV units/second).
+    pub scroll1: [f32; 2],
+    /// `$scroll2` xy UV scroll velocity.
+    pub scroll2: [f32; 2],
+    /// `$scale` xy texture scale.
+    pub normal_scale: [f32; 2],
+    /// `$cheapwaterstartdistance` (default 500).
+    pub cheap_start: f32,
+    /// `$cheapwaterenddistance` (default 1000).
+    pub cheap_end: f32,
+    /// `$forcecheap`.
+    pub force_cheap: bool,
+    /// `$forceenvmap`.
+    pub force_envmap: bool,
+    /// `$waterblurrefract`.
+    pub blur_refract: bool,
+    /// `$abovewater` (default true; beneath-water materials set 0).
+    pub above_water: bool,
+    /// `$flow_bumpstrength` (default 1).
+    pub flow_bump_strength: f32,
+    /// `$flow_timeintervalinseconds` (default 0.4).
+    pub flow_time_interval: f32,
+    /// `$flow_uvscrolldistance` (default 0.2).
+    pub flow_scroll_distance: f32,
+}
+
+impl Default for WaterParams {
+    fn default() -> Self {
+        Self {
+            normal_map: None,
+            normal_map2: None,
+            flow_map: None,
+            refract_amount: 0.0,
+            refract_tint: [1.0, 1.0, 1.0],
+            reflect_amount: 0.8,
+            reflect_tint: [1.0, 1.0, 1.0],
+            fog_enabled: false,
+            fog_color: [0.0, 0.0, 0.0],
+            fog_start: 0.0,
+            fog_end: 200.0,
+            scroll1: [0.015, 0.011],
+            scroll2: [-0.012, 0.017],
+            normal_scale: [1.0, 1.0],
+            cheap_start: 500.0,
+            cheap_end: 1000.0,
+            force_cheap: false,
+            force_envmap: false,
+            blur_refract: false,
+            above_water: true,
+            flow_bump_strength: 1.0,
+            flow_time_interval: 0.4,
+            flow_scroll_distance: 0.2,
+        }
+    }
+}
+
 /// One draw unit: positions + indices + a flat colour. Normals and
 /// materials arrive in later milestones (M2/M3).
 #[derive(Debug, Clone, Default)]
@@ -284,6 +371,11 @@ pub struct MeshChunk {
     /// (props: origin or `lighting_origin`). `None` = derive from the
     /// synthetic material-name origin or the chunk centroid.
     pub lighting_origin: Option<[f32; 3]>,
+    /// Parsed `Water` shader material parameters (`$normalmap`,
+    /// `$refractamount`, `$fogcolor`, `$scroll1`/`$scroll2`, ...) for
+    /// `SurfaceKind::Water` chunks. `None` keeps the procedural P18
+    /// fallback parameters in the renderer.
+    pub water: Option<WaterParams>,
 }
 
 /// How a chunk interacts with the scene distance fog (`env_fog_controller`).

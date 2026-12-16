@@ -52,6 +52,7 @@ mod material_fx;
 pub mod particles;
 pub mod skinned;
 mod sky3d;
+mod water_fx;
 
 pub use dynamic::{DynamicModel, DynamicModelFrame, DynamicModelInstance, DynamicModelMesh};
 
@@ -59,6 +60,7 @@ use material_fx::{
     MaterialFxUniform, UploadedCubemap, chunk_vertex_normal, fx_digest, make_cubemap_sampler,
     upload_cubemap,
 };
+use water_fx::{WaterFxUniform, water_params_digest};
 
 #[derive(Debug, Error)]
 pub enum RenderError {
@@ -960,6 +962,44 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
                         has_dynamic_offset: false,
                         min_binding_size: std::num::NonZeroU64::new(
                             size_of::<MaterialFxUniform>() as u64
+                        ),
+                    },
+                    count: None,
+                },
+                // Water shader extras: second normal map (10), flow/DUDV
+                // map (11) and per-chunk WaterFx storage buffer (13); the
+                // primary water normal map reuses slot 4 (texture2 is
+                // unused for water chunks) to stay within the 16 sampled
+                // textures/stage WebGPU limit. Dummy views are bound for
+                // non-water chunks; shader flags gate sampling.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 11,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 13,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            size_of::<WaterFxUniform>() as u64
                         ),
                     },
                     count: None,
@@ -2005,6 +2045,9 @@ fn make_texture_bind_group(
     envmap_mask_view: &wgpu::TextureView,
     phong_view: &wgpu::TextureView,
     material_fx_buffer: &wgpu::Buffer,
+    water_normal2_view: &wgpu::TextureView,
+    water_flow_view: &wgpu::TextureView,
+    water_fx_buffer: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("engine-render:texture"),
@@ -2049,6 +2092,18 @@ fn make_texture_bind_group(
             wgpu::BindGroupEntry {
                 binding: 9,
                 resource: material_fx_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: wgpu::BindingResource::TextureView(water_normal2_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 11,
+                resource: wgpu::BindingResource::TextureView(water_flow_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 13,
+                resource: water_fx_buffer.as_entire_binding(),
             },
         ],
     })
@@ -2194,6 +2249,14 @@ struct ChunkRouting {
     envmap_cubemap: Option<u32>,
     envmap_mask_texture: Option<u32>,
     phong_texture: Option<u32>,
+    /// Water normal/flow map texture routing (select slots 10..12 of the
+    /// group-1 bind group for water chunks).
+    water_normal_texture: Option<u32>,
+    water_normal2_texture: Option<u32>,
+    water_flow_texture: Option<u32>,
+    /// Digest of the chunk's water parameters (amounts, tints, fog,
+    /// scrolls, cheap-water ranges, flags).
+    water_digest: u64,
     /// Digest of the chunk's material-fx uniform (envmap/phong params,
     /// half-Lambert and vertex-lit flags).
     fx_digest: u64,
@@ -2225,6 +2288,10 @@ fn chunk_routing(chunk: &MeshChunk) -> ChunkRouting {
         envmap_cubemap: chunk.envmap.map(|env| env.cubemap),
         envmap_mask_texture: chunk.envmap.and_then(|env| env.mask_texture),
         phong_texture: chunk.phong.and_then(|phong| phong.exponent_texture),
+        water_normal_texture: chunk.water.and_then(|water| water.normal_map),
+        water_normal2_texture: chunk.water.and_then(|water| water.normal_map2),
+        water_flow_texture: chunk.water.and_then(|water| water.flow_map),
+        water_digest: water_params_digest(chunk.water.as_ref()),
         fx_digest: fx_digest(&MaterialFxUniform::from_chunk(
             chunk,
             chunk.envmap.is_some(),
@@ -2472,16 +2539,34 @@ fn phong_texture_index(chunk: &MeshChunk, textures: &[Option<UploadedTexture>]) 
     )
 }
 
-/// Bind-group cache key type: `(texture, lightmap page, texture2,
-/// envmap cubemap, envmap mask, phong exponent texture)`.
-type TextureBindGroupKey = (
-    usize,
-    Option<usize>,
-    Option<usize>,
-    Option<usize>,
-    Option<usize>,
-    Option<usize>,
-);
+fn water_normal_index(chunk: &MeshChunk, textures: &[Option<UploadedTexture>]) -> Option<usize> {
+    valid_texture_index(chunk.water.and_then(|water| water.normal_map), textures)
+}
+
+fn water_normal2_index(chunk: &MeshChunk, textures: &[Option<UploadedTexture>]) -> Option<usize> {
+    valid_texture_index(chunk.water.and_then(|water| water.normal_map2), textures)
+}
+
+fn water_flow_index(chunk: &MeshChunk, textures: &[Option<UploadedTexture>]) -> Option<usize> {
+    valid_texture_index(chunk.water.and_then(|water| water.flow_map), textures)
+}
+
+/// Bind-group cache key: base texture, lightmap page, texture2, envmap
+/// cubemap/mask, phong exponent texture, and water normal/normal2/flow
+/// textures. Each `Option<usize>` selects a slot in the group-1 layout
+/// (None = dummy view and feature disabled).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct TextureBindGroupKey {
+    texture: usize,
+    page: Option<usize>,
+    texture2: Option<usize>,
+    cubemap: Option<usize>,
+    mask: Option<usize>,
+    phong: Option<usize>,
+    water_normal: Option<usize>,
+    water_normal2: Option<usize>,
+    water_flow: Option<usize>,
+}
 
 /// The bind-group key for a chunk, or `None` when the chunk takes the
 /// flat pipeline (texture index missing/out of range/failed to upload, or
@@ -2506,14 +2591,17 @@ fn texture_key_for_chunk(
     let cubemap_index = valid_cubemap_index(chunk, cubemaps);
     let mask_index = envmap_mask_index(chunk, textures);
     let phong_index = phong_texture_index(chunk, textures);
-    let key = (
-        texture_index,
-        page_index,
-        texture2_index,
-        cubemap_index,
-        mask_index,
-        phong_index,
-    );
+    let key = TextureBindGroupKey {
+        texture: texture_index,
+        page: page_index,
+        texture2: texture2_index,
+        cubemap: cubemap_index,
+        mask: mask_index,
+        phong: phong_index,
+        water_normal: water_normal_index(chunk, textures),
+        water_normal2: water_normal2_index(chunk, textures),
+        water_flow: water_flow_index(chunk, textures),
+    };
     // The cache prebuilds one bind group per used key; a missing
     // entry cannot happen when called from the draw loop against the
     // matching cache, and is a flat fallback, never a panic.
@@ -2664,6 +2752,9 @@ struct SceneCache {
     /// Per-scene material-fx storage buffer (group 1 binding 9); index 0
     /// is the disabled entry, chunk `i` uses entry `i + 1`.
     material_fx_buffer: Option<wgpu::Buffer>,
+    /// Per-scene water-fx storage buffer (group 1 binding 13); same
+    /// indexing as `material_fx_buffer`.
+    water_fx_buffer: Option<wgpu::Buffer>,
     stats: CacheStats,
 }
 
@@ -2737,6 +2828,7 @@ impl SceneCache {
             dummy_cubemap,
             cube_sampler,
             material_fx_buffer: None,
+            water_fx_buffer: None,
             stats: CacheStats::default(),
         }
     }
@@ -2830,9 +2922,37 @@ impl SceneCache {
             .as_ref()
             .expect("material-fx buffer was just created");
 
-        // One bind group per (texture, page, texture2, cubemap, mask,
-        // phong texture) key the chunks use (main world and 3D sky
-        // chunks share the pool).
+        // Per-scene water-fx storage buffer (entry 0 defaults/P18
+        // fallback, one entry per chunk indexed by the same baked
+        // `fx_index` vertex attribute).
+        let mut water_entries = Vec::with_capacity(scene.chunks.len() + 1);
+        water_entries.push(WaterFxUniform::disabled());
+        for chunk in &scene.chunks {
+            let normal_valid = water_normal_index(chunk, &self.textures).is_some();
+            let normal2_valid = water_normal2_index(chunk, &self.textures).is_some();
+            let flow_valid = water_flow_index(chunk, &self.textures).is_some();
+            let envmap_valid = valid_cubemap_index(chunk, &self.cubemaps).is_some();
+            water_entries.push(WaterFxUniform::from_chunk(
+                chunk,
+                normal_valid,
+                normal2_valid,
+                flow_valid,
+                envmap_valid,
+            ));
+        }
+        let water_fx_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("engine-render:water-fx"),
+            contents: bytemuck::cast_slice(&water_entries),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        self.water_fx_buffer = Some(water_fx_buffer);
+        let water_fx_buffer = self
+            .water_fx_buffer
+            .as_ref()
+            .expect("water-fx buffer was just created");
+
+        // One bind group per routing key the chunks use (main world and
+        // 3D sky chunks share the pool).
         self.texture_bind_groups.clear();
         let all_chunks = scene
             .chunks
@@ -2851,14 +2971,20 @@ impl SceneCache {
             let cubemap_index = valid_cubemap_index(chunk, &self.cubemaps);
             let mask_index = envmap_mask_index(chunk, &self.textures);
             let phong_index = phong_texture_index(chunk, &self.textures);
-            let key = (
-                texture_index,
-                page_index,
-                texture2_index,
-                cubemap_index,
-                mask_index,
-                phong_index,
-            );
+            let water_normal_idx = water_normal_index(chunk, &self.textures);
+            let water_normal2_idx = water_normal2_index(chunk, &self.textures);
+            let water_flow_idx = water_flow_index(chunk, &self.textures);
+            let key = TextureBindGroupKey {
+                texture: texture_index,
+                page: page_index,
+                texture2: texture2_index,
+                cubemap: cubemap_index,
+                mask: mask_index,
+                phong: phong_index,
+                water_normal: water_normal_idx,
+                water_normal2: water_normal2_idx,
+                water_flow: water_flow_idx,
+            };
             if self.texture_bind_groups.contains_key(&key) {
                 continue;
             }
@@ -2875,17 +3001,25 @@ impl SceneCache {
                     .clone(),
                 None => self.dummy_lightmap.view.clone(),
             };
-            // No usable texture2: bind the base view in the texture2
-            // slot, so `mix(base, base, blend)` is exactly the base
-            // texel at any blend weight (never a white/transparent
-            // dummy showing through).
-            let texture2_view = match texture2_index {
-                Some(index) => self.textures[index]
+            // Slot 4 is texture2 for ordinary chunks; for water chunks it
+            // carries the primary $normalmap (water never blends base
+            // texture2). Without either, bind the base view so the
+            // textured shader's blend is an exact no-op.
+            let texture2_view = if let Some(index) = water_normal_idx {
+                self.textures[index]
                     .as_ref()
-                    .expect("valid_texture2_index: texture2 has an upload")
+                    .expect("water_normal_index: texture has an upload")
                     .view
-                    .clone(),
-                None => base_view.clone(),
+                    .clone()
+            } else {
+                match texture2_index {
+                    Some(index) => self.textures[index]
+                        .as_ref()
+                        .expect("valid_texture2_index: texture2 has an upload")
+                        .view
+                        .clone(),
+                    None => base_view.clone(),
+                }
             };
             let cubemap_view = match cubemap_index {
                 Some(index) => self.cubemaps[index]
@@ -2911,6 +3045,22 @@ impl SceneCache {
                     .clone(),
                 None => self.dummy_lightmap.view.clone(),
             };
+            let water_normal2_view = match water_normal2_idx {
+                Some(index) => self.textures[index]
+                    .as_ref()
+                    .expect("water_normal2_index: texture has an upload")
+                    .view
+                    .clone(),
+                None => self.dummy_lightmap.view.clone(),
+            };
+            let water_flow_view = match water_flow_idx {
+                Some(index) => self.textures[index]
+                    .as_ref()
+                    .expect("water_flow_index: texture has an upload")
+                    .view
+                    .clone(),
+                None => self.dummy_lightmap.view.clone(),
+            };
             let bind_group = make_texture_bind_group(
                 device,
                 texture_bind_group_layout,
@@ -2924,6 +3074,9 @@ impl SceneCache {
                 &mask_view,
                 &phong_view,
                 fx_buffer,
+                &water_normal2_view,
+                &water_flow_view,
+                water_fx_buffer,
             );
             self.texture_bind_groups.insert(key, bind_group);
         }
@@ -2973,6 +3126,9 @@ impl SceneCache {
                 &self.dummy_sky.view,
                 &self.dummy_lightmap.view,
                 fx_buffer,
+                &self.dummy_lightmap.view,
+                &self.dummy_lightmap.view,
+                water_fx_buffer,
             ));
         }
 
@@ -3382,12 +3538,74 @@ fn draw_sun(
     }
 }
 
+/// Whether a water chunk belongs on the camera's side of its water
+/// plane. Source maps pair `$abovewater 1` (surface seen from above) and
+/// `$abovewater 0` (`*_beneath`, seen from below) materials on the same
+/// plane; drawing both double-blends the surface (and doubles the
+/// expensive water shader). Procedural chunks (`chunk.water == None`,
+/// used by the P18 fallback tests) have no paired split and always draw.
+/// Water surfaces are horizontal in Source; the chunk's up-oriented
+/// triangle normal + vertex height decide which side the eye is on
+/// (degenerate/empty chunks fall back to always visible).
+fn water_chunk_visible(chunk: &MeshChunk, camera: &Camera) -> bool {
+    let Some(params) = chunk.water else {
+        return true;
+    };
+    let eye = [camera.eye.x, camera.eye.y, camera.eye.z];
+    let mut plane_point: Option<[f32; 3]> = None;
+    let mut normal = [0.0f32, 0.0, 0.0];
+    for tri in chunk.indices.chunks_exact(3) {
+        let Some(a) = chunk.positions.get(tri[0] as usize) else {
+            continue;
+        };
+        let Some(b) = chunk.positions.get(tri[1] as usize) else {
+            continue;
+        };
+        let Some(c) = chunk.positions.get(tri[2] as usize) else {
+            continue;
+        };
+        let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let cross = [
+            ab[1] * ac[2] - ab[2] * ac[1],
+            ab[2] * ac[0] - ab[0] * ac[2],
+            ab[0] * ac[1] - ab[1] * ac[0],
+        ];
+        let len2 = cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2];
+        if len2.is_finite() && len2 > 1e-10 {
+            normal = cross;
+            plane_point = Some(*a);
+            break;
+        }
+    }
+    let camera_above = if let Some(point) = plane_point {
+        // Orient the plane normal upward (+Z) and test the camera side;
+        // for vertical/near-vertical geometry fall back to height.
+        if normal[2] < 0.0 {
+            normal = [-normal[0], -normal[1], -normal[2]];
+        }
+        let len = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+        if len.is_finite() && len > 1e-6 && normal[2] / len > 0.2 {
+            let d = [eye[0] - point[0], eye[1] - point[1], eye[2] - point[2]];
+            d[0] * normal[0] + d[1] * normal[1] + d[2] * normal[2] >= 0.0
+        } else {
+            eye[2] >= point[2]
+        }
+    } else if let Some(point) = chunk.positions.first() {
+        eye[2] >= point[2]
+    } else {
+        return true;
+    };
+    camera_above == params.above_water
+}
+
 /// Pass-2 helper: draw one translucent class back-to-front by
 /// chunk-centroid distance (the cheapest correct-enough painter's
 /// sort for overlays and glass). `water = true` selects water chunks
 /// (with the scene-copy bind group); `false` selects the remaining
 /// translucent chunks. Water chunks take the water pipelines
-/// regardless of their `translucent` flag.
+/// regardless of their `translucent` flag; parsed Water VMT chunks on
+/// the far side of their plane are skipped (see [`water_chunk_visible`]).
 #[allow(clippy::too_many_arguments)]
 fn draw_sorted_chunks(
     pass: &mut wgpu::RenderPass<'_>,
@@ -3407,7 +3625,7 @@ fn draw_sorted_chunks(
             continue;
         }
         let selected = if water {
-            chunk.surface == SurfaceKind::Water
+            chunk.surface == SurfaceKind::Water && water_chunk_visible(chunk, camera)
         } else {
             chunk.translucent && chunk.surface != SurfaceKind::Water
         };
@@ -5137,7 +5355,7 @@ mod tests {
     use super::*;
     use engine_core::scene::{
         Camera, EnvmapParams, FogParams, LightmapPage, MeshChunk, PhongParams, RenderScene,
-        SkyDesc, SunDesc, SurfaceKind, TextureData, TonemapDesc,
+        SkyDesc, SunDesc, SurfaceKind, TextureData, TonemapDesc, WaterParams,
     };
     use glam::Vec3;
 
@@ -5885,6 +6103,22 @@ mod tests {
         let mut mutated = scene.clone();
         mutated.chunks[0].color = [0.0, 1.0, 0.0];
         assert_ne!(signature, scene_signature(&mutated), "chunk colour");
+
+        // Water VMT params: presence, textures and scalar values all
+        // invalidate the cached WaterFx storage buffer/bind groups.
+        let mut mutated = scene.clone();
+        mutated.chunks[0].water = Some(WaterParams::default());
+        let with_water = scene_signature(&mutated);
+        assert_ne!(signature, with_water, "water params presence");
+        mutated.chunks[0].water.as_mut().expect("water").normal_map = Some(3);
+        let with_normal = scene_signature(&mutated);
+        assert_ne!(with_water, with_normal, "water normal-map slot");
+        mutated.chunks[0].water.as_mut().expect("water").fog_color = [0.5, 0.25, 0.1];
+        assert_ne!(
+            with_normal,
+            scene_signature(&mutated),
+            "water param value change"
+        );
     }
 
     /// CPU mirror of the discard: sanitizing defaults to disabled (0)
@@ -8701,6 +8935,463 @@ mod tests {
         assert!(
             px[0] > 225 && px[0] > px[1] + 120,
             "near water must refract the pre-water copy (bright red), got {px:?}"
+        );
+    }
+
+    /// GPU (Water VMT params): parsed `$fogcolor`/`$fogstart..$fogend`
+    /// and `$refracttint` change the water output, proving the WaterFx
+    /// storage buffer (group 1 binding 13) drives depth fog and
+    /// refraction rather than the old hard-coded P18 constants. A white
+    /// floor sits 30 units under horizontal white water; reflection is
+    /// tinted black to isolate refraction + water fog.
+    #[test]
+    fn water_vmt_fog_and_refract_tint_params_apply() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let white = solid_color_texture_2x2("water-param-white", [255, 255, 255, 255]);
+        let camera = camera_pose(
+            Vec3::new(0.0, 0.0, 30.0),
+            Vec3::new(0.35, 0.0, -1.0).normalize(),
+            Vec3::new(1.0, 0.0, 0.35).normalize(),
+        );
+        let make_scene = |params: WaterParams| {
+            let mut floor =
+                horizontal_quad(-30.0, -200.0, 200.0, -200.0, 200.0, [1.0, 1.0, 1.0], None);
+            floor.surface = SurfaceKind::Opaque;
+            let mut water =
+                horizontal_quad(0.0, -200.0, 200.0, -200.0, 200.0, [1.0, 1.0, 1.0], Some(0));
+            water.surface = SurfaceKind::Water;
+            water.water = Some(params);
+            RenderScene {
+                chunks: vec![floor, water],
+                textures: vec![white.clone()],
+                // A very long black scene fog range (density 1) makes the
+                // P18 fallback height fog effectively zero without
+                // disabling scene fog parameters, so the refraction tint
+                // is not masked by the default blue-grey sky fog.
+                fog: Some(FogParams {
+                    enabled: true,
+                    color: [0.0, 0.0, 0.0],
+                    start: 0.0,
+                    end: 1_000_000.0,
+                    max_density: 1.0,
+                }),
+                ..Default::default()
+            }
+        };
+        let base_params = WaterParams {
+            refract_amount: 0.0,
+            reflect_amount: 0.0,
+            reflect_tint: [0.0, 0.0, 0.0],
+            fog_enabled: true,
+            fog_start: 0.0,
+            fog_end: 10.0,
+            ..Default::default()
+        };
+        // Red `$fogcolor` + neutral tint.
+        let red_fog = make_scene(WaterParams {
+            fog_color: [1.0, 0.0, 0.0],
+            refract_tint: [1.0, 1.0, 1.0],
+            ..base_params
+        });
+        let image = renderer
+            .render_rgba(&red_fog, &camera, SIZE, SIZE)
+            .expect("water fog render");
+        let red_mean = mean_linear_region(&image, 24, 40, 24, 40);
+        println!("water VMT red fog evidence: {red_mean:?}");
+        assert!(
+            red_mean[0] > red_mean[1] + 0.3 && red_mean[0] > red_mean[2] + 0.3,
+            "water `$fogcolor` red must dominate the refracted floor: {red_mean:?}"
+        );
+
+        // Green `$fogcolor` on the same geometry turns the pond green;
+        // this also exercises scene-signature invalidation via water_digest.
+        let green_fog = make_scene(WaterParams {
+            fog_color: [0.0, 1.0, 0.0],
+            refract_tint: [1.0, 1.0, 1.0],
+            ..base_params
+        });
+        let image = renderer
+            .render_rgba(&green_fog, &camera, SIZE, SIZE)
+            .expect("water green fog render");
+        let green_mean = mean_linear_region(&image, 24, 40, 24, 40);
+        println!("water VMT green fog evidence: {green_mean:?}");
+        assert!(
+            green_mean[1] > green_mean[0] + 0.3 && green_mean[1] > green_mean[2] + 0.3,
+            "water `$fogcolor` green must dominate: {green_mean:?}"
+        );
+
+        // Fog off + red `$refracttint`: the white floor shows through
+        // tinted red (red channel dominates blue/green).
+        let tinted = make_scene(WaterParams {
+            fog_enabled: false,
+            refract_tint: [1.0, 0.0, 0.0],
+            ..base_params
+        });
+        let image = renderer
+            .render_rgba(&tinted, &camera, SIZE, SIZE)
+            .expect("water tint render");
+        let tint_mean = mean_linear_region(&image, 24, 40, 24, 40);
+        println!("water VMT refracttint evidence: {tint_mean:?}");
+        assert!(
+            tint_mean[0] > tint_mean[2] + 0.2 && tint_mean[2] < 0.25,
+            "`$refracttint` red must tint the white floor: {tint_mean:?}"
+        );
+    }
+
+    fn varying_map_texture(name: &str, size: u32, blue: bool) -> TextureData {
+        let mut rgba8 = Vec::with_capacity((size * size * 4) as usize);
+        for y in 0..size {
+            for x in 0..size {
+                let fx = (x as f32 + 0.5) / size as f32;
+                let fy = (y as f32 + 0.5) / size as f32;
+                let r = (128.0 + 90.0 * (fx * std::f32::consts::TAU).sin() * (fy * 3.1).cos())
+                    .round() as u8;
+                let g =
+                    (128.0 + 90.0 * (fy * std::f32::consts::TAU + fx * 2.3).cos()).round() as u8;
+                let b = if blue {
+                    255
+                } else {
+                    (160.0 + 80.0 * fx).round() as u8
+                };
+                rgba8.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        TextureData {
+            name: name.to_string(),
+            width: size,
+            height: size,
+            rgba8,
+        }
+    }
+
+    /// GPU (Water VMT params): a real `$normalmap` texture contributes to
+    /// the water shading, `$scroll1`/`$scroll2` animate it over time, and
+    /// a `$flowmap`/flow texture changes the refraction distortion. A
+    /// busy checker floor under horizontal water turns normal/UV motion
+    /// into large pixel deltas.
+    #[test]
+    fn water_vmt_normal_map_scroll_and_flow_map_affect_pixels() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        // 4-pixel checker blocks (16x16 cells in 64x64): mapped through the
+        // floor's 0..1 UVs the visible region is a few ~8-pixel cells per
+        // screen pixel-row, avoiding 1-texel aliasing to uniform grey.
+        let mut checker_rgba = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let v = if ((x / 4) + (y / 4)) % 2 == 0 { 255 } else { 0 };
+                checker_rgba.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let textures = vec![
+            solid_color_texture_2x2("water-map-white", [255, 255, 255, 255]),
+            TextureData {
+                name: "water-map-checker".to_string(),
+                width: 64,
+                height: 64,
+                rgba8: checker_rgba,
+            },
+            varying_map_texture("water-map-normal", 8, true),
+            varying_map_texture("water-map-flow", 8, false),
+        ];
+        let camera = camera_pose(
+            Vec3::new(0.0, 0.0, 60.0),
+            Vec3::new(0.35, 0.0, -1.0).normalize(),
+            Vec3::new(1.0, 0.0, 0.35).normalize(),
+        );
+        let make_scene =
+            |normal_map: Option<u32>, flow_map: Option<u32>, force_cheap: bool, scroll: f32| {
+                let mut floor = horizontal_quad(
+                    -80.0,
+                    -200.0,
+                    200.0,
+                    -200.0,
+                    200.0,
+                    [1.0, 1.0, 1.0],
+                    Some(1),
+                );
+                floor.surface = SurfaceKind::Opaque;
+                let mut water =
+                    horizontal_quad(0.0, -200.0, 200.0, -200.0, 200.0, [1.0, 1.0, 1.0], Some(0));
+                // World-scaled water UVs so the tiled normal/flow maps vary
+                // across the visible surface (the synthetic quad's default
+                // 0..1 UV would stretch one tile over 400 units).
+                water.uv = vec![[0.0, 16.0], [16.0, 16.0], [16.0, 0.0], [0.0, 0.0]];
+                water.surface = SurfaceKind::Water;
+                water.water = Some(WaterParams {
+                    normal_map,
+                    flow_map,
+                    refract_amount: 3.0,
+                    refract_tint: [1.0, 1.0, 1.0],
+                    reflect_amount: 0.0,
+                    reflect_tint: [0.0, 0.0, 0.0],
+                    fog_enabled: false,
+                    normal_scale: [1.0, 1.0],
+                    scroll1: [0.15 * scroll, 0.08 * scroll],
+                    scroll2: [-0.10 * scroll, 0.12 * scroll],
+                    force_cheap,
+                    flow_bump_strength: 2.5,
+                    ..Default::default()
+                });
+                RenderScene {
+                    chunks: vec![floor, water],
+                    textures: textures.clone(),
+                    ..Default::default()
+                }
+            };
+        let diff_count = |a: &[u8], b: &[u8]| -> usize {
+            let mut changed = 0usize;
+            for y in 0..SIZE as usize {
+                for x in 0..SIZE as usize {
+                    let offset = (y * SIZE as usize + x) * 4;
+                    if (0..3)
+                        .any(|c| (i32::from(a[offset + c]) - i32::from(b[offset + c])).abs() > 8)
+                    {
+                        changed += 1;
+                    }
+                }
+            }
+            changed
+        };
+        let render = |renderer: &mut GpuRenderer, params: RenderScene, time: f32| -> Vec<u8> {
+            set_water_time(renderer, time);
+            renderer
+                .render_rgba(&params, &camera, SIZE, SIZE)
+                .expect("normal/flow water render")
+        };
+
+        let no_normal = render(&mut renderer, make_scene(None, None, false, 1.0), 0.0);
+        let with_normal = render(&mut renderer, make_scene(Some(2), None, false, 1.0), 0.0);
+        let normal_changed = diff_count(&no_normal, &with_normal);
+        println!(
+            "water normal-map evidence: changed {normal_changed}/{}",
+            SIZE * SIZE
+        );
+        assert!(
+            normal_changed > 200,
+            "real `$normalmap` must visibly change shading vs procedural fallback, changed {normal_changed}"
+        );
+
+        let later = render(&mut renderer, make_scene(Some(2), None, false, 1.0), 1.7);
+        let scroll_changed = diff_count(&with_normal, &later);
+        println!(
+            "water normal-scroll evidence: changed {scroll_changed}/{}",
+            SIZE * SIZE
+        );
+        assert!(
+            scroll_changed > 200,
+            "`$scroll1`/`$scroll2` must animate the normal map, changed {scroll_changed}"
+        );
+
+        let no_flow = render(&mut renderer, make_scene(Some(2), None, false, 1.0), 0.0);
+        let with_flow = render(&mut renderer, make_scene(Some(2), Some(3), false, 1.0), 0.0);
+        let flow_changed = diff_count(&no_flow, &with_flow);
+        println!(
+            "water flow-map evidence: changed {flow_changed}/{}",
+            SIZE * SIZE
+        );
+        assert!(
+            flow_changed > 60,
+            "`$flowmap`/`$bumpmap` DUDV distortion must change refraction UVs, changed {flow_changed}"
+        );
+
+        // `$forcecheap` pins the cheap LOD: normal detail strength drops
+        // from 1.0 to 0.30 and the time delta is smaller than the near path.
+        let cheap_t0 = render(&mut renderer, make_scene(Some(2), None, true, 1.0), 0.0);
+        let cheap_t1 = render(&mut renderer, make_scene(Some(2), None, true, 1.0), 1.7);
+        let cheap_scroll = diff_count(&cheap_t0, &cheap_t1);
+        println!("water forcecheap evidence: changed {cheap_scroll} vs near {scroll_changed}");
+        assert!(
+            cheap_scroll < scroll_changed,
+            "`$forcecheap` must reduce normal-map detail/motion: cheap {cheap_scroll} near {scroll_changed}"
+        );
+    }
+
+    /// GPU (Water VMT params): reflection prefers the wired `$envmap`
+    /// cubemap when `$forceenvmap` is set (red cube) and otherwise uses
+    /// the high-res 2D sky cube (green sky), both tinted by the envmap
+    /// reflection path. Also verifies `$abovewater` side filtering: paired
+    /// above/beneath water chunks on the same plane draw only the one on
+    /// the camera's side (no double blend), and above-water reflection is
+    /// visibly stronger than the beneath-water side.
+    #[test]
+    fn water_vmt_forceenvmap_and_abovewater_side_filtering() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let white = solid_color_texture_2x2("water-envmap-white", [255, 255, 255, 255]);
+        // textures[0]=white; [1..=6]=green sky faces referenced by the sky.
+        let textures: Vec<TextureData> = std::iter::once(white.clone())
+            .chain((0..6).map(|i| {
+                solid_color_texture_2x2(&format!("water-envmap-sky-{i}"), [0, 255, 0, 255])
+            }))
+            .collect();
+        let sky = sky_with_faces([Some(1), Some(2), Some(3), Some(4), Some(5), Some(6)]);
+        let green_sky_texture_scene = |water: MeshChunk, cubemaps: Vec<CubemapData>| RenderScene {
+            chunks: vec![water],
+            textures: textures.clone(),
+            sky: Some(sky.clone()),
+            cubemaps,
+            ..Default::default()
+        };
+        // Above-water chunk at z=0, white base texture 0.
+        let mut water =
+            horizontal_quad(0.0, -500.0, 1000.0, -500.0, 500.0, [1.0, 1.0, 1.0], Some(0));
+        water.surface = SurfaceKind::Water;
+        let grazing = camera_pose(
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::new(1.0, 0.0, -0.08).normalize(),
+            Vec3::new(0.08, 0.0, 1.0).normalize(),
+        );
+        // No sky cube → wired `$envmap` cube is the reflection source.
+        let red_cube = constant_cubemap("water-envmap-red", [255, 0, 0, 255]);
+        let env = EnvmapParams {
+            cubemap: 0,
+            tint: [1.0, 1.0, 1.0],
+            ..Default::default()
+        };
+        let mut no_sky_water = water.clone();
+        no_sky_water.envmap = Some(env);
+        no_sky_water.water = Some(WaterParams {
+            refract_amount: 0.0,
+            reflect_amount: 1.0,
+            reflect_tint: [1.0, 1.0, 1.0],
+            fog_enabled: false,
+            ..Default::default()
+        });
+        let no_sky_scene = RenderScene {
+            chunks: vec![no_sky_water],
+            textures: textures.clone(),
+            cubemaps: vec![red_cube.clone()],
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&no_sky_scene, &grazing, SIZE, SIZE)
+            .expect("water envmap render");
+        let mean = mean_linear_region(&image, 28, 36, 28, 36);
+        println!("water envmap no-sky evidence: {mean:?}");
+        assert!(
+            mean[0] > mean[1] + 0.25 && mean[0] > mean[2] + 0.25,
+            "wired `$envmap` red cubemap must drive reflection when no sky: {mean:?}"
+        );
+
+        // With a green sky cube, default preference is sky (green).
+        let mut sky_water = water.clone();
+        sky_water.envmap = Some(env);
+        sky_water.water = Some(WaterParams {
+            refract_amount: 0.0,
+            reflect_amount: 1.0,
+            reflect_tint: [1.0, 1.0, 1.0],
+            fog_enabled: false,
+            ..Default::default()
+        });
+        let sky_scene = green_sky_texture_scene(sky_water.clone(), vec![red_cube.clone()]);
+        let image = renderer
+            .render_rgba(&sky_scene, &grazing, SIZE, SIZE)
+            .expect("water sky reflection render");
+        let sky_mean = mean_linear_region(&image, 28, 36, 28, 36);
+        println!("water sky-over-envmap evidence: {sky_mean:?}");
+        assert!(
+            sky_mean[1] > sky_mean[0] + 0.2,
+            "2D sky cube should win over 32x32 map cubemap by default: {sky_mean:?}"
+        );
+        // `$forceenvmap` flips the same scene to the red envmap cube.
+        let mut forced_water = water.clone();
+        forced_water.envmap = Some(env);
+        forced_water.water = Some(WaterParams {
+            force_envmap: true,
+            refract_amount: 0.0,
+            reflect_amount: 1.0,
+            reflect_tint: [1.0, 1.0, 1.0],
+            fog_enabled: false,
+            ..Default::default()
+        });
+        let forced_scene = green_sky_texture_scene(forced_water, vec![red_cube.clone()]);
+        let image = renderer
+            .render_rgba(&forced_scene, &grazing, SIZE, SIZE)
+            .expect("water forceenvmap render");
+        let forced_mean = mean_linear_region(&image, 28, 36, 28, 36);
+        println!("water forceenvmap evidence: {forced_mean:?}");
+        assert!(
+            forced_mean[0] > forced_mean[1] + 0.25,
+            "`$forceenvmap` must reflect the red cubemap over the green sky: {forced_mean:?}"
+        );
+
+        // Above/beneath side filter: two water chunks on z=0 with
+        // distinct refract tints (red above, green beneath), reflection
+        // blacked out. The camera above sees red; the camera below (with
+        // a blue backdrop above the water) sees green.
+        let mut above =
+            horizontal_quad(0.0, -100.0, 100.0, -100.0, 100.0, [1.0, 1.0, 1.0], Some(0));
+        above.surface = SurfaceKind::Water;
+        above.water = Some(WaterParams {
+            refract_amount: 0.0,
+            refract_tint: [1.0, 0.0, 0.0],
+            reflect_amount: 0.0,
+            reflect_tint: [0.0, 0.0, 0.0],
+            fog_enabled: false,
+            above_water: true,
+            ..Default::default()
+        });
+        let mut beneath =
+            horizontal_quad(0.0, -100.0, 100.0, -100.0, 100.0, [1.0, 1.0, 1.0], Some(0));
+        beneath.surface = SurfaceKind::Water;
+        beneath.water = Some(WaterParams {
+            refract_amount: 0.0,
+            refract_tint: [0.0, 1.0, 0.0],
+            reflect_amount: 0.0,
+            reflect_tint: [0.0, 0.0, 0.0],
+            fog_enabled: false,
+            above_water: false,
+            ..Default::default()
+        });
+        let white_floor =
+            horizontal_quad(-30.0, -100.0, 100.0, -100.0, 100.0, [1.0, 1.0, 1.0], None);
+        let white_ceiling =
+            horizontal_quad(30.0, -100.0, 100.0, -100.0, 100.0, [1.0, 1.0, 1.0], None);
+        let both = RenderScene {
+            chunks: vec![white_floor.clone(), white_ceiling.clone(), above, beneath],
+            textures: vec![white.clone()],
+            fog: Some(FogParams {
+                enabled: true,
+                color: [0.0, 0.0, 0.0],
+                start: 0.0,
+                end: 1_000_000.0,
+                max_density: 1.0,
+            }),
+            ..Default::default()
+        };
+        let steep_above = camera_pose(
+            Vec3::new(0.0, 0.0, 30.0),
+            Vec3::new(0.35, 0.0, -1.0).normalize(),
+            Vec3::new(1.0, 0.0, 0.35).normalize(),
+        );
+        let image = renderer
+            .render_rgba(&both, &steep_above, SIZE, SIZE)
+            .expect("paired water above render");
+        let above_mean = mean_linear_region(&image, 24, 40, 24, 40);
+        println!("water above-side evidence: {above_mean:?}");
+        assert!(
+            above_mean[0] > above_mean[1] + 0.3,
+            "camera above must draw the above-water chunk (red), not beneath: {above_mean:?}"
+        );
+
+        let steep_below = camera_pose(
+            Vec3::new(0.0, 0.0, -30.0),
+            Vec3::new(0.35, 0.0, 1.0).normalize(),
+            Vec3::new(1.0, 0.0, -0.35).normalize(),
+        );
+        let image = renderer
+            .render_rgba(&both, &steep_below, SIZE, SIZE)
+            .expect("paired water below render");
+        let below_mean = mean_linear_region(&image, 24, 40, 24, 40);
+        println!("water beneath-side evidence: {below_mean:?}");
+        assert!(
+            below_mean[1] > below_mean[0] + 0.3,
+            "camera below must draw the beneath-water chunk (green), not above: {below_mean:?}"
         );
     }
 
