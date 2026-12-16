@@ -670,6 +670,8 @@ pub struct Renderer {
     cache: SceneCache,
     /// Dynamic particle / sprite-card pass state.
     particles: particles::ParticleRenderer,
+    /// 2D UI overlay pass (optional per frame, see `render_rgba_with_ui`).
+    ui: engine_ui::UiRenderer,
     lightmap_scale: f32,
     lighting_mode: LightingMode,
     /// `min(adapter, device)` limit for texture dimensions, so a request is
@@ -3449,6 +3451,7 @@ impl Renderer {
         let lightmap_sampler = make_lightmap_sampler(&device);
         let cache = SceneCache::new(&device, &queue, &sky3d_params_layout);
         let particles = particles::ParticleRenderer::new(&device, COLOR_FORMAT, &uniform_layout);
+        let ui = engine_ui::UiRenderer::new(&device, &queue, COLOR_FORMAT);
 
         Ok(Self {
             instance,
@@ -3461,6 +3464,7 @@ impl Renderer {
             lightmap_sampler,
             cache,
             particles,
+            ui,
             lightmap_scale: DEFAULT_LIGHTMAP_SCALE,
             lighting_mode: DEFAULT_LIGHTING_MODE,
             max_texture_dimension_2d,
@@ -3577,6 +3581,22 @@ impl Renderer {
         width: u32,
         height: u32,
         particle_frame: &particles::ParticleFrame<'_>,
+    ) -> Result<Vec<u8>, RenderError> {
+        self.render_rgba_with_ui(scene, camera, width, height, particle_frame, None)
+    }
+
+    /// Render `scene` plus dynamic sprite-card/particle instances and an
+    /// optional 2D UI overlay (`engine_ui::DrawList`, composited last) at
+    /// `width`x`height` and return tightly packed RGBA8.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_rgba_with_ui(
+        &mut self,
+        scene: &RenderScene,
+        camera: &Camera,
+        width: u32,
+        height: u32,
+        particle_frame: &particles::ParticleFrame<'_>,
+        ui: Option<&engine_ui::DrawList>,
     ) -> Result<Vec<u8>, RenderError> {
         let (padded_row_bytes, padded_total) = validate_dimensions(
             width,
@@ -3697,6 +3717,17 @@ impl Renderer {
                 scene_copy,
             );
         }
+        if let Some(draw_list) = ui {
+            self.ui.encode(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &color_view,
+                width,
+                height,
+                draw_list,
+            );
+        }
 
         let readback_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("engine-render:readback"),
@@ -3804,6 +3835,8 @@ pub struct WindowRenderer {
     cache: SceneCache,
     /// Dynamic particle / sprite-card pass state.
     particles: particles::ParticleRenderer,
+    /// 2D UI overlay pass (optional per frame, see `render_with_ui`).
+    ui: engine_ui::UiRenderer,
     lightmap_scale: f32,
     lighting_mode: LightingMode,
     config: wgpu::SurfaceConfiguration,
@@ -3912,6 +3945,7 @@ impl WindowRenderer {
         let lightmap_sampler = make_lightmap_sampler(&device);
         let cache = SceneCache::new(&device, &queue, &sky3d_params_layout);
         let particles = particles::ParticleRenderer::new(&device, format, &uniform_layout);
+        let ui = engine_ui::UiRenderer::new(&device, &queue, format);
         let depth_texture = make_depth_texture(&device, width, height);
 
         Ok(Self {
@@ -3926,6 +3960,7 @@ impl WindowRenderer {
             lightmap_sampler,
             cache,
             particles,
+            ui,
             lightmap_scale: DEFAULT_LIGHTMAP_SCALE,
             lighting_mode: DEFAULT_LIGHTING_MODE,
             config,
@@ -4111,7 +4146,7 @@ impl WindowRenderer {
     /// retried once. `Timeout`/`Occluded` (minimised window) skip the
     /// frame and return `Ok(())`.
     pub fn render(&mut self, scene: &RenderScene, camera: &Camera) -> Result<(), RenderError> {
-        self.render_inner(scene, camera, &particles::ParticleFrame::default())
+        self.render_inner(scene, camera, &particles::ParticleFrame::default(), None)
     }
 
     /// Render `scene` plus dynamic sprite-card/particle instances into the
@@ -4122,7 +4157,20 @@ impl WindowRenderer {
         camera: &Camera,
         particle_frame: &particles::ParticleFrame<'_>,
     ) -> Result<(), RenderError> {
-        self.render_inner(scene, camera, particle_frame)
+        self.render_inner(scene, camera, particle_frame, None)
+    }
+
+    /// Render `scene` plus particles and an optional 2D UI overlay
+    /// (`engine_ui::DrawList`, composited last) into the next surface
+    /// texture and present it.
+    pub fn render_with_ui(
+        &mut self,
+        scene: &RenderScene,
+        camera: &Camera,
+        particle_frame: &particles::ParticleFrame<'_>,
+        ui: Option<&engine_ui::DrawList>,
+    ) -> Result<(), RenderError> {
+        self.render_inner(scene, camera, particle_frame, ui)
     }
 
     fn render_inner(
@@ -4130,6 +4178,7 @@ impl WindowRenderer {
         scene: &RenderScene,
         camera: &Camera,
         particle_frame: &particles::ParticleFrame<'_>,
+        ui: Option<&engine_ui::DrawList>,
     ) -> Result<(), RenderError> {
         if self.config.width == 0 || self.config.height == 0 {
             return Err(RenderError::InvalidDimensions(format!(
@@ -4256,6 +4305,17 @@ impl WindowRenderer {
                     .expect("depth texture ensured above"),
                 &depth_view,
                 scene_copy,
+            );
+        }
+        if let Some(draw_list) = ui {
+            self.ui.encode(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &color_view,
+                self.config.width,
+                self.config.height,
+                draw_list,
             );
         }
 
@@ -8732,5 +8792,75 @@ mod tests {
             picked[0] > 200 && picked[2] < 80,
             "max-lum blend should pick the brighter red frame: {picked:?}"
         );
+    }
+
+    #[test]
+    fn ui_overlay_draws_panel_and_text_over_scene() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let scene = RenderScene {
+            chunks: vec![triangle_at(10.0, 3.0, [1.0, 0.0, 0.0])],
+            ..Default::default()
+        };
+        let camera = camera_looking_plus_x();
+        let base = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("base render");
+        let mut list = engine_ui::DrawList::new();
+        let panel = engine_ui::Rect::new(8.0, 8.0, 48.0, 32.0);
+        list.rect(panel, engine_ui::Color::rgba8(0, 0, 0, 190));
+        list.rect_outline(panel, 2.0, engine_ui::Color::rgba8(245, 166, 35, 255));
+        list.text(12.0, 14.0, 2, "UI!", engine_ui::Color::rgb8(255, 255, 255));
+        let overlayed = renderer
+            .render_rgba_with_ui(
+                &scene,
+                &camera,
+                SIZE,
+                SIZE,
+                &particles::ParticleFrame::default(),
+                Some(&list),
+            )
+            .expect("ui render");
+        assert_eq!(base.len(), overlayed.len());
+        let mut changed_inside = 0;
+        let mut changed_outside = 0;
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let differs = pixel(&base, x, y) != pixel(&overlayed, x, y);
+                let inside = (8..56).contains(&x) && (8..40).contains(&y);
+                if differs {
+                    if inside {
+                        changed_inside += 1;
+                    } else {
+                        changed_outside += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            changed_inside > 200,
+            "panel+text must change covered pixels, changed {changed_inside}"
+        );
+        assert_eq!(
+            changed_outside, 0,
+            "UI overlay must leave pixels outside its rects untouched"
+        );
+        // The panel darkens the bright red triangle in its interior, and the
+        // text produces near-white pixels inside the panel.
+        let interior = pixel(&overlayed, 10, 34);
+        let base_interior = pixel(&base, 10, 34);
+        assert!(
+            interior[0] < base_interior[0] || interior[1] < base_interior[1],
+            "panel should darken base pixel: {base_interior:?} -> {interior:?}"
+        );
+        let white_pixels = (14..36)
+            .flat_map(|y| (12..36).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let p = pixel(&overlayed, x, y);
+                p[0] > 200 && p[1] > 200 && p[2] > 200
+            })
+            .count();
+        assert!(white_pixels > 10, "text glyph pixels: {white_pixels}");
     }
 }

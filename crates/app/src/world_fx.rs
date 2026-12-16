@@ -78,6 +78,16 @@ impl WorldFx {
         self.stats
     }
 
+    /// Enable/disable particle systems at runtime (console `particles`).
+    pub fn set_particles_enabled(&mut self, enabled: bool) {
+        self.particles_enabled = enabled;
+    }
+
+    /// Enable/disable sprite cards at runtime (console `sprites`).
+    pub fn set_sprites_enabled(&mut self, enabled: bool) {
+        self.sprites_enabled = enabled;
+    }
+
     pub fn log_line(&self, no_particles: bool, no_sprites: bool, no_textures: bool) -> String {
         let mut line = format!(
             "particles: {} pcf ({} defs), {} systems, {} simple emitters, {} sparks, {} sprites, {} sprite-card materials",
