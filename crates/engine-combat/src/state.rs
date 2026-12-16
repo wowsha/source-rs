@@ -327,6 +327,24 @@ impl CombatEvent {
     }
 }
 
+/// Persistent player loadout + vitals carried across map transitions
+/// (`trigger_changelevel`). Produced by [`CombatState::export_carry`] and
+/// restored with [`CombatState::apply_carry`]; transient action state
+/// (reload, switching, grenades, view punch, hit marker) is reset.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CombatCarry {
+    pub owned: [bool; WeaponId::COUNT],
+    pub clips: [i32; WeaponId::COUNT],
+    /// Reserve ammo indexed by [`AmmoType::index`].
+    pub ammo: [u32; 4],
+    pub active: Option<WeaponId>,
+    pub last: Option<WeaponId>,
+    pub health: f32,
+    pub armor: f32,
+    pub alive: bool,
+    pub god: bool,
+}
+
 /// HUD/gameplay snapshot (public API for the UI, console and tests).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CombatSnapshot {
@@ -970,6 +988,86 @@ impl CombatState {
         if was_dead {
             self.emit(CombatEvent::PlayerRespawned);
         }
+    }
+
+    /// Capture owned weapons, clips, reserve ammo and player vitals so they
+    /// survive a map transition (`trigger_changelevel`).
+    pub fn export_carry(&self) -> CombatCarry {
+        CombatCarry {
+            owned: self.owned(),
+            clips: std::array::from_fn(|i| self.slots[i].clip),
+            ammo: self.ammo,
+            active: self.active,
+            last: self.last,
+            health: self.vitals.health,
+            armor: self.vitals.armor,
+            alive: self.vitals.alive,
+            god: self.vitals.god,
+        }
+    }
+
+    /// Restore a [`CombatCarry`] captured on the previous map. Clamps clips
+    /// and reserve ammo to the current catalog caps and cancels transient
+    /// reload/switch/grenade state.
+    pub fn apply_carry(&mut self, carry: &CombatCarry) {
+        for id in WeaponId::ALL {
+            let idx = id.index();
+            let def = self.catalog.def(id).clone();
+            let owned = carry.owned[idx];
+            self.slots[idx].owned = owned;
+            self.slots[idx].clip = if !owned {
+                -1
+            } else if def.clip_size >= 0 {
+                carry.clips[idx].clamp(0, def.clip_size)
+            } else {
+                -1
+            };
+            self.slots[idx].primary_cd = 0.0;
+            self.slots[idx].secondary_cd = 0.0;
+            self.slots[idx].accuracy_penalty = 0.0;
+        }
+        for ammo in AmmoType::ALL {
+            let idx = ammo.index();
+            self.ammo[idx] = carry.ammo[idx].min(ammo.max_reserve());
+        }
+        self.active = carry
+            .active
+            .filter(|id| self.slots[id.index()].owned)
+            .or_else(|| {
+                WeaponId::ALL
+                    .into_iter()
+                    .find(|id| self.slots[id.index()].owned)
+            });
+        self.last = carry
+            .last
+            .filter(|id| self.slots[id.index()].owned && Some(*id) != self.active);
+        self.switch = SwitchPhase::Ready;
+        self.reload = None;
+        self.grenades.clear();
+        self.view_punch = Vec2::ZERO;
+        self.hit_marker = 0.0;
+        self.hit_marker_kill = false;
+        self.prev_primary = false;
+        self.prev_secondary = false;
+        let max_health = self.vitals.max_health;
+        let max_armor = self.vitals.max_armor;
+        self.vitals.health = if carry.health.is_finite() {
+            carry.health.clamp(0.0, max_health)
+        } else {
+            max_health
+        };
+        self.vitals.armor = if carry.armor.is_finite() {
+            carry.armor.clamp(0.0, max_armor)
+        } else {
+            0.0
+        };
+        self.vitals.alive = carry.alive && self.vitals.health > 0.0;
+        self.vitals.god = carry.god;
+        self.respawn_timer = if self.vitals.alive {
+            None
+        } else {
+            self.respawn_delay
+        };
     }
 
     // ---- Events / snapshot ----------------------------------------------

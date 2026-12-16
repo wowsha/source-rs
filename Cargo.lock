@@ -624,6 +624,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-interact"
+version = "0.1.0"
+dependencies = [
+ "engine-combat",
+ "engine-core",
+ "engine-entities",
+ "engine-world",
+ "glam",
+]
+
+[[package]]
 name = "engine-particles"
 version = "0.1.0"
 dependencies = [
@@ -2051,6 +2062,7 @@ dependencies = [
  "engine-combat",
  "engine-core",
  "engine-entities",
+ "engine-interact",
  "engine-particles",
  "engine-player",
  "engine-render",

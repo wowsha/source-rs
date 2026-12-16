@@ -22,9 +22,12 @@ use engine_core::scene::TextureData;
 use engine_entities::{
     EntityEvent, EntityState, EntitySystem, NpcActor, PLAYER_ENTITY, PlayerActor, TickContext,
 };
+use engine_interact::{InteractEvent, Vitals};
 use engine_render::{DynamicModel, DynamicModelFrame, DynamicModelInstance, DynamicModelMesh};
 use engine_world::CollisionWorld;
 use glam::{Mat4, Vec3};
+
+use crate::interact;
 
 /// Maximum console `[gameplay] io: ...` lines emitted before suppressing them.
 const MAX_IO_LOG_LINES: usize = 250;
@@ -105,6 +108,16 @@ pub enum GameplayEvent {
         name: String,
         concept: String,
     },
+    Interact {
+        text: String,
+    },
+    BreakableBroken {
+        entity: EntityId,
+        classname: String,
+        position: [f32; 3],
+        brush: bool,
+        is_crate: bool,
+    },
 }
 
 /// Public summary snapshot for HUD/console integration.
@@ -130,6 +143,15 @@ pub struct GameplaySnapshot {
     pub map_spawn_outputs: usize,
     pub io_log_lines: usize,
     pub event_log_len: usize,
+    pub interact_props_total: usize,
+    pub interact_props_alive: usize,
+    pub interact_props_breakable: usize,
+    pub interact_pickups_alive: usize,
+    pub interact_pickups_collected: usize,
+    pub interact_stations: usize,
+    pub interact_breakable_brushes: usize,
+    pub interact_props_broken: usize,
+    pub interact_brushes_broken: usize,
 }
 
 #[allow(dead_code)]
@@ -151,6 +173,14 @@ pub struct Gameplay {
     loaded_real_models: usize,
     placeholder_models_used: usize,
     startup_outputs_fired: usize,
+    // Interactable map entities (new module/crate) + their app bridge state.
+    interact: Option<interact::InteractRuntime>,
+    pending_changelevel: Option<(String, String)>,
+    app_interact_events: Vec<InteractEvent>,
+    use_held: bool,
+    combat_health: f32,
+    combat_armor: f32,
+    pending_player_push: Vec3,
 }
 
 #[allow(dead_code)]
@@ -299,6 +329,9 @@ impl Gameplay {
             );
         }
 
+        // Spawn interactable map entities and load their dynamic models into
+        // the shared palette (after NPC models so existing indices are stable).
+        let interact = interact::InteractRuntime::new(&entities, db, &mut model_assets);
         let mut game = Self {
             entities,
             npc_world,
@@ -316,6 +349,13 @@ impl Gameplay {
             loaded_real_models,
             placeholder_models_used,
             startup_outputs_fired: 0,
+            interact: Some(interact),
+            pending_changelevel: None,
+            app_interact_events: Vec::new(),
+            use_held: false,
+            combat_health: PLAYER_MAX_HEALTH,
+            combat_armor: 0.0,
+            pending_player_push: Vec3::ZERO,
         };
         // Spawn-time map logic: logic_auto fires OnNewGame/OnMapSpawn on its
         // first think (time 0).
@@ -348,6 +388,44 @@ impl Gameplay {
 
     pub fn npc_world_mut(&mut self) -> &mut NpcWorld {
         &mut self.npc_world
+    }
+
+    pub fn interact(&self) -> Option<&interact::InteractRuntime> {
+        self.interact.as_ref()
+    }
+
+    pub fn interact_mut(&mut self) -> Option<&mut interact::InteractRuntime> {
+        self.interact.as_mut()
+    }
+
+    /// `E` hold state for wall chargers / ammo crates.
+    pub fn set_use_held(&mut self, held: bool) {
+        self.use_held = held;
+    }
+
+    /// Sync live combat vitals for station cap checks (called by the app).
+    pub fn set_combat_vitals(&mut self, health: f32, armor: f32) {
+        if health.is_finite() {
+            self.combat_health = health.clamp(0.0, PLAYER_MAX_HEALTH);
+        }
+        if armor.is_finite() {
+            self.combat_armor = armor.clamp(0.0, engine_combat::PLAYER_MAX_ARMOR);
+        }
+    }
+
+    /// Player push-out accumulated by the last [`Self::step`].
+    pub fn take_player_push(&mut self) -> Vec3 {
+        std::mem::take(&mut self.pending_player_push)
+    }
+
+    /// Pending `trigger_changelevel` destination `(map, landmark)`.
+    pub fn take_changelevel_request(&mut self) -> Option<(String, String)> {
+        self.pending_changelevel.take()
+    }
+
+    /// Pickup/station/notice events for the app's combat + HUD bridge.
+    pub fn drain_app_interact_events(&mut self) -> Vec<InteractEvent> {
+        std::mem::take(&mut self.app_interact_events)
     }
 
     pub fn player_health(&self) -> f32 {
@@ -418,6 +496,141 @@ impl Gameplay {
         };
         self.npc_world.tick(dt, &input);
         self.pump_events(collision);
+        self.step_interact(dt, player, collision);
+    }
+
+    /// Advance the interactable world (props/pickups/stations/debris) and
+    /// dispatch its events into entity outputs / app queues.
+    fn step_interact(&mut self, dt: f32, player: PlayerView, collision: &CollisionWorld) {
+        let contact = engine_interact::PlayerContact {
+            position: player.position,
+            velocity: player.velocity,
+            eye: player.eye,
+            hull: player.hull,
+        };
+        let mut vitals = Vitals {
+            health: self.combat_health,
+            max_health: PLAYER_MAX_HEALTH,
+            armor: self.combat_armor,
+            max_armor: engine_combat::PLAYER_MAX_ARMOR,
+        };
+        let mut push = Vec3::ZERO;
+        if let Some(runtime) = self.interact.as_mut() {
+            push =
+                runtime
+                    .world_mut()
+                    .step(dt, Some(contact), collision, self.use_held, &mut vitals);
+        }
+        if push.is_finite() {
+            self.pending_player_push += push;
+        }
+        self.combat_health = vitals.health;
+        self.combat_armor = vitals.armor;
+        self.pump_interact_events(player);
+        // Deliver outputs queued by breakable/interact events on the same tick
+        // (e.g. func_breakable OnBreak -> window bars SetBodyGroup).
+        self.pump_events(collision);
+    }
+
+    /// Route interact events: breakable outputs into the entity system,
+    /// explosions into player damage, pickups/stations/notices to the app.
+    fn pump_interact_events(&mut self, player: PlayerView) {
+        let events = match self.interact.as_mut() {
+            Some(runtime) => runtime.world_mut().drain_events(),
+            None => return,
+        };
+        for event in events {
+            match event {
+                InteractEvent::BreakableDamaged {
+                    entity,
+                    classname,
+                    damage,
+                    health,
+                    brush,
+                } => {
+                    self.entities
+                        .fire_output(entity, "OnDamaged", PLAYER_ENTITY);
+                    if self.io_log_lines < MAX_IO_LOG_LINES {
+                        let name = self.entity_display_name(entity);
+                        eprintln!(
+                            "[gameplay] breakable {}[{}] damaged {:.0} -> hp {:.1} (brush={})",
+                            name, classname, damage, health, brush
+                        );
+                        self.io_log_lines += 1;
+                    }
+                }
+                InteractEvent::BreakableBroken {
+                    entity,
+                    classname,
+                    targetname,
+                    position,
+                    brush,
+                    is_crate,
+                    explosive,
+                } => {
+                    self.entities.fire_output(entity, "OnBreak", PLAYER_ENTITY);
+                    if is_crate {
+                        self.entities
+                            .fire_output(entity, "OnCacheInteraction", PLAYER_ENTITY);
+                    }
+                    let name = if targetname.is_empty() {
+                        self.entity_display_name(entity)
+                    } else {
+                        format!("{}[{}]", targetname, classname)
+                    };
+                    eprintln!(
+                        "[gameplay] breakable {} broken at ({:.1},{:.1},{:.1}) brush={} crate={} explosive={}",
+                        name, position.x, position.y, position.z, brush, is_crate, explosive
+                    );
+                    let text = format!("broke {name}");
+                    self.push_event(GameplayEvent::Interact { text });
+                    self.push_event(GameplayEvent::BreakableBroken {
+                        entity,
+                        classname,
+                        position: position.to_array(),
+                        brush,
+                        is_crate,
+                    });
+                }
+                InteractEvent::Explosion {
+                    position,
+                    radius,
+                    damage,
+                    source,
+                } => {
+                    let center = player.position + Vec3::Z * 36.0;
+                    let distance = (center - position).length();
+                    if distance < radius {
+                        let falloff = (1.0 - distance / radius).clamp(0.0, 1.0);
+                        let amount = damage * falloff.max(0.25);
+                        self.apply_player_damage(amount);
+                        eprintln!(
+                            "[gameplay] explosion at ({:.1},{:.1},{:.1}) hits player for {:.1} (source #{}) -> health {:.1}",
+                            position.x,
+                            position.y,
+                            position.z,
+                            amount,
+                            source.0,
+                            self.player_health
+                        );
+                        self.push_event(GameplayEvent::Interact {
+                            text: format!("explosion hit for {amount:.0}"),
+                        });
+                    }
+                }
+                other @ (InteractEvent::PickupRequest { .. }
+                | InteractEvent::StationPulse { .. }
+                | InteractEvent::Notice { .. }) => {
+                    if let InteractEvent::Notice { text, .. } = &other {
+                        eprintln!("[gameplay] interact: {text}");
+                    }
+                    if self.app_interact_events.len() >= 1024 {
+                        self.app_interact_events.drain(0..256);
+                    }
+                    self.app_interact_events.push(other);
+                }
+            }
+        }
     }
 
     /// Process queued entity + NPC events, applying damage and forwarding
@@ -539,6 +752,11 @@ impl Gameplay {
                     format!("Change level: {map}")
                 };
                 self.last_change_level = Some((map.clone(), landmark.clone()));
+                self.pending_changelevel = if map.trim().is_empty() {
+                    None
+                } else {
+                    Some((map.clone(), landmark.clone()))
+                };
                 self.push_event(GameplayEvent::ChangeLevel { map, landmark });
             }
             EntityEvent::PlayerHurt {
@@ -736,6 +954,25 @@ impl Gameplay {
     /// when loaded, placeholder hull boxes otherwise). Dead NPCs stay as
     /// darkened bodies; animation is a documented MVP limitation.
     pub fn dynamic_frame(&mut self) -> DynamicModelFrame<'_> {
+        self.build_dynamic_instances(false);
+        DynamicModelFrame {
+            models: &self.model_assets,
+            instances: &self.model_instances,
+        }
+    }
+
+    /// Like [`Self::dynamic_frame`] but also includes live interactable
+    /// instances (physics props, pickups, stations, break debris) from the
+    /// shared dynamic-model palette. Used by the viewer and screenshots.
+    pub fn dynamic_frame_with_interact(&mut self) -> DynamicModelFrame<'_> {
+        self.build_dynamic_instances(true);
+        DynamicModelFrame {
+            models: &self.model_assets,
+            instances: &self.model_instances,
+        }
+    }
+
+    fn build_dynamic_instances(&mut self, include_interact: bool) {
         self.model_instances.clear();
         for (index, npc) in self.npc_world.npcs().iter().enumerate() {
             let model = self
@@ -756,9 +993,8 @@ impl Gameplay {
                 tint,
             });
         }
-        DynamicModelFrame {
-            models: &self.model_assets,
-            instances: &self.model_instances,
+        if include_interact && let Some(runtime) = &self.interact {
+            runtime.append_instances(&mut self.model_instances);
         }
     }
 
@@ -781,6 +1017,11 @@ impl Gameplay {
                 )
             })
             .collect();
+        let interact_summary = self
+            .interact
+            .as_ref()
+            .map(|runtime| runtime.world().summary())
+            .unwrap_or_default();
         GameplaySnapshot {
             time: self.entities.time(),
             player_health: self.player_health,
@@ -801,6 +1042,15 @@ impl Gameplay {
             map_spawn_outputs: self.map_spawn_outputs,
             io_log_lines: self.io_log_lines,
             event_log_len: self.event_log.len(),
+            interact_props_total: interact_summary.props_total,
+            interact_props_alive: interact_summary.props_alive,
+            interact_props_breakable: interact_summary.props_breakable,
+            interact_pickups_alive: interact_summary.pickups_alive,
+            interact_pickups_collected: interact_summary.pickups_collected,
+            interact_stations: interact_summary.stations,
+            interact_breakable_brushes: interact_summary.breakable_brushes,
+            interact_props_broken: interact_summary.props_broken,
+            interact_brushes_broken: interact_summary.breakable_brushes_broken,
         }
     }
 
@@ -808,7 +1058,7 @@ impl Gameplay {
     pub fn snapshot_line(&self) -> String {
         let snap = self.snapshot();
         format!(
-            "[gameplay] t={:.2} hp={:.0} alive={} ents={} triggers={} doors={} npcs={}/{} graph_nodes={} map_spawn_outputs={} events={} objective={:?}",
+            "[gameplay] t={:.2} hp={:.0} alive={} ents={} triggers={} doors={} npcs={}/{} graph_nodes={} map_spawn_outputs={} events={} props={}/{} pickups={} stations={} broken={} objective={:?}",
             snap.time,
             snap.player_health,
             snap.player_alive,
@@ -820,6 +1070,11 @@ impl Gameplay {
             snap.ai_graph_nodes,
             snap.map_spawn_outputs,
             snap.event_log_len,
+            snap.interact_props_alive,
+            snap.interact_props_total,
+            snap.interact_pickups_alive,
+            snap.interact_stations,
+            snap.interact_props_broken + snap.interact_brushes_broken,
             snap.objective
         )
     }
@@ -867,6 +1122,12 @@ impl Gameplay {
                 npc.memory.enemy,
                 npc.conditions.iter().map(engine_ai::conditions::condition_name).collect::<Vec<_>>().join("|"),
             ));
+        }
+        if let Some(runtime) = &self.interact {
+            for line in runtime.world().dump_lines() {
+                out.push_str(&line);
+                out.push('\n');
+            }
         }
         out
     }
@@ -949,7 +1210,7 @@ fn model_companion_paths(model: &str) -> Option<(String, String, Vec<String>)> {
     Some((format!("{stem}.mdl"), format!("{stem}.vvd"), vtx))
 }
 
-fn build_real_model(db: &engine_assets::AssetDb, model: &str) -> Option<DynamicModel> {
+pub(crate) fn build_real_model(db: &engine_assets::AssetDb, model: &str) -> Option<DynamicModel> {
     let (mdl_path, vvd_path, vtx_candidates) = model_companion_paths(model)?;
     let mdl = db.read(&mdl_path).ok()?;
     let vvd = db.read(&vvd_path).ok()?;
@@ -1010,7 +1271,7 @@ fn placeholder_model(class: NpcClass) -> DynamicModel {
 
 type BoxMeshData = (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<u32>);
 
-fn box_mesh(mins: Vec3, maxs: Vec3) -> BoxMeshData {
+pub(crate) fn box_mesh(mins: Vec3, maxs: Vec3) -> BoxMeshData {
     let (x0, y0, z0) = (mins.x, mins.y, mins.z);
     let (x1, y1, z1) = (maxs.x, maxs.y, maxs.z);
     let faces: [([Vec3; 4], Vec3); 6] = [

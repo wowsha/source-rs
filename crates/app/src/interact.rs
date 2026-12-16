@@ -1,0 +1,1553 @@
+//! App-side bridge for interactable map entities (kept in its own module so
+//! parallel branches merge cleanly):
+//! - loads real MDL assets for props/pickups/stations/debris into the
+//!   gameplay dynamic-model palette and appends live instances each frame;
+//! - implements [`GameplayTargets`], forwarding weapon/explosion damage to
+//!   NPCs, breakable props/crates/brushes and physics props;
+//! - turns interact events into combat/vitals changes, HUD toasts/log lines;
+//! - drives faded `trigger_changelevel` runtime map transitions with
+//!   landmark/`trigger_transition` landing and [`CombatCarry`] transfer.
+//!
+//! `CombatCarry` is re-exported from `engine-combat` (`export_carry` /
+//! `apply_carry`).
+
+use std::collections::HashMap;
+
+use engine_assets::AssetDb;
+use engine_combat::{AmmoType, CombatTargets, DamageEvent, DamageResult, TargetHit, TargetId};
+use engine_core::ids::EntityId;
+use engine_entities::{EntitySystem, PLAYER_ENTITY};
+use engine_interact::{DEBRIS_MODEL, InteractEvent, InteractWorld, StationKind};
+use engine_render::{DynamicModel, DynamicModelInstance, DynamicModelMesh};
+use glam::Vec3;
+
+use crate::App;
+use crate::gameplay::{self, Gameplay};
+#[cfg(test)]
+use engine_combat::CombatCarry;
+#[cfg(test)]
+use engine_interact::PickupKind;
+#[cfg(test)]
+use engine_world::CollisionWorld;
+
+/// Fade-out time before the destination map loads.
+pub const FADE_OUT_SECS: f32 = 0.25;
+/// Fade-in time after the destination map loads.
+pub const FADE_IN_SECS: f32 = 0.35;
+/// `G` key prop push reach / impulse strength.
+pub const PUSH_REACH: f32 = 220.0;
+pub const PUSH_STRENGTH: f32 = 420.0;
+
+/// Runtime interactable world plus dynamic-model asset indices.
+pub struct InteractRuntime {
+    world: InteractWorld,
+    model_indices: HashMap<String, u32>,
+}
+
+impl InteractRuntime {
+    /// Build the interactable world for `entities`, loading every required
+    /// `.mdl` into `model_assets` (shared with NPC dynamic models) and
+    /// logging a `[gameplay] interactables: ...` summary.
+    pub fn new(
+        entities: &EntitySystem,
+        db: Option<&AssetDb>,
+        model_assets: &mut Vec<DynamicModel>,
+    ) -> Self {
+        let required = engine_interact::required_models(entities);
+        let mut model_indices: HashMap<String, u32> = HashMap::new();
+        let mut bounds: HashMap<String, (Vec3, Vec3)> = HashMap::new();
+        let mut real_models_loaded = 0usize;
+        let mut placeholder_models_used = 0usize;
+        for path in &required {
+            let index = model_assets.len() as u32;
+            if path == DEBRIS_MODEL {
+                let mins = Vec3::splat(-0.5);
+                let maxs = Vec3::splat(0.5);
+                model_assets.push(placeholder_model_for(path, mins, maxs, [0.55, 0.38, 0.22]));
+                model_indices.insert(path.clone(), index);
+                bounds.insert(path.clone(), (mins, maxs));
+                continue;
+            }
+            let real = db.and_then(|db| gameplay::build_real_model(db, path));
+            let (model, model_bounds) = match real {
+                Some(model) => {
+                    let b = model_bounds_from_meshes(&model)
+                        .unwrap_or_else(|| fallback_model_bounds(path));
+                    real_models_loaded += 1;
+                    (model, b)
+                }
+                None => {
+                    let b = fallback_model_bounds(path);
+                    let color = placeholder_color(path);
+                    let model = placeholder_model_for(path, b.0, b.1, color);
+                    placeholder_models_used += 1;
+                    (model, b)
+                }
+            };
+            model_assets.push(model);
+            model_indices.insert(path.clone(), index);
+            bounds.insert(path.clone(), model_bounds);
+        }
+        let lookup = |model: &str| bounds.get(model).copied();
+        let world = InteractWorld::new(entities, &lookup);
+        let summary = world.summary();
+        eprintln!(
+            "[gameplay] interactables: props={} (breakable={}), pickups={}, stations={}, breakable_brushes={}, models={} (real={}, placeholder={})",
+            summary.props_total,
+            summary.props_breakable,
+            summary.pickups_alive,
+            summary.stations,
+            summary.breakable_brushes,
+            required.len(),
+            real_models_loaded,
+            placeholder_models_used,
+        );
+        Self {
+            world,
+            model_indices,
+        }
+    }
+
+    pub fn world(&self) -> &InteractWorld {
+        &self.world
+    }
+
+    pub fn world_mut(&mut self) -> &mut InteractWorld {
+        &mut self.world
+    }
+
+    pub fn resolve_pickup(&mut self, pickup_id: u32, accepted: bool) {
+        self.world.resolve_pickup(pickup_id, accepted);
+    }
+
+    /// Push/toss the nearest prop in front of `eye` along `forward`.
+    pub fn push_prop_in_front(&mut self, eye: Vec3, forward: Vec3) -> Option<usize> {
+        self.world
+            .push_prop_in_front(eye, forward, PUSH_REACH, PUSH_STRENGTH)
+    }
+
+    fn model_index(&self, model: &str) -> Option<u32> {
+        self.model_indices.get(model).copied()
+    }
+
+    /// Append live prop/pickup/station/debris instances to a dynamic frame.
+    pub fn append_instances(&self, out: &mut Vec<DynamicModelInstance>) {
+        for prop in &self.world.props {
+            if !prop.alive {
+                continue;
+            }
+            let Some(model) = self.model_index(&prop.model) else {
+                continue;
+            };
+            out.push(DynamicModelInstance {
+                model,
+                transform: prop.render_transform(),
+                tint: [1.0, 1.0, 1.0],
+            });
+        }
+        for pickup in &self.world.pickups {
+            if !pickup.alive {
+                continue;
+            }
+            let Some(model) = self.model_index(&pickup.model) else {
+                continue;
+            };
+            out.push(DynamicModelInstance {
+                model,
+                transform: pickup.render_transform(),
+                tint: [1.0, 1.0, 1.0],
+            });
+        }
+        for station in &self.world.stations {
+            let Some(model) = self.model_index(&station.model) else {
+                continue;
+            };
+            let tint = if station.is_depleted() {
+                [0.45, 0.45, 0.45]
+            } else if station.using {
+                [1.25, 1.15, 0.85]
+            } else {
+                [1.0, 1.0, 1.0]
+            };
+            out.push(DynamicModelInstance {
+                model,
+                transform: station.render_transform(),
+                tint,
+            });
+        }
+        if let Some(model) = self.model_index(DEBRIS_MODEL) {
+            for debris in &self.world.debris {
+                let tint = if debris.material == 1 {
+                    [0.55, 0.42, 0.28]
+                } else if debris.material == 2 {
+                    [0.48, 0.5, 0.54]
+                } else {
+                    [0.68, 0.72, 0.78]
+                };
+                out.push(DynamicModelInstance {
+                    model,
+                    transform: debris.render_transform(),
+                    tint,
+                });
+            }
+        }
+    }
+}
+
+fn model_bounds_from_meshes(model: &DynamicModel) -> Option<(Vec3, Vec3)> {
+    let mut mins = Vec3::splat(f32::INFINITY);
+    let mut maxs = Vec3::splat(f32::NEG_INFINITY);
+    let mut seen = false;
+    for mesh in &model.meshes {
+        for pos in &mesh.positions {
+            let p = Vec3::from_array(*pos);
+            if !p.is_finite() {
+                continue;
+            }
+            mins = mins.min(p);
+            maxs = maxs.max(p);
+            seen = true;
+        }
+    }
+    seen.then_some((mins, maxs))
+}
+
+fn fallback_model_bounds(model: &str) -> (Vec3, Vec3) {
+    let lower = model.to_ascii_lowercase();
+    if lower.ends_with("healthkit.mdl") || lower.ends_with("/healthvial.mdl") {
+        (Vec3::new(-12.0, -12.0, 0.0), Vec3::new(12.0, 12.0, 22.0))
+    } else if lower.ends_with("/battery.mdl") {
+        (Vec3::new(-9.0, -9.0, 0.0), Vec3::new(9.0, 9.0, 20.0))
+    } else if lower.ends_with("/hevsuit.mdl") {
+        (Vec3::new(-16.0, -16.0, 0.0), Vec3::new(16.0, 16.0, 36.0))
+    } else if lower.contains("ammocrate") || lower.contains("charger") {
+        (Vec3::new(-18.0, -10.0, 0.0), Vec3::new(18.0, 10.0, 44.0))
+    } else if lower.contains("/w_crowbar") {
+        (Vec3::new(-30.0, -6.0, -4.0), Vec3::new(30.0, 6.0, 8.0))
+    } else if lower.contains("/w_") {
+        (Vec3::new(-22.0, -8.0, -6.0), Vec3::new(22.0, 8.0, 12.0))
+    } else if lower.contains("boxmrounds")
+        || lower.contains("boxsrounds")
+        || lower.contains("boxbuckshot")
+        || lower.contains("grenadeammo")
+    {
+        (Vec3::new(-12.0, -10.0, 0.0), Vec3::new(12.0, 10.0, 16.0))
+    } else {
+        engine_interact::heuristic_prop_bounds(model)
+    }
+}
+
+fn placeholder_color(model: &str) -> [f32; 3] {
+    let lower = model.to_ascii_lowercase();
+    if lower.contains("wood") || lower.contains("crate") || lower.contains("pallet") {
+        [0.55, 0.38, 0.22]
+    } else if lower.contains("oildrum") || lower.contains("metal") || lower.contains("barrel") {
+        [0.45, 0.47, 0.52]
+    } else if lower.contains("health") {
+        [0.86, 0.22, 0.22]
+    } else if lower.contains("battery") || lower.contains("suit") || lower.contains("charger") {
+        [0.95, 0.72, 0.16]
+    } else if lower.contains("ammo") || lower.contains("box") || lower.contains("rounds") {
+        [0.32, 0.55, 0.32]
+    } else if lower.contains("/w_") {
+        [0.35, 0.36, 0.42]
+    } else {
+        let hash = model
+            .bytes()
+            .fold(17u32, |acc, b| acc.wrapping_mul(31) + u32::from(b));
+        [
+            0.35 + (hash & 0xff) as f32 / 255.0 * 0.5,
+            0.35 + ((hash >> 8) & 0xff) as f32 / 255.0 * 0.5,
+            0.35 + ((hash >> 16) & 0xff) as f32 / 255.0 * 0.5,
+        ]
+    }
+}
+
+fn placeholder_model_for(path: &str, mins: Vec3, maxs: Vec3, color: [f32; 3]) -> DynamicModel {
+    let (positions, normals, uv, indices) = gameplay::box_mesh(mins, maxs);
+    DynamicModel {
+        key: if path == DEBRIS_MODEL {
+            "placeholder:debris".to_string()
+        } else {
+            format!("placeholder:{path}")
+        },
+        revision: 1,
+        meshes: vec![DynamicModelMesh {
+            material: format!("placeholder/{path}"),
+            positions,
+            normals,
+            uv,
+            indices,
+            texture: None,
+            color,
+        }],
+    }
+}
+
+/// Combat target adapter combining NPCs and interactable props/brushes.
+pub struct GameplayTargets<'a> {
+    gameplay: &'a mut Gameplay,
+}
+
+impl<'a> GameplayTargets<'a> {
+    pub fn new(gameplay: &'a mut Gameplay) -> Self {
+        Self { gameplay }
+    }
+}
+
+impl CombatTargets for GameplayTargets<'_> {
+    fn raycast(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<TargetHit> {
+        let dir = dir.normalize_or_zero();
+        if dir.length_squared() < 0.5 || !origin.is_finite() || !max_dist.is_finite() {
+            return None;
+        }
+        let mut best = self
+            .gameplay
+            .interact()
+            .and_then(|rt| rt.world().raycast_target(origin, dir, max_dist));
+        for npc in self.gameplay.npc_world().npcs() {
+            if !npc.alive {
+                continue;
+            }
+            let hull = npc.hull();
+            let mins = npc.position + hull.mins.min(hull.maxs);
+            let maxs = npc.position + hull.mins.max(hull.maxs);
+            if let Some((distance, normal)) = ray_aabb(origin, dir, mins, maxs, max_dist)
+                && best.as_ref().is_none_or(|b| distance < b.distance)
+            {
+                best = Some(TargetHit::new(
+                    TargetId(npc.id.0),
+                    distance,
+                    origin + dir * distance,
+                    normal,
+                ));
+            }
+        }
+        best
+    }
+
+    fn apply_damage(&mut self, event: &DamageEvent) -> DamageResult {
+        if engine_interact::decode_interact_target(event.target).is_some() {
+            if let Some(rt) = self.gameplay.interact_mut() {
+                return rt.world_mut().apply_target_damage(event);
+            }
+            return DamageResult::default();
+        }
+        let npc_id = EntityId(event.target.0);
+        let info = engine_ai::DamageInfo {
+            amount: event.damage,
+            attacker: Some(PLAYER_ENTITY),
+            attacker_position: Some(event.position - event.direction * event.distance.max(1.0)),
+            damage_type: 0,
+            direction: event.direction,
+        };
+        match self.gameplay.npc_world_mut().damage_npc(npc_id, &info) {
+            Some(result) => DamageResult {
+                damage_dealt: result.applied,
+                killed: result.killed,
+                remaining_health: Some(result.remaining),
+            },
+            None => DamageResult::default(),
+        }
+    }
+
+    fn target_center(&self, id: TargetId) -> Option<Vec3> {
+        if engine_interact::decode_interact_target(id).is_some() {
+            return self
+                .gameplay
+                .interact()
+                .and_then(|rt| rt.world().target_center(id));
+        }
+        let npc = self.gameplay.npc_world().npc(EntityId(id.0))?;
+        let hull = npc.hull();
+        Some(npc.position + (hull.mins.min(hull.maxs) + hull.mins.max(hull.maxs)) * 0.5)
+    }
+
+    fn targets_in_radius(&self, center: Vec3, radius: f32) -> Vec<TargetId> {
+        let mut ids = Vec::new();
+        for npc in self.gameplay.npc_world().npcs() {
+            if !npc.alive {
+                continue;
+            }
+            let hull = npc.hull();
+            let mins = npc.position + hull.mins.min(hull.maxs);
+            let maxs = npc.position + hull.mins.max(hull.maxs);
+            if distance_sq_point_aabb(center, mins, maxs) <= radius * radius {
+                ids.push(TargetId(npc.id.0));
+            }
+        }
+        if let Some(rt) = self.gameplay.interact() {
+            ids.extend(rt.world().targets_in_radius(center, radius));
+        }
+        ids
+    }
+}
+
+fn ray_aabb(origin: Vec3, dir: Vec3, mins: Vec3, maxs: Vec3, max_dist: f32) -> Option<(f32, Vec3)> {
+    let mut t_min = 0.0f32;
+    let mut t_max = max_dist;
+    let mut hit_axis = 0usize;
+    let mut hit_sign = 0.0f32;
+    for axis in 0..3 {
+        let o = origin[axis];
+        let d = dir[axis];
+        let lo = mins[axis];
+        let hi = maxs[axis];
+        if d.abs() < 1e-8 {
+            if o < lo || o > hi {
+                return None;
+            }
+            continue;
+        }
+        let mut t1 = (lo - o) / d;
+        let mut t2 = (hi - o) / d;
+        let mut sign = -1.0f32;
+        if t1 > t2 {
+            std::mem::swap(&mut t1, &mut t2);
+            sign = 1.0;
+        }
+        if t1 > t_min {
+            t_min = t1;
+            hit_axis = axis;
+            hit_sign = sign;
+        }
+        t_max = t_max.min(t2);
+        if t_min > t_max {
+            return None;
+        }
+    }
+    if t_min < 0.0 || t_min > max_dist {
+        return None;
+    }
+    let mut normal = Vec3::ZERO;
+    normal[hit_axis] = hit_sign;
+    Some((t_min, normal))
+}
+
+fn distance_sq_point_aabb(point: Vec3, mins: Vec3, maxs: Vec3) -> f32 {
+    let clamped = point.clamp(mins, maxs);
+    (point - clamped).length_squared()
+}
+
+/// Fade state for a `trigger_changelevel` transition.
+#[derive(Debug, Clone)]
+pub struct TransitionFade {
+    pub map: String,
+    pub landmark: String,
+    phase: FadePhase,
+    elapsed: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FadePhase {
+    Out,
+    In,
+}
+
+impl TransitionFade {
+    pub fn new(map: impl Into<String>, landmark: impl Into<String>) -> Self {
+        Self {
+            map: map.into(),
+            landmark: landmark.into(),
+            phase: FadePhase::Out,
+            elapsed: 0.0,
+        }
+    }
+
+    /// Overlay opacity 0..=1.
+    pub fn alpha(&self) -> f32 {
+        match self.phase {
+            FadePhase::Out => (self.elapsed / FADE_OUT_SECS).clamp(0.0, 1.0),
+            FadePhase::In => 1.0 - (self.elapsed / FADE_IN_SECS).clamp(0.0, 1.0),
+        }
+    }
+
+    /// Advance by `dt`; returns true once when fade-out completes and the
+    /// destination map should be loaded.
+    pub fn advance(&mut self, dt: f32) -> bool {
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
+        self.elapsed += dt;
+        match self.phase {
+            FadePhase::Out => self.elapsed >= FADE_OUT_SECS,
+            FadePhase::In => false,
+        }
+    }
+
+    pub fn finish_load(&mut self) {
+        self.phase = FadePhase::In;
+        self.elapsed = 0.0;
+    }
+
+    pub fn done(&self) -> bool {
+        self.phase == FadePhase::In && self.elapsed >= FADE_IN_SECS
+    }
+}
+
+/// Draw a full-screen black fade overlay over the UI draw list.
+pub fn draw_transition_fade(draw: &mut engine_ui::DrawList, width: u32, height: u32, alpha: f32) {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round().clamp(0.0, 255.0) as u8;
+    if a == 0 {
+        return;
+    }
+    draw.rect(
+        engine_ui::Rect::new(0.0, 0.0, width as f32, height as f32),
+        engine_ui::Color::rgba8(0, 0, 0, a),
+    );
+}
+
+/// Outcome returned by [`perform_headless_changelevel`] for tests.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub struct HeadlessTransition {
+    pub spawn: Option<engine_interact::TransitionSpawn>,
+    pub carry: CombatCarry,
+}
+
+/// Headless changelevel helper used by tests: loads the destination map's
+/// gameplay + collision, resolves the landmark spawn and carries combat
+/// state across. Mirrors the windowed [`App`] transition path without a
+/// renderer.
+#[cfg(test)]
+pub fn perform_headless_changelevel(
+    dest_bytes: &[u8],
+    dest_map: &str,
+    db: Option<&AssetDb>,
+    landmark: &str,
+    carry: CombatCarry,
+) -> Result<HeadlessTransition, String> {
+    let collision = CollisionWorld::from_bytes(dest_bytes)
+        .map_err(|e| format!("failed to build collision for {dest_map}: {e}"))?;
+    let gameplay = Gameplay::new(dest_bytes, db, dest_map)
+        .map_err(|e| format!("failed to init gameplay for {dest_map}: {e}"))?;
+    let spawn = engine_interact::resolve_landmark_spawn(
+        gameplay.entities(),
+        landmark,
+        crate::FEET_HULL_STANDING,
+        Some(&collision),
+    );
+    Ok(HeadlessTransition { spawn, carry })
+}
+
+impl App {
+    /// Sync combat vitals into the interactable runtime before stepping.
+    pub fn sync_interact_vitals(&mut self) {
+        let snapshot = self.combat.snapshot();
+        if let Some(gameplay) = self.gameplay.as_mut() {
+            gameplay.set_combat_vitals(snapshot.health, snapshot.armor);
+        }
+    }
+
+    /// Step combat against NPC + interactable targets (props, breakables).
+    pub fn update_combat_with_targets(&mut self, dt: f32) {
+        let camera = self.current_camera();
+        let dt = dt.clamp(0.0, crate::MAX_ACCUMULATED_DT);
+        if let Some(gameplay) = self.gameplay.as_mut() {
+            let mut targets = GameplayTargets::new(gameplay);
+            self.combat.update(
+                dt,
+                camera.eye,
+                camera.forward,
+                &self.collision,
+                &mut targets,
+            );
+        } else {
+            self.combat
+                .update_world(dt, camera.eye, camera.forward, &self.collision);
+        }
+    }
+
+    /// Drain interact events (pickups/stations/notices), apply them to
+    /// combat/vitals, surface HUD toasts and pick up changelevel requests.
+    pub fn process_interact_events(&mut self, dt: f32) {
+        self.apply_interact_app_events();
+        let request = self
+            .gameplay
+            .as_mut()
+            .and_then(|gameplay| gameplay.take_changelevel_request());
+        if let Some((map, landmark)) = request {
+            self.begin_changelevel(&map, &landmark);
+        }
+        let objective = self
+            .gameplay
+            .as_ref()
+            .map(|gameplay| gameplay.objective().to_string())
+            .unwrap_or_default();
+        self.ui
+            .hud
+            .set_objective((!objective.is_empty()).then_some(objective.as_str()));
+        let _ = dt;
+    }
+
+    fn apply_interact_app_events(&mut self) {
+        let events = self
+            .gameplay
+            .as_mut()
+            .map(|gameplay| gameplay.drain_app_interact_events())
+            .unwrap_or_default();
+        for event in events {
+            match event {
+                InteractEvent::PickupRequest {
+                    pickup_id, kind, ..
+                } => {
+                    let outcome = self.combat.apply_pickup(kind);
+                    let accepted = outcome.is_some();
+                    if let Some(outcome) = outcome {
+                        eprintln!("[gameplay] pickup: {}", outcome.text);
+                        self.ui.hud.notify(outcome.text.clone());
+                        self.ui.log_info(format!("pickup: {}", outcome.text));
+                    }
+                    if let Some(gameplay) = self.gameplay.as_mut()
+                        && let Some(runtime) = gameplay.interact_mut()
+                    {
+                        runtime.resolve_pickup(pickup_id, accepted);
+                    }
+                }
+                InteractEvent::StationPulse {
+                    kind,
+                    health,
+                    armor,
+                    ammo,
+                    ..
+                } => {
+                    if health > 0.0 {
+                        let healed = self.combat.heal_player(health);
+                        let _ = healed;
+                    }
+                    if armor > 0.0 {
+                        let added = self.combat.give_player_armor(armor);
+                        let _ = added;
+                    }
+                    if let Some((ammo, batch)) = ammo
+                        && kind == StationKind::AmmoCrate
+                    {
+                        let added = self.combat.give_ammo(ammo, batch);
+                        if added > 0 {
+                            let label = match ammo {
+                                AmmoType::Pistol => "PISTOL",
+                                AmmoType::Smg1 => "SMG1",
+                                AmmoType::Buckshot => "BUCKSHOT",
+                                AmmoType::Smg1Grenade => "SMG GRENADE",
+                            };
+                            let text = format!("{added} {label} AMMO");
+                            eprintln!("[gameplay] ammo crate: {text}");
+                            self.ui.hud.notify(text.clone());
+                            self.ui.log_info(format!("ammo crate: {text}"));
+                        }
+                    }
+                }
+                InteractEvent::Notice { text, .. } => {
+                    eprintln!("[gameplay] {text}");
+                    self.ui.hud.notify(text.clone());
+                    self.ui.log_info(text);
+                }
+                InteractEvent::BreakableDamaged { .. }
+                | InteractEvent::BreakableBroken { .. }
+                | InteractEvent::Explosion { .. } => {}
+            }
+        }
+    }
+
+    /// `G` key: push/toss the prop the player is looking at.
+    pub fn interact_push_prop(&mut self) {
+        let camera = self.current_camera();
+        let pushed = self
+            .gameplay
+            .as_mut()
+            .and_then(|gameplay| gameplay.interact_mut())
+            .and_then(|runtime| {
+                runtime
+                    .push_prop_in_front(camera.eye, camera.forward)
+                    .map(|index| {
+                        let model = runtime
+                            .world()
+                            .props
+                            .get(index)
+                            .map(|p| p.model.clone())
+                            .unwrap_or_default();
+                        (index, model)
+                    })
+            });
+        if let Some((index, model)) = pushed {
+            eprintln!("[gameplay] pushed prop#{index} ({model})");
+            self.ui.hud.notify("pushed prop");
+        }
+    }
+
+    /// Begin a faded changelevel transition to `map` landing at `landmark`.
+    pub fn begin_changelevel(&mut self, map: &str, landmark: &str) {
+        if self.transition.is_some() || map.trim().is_empty() {
+            return;
+        }
+        eprintln!(
+            "[gameplay] changelevel fade-out -> {} (landmark {})",
+            map.trim(),
+            if landmark.trim().is_empty() {
+                "-"
+            } else {
+                landmark.trim()
+            }
+        );
+        self.transition = Some(TransitionFade::new(map.trim(), landmark.trim()));
+        self.combat.clear_inputs();
+        self.held.clear();
+        self.stepper.reset();
+        self.ui.hud.notify(format!("leaving for {}", map.trim()));
+    }
+
+    pub fn transition_active(&self) -> bool {
+        self.transition.is_some()
+    }
+
+    pub fn transition_alpha(&self) -> Option<f32> {
+        self.transition.as_ref().map(TransitionFade::alpha)
+    }
+
+    /// Advance the fade; loads the destination map when fade-out completes
+    /// and clears the transition once fade-in finishes.
+    pub fn advance_transition(&mut self, dt: f32) {
+        let Some(transition) = self.transition.as_mut() else {
+            return;
+        };
+        let ready = transition.advance(dt);
+        if ready {
+            let map = transition.map.clone();
+            let landmark = transition.landmark.clone();
+            match self.perform_changelevel(&map, &landmark) {
+                Ok(()) => {
+                    if let Some(transition) = self.transition.as_mut() {
+                        transition.finish_load();
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[gameplay] changelevel failed: {e}");
+                    self.ui.log_error(format!("changelevel failed: {e}"));
+                    self.transition = None;
+                }
+            }
+            return;
+        }
+        if self.transition.as_ref().is_some_and(TransitionFade::done) {
+            self.transition = None;
+        }
+    }
+
+    /// Runtime map load for a changelevel: replaces scene/collision/FX/
+    /// culling/gameplay, preserves combat carry and places the player at the
+    /// destination landmark/trigger_transition volume.
+    pub fn perform_changelevel(&mut self, map: &str, landmark: &str) -> Result<(), String> {
+        let from_label = self.ui.menu.map_name.clone().unwrap_or_default();
+        let old_yaw = self.player.yaw;
+        let old_pitch = self.player.pitch;
+        let carry = self.combat.export_carry();
+        let content = self.load_cfg.content.clone();
+        let path = crate::resolve_map(content.as_deref(), map)?;
+        let loaded = crate::load_map_with_entities(
+            &path,
+            content.as_deref(),
+            self.load_cfg.no_textures,
+            self.load_cfg.no_sky,
+            self.load_cfg.no_fog,
+            !self.ui.settings.particles,
+            !self.ui.settings.sprites,
+            self.load_cfg.detailed_stats,
+            !self.load_cfg.no_cull,
+            self.load_cfg.no_entities,
+        )
+        .map_err(|e| format!("failed to load map `{map}`: {e:#}"))?;
+        let map_label = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| map.to_string());
+        self.apply_loaded_map(loaded, &map_label);
+        self.combat.apply_carry(&carry);
+        self.ui.hud.set_objective(None);
+        // Re-resolve landmark spawn against the freshly installed map.
+        let spawn = self.gameplay.as_ref().and_then(|gameplay| {
+            engine_interact::resolve_landmark_spawn(
+                gameplay.entities(),
+                landmark,
+                crate::FEET_HULL_STANDING,
+                Some(&self.collision),
+            )
+        });
+        let spawn_note = if let Some(spawn) = &spawn {
+            self.player.state.position = spawn.feet;
+            self.player.state.velocity = Vec3::ZERO;
+            self.player.yaw = old_yaw;
+            self.player.pitch = old_pitch;
+            self.combat.set_spawn(spawn.feet, old_pitch, old_yaw);
+            crate::sync_fly_from_player(&mut self.fly, &self.player);
+            self.stepper.reset();
+            format!(
+                "spawn=({:.1},{:.1},{:.1}) landmark_origin=({:.1},{:.1},{:.1}) volume={} nudges={} startsolid={}",
+                spawn.feet.x,
+                spawn.feet.y,
+                spawn.feet.z,
+                spawn.landmark_origin.x,
+                spawn.landmark_origin.y,
+                spawn.landmark_origin.z,
+                spawn.in_transition_volume,
+                spawn.nudges,
+                spawn.startsolid,
+            )
+        } else {
+            format!("landmark '{landmark}' not found; kept map spawn")
+        };
+        let snap = self.combat.snapshot();
+        let weapons = snap.owned.iter().filter(|o| **o).count();
+        eprintln!(
+            "[gameplay] changelevel {} -> {} (landmark {}) {spawn_note}; preserved health={:.0} armor={:.0} weapons={} clip={} reserve={}",
+            if from_label.is_empty() {
+                "?"
+            } else {
+                &from_label
+            },
+            map_label,
+            if landmark.is_empty() { "-" } else { landmark },
+            snap.health,
+            snap.armor,
+            weapons,
+            snap.clip,
+            snap.reserve,
+        );
+        self.ui.log_info(format!(
+            "changelevel {from_label} -> {map_label} (landmark {landmark})"
+        ));
+        Ok(())
+    }
+}
+
+/// Convenience accessors for tests/console hooks.
+#[cfg(test)]
+pub fn interact_summary(gameplay: &Gameplay) -> Option<engine_interact::InteractSummary> {
+    gameplay.interact().map(|rt| rt.world().summary())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LoadConfig, ui_host};
+    use engine_combat::{CombatState, DamageType, WeaponCatalog, WeaponId};
+    use engine_core::collision::Hull;
+    use engine_entities::EntityState;
+    use std::collections::HashSet;
+    use std::path::Path;
+    use std::time::Instant;
+
+    const FEET_HULL: Hull = Hull {
+        mins: Vec3::new(-16.0, -16.0, 0.0),
+        maxs: Vec3::new(16.0, 16.0, 72.0),
+    };
+
+    fn load_map_bytes(map: &str) -> Option<Vec<u8>> {
+        let root = std::env::var_os("HL2_DIR")?;
+        let root = std::path::PathBuf::from(root);
+        let path = root.join("hl2").join("maps").join(format!("{map}.bsp"));
+        std::fs::read(path).ok()
+    }
+
+    fn open_db() -> Option<AssetDb> {
+        let root = std::env::var_os("HL2_DIR")?;
+        let root = std::path::PathBuf::from(root);
+        if !root.join("hl2").is_dir() {
+            return None;
+        }
+        AssetDb::open(&root).ok()
+    }
+
+    fn player_view_at(position: Vec3) -> gameplay::PlayerView {
+        gameplay::PlayerView {
+            position,
+            velocity: Vec3::ZERO,
+            eye: position + Vec3::Z * 64.0,
+            hull: FEET_HULL,
+        }
+    }
+
+    #[test]
+    fn trainstation_01_props_breakable_changelevel_and_destination_landmark() {
+        let Some(bytes) = load_map_bytes("d1_trainstation_01") else {
+            eprintln!("HL2_DIR unset: skipping interact trainstation_01 test");
+            return;
+        };
+        let db = open_db();
+        let mut gameplay =
+            Gameplay::new(&bytes, db.as_ref(), "d1_trainstation_01").expect("gameplay");
+        let summary = interact_summary(&gameplay).expect("interact runtime");
+        assert!(summary.props_total >= 150, "props {}", summary.props_total);
+        assert!(
+            summary.props_breakable >= 5,
+            "breakable {}",
+            summary.props_breakable
+        );
+        assert!(summary.stations >= 1, "stations {}", summary.stations);
+        assert!(summary.breakable_brushes >= 1);
+        let frame_instances = {
+            let frame = gameplay.dynamic_frame_with_interact();
+            let count = frame.instances.len();
+            assert!(
+                frame
+                    .instances
+                    .iter()
+                    .any(|i| (i.model as usize) < frame.models.len()
+                        && frame.models[i.model as usize].key.contains("mdl:")),
+                "dynamic frame should include model-backed interact instances"
+            );
+            count
+        };
+        assert!(
+            frame_instances >= summary.props_alive + summary.stations,
+            "instances {frame_instances}"
+        );
+        // F4 dump includes interactables.
+        let dump = gameplay.dump_entities();
+        assert!(dump.contains("[gameplay] interactables:"), "{dump}");
+        assert!(dump.contains("[gameplay] prop#0"), "dump missing props");
+
+        // Holding Use next to the suit charger drains its supply and emits
+        // armor StationPulses through the Gameplay -> App event queue.
+        let collisions = CollisionWorld::empty();
+        let station_pos = gameplay.interact().unwrap().world().stations[0].origin;
+        gameplay.set_combat_vitals(100.0, 20.0);
+        gameplay.set_use_held(true);
+        let station_view = player_view_at(station_pos);
+        for _ in 0..60 {
+            gameplay.step(1.0 / 60.0, station_view, &collisions);
+        }
+        gameplay.set_use_held(false);
+        let app_events = gameplay.drain_app_interact_events();
+        let armor_pulse: f32 = app_events
+            .iter()
+            .filter_map(|e| match e {
+                engine_interact::InteractEvent::StationPulse { armor, .. } => Some(*armor),
+                _ => None,
+            })
+            .sum();
+        assert!(armor_pulse > 5.0, "suit charger armor pulses {armor_pulse}");
+        assert!(
+            app_events
+                .iter()
+                .any(|e| matches!(e, engine_interact::InteractEvent::Notice { .. }))
+        );
+        let station = &gameplay.interact().unwrap().world().stations[0];
+        assert!(
+            station.supply < station.max_supply - 5.0,
+            "charger supply should drain: {}/{}",
+            station.supply,
+            station.max_supply
+        );
+        // Re-sync back to full for following steps.
+        gameplay.set_combat_vitals(100.0, 0.0);
+
+        // Break the brush func_breakable window via an interact target event:
+        // OnBreak output fires into the entity system.
+        let window_id = gameplay
+            .entities()
+            .find_by_name("window_1_breakable")
+            .into_iter()
+            .next()
+            .expect("window_1_breakable");
+        let brush_index = gameplay
+            .interact()
+            .unwrap()
+            .world()
+            .breakables
+            .iter()
+            .position(|b| b.entity == window_id)
+            .expect("breakable brush for window");
+        let target = engine_interact::interact_target_id(
+            engine_interact::TargetCategory::BreakableBrush,
+            brush_index,
+        );
+        let event = DamageEvent {
+            target,
+            attacker_weapon: WeaponId::Crowbar,
+            damage_type: DamageType::Club,
+            damage: 25.0,
+            position: gameplay.interact().unwrap().world().breakables[brush_index].center,
+            direction: Vec3::X,
+            normal: Vec3::NEG_X,
+            distance: 1.0,
+            secondary: false,
+            explosive: false,
+        };
+        let result = gameplay
+            .interact_mut()
+            .unwrap()
+            .world_mut()
+            .apply_target_damage(&event);
+        assert!(result.killed);
+        let far = Vec3::new(100000.0, 100000.0, 100000.0);
+        gameplay.step(1.0 / 60.0, player_view_at(far), &collisions);
+        assert!(gameplay.event_log().iter().any(|e| matches!(
+            e,
+            crate::gameplay::GameplayEvent::EntityOutput { caller, output, .. }
+                if *caller == window_id && output == "OnBreak"
+        )));
+        assert!(gameplay.dump_entities().contains("broken=true"));
+
+        // Walking into the trigger_changelevel surfaces a pending request.
+        let changelevel = gameplay
+            .entities()
+            .entities()
+            .iter()
+            .find(|e| {
+                e.classname == "trigger_changelevel"
+                    && matches!(&e.state, EntityState::Trigger(t) if t.volume.is_some() && t.changelevel_map == "d1_trainstation_02")
+            })
+            .map(|e| e.id)
+            .expect("trigger_changelevel to d1_trainstation_02");
+        let snap = gameplay.entities().snapshot(changelevel).expect("snapshot");
+        let (mins, maxs) = snap.trigger_volume.expect("volume");
+        let center = (mins + maxs) * 0.5;
+        let inside = Vec3::new(center.x, center.y, center.z - 36.0);
+        gameplay.step(1.0 / 60.0, player_view_at(inside), &collisions);
+        let request = gameplay.take_changelevel_request();
+        assert_eq!(
+            request,
+            Some((
+                "d1_trainstation_02".to_string(),
+                "trainstation_01_to_02".to_string()
+            ))
+        );
+        assert!(gameplay.objective().contains("d1_trainstation_02"));
+
+        // Headless destination load: resolve landmark inside transition volume
+        // and carry combat state across.
+        let Some(dest_bytes) = load_map_bytes("d1_trainstation_02") else {
+            return;
+        };
+        let mut source_combat = CombatState::with_seed(WeaponCatalog::builtin(), 11);
+        source_combat.give_weapon(WeaponId::Pistol);
+        source_combat.give_ammo(engine_combat::AmmoType::Pistol, 33);
+        source_combat.apply_player_damage(30.0, DamageType::Bullet);
+        source_combat.give_player_armor(45.0);
+        let expected = source_combat.export_carry();
+        let transition = perform_headless_changelevel(
+            &dest_bytes,
+            "d1_trainstation_02",
+            db.as_ref(),
+            "trainstation_01_to_02",
+            expected.clone(),
+        )
+        .expect("headless changelevel");
+        let spawn = transition.spawn.expect("landmark trainstation_01_to_02");
+        // trainstation_02 has info_landmark trainstation_01_to_02 but no
+        // matching trigger_transition brush; landing falls back to the
+        // landmark origin (volume constraint is covered by engine-interact
+        // synthetic tests and maps that ship one).
+        assert!(!spawn.in_transition_volume);
+        assert!(!spawn.startsolid, "landmark spawn must be free");
+        assert!(
+            (spawn.landmark_origin - Vec3::new(-4256.0, 0.0, -8.0)).length() < 1.0,
+            "landmark origin {:?}",
+            spawn.landmark_origin
+        );
+        let mut dest = CombatState::new(WeaponCatalog::builtin());
+        dest.apply_carry(&transition.carry);
+        let after = dest.snapshot();
+        assert!((after.health - expected.health).abs() < 1e-4);
+        assert!((after.armor - expected.armor).abs() < 1e-4);
+        assert_eq!(after.owned, expected.owned);
+        assert_eq!(dest.reserve(engine_combat::AmmoType::Pistol), 33);
+        // Fresh destination gameplay also spawns interactables.
+        let dest_interact = InteractWorld::new(
+            &EntitySystem::from_map_bytes(&dest_bytes).expect("entities"),
+            &|_| None,
+        );
+        assert!(dest_interact.summary().props_total > 30);
+    }
+
+    #[test]
+    fn canals_01_pickups_loot_crates_and_combat_targets() {
+        let Some(bytes) = load_map_bytes("d1_canals_01") else {
+            eprintln!("HL2_DIR unset: skipping interact canals_01 test");
+            return;
+        };
+        let db = open_db();
+        let mut gameplay = Gameplay::new(&bytes, db.as_ref(), "d1_canals_01").expect("gameplay");
+        let summary = interact_summary(&gameplay).expect("interact");
+        assert!(
+            summary.pickups_alive >= 10,
+            "pickups {}",
+            summary.pickups_alive
+        );
+        assert!(
+            summary.props_breakable >= 3,
+            "breakable props {}",
+            summary.props_breakable
+        );
+        assert!(summary.stations >= 1, "stations {}", summary.stations);
+        let world = gameplay.interact().unwrap().world();
+        let kinds: Vec<PickupKind> = world
+            .pickups
+            .iter()
+            .filter(|p| p.alive)
+            .map(|p| p.kind)
+            .collect();
+        assert!(kinds.contains(&PickupKind::HealthKit));
+        assert!(kinds.contains(&PickupKind::Battery));
+        assert!(kinds.contains(&PickupKind::Ammo(engine_combat::AmmoType::Pistol, 30)));
+        assert!(kinds.contains(&PickupKind::Weapon(WeaponId::Crowbar)));
+
+        // Break an item_item_crate through the combat target adapter and
+        // verify loot drops + OnCacheInteraction output + pickup option.
+        let crate_entity = world
+            .props
+            .iter()
+            .find(|p| p.classname == "item_item_crate" && p.alive)
+            .map(|p| (p.entity, p.center, p.model.clone()))
+            .expect("item_item_crate");
+        let crate_index = world
+            .props
+            .iter()
+            .position(|p| p.entity == crate_entity.0)
+            .expect("crate index");
+        let before_pickups = summary.pickups_alive;
+        let event = DamageEvent {
+            target: engine_interact::interact_target_id(
+                engine_interact::TargetCategory::Prop,
+                crate_index,
+            ),
+            attacker_weapon: WeaponId::Crowbar,
+            damage_type: DamageType::Club,
+            damage: 50.0,
+            position: crate_entity.1,
+            direction: Vec3::X,
+            normal: Vec3::NEG_X,
+            distance: 1.0,
+            secondary: false,
+            explosive: false,
+        };
+        let result = {
+            let mut targets = GameplayTargets::new(&mut gameplay);
+            targets.apply_damage(&event)
+        };
+        assert!(result.killed);
+        let collisions = CollisionWorld::empty();
+        gameplay.step(
+            1.0 / 60.0,
+            player_view_at(Vec3::new(100000.0, 100000.0, 100000.0)),
+            &collisions,
+        );
+        let after = interact_summary(&gameplay).expect("interact");
+        assert!(
+            after.pickups_alive > before_pickups,
+            "loot should spawn pickups"
+        );
+        assert!(gameplay.event_log().iter().any(|e| matches!(
+            e,
+            crate::gameplay::GameplayEvent::EntityOutput { caller, output, .. }
+                if *caller == crate_entity.0 && output == "OnCacheInteraction"
+        )));
+        assert!(gameplay.event_log().iter().any(|e| matches!(
+            e,
+            crate::gameplay::GameplayEvent::BreakableBroken { is_crate: true, .. }
+        )));
+
+        // Combat raycast hits remaining live props through GameplayTargets.
+        let live_prop = gameplay
+            .interact()
+            .unwrap()
+            .world()
+            .props
+            .iter()
+            .find(|p| p.alive)
+            .map(|p| p.center)
+            .expect("live prop");
+        let origin = live_prop - Vec3::X * 80.0;
+        let hit = {
+            let targets = GameplayTargets::new(&mut gameplay);
+            targets.raycast(origin, Vec3::X, 200.0)
+        };
+        assert!(hit.is_some());
+    }
+
+    #[test]
+    fn town_01_gameplay_targets_damage_npcs_and_break_wooden_boards() {
+        let Some(bytes) = load_map_bytes("d1_town_01") else {
+            eprintln!("HL2_DIR unset: skipping interact town_01 test");
+            return;
+        };
+        let db = open_db();
+        let mut gameplay = Gameplay::new(&bytes, db.as_ref(), "d1_town_01").expect("gameplay");
+        // Find a zombie and hit it through GameplayTargets.
+        let (zombie_id, zombie_pos) = gameplay
+            .npc_world()
+            .npcs()
+            .iter()
+            .find(|n| n.alive && n.class == engine_ai::NpcClass::Zombie)
+            .map(|n| (n.id, n.position))
+            .expect("zombie in town_01");
+        let origin = zombie_pos + Vec3::Z * 64.0;
+        let hit = {
+            let targets = GameplayTargets::new(&mut gameplay);
+            targets
+                .raycast(origin - Vec3::X * 128.0, Vec3::X, 256.0)
+                .expect("zombie ray hit")
+        };
+        assert_eq!(hit.target, TargetId(zombie_id.0));
+        let event = DamageEvent {
+            target: hit.target,
+            attacker_weapon: WeaponId::Crowbar,
+            damage_type: DamageType::Club,
+            damage: 25.0,
+            position: hit.point,
+            direction: Vec3::X,
+            normal: Vec3::NEG_X,
+            distance: hit.distance,
+            secondary: false,
+            explosive: false,
+        };
+        let result = {
+            let mut targets = GameplayTargets::new(&mut gameplay);
+            targets.apply_damage(&event)
+        };
+        assert!(result.damage_dealt > 0.0);
+        let collisions = CollisionWorld::empty();
+        gameplay.step(
+            1.0 / 60.0,
+            player_view_at(Vec3::new(100000.0, 100000.0, 100000.0)),
+            &collisions,
+        );
+        assert!(gameplay.event_log().iter().any(|e| matches!(
+            e,
+            crate::gameplay::GameplayEvent::NpcDamaged { npc, .. } if *npc == zombie_id
+        )));
+
+        // Wooden board prop_physics (health=10) and brush barricade boards exist.
+        let summary = interact_summary(&gameplay).expect("interact");
+        assert!(
+            summary.props_breakable >= 10,
+            "breakable props {}",
+            summary.props_breakable
+        );
+        assert!(
+            summary.breakable_brushes >= 1,
+            "breakable brushes {}",
+            summary.breakable_brushes
+        );
+        let board_brush = gameplay
+            .interact()
+            .unwrap()
+            .world()
+            .breakables
+            .iter()
+            .position(|b| b.targetname == "bldg1_board1")
+            .expect("bldg1_board1 barricade brush");
+        let target = engine_interact::interact_target_id(
+            engine_interact::TargetCategory::BreakableBrush,
+            board_brush,
+        );
+        let event = DamageEvent {
+            target,
+            attacker_weapon: WeaponId::Crowbar,
+            damage_type: DamageType::Club,
+            damage: 5.0,
+            position: gameplay.interact().unwrap().world().breakables[board_brush].center,
+            direction: Vec3::X,
+            normal: Vec3::NEG_X,
+            distance: 1.0,
+            secondary: false,
+            explosive: false,
+        };
+        let result = {
+            let mut targets = GameplayTargets::new(&mut gameplay);
+            targets.apply_damage(&event)
+        };
+        assert!(result.killed);
+    }
+
+    fn make_test_app(map: &str, content: Option<&Path>) -> crate::App {
+        let path = crate::resolve_map(content, map).expect("resolve map");
+        let mut loaded = crate::load_map_with_entities(
+            &path, content, true, true, true, true, true, false, true, false,
+        )
+        .expect("load map");
+        loaded.fx.advance_to(0.0);
+        let aspect = 16.0 / 9.0;
+        let spawn = crate::resolve_player_spawn(
+            &loaded.scene,
+            &loaded.bytes,
+            Some(&loaded.collision),
+            None,
+            None,
+        );
+        let player = crate::player_from_spawn(&spawn);
+        let mut fly =
+            crate::initial_fly_camera(&loaded.scene, &loaded.bytes, None, None, 90.0, aspect);
+        crate::sync_fly_from_player(&mut fly, &player);
+        let mut combat = crate::combat::AppCombat::new(WeaponCatalog::builtin(), true, false);
+        combat.set_spawn(player.state.position, player.pitch, player.yaw);
+        let base_tonemap = loaded.scene.tonemap;
+        let mut ui = ui_host::UiHost::new(ui_host::Settings::default());
+        ui.set_map_name(Some(map.to_string()));
+        let now = Instant::now();
+        crate::App {
+            title: format!("source-rs viewer - {map}.bsp"),
+            width: 640,
+            height: 360,
+            scene: loaded.scene,
+            collision: loaded.collision,
+            mode: crate::CameraMode::Walk,
+            fly,
+            player,
+            fov_y_deg: 90.0,
+            aspect,
+            stepper: crate::FixedStepper::new(),
+            window: None,
+            renderer: None,
+            held: HashSet::new(),
+            cursor_grabbed: false,
+            last_frame: now,
+            last_frame_dt: 0.0,
+            fx: loaded.fx,
+            combat,
+            gameplay: loaded.gameplay,
+            fatal: None,
+            ui,
+            in_main_menu: false,
+            load_cfg: LoadConfig {
+                content: content.map(Path::to_path_buf),
+                no_textures: true,
+                no_sky: true,
+                no_fog: true,
+                no_cull: false,
+                no_entities: false,
+                detailed_stats: false,
+                particle_time: 0.0,
+            },
+            base_tonemap,
+            menu_bg: None,
+            cursor_pos: (0.0, 0.0),
+            ui_blocked_prev: false,
+            fps_smoothed: 0.0,
+            fps_cap: 0,
+            pacer: crate::FramePacer::new(0, now),
+            focused: false,
+            occluded: false,
+            minimized: false,
+            redraw_pending: false,
+            scene_epoch: 1,
+            cull: loaded.cull,
+            visible_mask: Vec::new(),
+            last_cull: engine_world::CullFrameStats::default(),
+            transition: None,
+            perf_window_start: now,
+            perf_frames: 0,
+            perf_frame_ms_sum: 0.0,
+            perf_frame_ms_max: 0.0,
+            perf_app_ms_sum: 0.0,
+            perf_cpu_start: None,
+        }
+    }
+
+    #[test]
+    fn app_changelevel_runtime_transition_updates_scene_and_preserves_combat() {
+        let Some(root) = std::env::var_os("HL2_DIR").map(std::path::PathBuf::from) else {
+            eprintln!("HL2_DIR unset: skipping app changelevel transition test");
+            return;
+        };
+        if !root
+            .join("hl2")
+            .join("maps")
+            .join("d1_trainstation_01.bsp")
+            .is_file()
+        {
+            eprintln!("HL2_DIR missing maps: skipping app changelevel transition test");
+            return;
+        }
+        let content = Some(root.as_path());
+        let mut app = make_test_app("d1_trainstation_01", content);
+        let epoch_before = app.scene_epoch;
+
+        // Seed a non-default carry state (partial loadout/vitals/ammo).
+        let mut source = CombatState::with_seed(WeaponCatalog::builtin(), 3);
+        source.give_weapon(WeaponId::Pistol);
+        source.give_ammo(AmmoType::Pistol, 37);
+        source.give_weapon(WeaponId::Shotgun);
+        source.give_ammo(AmmoType::Buckshot, 9);
+        source.apply_player_damage(28.0, DamageType::Bullet);
+        source.give_player_armor(40.0);
+        source.apply_player_damage(15.0, DamageType::Bullet);
+        let expected = source.export_carry();
+        app.combat.apply_carry(&expected);
+
+        app.begin_changelevel("d1_trainstation_02", "trainstation_01_to_02");
+        assert!(app.transition_active());
+        assert_eq!(app.transition_alpha(), Some(0.0));
+        let mut loaded_frame = None;
+        for frame in 0..180 {
+            app.advance_transition(1.0 / 60.0);
+            if loaded_frame.is_none()
+                && app.ui.menu.map_name.as_deref() == Some("d1_trainstation_02")
+            {
+                loaded_frame = Some(frame);
+            }
+            if !app.transition_active() {
+                break;
+            }
+        }
+        assert!(
+            loaded_frame.is_some_and(|frame| frame >= 10),
+            "fade-out should delay the map load, loaded at {loaded_frame:?}"
+        );
+        assert!(!app.transition_active(), "fade-in completes");
+        assert_eq!(app.ui.menu.map_name.as_deref(), Some("d1_trainstation_02"));
+        assert!(
+            app.title.contains("d1_trainstation_02.bsp"),
+            "{}",
+            app.title
+        );
+        assert!(app.scene_epoch > epoch_before, "scene epoch bumped");
+        assert!(app.collision.brush_count() > 0);
+        let gameplay = app.gameplay.as_ref().expect("destination gameplay");
+        assert!(gameplay.entities().entities().len() > 1000);
+        // Player landed at the destination landmark trainstation_01_to_02.
+        let landmark = Vec3::new(-4256.0, 0.0, -8.0);
+        assert!(
+            (app.player.state.position - landmark).length() < 80.0,
+            "player pos {:?} not near landmark {landmark:?}",
+            app.player.state.position
+        );
+        let snap = app.combat.snapshot();
+        assert!((snap.health - expected.health).abs() < 1e-4, "{snap:?}");
+        assert!((snap.armor - expected.armor).abs() < 1e-4, "{snap:?}");
+        assert_eq!(snap.owned, expected.owned);
+        assert_eq!(snap.clip, expected.clips[WeaponId::Pistol.index()]);
+        assert_eq!(
+            snap.reserve,
+            expected.ammo[AmmoType::Pistol.index()],
+            "pistol reserve preserved"
+        );
+        // Destination interactables are live (66 props in d1_trainstation_02).
+        let summary = interact_summary(gameplay).expect("destination interact");
+        assert!(summary.props_total > 30, "props {}", summary.props_total);
+        // Pickup events flow through Gameplay -> AppCombat + HUD toast.
+        let view = player_view_at(app.player.state.position);
+        {
+            let gameplay = app.gameplay.as_mut().unwrap();
+            gameplay.interact_mut().unwrap().world_mut().spawn_pickup(
+                PickupKind::HealthKit,
+                view.position,
+                [0.0; 3],
+            );
+            gameplay.step(1.0 / 60.0, view, &app.collision);
+        }
+        app.process_interact_events(1.0 / 60.0);
+        let healed = app.combat.snapshot();
+        assert!(
+            healed.health > snap.health,
+            "medkit pickup should heal after transition: {} -> {}",
+            snap.health,
+            healed.health
+        );
+        assert!(app.ui.hud.toast.is_some(), "pickup toast shown on HUD");
+    }
+
+    #[test]
+    fn coast_01_spawns_pickups_weapons_stations_and_crates_without_db() {
+        let Some(bytes) = load_map_bytes("d2_coast_01") else {
+            eprintln!("HL2_DIR unset: skipping interact coast_01 test");
+            return;
+        };
+        let gameplay = Gameplay::new(&bytes, None, "d2_coast_01").expect("gameplay");
+        let summary = interact_summary(&gameplay).expect("interact");
+        assert!(summary.props_total >= 50, "props {}", summary.props_total);
+        assert!(
+            summary.pickups_alive >= 10,
+            "pickups {}",
+            summary.pickups_alive
+        );
+        assert!(summary.pickups_spawned >= 10);
+        assert!(summary.breakable_brushes >= 2);
+        assert!(summary.props_breakable >= 1, "crates breakable");
+        let world = gameplay.interact().unwrap().world();
+        let kinds: Vec<PickupKind> = world.pickups.iter().map(|p| p.kind).collect();
+        assert!(
+            kinds
+                .iter()
+                .filter(|k| **k == PickupKind::HealthKit)
+                .count()
+                >= 4
+        );
+        assert!(kinds.contains(&PickupKind::Weapon(WeaponId::Shotgun)));
+        assert!(kinds.contains(&PickupKind::Weapon(WeaponId::Smg1)));
+        assert!(kinds.contains(&PickupKind::Weapon(WeaponId::Pistol)));
+        assert!(kinds.contains(&PickupKind::Weapon(WeaponId::Crowbar)));
+        assert!(kinds.contains(&PickupKind::Ammo(AmmoType::Smg1Grenade, 1)));
+        assert_eq!(
+            world
+                .props
+                .iter()
+                .filter(|p| p.classname == "item_item_crate")
+                .count(),
+            2
+        );
+        // Placeholder models (no content db) still render instances.
+        let mut gameplay = gameplay;
+        let frame = gameplay.dynamic_frame_with_interact();
+        assert!(
+            frame.instances.len() >= summary.props_alive + summary.pickups_alive,
+            "instances {}",
+            frame.instances.len()
+        );
+        for instance in frame.instances {
+            assert!((instance.model as usize) < frame.models.len());
+            assert!(
+                frame.models[instance.model as usize]
+                    .key
+                    .starts_with("placeholder:")
+            );
+        }
+    }
+
+    #[test]
+    fn no_entities_map_load_disables_gameplay_and_interactables() {
+        let Some(root) = std::env::var_os("HL2_DIR").map(std::path::PathBuf::from) else {
+            eprintln!("HL2_DIR unset: skipping no-entities test");
+            return;
+        };
+        let path = root.join("hl2").join("maps").join("d1_trainstation_01.bsp");
+        if !path.is_file() {
+            return;
+        }
+        let loaded = crate::load_map_with_entities(
+            &path, None, true, true, true, true, true, false, false, true,
+        )
+        .expect("load with no_entities");
+        assert!(
+            loaded.gameplay.is_none(),
+            "--no-entities disables gameplay+interact"
+        );
+    }
+
+    #[test]
+    fn fade_state_machine_tracks_alpha_and_load_trigger() {
+        let mut fade = TransitionFade::new("d1_trainstation_02", "trainstation_01_to_02");
+        assert_eq!(fade.alpha(), 0.0);
+        let mut loaded = false;
+        for _ in 0..60 {
+            if fade.advance(1.0 / 60.0) {
+                loaded = true;
+                break;
+            }
+        }
+        assert!(loaded, "fade-out completes within ~0.25s");
+        assert!(fade.alpha() > 0.99);
+        fade.finish_load();
+        assert!(fade.alpha() > 0.99);
+        for _ in 0..60 {
+            if fade.done() {
+                break;
+            }
+            fade.advance(1.0 / 60.0);
+        }
+        assert!(fade.done());
+        assert!(fade.alpha() < 0.01);
+    }
+}
