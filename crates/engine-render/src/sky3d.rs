@@ -324,6 +324,7 @@ fn draw_sky_chunk(
         chunk,
         &cache.textures,
         &cache.lightmap_pages,
+        &cache.cubemaps,
         &cache.texture_bind_groups,
     );
     let (pipeline, bind_group) = match key {

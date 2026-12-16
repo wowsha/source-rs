@@ -101,6 +101,15 @@ use asset_vtf::{MipData, VtfImage};
 use engine_core::scene::TextureData;
 use thiserror::Error;
 
+mod cubemap;
+mod material_fx;
+
+pub use cubemap::{PakEntry, PakFile};
+pub use material_fx::{
+    EnvmapSettings, PhongSettings, envmap_settings, is_half_lambert, is_vertex_lit,
+    parse_vmt_floats, phong_settings,
+};
+
 #[derive(Debug, Error)]
 pub enum AssetError {
     #[error("content root not found: {0}")]
@@ -111,6 +120,8 @@ pub enum AssetError {
     Vmt(#[from] asset_vmt::VmtError),
     #[error("vtf error: {0}")]
     Vtf(#[from] asset_vtf::VtfError),
+    #[error("pakfile error: {0}")]
+    Pak(String),
     #[error("asset not found: {0}")]
     NotFound(String),
     #[error("io error: {0}")]

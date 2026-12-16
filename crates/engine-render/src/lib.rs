@@ -40,13 +40,19 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use engine_core::scene::{
-    Camera, FogMode, FogParams, LightmapPage, MeshChunk, RenderScene, SkyDesc, SunDesc,
-    SurfaceKind, TextureData, TonemapDesc,
+    Camera, CubemapData, FogMode, FogParams, LightmapPage, MeshChunk, RenderScene, SkyDesc,
+    SunDesc, SurfaceKind, TextureData, TonemapDesc,
 };
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 
+mod material_fx;
 mod sky3d;
+
+use material_fx::{
+    MaterialFxUniform, UploadedCubemap, chunk_vertex_normal, fx_digest, make_cubemap_sampler,
+    upload_cubemap,
+};
 
 #[derive(Debug, Error)]
 pub enum RenderError {
@@ -208,6 +214,12 @@ struct Vertex {
     light: [f32; 3],
     /// P7 fog policy code: 0 normal, 1 `$nofog`, 2 additive-black.
     fog_mode: f32,
+    /// World-space vertex normal (location 9); zero = derive from
+    /// geometry derivatives in the fragment shader.
+    normal: [f32; 3],
+    /// Index into the scene's material-fx storage buffer (location 10),
+    /// chunk-constant, replicated per vertex.
+    fx_index: f32,
 }
 
 /// Per-chunk fog-policy code baked into `Vertex::fog_mode` (matches
@@ -842,6 +854,58 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
                     },
                     count: None,
                 },
+                // Environment cubemap (binding 5), envmap/phong mask
+                // textures (6, 7), the cube sampler (8), and the per-scene
+                // material-fx storage buffer (9). Dummy views are bound
+                // when a chunk has no envmap/phong, gated by the fx flags.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            size_of::<MaterialFxUniform>() as u64
+                        ),
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -1276,6 +1340,18 @@ fn make_pipeline(
                     + size_of::<f32>()
                     + size_of::<[f32; 3]>()) as wgpu::BufferAddress,
                 shader_location: 8,
+            },
+            // World-space vertex normal (location 9) and material-fx
+            // index (location 10).
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: std::mem::offset_of!(Vertex, normal) as wgpu::BufferAddress,
+                shader_location: 9,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32,
+                offset: std::mem::offset_of!(Vertex, fx_index) as wgpu::BufferAddress,
+                shader_location: 10,
             },
         ],
     };
@@ -1850,14 +1926,20 @@ fn upload_rgba8(
 /// every frame thereafter. When the chunk has no usable texture2 the
 /// caller passes the base view as `texture2_view`, making the shader's
 /// `mix(base, texture2, blend)` a no-op at any blend weight.
+#[allow(clippy::too_many_arguments)]
 fn make_texture_bind_group(
     device: &wgpu::Device,
     texture_bind_group_layout: &wgpu::BindGroupLayout,
     sampler: &wgpu::Sampler,
     lightmap_sampler: &wgpu::Sampler,
+    cube_sampler: &wgpu::Sampler,
     base_view: &wgpu::TextureView,
     lightmap_view: &wgpu::TextureView,
     texture2_view: &wgpu::TextureView,
+    cubemap_view: &wgpu::TextureView,
+    envmap_mask_view: &wgpu::TextureView,
+    phong_view: &wgpu::TextureView,
+    material_fx_buffer: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("engine-render:texture"),
@@ -1882,6 +1964,26 @@ fn make_texture_bind_group(
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: wgpu::BindingResource::TextureView(texture2_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(cubemap_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(envmap_mask_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(phong_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::Sampler(cube_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: material_fx_buffer.as_entire_binding(),
             },
         ],
     })
@@ -1960,6 +2062,7 @@ fn make_sky_bind_group(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SceneSignature {
     textures: Vec<TextureIdentity>,
+    cubemaps: Vec<CubeIdentity>,
     lightmap_pages: Vec<PageIdentity>,
     /// One entry per chunk: its length is the chunk count.
     chunks: Vec<ChunkRouting>,
@@ -1972,6 +2075,8 @@ struct SceneSignature {
 
 /// `(name, width, height, pixel length)` for one base texture.
 type TextureIdentity = (String, u32, u32, usize);
+/// `(name, face size, per-face pixel lengths)` for one cubemap.
+type CubeIdentity = (String, u32, [usize; 6]);
 /// `(width, height, pixel length)` for one lightmap page.
 type PageIdentity = (u32, u32, usize);
 
@@ -2015,6 +2120,18 @@ struct ChunkRouting {
     vertex_light_digest: u64,
     /// P7 per-chunk fog policy code baked into `Vertex::fog_mode`.
     fog_mode_bits: u32,
+    /// Per-vertex normal count (`normals.len()`; 0 = derive face normal).
+    normals_len: usize,
+    /// FNV-1a digest of the normal bits (baked into cached vertices).
+    normals_digest: u64,
+    /// Envmap cubemap / mask texture and phong exponent texture routing
+    /// (they select slots in the group-1 bind group).
+    envmap_cubemap: Option<u32>,
+    envmap_mask_texture: Option<u32>,
+    phong_texture: Option<u32>,
+    /// Digest of the chunk's material-fx uniform (envmap/phong params,
+    /// half-Lambert and vertex-lit flags).
+    fx_digest: u64,
 }
 
 /// Per-chunk cache identity (routing + geometry shape + baked scalars).
@@ -2038,6 +2155,15 @@ fn chunk_routing(chunk: &MeshChunk) -> ChunkRouting {
         vertex_light_len: chunk.vertex_light.len(),
         vertex_light_digest: vertex_light_digest(&chunk.vertex_light),
         fog_mode_bits: fog_mode_code(chunk.fog_mode).to_bits(),
+        normals_len: chunk.normals.len(),
+        normals_digest: vertex_light_digest(&chunk.normals),
+        envmap_cubemap: chunk.envmap.map(|env| env.cubemap),
+        envmap_mask_texture: chunk.envmap.and_then(|env| env.mask_texture),
+        phong_texture: chunk.phong.and_then(|phong| phong.exponent_texture),
+        fx_digest: fx_digest(&MaterialFxUniform::from_chunk(
+            chunk,
+            chunk.envmap.is_some(),
+        )),
     }
 }
 
@@ -2047,6 +2173,17 @@ fn scene_signature(scene: &RenderScene) -> SceneSignature {
             .textures
             .iter()
             .map(|tex| (tex.name.clone(), tex.width, tex.height, tex.rgba8.len()))
+            .collect(),
+        cubemaps: scene
+            .cubemaps
+            .iter()
+            .map(|cubemap| {
+                (
+                    cubemap.name.clone(),
+                    cubemap.size,
+                    std::array::from_fn(|face| cubemap.faces[face].len()),
+                )
+            })
             .collect(),
         lightmap_pages: scene
             .lightmap_pages
@@ -2241,20 +2378,58 @@ fn valid_texture2_index(chunk: &MeshChunk, textures: &[Option<UploadedTexture>])
         .filter(|&index| textures.get(index).is_some_and(Option::is_some))
 }
 
-/// Bind-group cache key type: `(texture, lightmap page, texture2)`.
-type TextureBindGroupKey = (usize, Option<usize>, Option<usize>);
+/// Resolve `index` into an uploaded texture slot.
+fn valid_texture_index(index: Option<u32>, textures: &[Option<UploadedTexture>]) -> Option<usize> {
+    index
+        .and_then(|index| usize::try_from(index).ok())
+        .filter(|&index| textures.get(index).is_some_and(Option::is_some))
+}
 
-/// The `(texture index, lightmap page index, texture2 index)`
-/// bind-group key for a chunk, or `None` when the chunk takes the flat
-/// pipeline (texture index missing/out of range/failed to upload, or
-/// no bind group was built for the triple). `page` is `None` exactly
+/// The envmap cubemap slot a chunk actually samples: `Some(index)` only
+/// when the chunk has an envmap, its cubemap index is in range and the
+/// cubemap uploaded successfully. Anything else binds the dummy cube and
+/// disables the reflection stage in the material-fx uniform.
+fn valid_cubemap_index(chunk: &MeshChunk, cubemaps: &[Option<UploadedCubemap>]) -> Option<usize> {
+    let envmap = chunk.envmap?;
+    usize::try_from(envmap.cubemap)
+        .ok()
+        .filter(|&index| cubemaps.get(index).is_some_and(Option::is_some))
+}
+
+fn envmap_mask_index(chunk: &MeshChunk, textures: &[Option<UploadedTexture>]) -> Option<usize> {
+    valid_texture_index(chunk.envmap.and_then(|env| env.mask_texture), textures)
+}
+
+fn phong_texture_index(chunk: &MeshChunk, textures: &[Option<UploadedTexture>]) -> Option<usize> {
+    valid_texture_index(
+        chunk.phong.and_then(|phong| phong.exponent_texture),
+        textures,
+    )
+}
+
+/// Bind-group cache key type: `(texture, lightmap page, texture2,
+/// envmap cubemap, envmap mask, phong exponent texture)`.
+type TextureBindGroupKey = (
+    usize,
+    Option<usize>,
+    Option<usize>,
+    Option<usize>,
+    Option<usize>,
+    Option<usize>,
+);
+
+/// The bind-group key for a chunk, or `None` when the chunk takes the
+/// flat pipeline (texture index missing/out of range/failed to upload, or
+/// no bind group was built for the key). `page` is `None` exactly
 /// when the chunk must sample the dummy white page (see
 /// [`valid_lightmap_page`]); `texture2` is `None` exactly when the
-/// texture2 slot binds the base view (see [`valid_texture2_index`]).
+/// texture2 slot binds the base view (see [`valid_texture2_index`]);
+/// `cubemap`/`mask`/`phong` are `None` when the dummy view is bound.
 fn texture_key_for_chunk(
     chunk: &MeshChunk,
     textures: &[Option<UploadedTexture>],
     lightmap_pages: &[Option<UploadedTexture>],
+    cubemaps: &[Option<UploadedCubemap>],
     texture_bind_groups: &HashMap<TextureBindGroupKey, wgpu::BindGroup>,
 ) -> Option<TextureBindGroupKey> {
     let texture_index = chunk
@@ -2263,12 +2438,21 @@ fn texture_key_for_chunk(
         .filter(|&index| textures.get(index).is_some_and(Option::is_some))?;
     let page_index = valid_lightmap_page(chunk, lightmap_pages);
     let texture2_index = valid_texture2_index(chunk, textures);
-    // The cache prebuilds one bind group per used triple; a missing
+    let cubemap_index = valid_cubemap_index(chunk, cubemaps);
+    let mask_index = envmap_mask_index(chunk, textures);
+    let phong_index = phong_texture_index(chunk, textures);
+    let key = (
+        texture_index,
+        page_index,
+        texture2_index,
+        cubemap_index,
+        mask_index,
+        phong_index,
+    );
+    // The cache prebuilds one bind group per used key; a missing
     // entry cannot happen when called from the draw loop against the
     // matching cache, and is a flat fallback, never a panic.
-    texture_bind_groups
-        .get(&(texture_index, page_index, texture2_index))
-        .map(|_| (texture_index, page_index, texture2_index))
+    texture_bind_groups.get(&key).map(|_| key)
 }
 
 /// Build the cached GPU geometry for one chunk, or `None` when the
@@ -2277,15 +2461,19 @@ fn texture_key_for_chunk(
 /// not become a GPU out-of-bounds read). Vertex contents: white
 /// location-2 colour for textured chunks and `tint.unwrap_or(color)`
 /// for flat ones (see [`baked_color`]), per-vertex lighting in
-/// `Vertex::light` (see [`baked_light`]), `lm_enabled` from page
-/// validity, sanitized alpha-test threshold, missing uv/lm_uv
-/// entries as 0.
+/// `Vertex::light` (see [`baked_light`]), world normals in
+/// `Vertex::normal` (zero = derive), `fx_index` into the material-fx
+/// buffer, `lm_enabled` from page validity, sanitized alpha-test
+/// threshold, missing uv/lm_uv entries as 0.
+#[allow(clippy::too_many_arguments)]
 fn build_chunk_buffers(
     device: &wgpu::Device,
     chunk: &MeshChunk,
     textures: &[Option<UploadedTexture>],
     lightmap_pages: &[Option<UploadedTexture>],
+    cubemaps: &[Option<UploadedCubemap>],
     texture_bind_groups: &HashMap<TextureBindGroupKey, wgpu::BindGroup>,
+    fx_index: f32,
 ) -> Option<ChunkBuffers> {
     if chunk.positions.is_empty() || chunk.indices.is_empty() {
         return None;
@@ -2299,8 +2487,14 @@ fn build_chunk_buffers(
         return None;
     }
 
-    let textured =
-        texture_key_for_chunk(chunk, textures, lightmap_pages, texture_bind_groups).is_some();
+    let textured = texture_key_for_chunk(
+        chunk,
+        textures,
+        lightmap_pages,
+        cubemaps,
+        texture_bind_groups,
+    )
+    .is_some();
     let color = baked_color(chunk, textured);
     let lm_enabled = if valid_lightmap_page(chunk, lightmap_pages).is_some() {
         1.0
@@ -2324,6 +2518,8 @@ fn build_chunk_buffers(
             blend: blend_value(chunk, index),
             light: baked_light(chunk, index, textured),
             fog_mode,
+            normal: chunk_vertex_normal(chunk, index),
+            fx_index,
         })
         .collect();
     let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -2381,6 +2577,14 @@ struct SceneCache {
     /// 3D-sky per-frame camera/fog uniform (buffer + group-2 group).
     sky3d_uniforms: sky3d::Sky3dUniformCache,
     dummy_lightmap: UploadedTexture,
+    /// Uploaded environment cubemaps, parallel to `scene.cubemaps`.
+    cubemaps: Vec<Option<UploadedCubemap>>,
+    /// 1x1 white cube bound where a chunk has no usable envmap cubemap.
+    dummy_cubemap: UploadedCubemap,
+    cube_sampler: wgpu::Sampler,
+    /// Per-scene material-fx storage buffer (group 1 binding 9); index 0
+    /// is the disabled entry, chunk `i` uses entry `i + 1`.
+    material_fx_buffer: Option<wgpu::Buffer>,
     stats: CacheStats,
 }
 
@@ -2426,6 +2630,17 @@ impl SceneCache {
         )
         .expect("1x1 dummy sky must upload");
         let sky3d_uniforms = sky3d::Sky3dUniformCache::new(device, sky3d_params_layout);
+        let dummy_cubemap = upload_cubemap(
+            device,
+            queue,
+            &CubemapData {
+                name: "engine-render:cubemap-dummy".to_string(),
+                size: 1,
+                faces: std::array::from_fn(|_| vec![255, 255, 255, 255]),
+            },
+        )
+        .expect("1x1 dummy cubemap must upload");
+        let cube_sampler = make_cubemap_sampler(device);
         Self {
             signature: None,
             textures: Vec::new(),
@@ -2439,6 +2654,10 @@ impl SceneCache {
             dummy_texture_bind_group: None,
             sky3d_uniforms,
             dummy_lightmap,
+            cubemaps: Vec::new(),
+            dummy_cubemap,
+            cube_sampler,
+            material_fx_buffer: None,
             stats: CacheStats::default(),
         }
     }
@@ -2498,8 +2717,39 @@ impl SceneCache {
         }
         self.lightmap_pages = pages;
 
-        // One bind group per (texture, page, texture2) triple the
-        // chunks use (main world and 3D sky chunks share the pool).
+        let mut cubemaps = Vec::with_capacity(scene.cubemaps.len());
+        for cubemap in &scene.cubemaps {
+            let uploaded = upload_cubemap(device, queue, cubemap);
+            if uploaded.is_some() {
+                self.stats.uploads += 1;
+            }
+            cubemaps.push(uploaded);
+        }
+        self.cubemaps = cubemaps;
+
+        // Per-scene material-fx storage buffer: entry 0 disabled, one
+        // entry per chunk (whether or not it uses envmap/phong), so the
+        // shader indexes it by the baked `fx_index` vertex attribute.
+        let mut fx_entries = Vec::with_capacity(scene.chunks.len() + 1);
+        fx_entries.push(MaterialFxUniform::disabled());
+        for chunk in &scene.chunks {
+            let envmap_valid = valid_cubemap_index(chunk, &self.cubemaps).is_some();
+            fx_entries.push(MaterialFxUniform::from_chunk(chunk, envmap_valid));
+        }
+        let material_fx_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("engine-render:material-fx"),
+            contents: bytemuck::cast_slice(&fx_entries),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        self.material_fx_buffer = Some(material_fx_buffer);
+        let fx_buffer = self
+            .material_fx_buffer
+            .as_ref()
+            .expect("material-fx buffer was just created");
+
+        // One bind group per (texture, page, texture2, cubemap, mask,
+        // phong texture) key the chunks use (main world and 3D sky
+        // chunks share the pool).
         self.texture_bind_groups.clear();
         let all_chunks = scene
             .chunks
@@ -2515,7 +2765,17 @@ impl SceneCache {
             };
             let page_index = valid_lightmap_page(chunk, &self.lightmap_pages);
             let texture2_index = valid_texture2_index(chunk, &self.textures);
-            let key = (texture_index, page_index, texture2_index);
+            let cubemap_index = valid_cubemap_index(chunk, &self.cubemaps);
+            let mask_index = envmap_mask_index(chunk, &self.textures);
+            let phong_index = phong_texture_index(chunk, &self.textures);
+            let key = (
+                texture_index,
+                page_index,
+                texture2_index,
+                cubemap_index,
+                mask_index,
+                phong_index,
+            );
             if self.texture_bind_groups.contains_key(&key) {
                 continue;
             }
@@ -2544,14 +2804,43 @@ impl SceneCache {
                     .clone(),
                 None => base_view.clone(),
             };
+            let cubemap_view = match cubemap_index {
+                Some(index) => self.cubemaps[index]
+                    .as_ref()
+                    .expect("valid_cubemap_index: cubemap has an upload")
+                    .view
+                    .clone(),
+                None => self.dummy_cubemap.view.clone(),
+            };
+            let mask_view = match mask_index {
+                Some(index) => self.textures[index]
+                    .as_ref()
+                    .expect("envmap_mask_index: texture has an upload")
+                    .view
+                    .clone(),
+                None => self.dummy_lightmap.view.clone(),
+            };
+            let phong_view = match phong_index {
+                Some(index) => self.textures[index]
+                    .as_ref()
+                    .expect("phong_texture_index: texture has an upload")
+                    .view
+                    .clone(),
+                None => self.dummy_lightmap.view.clone(),
+            };
             let bind_group = make_texture_bind_group(
                 device,
                 texture_bind_group_layout,
                 sampler,
                 lightmap_sampler,
+                &self.cube_sampler,
                 &base_view,
                 &lightmap_view,
                 &texture2_view,
+                &cubemap_view,
+                &mask_view,
+                &phong_view,
+                fx_buffer,
             );
             self.texture_bind_groups.insert(key, bind_group);
         }
@@ -2593,9 +2882,14 @@ impl SceneCache {
                 texture_bind_group_layout,
                 sampler,
                 lightmap_sampler,
+                &self.cube_sampler,
                 &self.dummy_sky.view,
                 &self.dummy_lightmap.view,
                 &self.dummy_sky.view,
+                &self.dummy_cubemap.view,
+                &self.dummy_sky.view,
+                &self.dummy_lightmap.view,
+                fx_buffer,
             ));
         }
 
@@ -2604,13 +2898,17 @@ impl SceneCache {
         // lightmap-enabled baking) and reused every frame. One slot
         // per chunk, parallel to `scene.chunks`; `None` = skipped.
         let mut geometry = Vec::with_capacity(scene.chunks.len());
-        for chunk in &scene.chunks {
+        for (index, chunk) in scene.chunks.iter().enumerate() {
+            // Entry 0 is the disabled fx uniform; chunk i uses i + 1.
+            let fx_index = (index + 1) as f32;
             let buffers = build_chunk_buffers(
                 device,
                 chunk,
                 &self.textures,
                 &self.lightmap_pages,
+                &self.cubemaps,
                 &self.texture_bind_groups,
+                fx_index,
             );
             if buffers.is_some() {
                 // One vertex buffer + one index buffer per drawable chunk.
@@ -2632,7 +2930,9 @@ impl SceneCache {
                 chunk,
                 &self.textures,
                 &self.lightmap_pages,
+                &self.cubemaps,
                 &self.texture_bind_groups,
+                0.0,
             );
             if buffers.is_some() {
                 self.stats.geometry_uploads += 2;
@@ -3050,6 +3350,7 @@ fn draw_one_chunk(
         chunk,
         &cache.textures,
         &cache.lightmap_pages,
+        &cache.cubemaps,
         &cache.texture_bind_groups,
     )
     .and_then(|key| cache.texture_bind_groups.get(&key));
@@ -3903,8 +4204,8 @@ impl WindowRenderer {
 mod tests {
     use super::*;
     use engine_core::scene::{
-        Camera, FogParams, LightmapPage, MeshChunk, RenderScene, SkyDesc, SunDesc, SurfaceKind,
-        TextureData, TonemapDesc,
+        Camera, EnvmapParams, FogParams, LightmapPage, MeshChunk, PhongParams, RenderScene,
+        SkyDesc, SunDesc, SurfaceKind, TextureData, TonemapDesc,
     };
     use glam::Vec3;
 
@@ -7588,5 +7889,536 @@ mod tests {
         changed.sky.as_mut().unwrap().chunks[0].positions[0][0] += 1.0;
         changed.sky.as_mut().unwrap().chunks[0].indices.push(0);
         assert_ne!(base, scene_signature(&changed), "sky chunk geometry");
+    }
+
+    // ---------- W3: envmap, phong, vertex-lit sun probes ----------
+
+    fn linear_to_srgb_u8(value: f32) -> u8 {
+        let v = value.clamp(0.0, 1.0);
+        let encoded = if v <= 0.0031308 {
+            12.92 * v
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        };
+        (encoded * 255.0).round() as u8
+    }
+
+    fn solid_cubemap(name: &str, face_rgba: [[u8; 4]; 6]) -> CubemapData {
+        CubemapData {
+            name: name.to_string(),
+            size: 1,
+            faces: std::array::from_fn(|face| face_rgba[face].to_vec()),
+        }
+    }
+
+    fn solid_cubemap_sized(name: &str, size: u32, face_rgba: [[u8; 4]; 6]) -> CubemapData {
+        CubemapData {
+            name: name.to_string(),
+            size,
+            faces: std::array::from_fn(|face| {
+                face_rgba[face]
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .take((size * size * 4) as usize)
+                    .collect()
+            }),
+        }
+    }
+
+    fn constant_cubemap(name: &str, rgba: [u8; 4]) -> CubemapData {
+        solid_cubemap(name, [rgba; 6])
+    }
+
+    fn black_base_envmap_scene(env: EnvmapParams, cubemap: CubemapData) -> RenderScene {
+        let mut chunk = quad_at(10.0, 5.0, [0.0, 0.0, 0.0], quad_uvs(), Some(0));
+        chunk.envmap = Some(env);
+        RenderScene {
+            chunks: vec![chunk],
+            textures: vec![solid_color_texture("env-base-black", [0, 0, 0, 255])],
+            cubemaps: vec![cubemap],
+            ..Default::default()
+        }
+    }
+
+    fn assert_pixel_close(got: [u8; 4], expected: [u8; 3], tolerance: u8, label: &str) {
+        for channel in 0..3 {
+            let diff = got[channel].abs_diff(expected[channel]);
+            assert!(
+                diff <= tolerance,
+                "{label}: channel {channel} got {} expected {} (px {got:?})",
+                got[channel],
+                expected[channel]
+            );
+        }
+    }
+
+    /// GPU (P12): `textureSampleLevel` on the uploaded cube samples the
+    /// face matching the world-space reflection vector. A quad facing the
+    /// camera (normal toward camera = -X) reflects -X (left/green face);
+    /// forcing vertex normals up rotates the reflection to +X (red face).
+    #[test]
+    fn envmap_reflection_samples_cube_face_by_normal() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let faces = [
+            [255, 0, 0, 255],   // +X
+            [0, 255, 0, 255],   // -X
+            [0, 0, 255, 255],   // +Y
+            [255, 255, 0, 255], // -Y
+            [0, 255, 255, 255], // +Z
+            [255, 0, 255, 255], // -Z
+        ];
+        let cube = solid_cubemap_sized("face-order", 4, faces);
+        let env = EnvmapParams {
+            cubemap: 0,
+            ..Default::default()
+        };
+        let scene = black_base_envmap_scene(env, cube.clone());
+        let image = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("envmap render");
+        let px = center(&image);
+        println!("P12 envmap reflection (-X face): centre pixel {px:?}");
+        assert!(
+            px[1] > 230 && px[0] < 10 && px[2] < 10,
+            "camera-facing quad reflects the -X (green) face, got {px:?}"
+        );
+
+        // Vertex normals pointing up: to_eye = -X, N = +Z -> R = +X.
+        let mut scene = scene;
+        scene.chunks[0].normals = vec![[0.0, 0.0, 1.0]; 4];
+        let image = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("envmap normal render");
+        let px = center(&image);
+        println!("P12 envmap reflection (+X via vertex normal): centre pixel {px:?}");
+        assert!(
+            px[0] > 230 && px[1] < 10 && px[2] < 10,
+            "vertex normal +Z reflects the +X (red) face, got {px:?}"
+        );
+    }
+
+    /// GPU (P12): tint, contrast, saturation, mask texture, base-alpha
+    /// mask and fresnel reflection all move the reflection exactly like
+    /// the noclip grading chain.
+    #[test]
+    fn envmap_grade_tint_mask_base_alpha_and_fresnel_probes() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+
+        // Mid-grey cube with contrast 1 squares the linear sample.
+        let grey = constant_cubemap("grey", [128, 128, 128, 255]);
+        let grey_linear = srgb_to_linear(128);
+        let expected = linear_to_srgb_u8(grey_linear * grey_linear);
+        let mut scene = black_base_envmap_scene(
+            EnvmapParams {
+                cubemap: 0,
+                contrast: 1.0,
+                ..Default::default()
+            },
+            grey,
+        );
+        let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+        let px = center(&image);
+        println!("P12 envmap contrast probe: {px:?} (expected ~{expected})");
+        assert_pixel_close(px, [expected; 3], 2, "contrast=1");
+
+        // Saturation 0 turns a red reflection into NTSC luma grey.
+        let red = constant_cubemap("red", [255, 0, 0, 255]);
+        let expected_grey = linear_to_srgb_u8(0.299);
+        scene = black_base_envmap_scene(
+            EnvmapParams {
+                cubemap: 0,
+                saturation: 0.0,
+                ..Default::default()
+            },
+            red.clone(),
+        );
+        let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+        let px = center(&image);
+        println!("P12 envmap saturation probe: {px:?} (expected ~{expected_grey})");
+        assert_pixel_close(px, [expected_grey; 3], 2, "saturation=0");
+
+        // Blue tint on a white cube: only blue survives.
+        scene = black_base_envmap_scene(
+            EnvmapParams {
+                cubemap: 0,
+                tint: [0.0, 0.0, 1.0],
+                ..Default::default()
+            },
+            constant_cubemap("white", [255, 255, 255, 255]),
+        );
+        let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+        let px = center(&image);
+        println!("P12 envmap tint probe: {px:?}");
+        assert!(
+            px[2] > 245 && px[0] < 5 && px[1] < 5,
+            "blue tint keeps only blue, got {px:?}"
+        );
+
+        // Mask texture multiplies: black mask kills, white mask passes.
+        for (mask_name, mask, expect_lit) in [
+            ("mask-black", [0u8, 0, 0, 255], false),
+            ("mask-white", [255, 255, 255, 255], true),
+        ] {
+            let mut scene = black_base_envmap_scene(
+                EnvmapParams {
+                    cubemap: 0,
+                    mask_texture: Some(1),
+                    ..Default::default()
+                },
+                red.clone(),
+            );
+            scene.textures.push(solid_color_texture(mask_name, mask));
+            let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+            let px = center(&image);
+            if expect_lit {
+                assert!(px[0] > 230 && px[1] < 10, "white mask passes, got {px:?}");
+            } else {
+                assert!(
+                    px[0] < 5 && px[1] < 5 && px[2] < 5,
+                    "black mask kills, got {px:?}"
+                );
+            }
+        }
+
+        // Bumpmap-alpha mask samples the alpha channel only.
+        for (name, mask, expect_lit) in [
+            ("bump-alpha-clear", [255, 0, 0, 0], false),
+            ("bump-alpha-solid", [0, 0, 0, 255], true),
+        ] {
+            let mut scene = black_base_envmap_scene(
+                EnvmapParams {
+                    cubemap: 0,
+                    mask_texture: Some(1),
+                    mask_alpha: true,
+                    ..Default::default()
+                },
+                red.clone(),
+            );
+            scene.textures.push(solid_color_texture(name, mask));
+            let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+            let px = center(&image);
+            if expect_lit {
+                assert!(
+                    px[0] > 230,
+                    "alpha-255 mask passes red reflection, got {px:?}"
+                );
+            } else {
+                assert!(px[0] < 5, "alpha-0 mask kills reflection, got {px:?}");
+            }
+        }
+
+        // $basealphaenvmapmask: transparent base (a=0) shows reflection,
+        // opaque base (a=255) multiplies it by zero.
+        for (base_name, alpha, expect_lit) in
+            [("base-clear", 0u8, true), ("base-opaque", 255u8, false)]
+        {
+            let mut scene = black_base_envmap_scene(
+                EnvmapParams {
+                    cubemap: 0,
+                    base_alpha_mask: true,
+                    ..Default::default()
+                },
+                red.clone(),
+            );
+            scene.textures[0] = solid_color_texture(base_name, [0, 0, 0, alpha]);
+            let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+            let px = center(&image);
+            if expect_lit {
+                assert!(px[0] > 230, "alpha 0 base shows reflection, got {px:?}");
+            } else {
+                assert!(px[0] < 5, "alpha 255 base blocks reflection, got {px:?}");
+            }
+        }
+
+        // fresnel_reflection 0 = fresnel-weighted; at NdotV=1 the
+        // fresnel term is 0, so the flat quad reflects nothing.
+        let scene = black_base_envmap_scene(
+            EnvmapParams {
+                cubemap: 0,
+                fresnel_reflection: 0.0,
+                ..Default::default()
+            },
+            red.clone(),
+        );
+        let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+        let px = center(&image);
+        assert!(
+            px[0] < 5,
+            "fresnel-weighted head-on reflection is 0, got {px:?}"
+        );
+
+        // $envmaplightscale scales the reflection by saturated diffuse light.
+        let mut scene = black_base_envmap_scene(
+            EnvmapParams {
+                cubemap: 0,
+                light_scale: 1.0,
+                ..Default::default()
+            },
+            red,
+        );
+        scene.chunks[0].vertex_light = vec![[0.5, 0.5, 0.5]; 4];
+        let expected = linear_to_srgb_u8(0.5);
+        let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+        let px = center(&image);
+        println!("P12 envmap light-scale probe: {px:?} (expected ~{expected})");
+        assert_pixel_close(px, [expected, 0, 0], 2, "light_scale=1");
+    }
+
+    /// GPU (P12): a missing/malformed cubemap disables the reflection
+    /// stage gracefully (flat base colour, no panic).
+    #[test]
+    fn envmap_missing_or_invalid_cubemap_renders_base_gracefully() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let mut scene = black_base_envmap_scene(
+            EnvmapParams {
+                cubemap: 7,
+                ..Default::default()
+            },
+            constant_cubemap("unused", [255, 255, 255, 255]),
+        );
+        scene.textures[0] = solid_color_texture("env-base-red", [255, 0, 0, 255]);
+        let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+        let px = center(&image);
+        assert!(
+            px[0] > 240 && px[1] < 5 && px[2] < 5,
+            "out-of-range cubemap falls back to the flat red base, got {px:?}"
+        );
+        // Malformed face size upload fails too.
+        let mut bad = constant_cubemap("bad", [255, 255, 255, 255]);
+        bad.faces[0] = vec![0; 3];
+        let scene = black_base_envmap_scene(
+            EnvmapParams {
+                cubemap: 0,
+                ..Default::default()
+            },
+            bad,
+        );
+        let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+        assert!(
+            center(&image)[0] < 5,
+            "malformed cubemap falls back to black base"
+        );
+    }
+
+    /// GPU (P13): phong specular uses `pow(R·L, exponent) * N·L * sun *
+    /// fresnel`, tint/boost/masks; no sun means no dynamic specular.
+    #[test]
+    fn phong_specular_probe_scales_with_boost_and_masks() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let sun = Some(SunDesc {
+            direction: [-1.0, 0.0, 0.0],
+            color: [1.0, 1.0, 1.0],
+            size: 1.0,
+        });
+        let make_scene = |phong: PhongParams, sun: Option<SunDesc>| {
+            let mut chunk = quad_at(10.0, 5.0, [0.0, 0.0, 0.0], quad_uvs(), Some(0));
+            chunk.phong = Some(phong);
+            RenderScene {
+                chunks: vec![chunk],
+                textures: vec![solid_color_texture("phong-base-black", [0, 0, 0, 255])],
+                sun,
+                ..Default::default()
+            }
+        };
+        let aligned = PhongParams {
+            exponent: 20.0,
+            fresnel_ranges: [1.0, 1.0, 1.0],
+            ..Default::default()
+        };
+        let scene = make_scene(aligned, sun);
+        let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+        let px = center(&image);
+        println!("P13 phong full specular probe: {px:?}");
+        assert!(
+            px[0] > 250 && px[1] > 250 && px[2] > 250,
+            "aligned phong specular saturates white with fresnel 1, got {px:?}"
+        );
+
+        // Half boost -> linear 0.5.
+        let mut half = aligned;
+        half.boost = 0.5;
+        let scene = make_scene(half, sun);
+        let expected = linear_to_srgb_u8(0.5);
+        let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+        let px = center(&image);
+        println!("P13 phong boost 0.5 probe: {px:?} (expected ~{expected})");
+        assert_pixel_close(px, [expected; 3], 2, "phong boost 0.5");
+
+        // No sun -> no specular highlight.
+        let scene = make_scene(aligned, None);
+        let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+        assert!(center(&image)[0] < 5, "phong without sun renders black");
+
+        // Fresnel ranges [0, 0.5, 1] give fresnel 0 at NdotV=1.
+        let mut head_on = aligned;
+        head_on.fresnel_ranges = [0.0, 0.5, 1.0];
+        let scene = make_scene(head_on, sun);
+        let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+        assert!(
+            center(&image)[0] < 5,
+            "fresnel range low=0 kills head-on spec"
+        );
+
+        // Vertex normal perpendicular to the light kills N·L.
+        let mut scene = make_scene(aligned, sun);
+        scene.chunks[0].normals = vec![[0.0, 0.0, 1.0]; 4];
+        let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+        assert!(center(&image)[0] < 5, "N·L=0 kills phong specular");
+
+        // Base alpha mask: transparent base alpha = 0 -> spec mask 0.
+        let mut masked = aligned;
+        masked.base_alpha_mask = true;
+        let mut scene = make_scene(masked, sun);
+        scene.textures[0] = solid_color_texture("phong-base-clear", [0, 0, 0, 0]);
+        let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+        assert!(center(&image)[0] < 5, "base alpha phong mask 0 kills spec");
+        scene.textures[0] = solid_color_texture("phong-base-opaque", [0, 0, 0, 255]);
+        let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+        assert!(
+            center(&image)[0] > 250,
+            "base alpha phong mask 1 passes spec"
+        );
+
+        // Blue tint + invert mask: base alpha 0 -> base mask 0, inverted
+        // to 1, so the blue specular passes.
+        let mut tinted = aligned;
+        tinted.tint = [0.0, 0.0, 1.0];
+        tinted.base_alpha_mask = true;
+        tinted.invert_mask = true;
+        let mut scene = make_scene(tinted, sun);
+        scene.textures[0] = solid_color_texture("phong-base-clear", [0, 0, 0, 0]);
+        let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+        let px = center(&image);
+        assert!(
+            px[2] > 250 && px[0] < 5 && px[1] < 5,
+            "blue phong tint + inverted clear base mask, got {px:?}"
+        );
+    }
+
+    /// GPU (P13): vertex-lit chunks add direct sun with normal·sun, or
+    /// wrapped half-Lambert when `$halflambert` is set; faces away from
+    /// the sun stay dark (no unconditional sun over-lighting).
+    #[test]
+    fn vertex_lit_sun_uses_normal_dot_sun_and_half_lambert() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let make_scene = |sun_dir: [f32; 3], half_lambert: bool, vertex_lit: bool| {
+            let mut chunk = quad_at(10.0, 5.0, [0.0, 0.0, 0.0], quad_uvs(), Some(0));
+            chunk.vertex_light = vec![[0.0, 0.0, 0.0]; 4];
+            chunk.normals = vec![[0.0, 0.0, 1.0]; 4];
+            chunk.vertex_lit = vertex_lit;
+            chunk.half_lambert = half_lambert;
+            RenderScene {
+                chunks: vec![chunk],
+                textures: vec![solid_color_texture("sun-base-white", [255, 255, 255, 255])],
+                sun: Some(SunDesc {
+                    direction: sun_dir,
+                    color: [1.0, 1.0, 1.0],
+                    size: 1.0,
+                }),
+                ..Default::default()
+            }
+        };
+
+        // Sun overhead: N·L = 1 -> white for both curves.
+        for half_lambert in [false, true] {
+            let scene = make_scene([0.0, 0.0, 1.0], half_lambert, true);
+            let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+            let px = center(&image);
+            assert!(
+                px[0] > 250 && px[1] > 250 && px[2] > 250,
+                "overhead sun lights vertex-lit quad (half_lambert={half_lambert}), got {px:?}"
+            );
+        }
+
+        // Sun perpendicular to the normal: N·L = 0 -> Lambert 0,
+        // half-Lambert (0.5)^2 = 0.25.
+        let scene = make_scene([1.0, 0.0, 0.0], false, true);
+        let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+        assert!(
+            center(&image)[0] < 5,
+            "N·L=0 gives no Lambert sun diffuse, got {:?}",
+            center(&image)
+        );
+        let scene = make_scene([1.0, 0.0, 0.0], true, true);
+        let expected = linear_to_srgb_u8(0.25);
+        let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+        let px = center(&image);
+        println!("P13 half-Lambert N·L=0 probe: {px:?} (expected ~{expected})");
+        assert_pixel_close(px, [expected; 3], 2, "half-Lambert 0.25");
+
+        // Sun behind the face: N·L = -1 -> both curves 0 (shaded props
+        // are not over-lit).
+        for half_lambert in [false, true] {
+            let scene = make_scene([0.0, 0.0, -1.0], half_lambert, true);
+            let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+            assert!(
+                center(&image)[0] < 5,
+                "back-facing sun leaves face dark (half_lambert={half_lambert}), got {:?}",
+                center(&image)
+            );
+        }
+
+        // Non-vertex-lit chunks skip the in-shader sun stage.
+        let scene = make_scene([0.0, 0.0, 1.0], false, false);
+        let image = renderer.render_rgba(&scene, &camera, SIZE, SIZE).unwrap();
+        assert!(
+            center(&image)[0] < 5,
+            "vertex_lit=false leaves zero-ambient quad unlit by sun, got {:?}",
+            center(&image)
+        );
+    }
+
+    /// CPU: scene signature tracks cubemaps, normals and fx params so
+    /// cached geometry/buffers rebuild when material fx changes.
+    #[test]
+    fn signature_tracks_cubemaps_normals_and_material_fx() {
+        let base = RenderScene {
+            chunks: vec![quad_at(10.0, 5.0, [0.0; 3], quad_uvs(), Some(0))],
+            textures: vec![solid_color_texture("sig-base", [255, 255, 255, 255])],
+            ..Default::default()
+        };
+        let baseline = scene_signature(&base);
+
+        let mut with_cube = base.clone();
+        with_cube
+            .cubemaps
+            .push(constant_cubemap("sig-cube", [128, 128, 128, 255]));
+        assert_ne!(scene_signature(&with_cube), baseline);
+
+        let mut with_env = base.clone();
+        with_env.chunks[0].envmap = Some(EnvmapParams {
+            cubemap: 0,
+            ..Default::default()
+        });
+        assert_ne!(scene_signature(&with_env), baseline);
+
+        let mut with_normals = base.clone();
+        with_normals.chunks[0].normals = vec![[0.0, 0.0, 1.0]; 4];
+        assert_ne!(scene_signature(&with_normals), baseline);
+
+        let mut with_phong = base.clone();
+        with_phong.chunks[0].phong = Some(engine_core::scene::PhongParams::default());
+        assert_ne!(scene_signature(&with_phong), baseline);
+
+        let mut with_half = base.clone();
+        with_half.chunks[0].vertex_lit = true;
+        with_half.chunks[0].half_lambert = true;
+        assert_ne!(scene_signature(&with_half), baseline);
     }
 }

@@ -48,6 +48,166 @@ pub struct TextureData {
     pub rgba8: Vec<u8>,
 }
 
+/// One CPU-side cubemap ready for upload as a cube texture.
+///
+/// Faces are RGBA8, tightly packed (`size * size * 4` bytes each), in
+/// Source VTF face order, which is also the WebGPU/D3D cube-map face
+/// order:
+/// `0 = +X (right), 1 = -X (left), 2 = +Y (back), 3 = -Y (front),
+/// 4 = +Z (up), 5 = -Z (down)`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CubemapData {
+    /// Asset path/key, e.g. `materials/maps/d1_trainstation_01/c-5360_-1771_26.vtf`.
+    pub name: String,
+    /// Face edge length in pixels.
+    pub size: u32,
+    /// Six faces in the order documented on [`CubemapData`].
+    pub faces: [Vec<u8>; 6],
+}
+
+/// A lump-42 cubemap sample position and the cubemap resolved for it.
+///
+/// Source selects the environment cubemap for an entity or world face
+/// by the nearest baked cubemap sample (`env_cubemap`). World faces
+/// whose synthetic material name embeds an origin (`maps/<map>/<base>_<x>_<y>_<z>`)
+/// use that origin; props use their origin/lighting origin; anything
+/// else falls back to its centroid.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CubemapSample {
+    /// Sample origin in Hammer units (lump-42 integer origin as f32).
+    pub origin: [f32; 3],
+    /// Index into `RenderScene::cubemaps`; `None` when the baked cubemap
+    /// VTF could not be resolved.
+    pub cubemap: Option<u32>,
+}
+
+/// Neutral-centre squared distance from `pos` to `sample.origin`.
+fn cubemap_distance2(pos: [f32; 3], origin: [f32; 3]) -> Option<f32> {
+    let mut d2 = 0.0f32;
+    for axis in 0..3 {
+        let d = pos[axis] - origin[axis];
+        if !d.is_finite() {
+            return None;
+        }
+        d2 += d * d;
+    }
+    d2.is_finite().then_some(d2)
+}
+
+/// Nearest resolved cubemap sample to `pos` (squared Euclidean
+/// distance, ties keep the earlier sample). Samples with no resolved
+/// cubemap are skipped; a non-finite query position falls back to the
+/// first resolved sample. `None` when no sample has a cubemap.
+pub fn nearest_cubemap_sample(samples: &[CubemapSample], pos: [f32; 3]) -> Option<u32> {
+    let mut best: Option<(f32, u32)> = None;
+    for sample in samples {
+        let Some(cubemap) = sample.cubemap else {
+            continue;
+        };
+        let Some(d2) = cubemap_distance2(pos, sample.origin) else {
+            continue;
+        };
+        if best.is_none_or(|(best_d2, _)| d2 < best_d2) {
+            best = Some((d2, cubemap));
+        }
+    }
+    best.map(|(_, cubemap)| cubemap)
+        .or_else(|| samples.iter().find_map(|sample| sample.cubemap))
+}
+
+/// Environment-map (`$envmap`) reflection parameters for one
+/// [`MeshChunk`]. Defaults mirror noclip's `Material_Generic`
+/// parameters: white tint, no contrast boost, saturation 1, mirror-like
+/// `$fresnelreflection` 1, no light scaling, no base-alpha mask.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EnvmapParams {
+    /// Index into `RenderScene::cubemaps`.
+    pub cubemap: u32,
+    /// Optional `$envmapmask` (or bump-alpha mask) texture index into
+    /// `RenderScene::textures`. `None` = factor 1.
+    pub mask_texture: Option<u32>,
+    /// Sample the mask's alpha channel (`$normalmapalphaenvmapmask` on a
+    /// bumpmap's alpha) instead of its RGB (`$envmapmask`).
+    pub mask_alpha: bool,
+    /// `$envmaptint` (default white).
+    pub tint: [f32; 3],
+    /// `$envmapcontrast` (default 0): `mix(c, c*c, contrast)`.
+    pub contrast: f32,
+    /// `$envmapsaturation` (default 1): `mix(luma, c, saturation)`.
+    pub saturation: f32,
+    /// `$fresnelreflection` (default 1): `mix(fresnel, 1, value)`;
+    /// 1 = mirror, 0 = fresnel-weighted.
+    pub fresnel_reflection: f32,
+    /// `$envmaplightscale` (default 0): scale reflection toward the
+    /// diffuse light term.
+    pub light_scale: f32,
+    /// `$basealphaenvmapmask`: multiply by `1 - base_texture.a`.
+    pub base_alpha_mask: bool,
+}
+
+impl Default for EnvmapParams {
+    fn default() -> Self {
+        Self {
+            cubemap: 0,
+            mask_texture: None,
+            mask_alpha: false,
+            tint: [1.0, 1.0, 1.0],
+            contrast: 0.0,
+            saturation: 1.0,
+            fresnel_reflection: 1.0,
+            light_scale: 0.0,
+            base_alpha_mask: false,
+        }
+    }
+}
+
+/// Phong specular parameters (`$phong` on `VertexLitGeneric`, Source's
+/// Skin path) for one [`MeshChunk`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhongParams {
+    /// `$phongexponent` (default 5) when no exponent texture is used.
+    pub exponent: f32,
+    /// `$phongexponentfactor` (default 149): with an exponent texture,
+    /// `exponent = 1 + exponent_factor * texture.r`.
+    pub exponent_factor: f32,
+    /// Optional `$phongexponenttexture` index into `RenderScene::textures`.
+    /// Red scales the exponent; green masks `$phongalbedotint`.
+    pub exponent_texture: Option<u32>,
+    /// `$phongtint` (default white).
+    pub tint: [f32; 3],
+    /// `$phongboost` (default 1).
+    pub boost: f32,
+    /// `$phongfresnelranges` `[low, mid, high]` (default `[0, 0.5, 1]`).
+    pub fresnel_ranges: [f32; 3],
+    /// `$phongalbedotint`: mix the tint toward albedo by the exponent
+    /// texture's green channel.
+    pub albedo_tint: bool,
+    /// `$phongalbedoboost` (default 1).
+    pub albedo_boost: f32,
+    /// `$basemapalphaphongmask`: use the base texture alpha as the
+    /// specular mask.
+    pub base_alpha_mask: bool,
+    /// `$invertphongmask`: invert the specular mask.
+    pub invert_mask: bool,
+}
+
+impl Default for PhongParams {
+    fn default() -> Self {
+        Self {
+            exponent: 5.0,
+            exponent_factor: 149.0,
+            exponent_texture: None,
+            tint: [1.0, 1.0, 1.0],
+            boost: 1.0,
+            fresnel_ranges: [0.0, 0.5, 1.0],
+            albedo_tint: false,
+            albedo_boost: 1.0,
+            base_alpha_mask: false,
+            invert_mask: false,
+        }
+    }
+}
+
 /// One lightmap atlas page, linear (not sRGB), tightly packed RGBA8
 /// holding RGBM-packed luxels (`rgb * a * 6.0` = linear light; see
 /// `docs/SHADER_FIDELITY.md` and `engine-world::lightmap`).
@@ -101,6 +261,29 @@ pub struct MeshChunk {
     /// Scene-fog handling for this chunk (P7): normal fog, material
     /// `$nofog`, or additive-blend black fog.
     pub fog_mode: FogMode,
+    /// World-space vertex normals parallel to `positions` (props /
+    /// vertex-lit meshes). Empty or a zero normal makes the renderer
+    /// derive the face normal from screen-space geometry derivatives
+    /// (world BSP surfaces).
+    pub normals: Vec<[f32; 3]>,
+    /// Environment-map reflection parameters (`$envmap`). `None` = no
+    /// reflection stage. Only consumed by the textured path.
+    pub envmap: Option<EnvmapParams>,
+    /// Phong specular parameters (`$phong`). `None` = no specular.
+    pub phong: Option<PhongParams>,
+    /// `$halflambert`: wrapped diffuse `(N·L*0.5+0.5)^2` for the direct
+    /// sun contribution on vertex-lit chunks.
+    pub half_lambert: bool,
+    /// Vertex-lit chunk (props): the renderer adds the direct sun term
+    /// (`sun_color * visibility(normal, sun)` with Lambert or
+    /// half-Lambert wrapping) on top of `vertex_light` / `tint`.
+    /// World lightmapped chunks keep this false because their baked
+    /// lightmap already contains the sun.
+    pub vertex_lit: bool,
+    /// Origin used for entity lighting and nearest-cubemap selection
+    /// (props: origin or `lighting_origin`). `None` = derive from the
+    /// synthetic material-name origin or the chunk centroid.
+    pub lighting_origin: Option<[f32; 3]>,
 }
 
 /// How a chunk interacts with the scene distance fog (`env_fog_controller`).
@@ -174,6 +357,9 @@ pub struct SkyDesc {
 pub struct RenderScene {
     pub chunks: Vec<MeshChunk>,
     pub textures: Vec<TextureData>,
+    pub cubemaps: Vec<CubemapData>,
+    /// Baked cubemap sample positions with their resolved `cubemaps` index.
+    pub cubemap_samples: Vec<CubemapSample>,
     pub lightmap_pages: Vec<LightmapPage>,
     pub fog: Option<FogParams>,
     pub sky: Option<SkyDesc>,
@@ -184,5 +370,70 @@ pub struct RenderScene {
 impl RenderScene {
     pub fn triangle_count(&self) -> usize {
         self.chunks.iter().map(|c| c.indices.len() / 3).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nearest_cubemap_sample_picks_closest_resolved_sample() {
+        let samples = [
+            CubemapSample {
+                origin: [0.0, 0.0, 0.0],
+                cubemap: Some(10),
+            },
+            CubemapSample {
+                origin: [100.0, 0.0, 0.0],
+                cubemap: Some(11),
+            },
+            CubemapSample {
+                origin: [5.0, 0.0, 0.0],
+                cubemap: None,
+            },
+            CubemapSample {
+                origin: [10.0, 0.0, 0.0],
+                cubemap: Some(12),
+            },
+        ];
+        assert_eq!(nearest_cubemap_sample(&samples, [4.0, 0.0, 0.0]), Some(10));
+        // The nearer sample at (5,0,0) is unresolved (None) and skipped.
+        assert_eq!(nearest_cubemap_sample(&samples, [6.0, 0.0, 0.0]), Some(12));
+        assert_eq!(
+            nearest_cubemap_sample(&samples, [100.0, 0.0, 0.0]),
+            Some(11)
+        );
+        // Non-finite query falls back to the first resolved sample.
+        assert_eq!(
+            nearest_cubemap_sample(&samples, [f32::NAN, 0.0, 0.0]),
+            Some(10)
+        );
+        assert_eq!(nearest_cubemap_sample(&[], [0.0; 3]), None);
+        assert_eq!(
+            nearest_cubemap_sample(
+                &[CubemapSample {
+                    origin: [0.0; 3],
+                    cubemap: None,
+                }],
+                [0.0; 3]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn envmap_and_phong_defaults_match_noclip() {
+        let env = EnvmapParams::default();
+        assert_eq!(env.tint, [1.0, 1.0, 1.0]);
+        assert_eq!(env.contrast, 0.0);
+        assert_eq!(env.saturation, 1.0);
+        assert_eq!(env.fresnel_reflection, 1.0);
+        assert_eq!(env.light_scale, 0.0);
+        assert!(!env.base_alpha_mask);
+        let phong = PhongParams::default();
+        assert_eq!(phong.exponent, 5.0);
+        assert_eq!(phong.boost, 1.0);
+        assert_eq!(phong.fresnel_ranges, [0.0, 0.5, 1.0]);
     }
 }

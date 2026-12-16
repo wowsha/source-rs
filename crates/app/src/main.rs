@@ -29,7 +29,8 @@ use clap::Parser;
 use engine_assets::AssetDb;
 use engine_core::collision::{CollisionQuery, Hull};
 use engine_core::scene::{
-    Camera, FogMode, FogParams, MeshChunk, RenderScene, SurfaceKind, TextureData,
+    Camera, CubemapData, CubemapSample, EnvmapParams, FogMode, FogParams, MeshChunk, PhongParams,
+    RenderScene, SurfaceKind, TextureData,
 };
 use engine_player::{MoveInput, PlayerController};
 use engine_render::{Renderer, WindowRenderer};
@@ -777,6 +778,18 @@ struct MaterialStats {
     /// Distinct resolved materials with a `$basetexture2` texture.
     texture2_materials: usize,
     no_textures: bool,
+    /// Distinct resolved materials with `$envmap`.
+    envmap_materials: usize,
+    /// Chunks wired with `MeshChunk.envmap` (needs a resolved cubemap).
+    envmap_chunks: usize,
+    /// Distinct resolved materials with `$phong`.
+    phong_materials: usize,
+    /// Chunks wired with `MeshChunk.phong`.
+    phong_chunks: usize,
+    /// Chunks wired with `$halflambert` (and `vertex_lit`).
+    half_lambert_chunks: usize,
+    /// Chunks wired as vertex-lit (props with direct sun shading).
+    vertex_lit_chunks: usize,
     /// Static props spawned by `load_map` before wiring (0 in pure
     /// `wire_textures` tests, which never see props).
     props_spawned: usize,
@@ -818,6 +831,16 @@ impl MaterialStats {
             self.texture2_materials,
             load_trace_elapsed.as_secs_f64() * 1000.0,
         );
+        line.push_str(&format!(
+            "; envmap: {} chunks ({} materials); phong: {} chunks ({} materials); \
+             half-lambert: {} chunks; vertex-lit: {} chunks",
+            self.envmap_chunks,
+            self.envmap_materials,
+            self.phong_chunks,
+            self.phong_materials,
+            self.half_lambert_chunks,
+            self.vertex_lit_chunks,
+        ));
         line.push_str(&format!("; props: {} spawned", self.props_spawned));
         if self.no_textures {
             line.push_str("; textures disabled (--no-textures)");
@@ -917,6 +940,75 @@ struct MaterialResolution {
     /// resolve: `texture` stays `None` and chunks keep their
     /// world-set `alpha_test`/`translucent` flags untouched.
     material_present: bool,
+    /// Resolved `$envmap` parameters; `None` = no envmap stage.
+    envmap: Option<EnvmapResolution>,
+    /// Resolved `$phong` parameters; `None` = no phong stage.
+    phong: Option<PhongResolution>,
+    /// `$halflambert` wrapped diffuse.
+    half_lambert: bool,
+    /// Vertex-lit shader (`VertexLitGeneric`/Skin): apply direct sun.
+    vertex_lit: bool,
+}
+
+/// Raw envmap wiring result for one material (textures not yet deduped
+/// into the scene texture/cubemap pools).
+#[derive(Debug)]
+struct EnvmapResolution {
+    local_cubemap: bool,
+    cubemap: Option<CubemapData>,
+    /// `(mask texture, use alpha channel)`.
+    mask: Option<(TextureData, bool)>,
+    tint: [f32; 3],
+    contrast: f32,
+    saturation: f32,
+    fresnel_reflection: f32,
+    light_scale: f32,
+    base_alpha_mask: bool,
+}
+
+/// Raw phong wiring result for one material.
+#[derive(Debug)]
+struct PhongResolution {
+    exponent: f32,
+    exponent_factor: f32,
+    exponent_texture: Option<TextureData>,
+    tint: [f32; 3],
+    boost: f32,
+    fresnel_ranges: [f32; 3],
+    albedo_tint: bool,
+    albedo_boost: f32,
+    base_alpha_mask: bool,
+    invert_mask: bool,
+}
+
+/// Cached per-material envmap wiring result (all indices resolved).
+#[derive(Debug, Clone, Copy)]
+struct CachedEnvmap {
+    local_cubemap: bool,
+    explicit_cubemap: Option<u32>,
+    mask_texture: Option<u32>,
+    mask_alpha: bool,
+    tint: [f32; 3],
+    contrast: f32,
+    saturation: f32,
+    fresnel_reflection: f32,
+    light_scale: f32,
+    base_alpha_mask: bool,
+}
+
+/// Cached per-material phong wiring result (texture index resolved).
+#[derive(Debug, Clone, Copy)]
+struct CachedPhong {
+    exponent: f32,
+    exponent_factor: f32,
+    exponent_texture: Option<u32>,
+    tint: [f32; 3],
+    boost: f32,
+    fresnel_ranges: [f32; 3],
+    albedo_tint: bool,
+    albedo_boost: f32,
+    base_alpha_mask: bool,
+    invert_mask: bool,
 }
 
 /// Cached per-material wiring result (texture index `None` = miss).
@@ -931,6 +1023,95 @@ struct CachedMaterial {
     no_fog: bool,
     additive: bool,
     material_present: bool,
+    envmap: Option<CachedEnvmap>,
+    phong: Option<CachedPhong>,
+    half_lambert: bool,
+    vertex_lit: bool,
+}
+
+/// Dedupe `tex` into the scene texture pool by normalized name, returning
+/// its index. `fallback_key` keys unnamed textures.
+fn scene_texture_index(
+    textures: &mut Vec<TextureData>,
+    index_by_name: &mut HashMap<String, u32>,
+    fallback_key: &str,
+    tex: TextureData,
+) -> u32 {
+    let texture_key = if tex.name.is_empty() {
+        fallback_key.to_string()
+    } else {
+        normalize_name_key(&tex.name)
+    };
+    match index_by_name.get(&texture_key) {
+        Some(&existing) => existing,
+        None => {
+            let new_index = u32::try_from(textures.len()).expect("texture count fits u32");
+            index_by_name.insert(texture_key, new_index);
+            textures.push(tex);
+            new_index
+        }
+    }
+}
+
+/// Dedupe `cubemap` into the scene cubemap pool by normalized name.
+fn scene_cubemap_index(
+    cubemaps: &mut Vec<CubemapData>,
+    index_by_name: &mut HashMap<String, u32>,
+    cubemap: CubemapData,
+) -> u32 {
+    let key = normalize_name_key(&cubemap.name);
+    match index_by_name.get(&key) {
+        Some(&existing) => existing,
+        None => {
+            let new_index = u32::try_from(cubemaps.len()).expect("cubemap count fits u32");
+            index_by_name.insert(key, new_index);
+            cubemaps.push(cubemap);
+            new_index
+        }
+    }
+}
+
+/// Centroid of a chunk's finite positions (origin fallback for cubemap
+/// selection when neither a synthetic material name nor `lighting_origin`
+/// provides one).
+fn chunk_centroid(chunk: &MeshChunk) -> [f32; 3] {
+    if chunk.positions.is_empty() {
+        return [0.0; 3];
+    }
+    let mut sum = [0.0f64; 3];
+    for position in &chunk.positions {
+        for axis in 0..3 {
+            if position[axis].is_finite() {
+                sum[axis] += f64::from(position[axis]);
+            }
+        }
+    }
+    let count = chunk.positions.len() as f64;
+    [
+        (sum[0] / count) as f32,
+        (sum[1] / count) as f32,
+        (sum[2] / count) as f32,
+    ]
+}
+
+/// The cubemap origin embedded in a synthetic world material name
+/// (`maps/<map>/<base>_<x>_<y>_<z>` -> `[x, y, z]`). Matches Source's
+/// per-cubemap copied world materials.
+fn synthetic_material_origin(name: &str) -> Option<[f32; 3]> {
+    if !name.as_bytes().get(..5)?.eq_ignore_ascii_case(b"maps/") {
+        return None;
+    }
+    let rest = &name[5..];
+    let (_map, tail) = rest.split_once('/')?;
+    let mut tokens = tail.rsplitn(4, '_');
+    let z = tokens.next()?.parse::<i32>().ok()?;
+    let y = tokens.next()?.parse::<i32>().ok()?;
+    let x = tokens.next()?.parse::<i32>().ok()?;
+    let base = tokens.next()?;
+    if base.is_empty() {
+        return None;
+    }
+    Some([x as f32, y as f32, z as f32])
 }
 
 /// Wire every chunk's material to a deduped `RenderScene.textures` entry
@@ -974,8 +1155,10 @@ where
         chunks,
         sky,
         textures,
+        cubemaps,
+        cubemap_samples,
         ..
-    } = scene;
+    } = &mut *scene;
     for chunk in chunks.iter_mut().chain(
         sky.as_mut()
             .map(|sky| sky.chunks.iter_mut())
@@ -984,6 +1167,10 @@ where
     ) {
         chunk.texture = None;
         chunk.texture2 = None;
+        chunk.envmap = None;
+        chunk.phong = None;
+        chunk.half_lambert = false;
+        chunk.vertex_lit = false;
         // `alpha_test`/`translucent` deliberately not cleared: world-set
         // values (sprite cutout, overlays) are preserved unless the
         // resolved VMT explicitly overrides them below.
@@ -993,6 +1180,13 @@ where
     let mut by_material: HashMap<String, CachedMaterial> = HashMap::new();
     // Texture name -> index into scene.textures.
     let mut index_by_texture_name: HashMap<String, u32> = HashMap::new();
+    // Existing cubemaps (map pakfile samples loaded before wiring) and
+    // explicit VMT envmap cubemaps share this pool.
+    let mut index_by_cubemap_name: HashMap<String, u32> = cubemaps
+        .iter()
+        .enumerate()
+        .map(|(index, cubemap)| (normalize_name_key(&cubemap.name), index as u32))
+        .collect();
     let mut synthetic_seen: HashSet<String> = HashSet::new();
 
     for chunk in chunks.iter_mut().chain(
@@ -1001,12 +1195,15 @@ where
             .into_iter()
             .flatten(),
     ) {
-        let Some(material) = chunk.material.clone() else {
+        let Some(raw_material) = chunk.material.clone() else {
             continue;
         };
-        let material = if is_synthetic_material_name(&material) {
-            let seen_key = normalize_name_key(&material);
-            match synthetic_base_material(&material) {
+        // Synthetic world material names carry the cubemap origin that
+        // VRAD baked this face against; remember it before retargeting.
+        let synthetic_origin = synthetic_material_origin(&raw_material);
+        let material = if is_synthetic_material_name(&raw_material) {
+            let seen_key = normalize_name_key(&raw_material);
+            match synthetic_base_material(&raw_material) {
                 Some(base) => {
                     if synthetic_seen.insert(seen_key) {
                         stats.synthetic_retargeted += 1;
@@ -1021,7 +1218,7 @@ where
                 }
             }
         } else {
-            material
+            raw_material
         };
         let key = normalize_name_key(&material);
 
@@ -1036,23 +1233,7 @@ where
                     stats.translucent_materials += 1;
                 }
                 let texture_index = resolution.texture.map(|tex| {
-                    // An unnamed texture cannot be shared by name; key it
-                    // by the material so at least it dedupes per material.
-                    let texture_key = if tex.name.is_empty() {
-                        key.clone()
-                    } else {
-                        normalize_name_key(&tex.name)
-                    };
-                    match index_by_texture_name.get(&texture_key) {
-                        Some(&existing) => existing,
-                        None => {
-                            let new_index =
-                                u32::try_from(textures.len()).expect("texture count fits u32");
-                            index_by_texture_name.insert(texture_key, new_index);
-                            textures.push(tex);
-                            new_index
-                        }
-                    }
+                    scene_texture_index(&mut *textures, &mut index_by_texture_name, &key, tex)
                 });
                 match texture_index {
                     Some(_) => stats.resolved += 1,
@@ -1061,28 +1242,81 @@ where
                         stats.missing_names.push(material.clone());
                     }
                 }
-                // Second texture dedupes into the same pool as bases:
-                // a `$basetexture2` naming another material's base
-                // shares that entry instead of uploading twice.
+                // Second texture dedupes into the same pool as bases.
                 let texture2_index = resolution.texture2.map(|tex| {
-                    let texture_key = if tex.name.is_empty() {
-                        format!("{key}#texture2")
-                    } else {
-                        normalize_name_key(&tex.name)
-                    };
-                    match index_by_texture_name.get(&texture_key) {
-                        Some(&existing) => existing,
-                        None => {
-                            let new_index =
-                                u32::try_from(textures.len()).expect("texture count fits u32");
-                            index_by_texture_name.insert(texture_key, new_index);
-                            textures.push(tex);
-                            new_index
-                        }
-                    }
+                    scene_texture_index(
+                        &mut *textures,
+                        &mut index_by_texture_name,
+                        &format!("{key}#texture2"),
+                        tex,
+                    )
                 });
                 if texture2_index.is_some() {
                     stats.texture2_materials += 1;
+                }
+                let envmap = resolution.envmap.and_then(|env| {
+                    let explicit_cubemap = if env.local_cubemap {
+                        None
+                    } else {
+                        let cubemap = env.cubemap?;
+                        Some(scene_cubemap_index(
+                            &mut *cubemaps,
+                            &mut index_by_cubemap_name,
+                            cubemap,
+                        ))
+                    };
+                    let (mask_texture, mask_alpha) = match env.mask {
+                        Some((tex, alpha)) => (
+                            Some(scene_texture_index(
+                                &mut *textures,
+                                &mut index_by_texture_name,
+                                &format!("{key}#envmapmask"),
+                                tex,
+                            )),
+                            alpha,
+                        ),
+                        None => (None, false),
+                    };
+                    Some(CachedEnvmap {
+                        local_cubemap: env.local_cubemap,
+                        explicit_cubemap,
+                        mask_texture,
+                        mask_alpha,
+                        tint: env.tint,
+                        contrast: env.contrast,
+                        saturation: env.saturation,
+                        fresnel_reflection: env.fresnel_reflection,
+                        light_scale: env.light_scale,
+                        base_alpha_mask: env.base_alpha_mask,
+                    })
+                });
+                let phong = resolution.phong.map(|ph| {
+                    let exponent_texture = ph.exponent_texture.map(|tex| {
+                        scene_texture_index(
+                            &mut *textures,
+                            &mut index_by_texture_name,
+                            &format!("{key}#phongexp"),
+                            tex,
+                        )
+                    });
+                    CachedPhong {
+                        exponent: ph.exponent,
+                        exponent_factor: ph.exponent_factor,
+                        exponent_texture,
+                        tint: ph.tint,
+                        boost: ph.boost,
+                        fresnel_ranges: ph.fresnel_ranges,
+                        albedo_tint: ph.albedo_tint,
+                        albedo_boost: ph.albedo_boost,
+                        base_alpha_mask: ph.base_alpha_mask,
+                        invert_mask: ph.invert_mask,
+                    }
+                });
+                if envmap.is_some() {
+                    stats.envmap_materials += 1;
+                }
+                if phong.is_some() {
+                    stats.phong_materials += 1;
                 }
                 let cached = CachedMaterial {
                     texture_index,
@@ -1092,6 +1326,10 @@ where
                     no_fog: resolution.no_fog,
                     additive: resolution.additive,
                     material_present: resolution.material_present,
+                    envmap,
+                    phong,
+                    half_lambert: resolution.half_lambert,
+                    vertex_lit: resolution.vertex_lit,
                 };
                 by_material.insert(key, cached);
                 cached
@@ -1099,6 +1337,8 @@ where
         };
         chunk.texture = cached.texture_index;
         chunk.texture2 = cached.texture2_index;
+        chunk.half_lambert = cached.half_lambert;
+        chunk.vertex_lit = cached.vertex_lit;
         if cached.texture2_index.is_some() {
             stats.texture2_resolved_chunks += 1;
         }
@@ -1123,6 +1363,48 @@ where
                 FogMode::Normal
             };
         }
+        // Envmap: local `env_cubemap` picks the nearest resolved lump-42
+        // sample (synthetic world origin, prop lighting origin, or
+        // centroid); explicit `$envmap` names use their own cubemap.
+        if let Some(env) = cached.envmap {
+            let cubemap = if env.local_cubemap {
+                let origin = synthetic_origin
+                    .or(chunk.lighting_origin)
+                    .unwrap_or_else(|| chunk_centroid(chunk));
+                engine_core::scene::nearest_cubemap_sample(&cubemap_samples, origin)
+            } else {
+                env.explicit_cubemap
+            };
+            if let Some(cubemap) = cubemap
+                && chunk.surface != SurfaceKind::Water
+            {
+                chunk.envmap = Some(EnvmapParams {
+                    cubemap,
+                    mask_texture: env.mask_texture,
+                    mask_alpha: env.mask_alpha,
+                    tint: env.tint,
+                    contrast: env.contrast,
+                    saturation: env.saturation,
+                    fresnel_reflection: env.fresnel_reflection,
+                    light_scale: env.light_scale,
+                    base_alpha_mask: env.base_alpha_mask,
+                });
+            }
+        }
+        if let Some(ph) = cached.phong {
+            chunk.phong = Some(PhongParams {
+                exponent: ph.exponent,
+                exponent_factor: ph.exponent_factor,
+                exponent_texture: ph.exponent_texture,
+                tint: ph.tint,
+                boost: ph.boost,
+                fresnel_ranges: ph.fresnel_ranges,
+                albedo_tint: ph.albedo_tint,
+                albedo_boost: ph.albedo_boost,
+                base_alpha_mask: ph.base_alpha_mask,
+                invert_mask: ph.invert_mask,
+            });
+        }
         // Material failed to resolve: alpha/translucent/fog untouched.
         if cached.texture_index.is_some() {
             stats.textured_chunks += 1;
@@ -1132,6 +1414,18 @@ where
         }
         if cached.translucent {
             stats.translucent_chunks += 1;
+        }
+        if chunk.envmap.is_some() {
+            stats.envmap_chunks += 1;
+        }
+        if chunk.phong.is_some() {
+            stats.phong_chunks += 1;
+        }
+        if chunk.half_lambert {
+            stats.half_lambert_chunks += 1;
+        }
+        if chunk.vertex_lit {
+            stats.vertex_lit_chunks += 1;
         }
     }
 
@@ -1218,6 +1512,8 @@ fn wire_textures(
 ) -> MaterialStats {
     if no_textures {
         scene.textures.clear();
+        scene.cubemaps.clear();
+        scene.cubemap_samples.clear();
         // Split borrows: clear texture links on main world and 3D sky
         // chunks alike (3D sky chunks still render flat debug colours).
         let RenderScene { chunks, sky, .. } = scene;
@@ -1230,6 +1526,10 @@ fn wire_textures(
             chunk.texture = None;
             chunk.texture2 = None;
             chunk.alpha_test = None;
+            chunk.envmap = None;
+            chunk.phong = None;
+            chunk.half_lambert = false;
+            chunk.vertex_lit = false;
         }
         // Blend weights are producer data, not texture wiring: the
         // counts still describe the scene even in the flat look.
@@ -1271,6 +1571,60 @@ fn wire_textures(
                 let texture_path = material.texture_path("$basetexture2");
                 texture2_texture_data(db, base_texture2, texture_path.as_deref())
             });
+            let envmap = material.as_ref().and_then(|material| {
+                let settings = engine_assets::envmap_settings(material)?;
+                let mask = settings.mask_texture.as_deref().and_then(|path| {
+                    let image = db.texture(path).ok().flatten()?;
+                    Some((
+                        texture_data_from_vtf_image(path, &image),
+                        settings.mask_alpha,
+                    ))
+                });
+                let cubemap = if settings.local_cubemap {
+                    None
+                } else {
+                    // Explicit envmap names must resolve to a cubemap VTF;
+                    // spherical envmaps are ignored (noclip rule).
+                    match db.cubemap(&settings.env_map) {
+                        Ok(Some(cubemap)) => Some(cubemap),
+                        _ => return None,
+                    }
+                };
+                Some(EnvmapResolution {
+                    local_cubemap: settings.local_cubemap,
+                    cubemap,
+                    mask,
+                    tint: settings.tint,
+                    contrast: settings.contrast,
+                    saturation: settings.saturation,
+                    fresnel_reflection: settings.fresnel_reflection,
+                    light_scale: settings.light_scale,
+                    base_alpha_mask: settings.base_alpha_mask,
+                })
+            });
+            let phong = material.as_ref().and_then(|material| {
+                let settings = engine_assets::phong_settings(material)?;
+                let exponent_texture = settings.exponent_texture.as_deref().and_then(|path| {
+                    let image = db.texture(path).ok().flatten()?;
+                    Some(texture_data_from_vtf_image(path, &image))
+                });
+                Some(PhongResolution {
+                    exponent: settings.exponent,
+                    exponent_factor: settings.exponent_factor,
+                    exponent_texture,
+                    tint: settings.tint,
+                    boost: settings.boost,
+                    fresnel_ranges: settings.fresnel_ranges,
+                    albedo_tint: settings.albedo_tint,
+                    albedo_boost: settings.albedo_boost,
+                    base_alpha_mask: settings.base_alpha_mask,
+                    invert_mask: settings.invert_mask,
+                })
+            });
+            let half_lambert = material
+                .as_ref()
+                .is_some_and(engine_assets::is_half_lambert);
+            let vertex_lit = material.as_ref().is_some_and(engine_assets::is_vertex_lit);
             MaterialResolution {
                 texture,
                 texture2,
@@ -1284,6 +1638,10 @@ fn wire_textures(
                 no_fog: material.as_ref().is_some_and(|m| m.is_no_fog()),
                 additive: material.as_ref().is_some_and(|m| m.is_additive()),
                 material_present: material.is_some(),
+                envmap,
+                phong,
+                half_lambert,
+                vertex_lit,
             }
         }),
         None => wire_textures_with(scene, |_| MaterialResolution::default()),
@@ -1681,7 +2039,11 @@ fn spawn_static_props_with_sun<F, T>(
     prps: &asset_bsp::StaticProps,
     mut load_model: F,
     lighting: T,
-    sun: Option<([f32; 3], [f32; 3])>,
+    // Kept in the signature for callers/tests; the renderer now applies
+    // direct sun per fragment from the scene's env_sun using each
+    // vertex's normal (normal·sun / half-Lambert) instead of baking an
+    // orientation-independent term into the prop's ambient tint.
+    _sun: Option<([f32; 3], [f32; 3])>,
 ) -> PropStats
 where
     F: FnMut(&str) -> Option<Vec<asset_mdl::ModelMesh>>,
@@ -1750,19 +2112,16 @@ where
         // cube: flat `tint` is the cube average, and each vertex
         // gets the cube sampled along its world-space normal.
         let (prop_color, ambient) = lighting(prop);
-        let chunk_tint = {
-            let mut tint = ambient.map(|cube| cube.average()).unwrap_or(prop_color);
-            // Direct sun is not in the leaf ambient cube. Source's baked
-            // static-prop vertex lighting includes it; without it props in
-            // sunlight read nearly black against sunlit sand.
-            if let Some((dir, color)) = sun {
-                let d = Vec3::from_array(dir).normalize_or_zero();
-                let w = 0.5 * d.z.max(0.0) + 0.25;
-                tint[0] += color[0] * w;
-                tint[1] += color[1] * w;
-                tint[2] += color[2] * w;
-            }
-            Some(tint)
+        // Flat tint: leaf-ambient cube average (or the fallback tint when
+        // the leaf has no samples). Direct sun is layered on in the
+        // renderer per fragment from the vertex normals + `env_sun`
+        // uniform, so shaded faces never receive an unconditional sun
+        // boost and `vertex_lit` chunks use normal·sun (or half-Lambert).
+        let chunk_tint = Some(ambient.map(|cube| cube.average()).unwrap_or(prop_color));
+        let light_origin = if prop.flags & 0x02 != 0 {
+            prop.lighting_origin
+        } else {
+            prop.origin
         };
         let rotation3 = glam::Mat3::from_mat4(rotation);
         for mesh in meshes {
@@ -1771,33 +2130,29 @@ where
                 .iter()
                 .map(|p| (rotation.transform_point3(Vec3::from_array(*p)) + origin).to_array())
                 .collect();
-            // Per-vertex directional ambient, parallel to
-            // `positions`: world-transform each MDL normal with
-            // the prop rotation, then sample the cube. A missing
-            // normal degrades to the zero vector (cube average via
-            // `directional`), so the lengths always match; with no
-            // ambient cube the list stays empty (flat `tint` only).
+            // World-space vertex normals, parallel to `positions`: used
+            // by the renderer for direct sun diffuse (normal·sun /
+            // half-Lambert), envmap reflections and phong specular.
+            let normals: Vec<[f32; 3]> = mesh
+                .positions
+                .iter()
+                .enumerate()
+                .map(|(i, _)| {
+                    let local_normal = mesh.normals.get(i).copied().unwrap_or([0.0; 3]);
+                    let world_normal = rotation3.mul_vec3(Vec3::from_array(local_normal));
+                    if world_normal.is_finite() {
+                        world_normal.to_array()
+                    } else {
+                        [0.0; 3]
+                    }
+                })
+                .collect();
+            // Per-vertex directional ambient cube, parallel to
+            // `positions` (sun is added in-shader for vertex-lit chunks).
             let vertex_light: Vec<[f32; 3]> = match ambient {
-                Some(cube) => mesh
-                    .positions
+                Some(cube) => normals
                     .iter()
-                    .enumerate()
-                    .map(|(i, _)| {
-                        let local_normal = mesh.normals.get(i).copied().unwrap_or([0.0; 3]);
-                        let world_normal = rotation3
-                            .mul_vec3(Vec3::from_array(local_normal))
-                            .to_array();
-                        let mut lit = cube.directional(world_normal);
-                        if let Some((dir, color)) = sun {
-                            let n = Vec3::from_array(world_normal).normalize_or_zero();
-                            let sun_dir = Vec3::from_array(dir).normalize_or_zero();
-                            let ndl = n.dot(sun_dir).max(0.0);
-                            lit[0] += color[0] * ndl;
-                            lit[1] += color[1] * ndl;
-                            lit[2] += color[2] * ndl;
-                        }
-                        lit
-                    })
+                    .map(|normal| cube.directional(*normal))
                     .collect(),
                 None => Vec::new(),
             };
@@ -1823,6 +2178,12 @@ where
                 tint: chunk_tint,
                 vertex_light,
                 fog_mode: FogMode::Normal,
+                normals,
+                envmap: None,
+                phong: None,
+                half_lambert: false,
+                vertex_lit: false,
+                lighting_origin: Some(light_origin),
             });
         }
         stats.spawned += 1;
@@ -1875,6 +2236,105 @@ fn spawn_static_props(
         },
         scene.sun.map(|s| (s.direction, s.color)),
     )
+}
+
+// ---------------------------------------------------------------------------
+// Environment cubemaps (P11): BSP pakfile VTF decode + per-sample catalog
+// ---------------------------------------------------------------------------
+
+/// Outcome of loading a map's lump-42 baked cubemaps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CubemapStats {
+    samples: usize,
+    loaded: usize,
+    ldr: usize,
+    hdr: usize,
+    pak_entries: usize,
+}
+
+impl CubemapStats {
+    fn log_line(&self) -> String {
+        format!(
+            "cubemaps: {}/{} loaded ({} LDR, {} HDR; pakfile entries {})",
+            self.loaded, self.samples, self.ldr, self.hdr, self.pak_entries
+        )
+    }
+}
+
+/// Load every lump-42 cubemap sample of a map into `scene.cubemaps` /
+/// `scene.cubemap_samples`, preferring the BSP pakfile (where shipped HL2
+/// keeps its baked cubemaps) before mounted VPK/loose content. LDR is
+/// preferred to match the current LDR lightmap path, with the `.hdr.vtf`
+/// twin as fallback. Missing/malformed entries stay `cubemap: None`,
+/// never aborting the map load.
+fn load_map_cubemaps(
+    scene: &mut RenderScene,
+    bytes: &[u8],
+    map_path: &Path,
+    db: Option<&AssetDb>,
+) -> CubemapStats {
+    let Ok(bsp) = BspFile::parse(bytes) else {
+        return CubemapStats::default();
+    };
+    let Ok(samples) = bsp.cubemaps() else {
+        return CubemapStats::default();
+    };
+    let mut stats = CubemapStats {
+        samples: samples.len(),
+        ..CubemapStats::default()
+    };
+    if samples.is_empty() {
+        return stats;
+    }
+    let Some(db) = db else {
+        return stats;
+    };
+    let map_name = map_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let pak = match bsp.pakfile() {
+        Ok(pak_bytes) if !pak_bytes.is_empty() => match engine_assets::PakFile::parse(pak_bytes) {
+            Ok(pak) => {
+                stats.pak_entries = pak.len();
+                Some(pak)
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: failed to parse BSP pakfile ({e}); cubemaps fall back to mounted content"
+                );
+                None
+            }
+        },
+        Ok(_) | Err(_) => None,
+    };
+    for sample in samples {
+        let ldr_path = format!("{}.vtf", sample.material_name(&map_name, false));
+        let hdr_path = format!("{}.vtf", sample.material_name(&map_name, true));
+        let mut loaded = db.resolve_cubemap(pak.as_ref(), &ldr_path).ok().flatten();
+        let mut used_hdr = false;
+        if loaded.is_none() {
+            loaded = db.resolve_cubemap(pak.as_ref(), &hdr_path).ok().flatten();
+            used_hdr = true;
+        }
+        let cubemap = loaded.map(|cubemap| {
+            let index = u32::try_from(scene.cubemaps.len()).expect("cubemap count fits u32");
+            scene.cubemaps.push(cubemap);
+            stats.loaded += 1;
+            if used_hdr {
+                stats.hdr += 1;
+            } else {
+                stats.ldr += 1;
+            }
+            index
+        });
+        scene.cubemap_samples.push(CubemapSample {
+            origin: sample.origin.map(|coord| coord as f32),
+            cubemap,
+        });
+    }
+    stats
 }
 
 // ---------------------------------------------------------------------------
@@ -2009,6 +2469,13 @@ fn load_map(
             "warning: {} produced no triangles; the view will be the clear colour",
             path.display()
         );
+    }
+
+    // Load the map's baked cubemaps (lump 42 + BSP pakfile VTFs) before
+    // texture wiring so env_cubemap materials can select the right sample.
+    if !no_textures {
+        let cubemap_stats = load_map_cubemaps(&mut scene, &bytes, path, db.as_ref());
+        eprintln!("{}", cubemap_stats.log_line());
     }
 
     // Resolve each distinct material at most once (AssetDb caches too,
@@ -3281,6 +3748,233 @@ mod tests {
         assert!(
             line.contains("texture2 resolved: 3 (2 materials)"),
             "log line: {line}"
+        );
+    }
+
+    fn cube_data(name: &str) -> CubemapData {
+        CubemapData {
+            name: name.to_string(),
+            size: 1,
+            faces: std::array::from_fn(|_| vec![128, 128, 128, 255]),
+        }
+    }
+
+    #[test]
+    fn synthetic_material_origin_extracts_cubemap_coords() {
+        assert_eq!(
+            synthetic_material_origin(
+                "maps/d1_trainstation_01/metal/metalwall063a_-10432_-13632_-1403"
+            ),
+            Some([-10432.0, -13632.0, -1403.0])
+        );
+        assert_eq!(
+            synthetic_material_origin("maps/m/stone/wall_05_a_1_2_3"),
+            Some([1.0, 2.0, 3.0])
+        );
+        assert_eq!(synthetic_material_origin("stone/wall"), None);
+        assert_eq!(synthetic_material_origin("maps/m/stone/wall"), None);
+        assert_eq!(synthetic_material_origin("maps/m/stone/wall_1_2_x"), None);
+        assert_eq!(synthetic_material_origin("maps/m/_1_2_3"), None);
+    }
+
+    /// Synthetic envmap/phong wiring: local `env_cubemap` picks the
+    /// nearest resolved lump-42 sample (synthetic origin > prop lighting
+    /// origin > centroid), explicit cubemaps dedupe into `scene.cubemaps`,
+    /// mask/exponent textures dedupe into `scene.textures`, water skips
+    /// envmap, and re-wiring is idempotent.
+    #[test]
+    fn wire_textures_wires_envmap_phong_and_cubemap_selection() {
+        let material_texture = |name: &str| TextureData {
+            name: name.to_string(),
+            width: 1,
+            height: 1,
+            rgba8: vec![10, 20, 30, 255],
+        };
+        let mut world = fake_chunk(Some("maps/testmap/metal/wall_-10_0_0"));
+        world.texture = Some(99);
+        let mut prop_a = fake_chunk(Some("props/metal"));
+        prop_a.lighting_origin = Some([9.0, 0.0, 0.0]);
+        let mut prop_b = fake_chunk(Some("props/metal"));
+        prop_b.lighting_origin = Some([-9.0, 0.0, 0.0]);
+        let explicit = fake_chunk(Some("props/expcube"));
+        let mut water = fake_chunk(Some("water/water"));
+        water.surface = SurfaceKind::Water;
+        let mut missing = fake_chunk(Some("missing/mat"));
+        missing.lighting_origin = Some([0.0, 0.0, 0.0]);
+
+        let mut scene = RenderScene {
+            chunks: vec![world, prop_a, prop_b, explicit, water, missing],
+            cubemaps: vec![
+                cube_data("materials/maps/testmap/c0_0_0.vtf"),
+                cube_data("materials/maps/testmap/c-10_0_0.vtf"),
+                cube_data("materials/maps/testmap/c10_0_0.vtf"),
+            ],
+            cubemap_samples: vec![
+                CubemapSample {
+                    origin: [0.0, 0.0, 0.0],
+                    cubemap: Some(0),
+                },
+                CubemapSample {
+                    origin: [-10.0, 0.0, 0.0],
+                    cubemap: Some(1),
+                },
+                CubemapSample {
+                    origin: [10.0, 0.0, 0.0],
+                    cubemap: Some(2),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let env_template = |local: bool, explicit_cube: Option<CubemapData>| EnvmapResolution {
+            local_cubemap: local,
+            cubemap: explicit_cube,
+            mask: Some((
+                TextureData {
+                    name: "materials/testmap/wall_mask.vtf".to_string(),
+                    width: 1,
+                    height: 1,
+                    rgba8: vec![255, 255, 255, 255],
+                },
+                false,
+            )),
+            tint: [0.5, 0.6, 0.7],
+            contrast: 1.0,
+            saturation: 0.5,
+            fresnel_reflection: 0.25,
+            light_scale: 0.0,
+            base_alpha_mask: true,
+        };
+        let phong_template = || PhongResolution {
+            exponent: 20.0,
+            exponent_factor: 100.0,
+            exponent_texture: Some(TextureData {
+                name: "materials/props/metal_exp.vtf".to_string(),
+                width: 1,
+                height: 1,
+                rgba8: vec![64, 128, 0, 255],
+            }),
+            tint: [1.0, 0.8, 0.6],
+            boost: 2.0,
+            fresnel_ranges: [0.1, 0.5, 1.0],
+            albedo_tint: true,
+            albedo_boost: 3.0,
+            base_alpha_mask: false,
+            invert_mask: true,
+        };
+
+        let resolve_once = |name: &str| -> MaterialResolution {
+            match name {
+                "metal/wall" => MaterialResolution {
+                    texture: Some(material_texture("materials/metal/wall.vtf")),
+                    envmap: Some(env_template(true, None)),
+                    material_present: true,
+                    ..Default::default()
+                },
+                "props/metal" => MaterialResolution {
+                    texture: Some(material_texture("materials/props/metal.vtf")),
+                    envmap: Some(env_template(true, None)),
+                    phong: Some(phong_template()),
+                    half_lambert: true,
+                    vertex_lit: true,
+                    material_present: true,
+                    ..Default::default()
+                },
+                "props/expcube" => MaterialResolution {
+                    texture: Some(material_texture("materials/props/metal.vtf")),
+                    envmap: Some(env_template(
+                        false,
+                        Some(cube_data("materials/env/my_cube.vtf")),
+                    )),
+                    half_lambert: true,
+                    vertex_lit: true,
+                    material_present: true,
+                    ..Default::default()
+                },
+                "water/water" => MaterialResolution {
+                    texture: Some(material_texture("materials/water/water.vtf")),
+                    envmap: Some(env_template(true, None)),
+                    material_present: true,
+                    ..Default::default()
+                },
+                "missing/mat" => MaterialResolution::default(),
+                other => panic!("unexpected material {other:?}"),
+            }
+        };
+        let stats = wire_textures_with(&mut scene, resolve_once);
+
+        // Cubemap selection per chunk.
+        assert_eq!(scene.chunks[0].envmap.map(|env| env.cubemap), Some(1));
+        assert_eq!(scene.chunks[1].envmap.map(|env| env.cubemap), Some(2));
+        assert_eq!(scene.chunks[2].envmap.map(|env| env.cubemap), Some(1));
+        // Explicit cubemap appended after the map's samples.
+        assert_eq!(scene.chunks[3].envmap.map(|env| env.cubemap), Some(3));
+        assert_eq!(scene.cubemaps.len(), 4);
+        assert_eq!(scene.cubemaps[3].name, "materials/env/my_cube.vtf");
+        // Water and missing material get no envmap.
+        assert!(scene.chunks[4].envmap.is_none());
+        assert!(scene.chunks[5].envmap.is_none());
+
+        let env = scene.chunks[0].envmap.expect("world envmap");
+        assert_eq!(env.tint, [0.5, 0.6, 0.7]);
+        assert_eq!(env.contrast, 1.0);
+        assert_eq!(env.saturation, 0.5);
+        assert_eq!(env.fresnel_reflection, 0.25);
+        assert!(env.base_alpha_mask);
+        assert_eq!(env.mask_texture, Some(1));
+        assert!(!env.mask_alpha);
+
+        // Textures: base wall, props metal, water, shared mask, shared app
+        // phong exponent texture = 5 unique entries (deduped across chunks).
+        assert_eq!(scene.textures.len(), 5);
+        assert_eq!(
+            scene.textures[env.mask_texture.unwrap() as usize].name,
+            "materials/testmap/wall_mask.vtf"
+        );
+
+        let phong = scene.chunks[1].phong.expect("prop phong");
+        assert_eq!(phong.exponent, 20.0);
+        assert_eq!(phong.exponent_factor, 100.0);
+        assert_eq!(phong.tint, [1.0, 0.8, 0.6]);
+        assert_eq!(phong.boost, 2.0);
+        assert_eq!(phong.fresnel_ranges, [0.1, 0.5, 1.0]);
+        assert!(phong.albedo_tint);
+        assert_eq!(phong.albedo_boost, 3.0);
+        assert!(phong.invert_mask);
+        let exp_tex = phong.exponent_texture.expect("phong exponent texture");
+        assert_eq!(
+            scene.textures[exp_tex as usize].name,
+            "materials/props/metal_exp.vtf"
+        );
+        // Both prop instances share the exponent texture index.
+        assert_eq!(
+            scene.chunks[2].phong.and_then(|p| p.exponent_texture),
+            Some(exp_tex)
+        );
+        assert!(scene.chunks[1].half_lambert && scene.chunks[1].vertex_lit);
+        assert!(scene.chunks[0].phong.is_none());
+        assert!(!scene.chunks[0].vertex_lit);
+        assert_eq!(scene.chunks[0].texture, Some(0));
+
+        assert_eq!(stats.envmap_materials, 4);
+        assert_eq!(stats.envmap_chunks, 4);
+        assert_eq!(stats.phong_materials, 1);
+        assert_eq!(stats.phong_chunks, 2);
+        assert_eq!(stats.half_lambert_chunks, 3);
+        assert_eq!(stats.vertex_lit_chunks, 3);
+        let line = stats.log_line(Duration::ZERO);
+        assert!(line.contains("envmap: 4 chunks (4 materials)"), "{line}");
+        assert!(line.contains("phong: 2 chunks (1 materials)"), "{line}");
+        assert!(line.contains("half-lambert: 3 chunks"), "{line}");
+
+        // Re-wiring with the same resolver keeps indices/pools stable.
+        let _ = wire_textures_with(&mut scene, resolve_once);
+        assert_eq!(scene.cubemaps.len(), 4);
+        assert_eq!(scene.textures.len(), 5);
+        assert_eq!(scene.chunks[0].envmap.map(|env| env.cubemap), Some(1));
+        assert_eq!(
+            scene.chunks[1].phong.and_then(|p| p.exponent_texture),
+            Some(exp_tex)
         );
     }
 
@@ -4958,6 +5652,160 @@ mod tests {
         assert!(
             image.chunks_exact(4).any(|px| px != first),
             "640x360 coast render must not be a single flat colour"
+        );
+    }
+
+    /// HL2_DIR-gated (W3 P11/P12/P13): trainstation's 79 lump-42 cubemaps
+    /// resolve from the BSP pakfile, envmap materials wire to per-face /
+    /// per-prop nearest samples, props carry world normals + lighting
+    /// origin + vertex_lit, and removing all envmaps visibly changes the
+    /// headless frame (glass/metal reflections are on screen).
+    #[test]
+    fn hl2_trainstation_cubemaps_envmap_render_visible() {
+        let Some(hl2_dir) = std::env::var_os("HL2_DIR") else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let content = PathBuf::from(hl2_dir);
+        let path = resolve_map(Some(&content), "d1_trainstation_01")
+            .expect("d1_trainstation_01 resolves under HL2_DIR");
+        let loaded = load_map(&path, Some(&content), false, false, false, false)
+            .expect("trainstation loads with cubemaps");
+
+        // Cubemap catalog: every sample resolved from the pakfile.
+        assert_eq!(loaded.scene.cubemap_samples.len(), 79);
+        assert_eq!(loaded.scene.cubemaps.len(), 79);
+        let bsp = BspFile::parse(&loaded.bytes).expect("parse map bsp");
+        let samples = bsp.cubemaps().expect("cubemap lump");
+        for (sample, sample_entry) in samples.iter().zip(&loaded.scene.cubemap_samples) {
+            let cubemap_index = sample_entry.cubemap.expect("sample cubemap resolved");
+            let cubemap = &loaded.scene.cubemaps[cubemap_index as usize];
+            assert_eq!(
+                cubemap.size,
+                sample.pixel_size(),
+                "cubemap face size matches lump-42 sample code"
+            );
+            assert_eq!(cubemap.faces.iter().filter(|f| !f.is_empty()).count(), 6);
+            assert_eq!(sample_entry.origin, sample.origin.map(|v| v as f32));
+        }
+        assert_eq!(
+            loaded.scene.cubemaps[0].size, 8,
+            "trainstation sample 0 is 8x8"
+        );
+
+        // Envmap wiring counts and per-face cubemap selection.
+        assert!(
+            loaded.material_stats.envmap_chunks > 400,
+            "expected hundreds of envmap chunks, got {}",
+            loaded.material_stats.envmap_chunks
+        );
+        assert!(loaded.material_stats.envmap_materials > 50);
+        assert!(loaded.material_stats.vertex_lit_chunks > 300);
+        let mut synthetic_envmap_chunks = 0usize;
+        for chunk in &loaded.scene.chunks {
+            if let Some(env) = chunk.envmap {
+                if let Some(origin) = chunk
+                    .material
+                    .as_deref()
+                    .and_then(synthetic_material_origin)
+                {
+                    let expected = engine_core::scene::nearest_cubemap_sample(
+                        &loaded.scene.cubemap_samples,
+                        origin,
+                    );
+                    assert_eq!(
+                        Some(env.cubemap),
+                        expected,
+                        "synthetic face {:?} picks nearest cubemap to its origin",
+                        chunk.material
+                    );
+                    synthetic_envmap_chunks += 1;
+                }
+            }
+        }
+        assert!(
+            synthetic_envmap_chunks > 50,
+            "expected synthetic world faces wired with envmap, got {synthetic_envmap_chunks}"
+        );
+
+        // Prop chunks carry world normals + lighting origin; VertexLit
+        // ones are vertex-lit (UnlitGeneric props like monitor screens
+        // deliberately stay unlit by the sun).
+        let mut prop_chunks = 0usize;
+        let mut lit_prop_chunks = 0usize;
+        for chunk in &loaded.scene.chunks {
+            if chunk.lighting_origin.is_none() {
+                continue;
+            }
+            prop_chunks += 1;
+            assert_eq!(
+                chunk.normals.len(),
+                chunk.positions.len(),
+                "prop chunk normals parallel to positions"
+            );
+            assert!(
+                chunk
+                    .normals
+                    .iter()
+                    .all(|n| n.iter().all(|v| v.is_finite())),
+                "prop normals finite"
+            );
+            if chunk.vertex_lit {
+                lit_prop_chunks += 1;
+            }
+        }
+        assert!(prop_chunks > 300, "expected prop chunks, got {prop_chunks}");
+        assert!(
+            lit_prop_chunks > 300,
+            "expected vertex-lit prop chunks, got {lit_prop_chunks}"
+        );
+        assert_eq!(
+            loaded.material_stats.vertex_lit_chunks, lit_prop_chunks,
+            "stats vertex_lit_chunks matches prop wiring"
+        );
+
+        // Render with envmaps and again with envmaps stripped: reflections
+        // must visibly change pixels at the spawn vista.
+        let mut renderer = match Renderer::new_headless() {
+            Ok(renderer) => renderer,
+            Err(RenderError::NoAdapter) => {
+                println!("SKIP: no GPU adapter available");
+                return;
+            }
+            Err(e) => panic!("headless renderer creation failed: {e}"),
+        };
+        let (width, height) = (320u32, 180u32);
+        let aspect = width as f32 / height as f32;
+        let fly = initial_fly_camera(&loaded.scene, &loaded.bytes, None, None, 90.0, aspect);
+        let with_envmap = renderer
+            .render_rgba(&loaded.scene, &fly.to_camera(), width, height)
+            .expect("headless envmap render succeeds");
+        let mut no_envmap_scene = loaded.scene.clone();
+        for chunk in &mut no_envmap_scene.chunks {
+            chunk.envmap = None;
+        }
+        let without_envmap = renderer
+            .render_rgba(&no_envmap_scene, &fly.to_camera(), width, height)
+            .expect("headless no-envmap render succeeds");
+        let changed = with_envmap
+            .chunks_exact(4)
+            .zip(without_envmap.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        let total_abs: u64 = with_envmap
+            .iter()
+            .zip(without_envmap.iter())
+            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+            .sum();
+        let mean_abs = total_abs as f64 / with_envmap.len() as f64;
+        println!("W3 envmap render delta: {changed} pixels changed, mean|diff|={mean_abs:.3}");
+        assert!(
+            changed > 100,
+            "envmap reflections must affect the frame (changed {changed} px)"
+        );
+        assert!(
+            mean_abs > 0.05,
+            "envmap reflections should be visible (mean diff {mean_abs:.4})"
         );
     }
 }

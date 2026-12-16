@@ -106,25 +106,25 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     return output;
 }
 
-// Linear fog in the same gamma-space convention as `textured.wgsl` /
-// `shader.wgsl`, over skybox-space distances. Disabled fog (shared
-// max_density == 0) is an exact no-op.
+// Scene fog (P7) over skybox-space distances: squared factor, linear
+// mix in linear light (uniforms.fog_color is linearised on the CPU),
+// matching `apply_fog_scene` in `scene_common.wgsl`. Disabled fog
+// (shared max_density == 0) is an exact no-op.
 fn apply_sky_fog(color: vec3<f32>, sky_pos: vec3<f32>) -> vec3<f32> {
     if (uniforms.fog_max_density <= 0.0) {
         return color;
     }
     let dist = length(sky_pos - sky_params.sky_camera_eye);
     let range = sky_params.fog_end - sky_params.fog_start;
-    var factor = 1.0;
+    var factor = 0.0;
     if (range > 0.0001) {
         factor = clamp((dist - sky_params.fog_start) / range, 0.0, 1.0);
-    } else if (dist < sky_params.fog_end) {
-        factor = 0.0;
+    } else if (dist >= sky_params.fog_end) {
+        factor = 1.0;
     }
-    factor *= clamp(uniforms.fog_max_density, 0.0, 1.0);
-    let color_gamma = pow(max(color, vec3<f32>(0.0)), vec3<f32>(0.45454545));
-    let fog_gamma = clamp(uniforms.fog_color, vec3<f32>(0.0), vec3<f32>(1.0));
-    return pow(mix(color_gamma, fog_gamma, factor), vec3<f32>(2.2));
+    factor = min(factor, clamp(uniforms.fog_max_density, 0.0, 1.0));
+    factor = factor * factor;
+    return mix(color, uniforms.fog_color, factor);
 }
 
 @fragment
@@ -143,25 +143,22 @@ fn fs_textured(input: VertexOutput) -> @location(0) vec4<f32> {
     var out_linear = albedo;
     if (input.lm_enabled > 0.5) {
         let lm = textureSample(lightmap_texture, lightmap_sampler, input.lm_uv);
+        // RGBM-packed linear light, scale 6.0 (P1); no upper clamp.
+        let lm_linear = max(lm.rgb, vec3<f32>(0.0)) * max(lm.a, 0.0) * 6.0;
+        let scale = max(uniforms.lightmap_scale, 0.0);
+        let a = max(albedo, vec3<f32>(0.0));
         if uniforms.lighting_mode == 2u {
-            let light = clamp(
-                pow(max(lm.rgb, vec3<f32>(0.0)), vec3<f32>(0.45454545)) * uniforms.lightmap_scale,
-                vec3<f32>(0.0),
-                vec3<f32>(1.0),
-            );
-            out_linear = albedo * light;
+            let light = pow(lm_linear, vec3<f32>(0.45454545)) * scale;
+            out_linear = a * light;
         } else if uniforms.lighting_mode == 1u {
-            let albedo_gamma = pow(max(albedo, vec3<f32>(0.0)), vec3<f32>(0.45454545));
-            let light_gamma =
-                pow(max(lm.rgb, vec3<f32>(0.0)), vec3<f32>(0.45454545)) * uniforms.lightmap_scale;
-            out_linear = clamp(
+            let albedo_gamma = pow(a, vec3<f32>(0.45454545));
+            let light_gamma = pow(lm_linear, vec3<f32>(0.45454545)) * scale;
+            out_linear = max(
                 pow(albedo_gamma * light_gamma, vec3<f32>(2.2)),
                 vec3<f32>(0.0),
-                vec3<f32>(1.0),
             );
         } else {
-            let light = clamp(lm.rgb * uniforms.lightmap_scale, vec3<f32>(0.0), vec3<f32>(1.0));
-            out_linear = albedo * light;
+            out_linear = a * lm_linear * scale;
         }
     }
     return vec4<f32>(apply_sky_fog(out_linear, input.sky_pos) * uniforms.exposure, texel.a);

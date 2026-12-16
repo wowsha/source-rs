@@ -238,7 +238,7 @@ use asset_bsp::{
     BspFile, CDispTri, CDispVert, DDispInfo, DFace, DModel, DOVerlay, DetailProps, EntityEntry,
 };
 use engine_core::scene::{
-    FogMode, FogParams, MeshChunk, RenderScene, SkyDesc, SunDesc, SurfaceKind, TonemapDesc,
+    FogParams, MeshChunk, RenderScene, SkyDesc, SunDesc, SurfaceKind, TonemapDesc,
 };
 use glam::{Mat4, Vec3};
 
@@ -1639,7 +1639,7 @@ fn emit_detail_sprites(
             vertex_light: Vec::new(),
             translucent: false,
             surface: SurfaceKind::Sprite,
-            fog_mode: FogMode::Normal,
+            ..Default::default()
         });
         let base = u32::try_from(chunk.positions.len()).map_err(|_| {
             geometry_error("detail sprite chunk exceeds u32 vertex indices".to_string())
@@ -2019,7 +2019,7 @@ fn emit_overlays(
                 vertex_light: Vec::new(),
                 translucent: true,
                 surface: SurfaceKind::Opaque,
-                fog_mode: FogMode::Normal,
+                ..Default::default()
             });
             let Ok(base) = u32::try_from(chunk.positions.len()) else {
                 continue;
@@ -2421,7 +2421,7 @@ pub fn build_scene_with_stats_and_style_intensities(
                 vertex_light: Vec::new(),
                 translucent: false,
                 surface,
-                fog_mode: FogMode::Normal,
+                ..Default::default()
             });
         debug_assert_eq!(chunk.surface, surface);
         let base = u32::try_from(chunk.positions.len()).map_err(|_| {
