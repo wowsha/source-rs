@@ -44,6 +44,8 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
+mod world_fx;
+
 /// Free-fly speed in Hammer units/second (before the 3x Shift multiplier).
 const FLY_SPEED_UNITS_PER_SEC: f32 = 500.0;
 /// Mouse sensitivity, degrees per raw count: Source defaults
@@ -140,6 +142,20 @@ struct Args {
     /// screenshot comparison.
     #[arg(long)]
     no_fog: bool,
+
+    /// Disable particle systems and legacy particle emitters
+    /// (`info_particle_system`, `env_fire`, `env_steam`, `env_spark`, ...).
+    #[arg(long)]
+    no_particles: bool,
+
+    /// Disable `env_sprite` / `env_glow` billboards.
+    #[arg(long)]
+    no_sprites: bool,
+
+    /// Particle simulation time (seconds) to pre-roll deterministically in
+    /// fixed 1/60 s steps before the first rendered frame.
+    #[arg(long, value_name = "SECS", default_value_t = 2.0)]
+    particle_time: f32,
 
     /// Print extra stats (the distinct missing-material names) on top of
     /// the always-printed resolution counts line.
@@ -1371,7 +1387,7 @@ where
                 let origin = synthetic_origin
                     .or(chunk.lighting_origin)
                     .unwrap_or_else(|| chunk_centroid(chunk));
-                engine_core::scene::nearest_cubemap_sample(&cubemap_samples, origin)
+                engine_core::scene::nearest_cubemap_sample(cubemap_samples, origin)
             } else {
                 env.explicit_cubemap
             };
@@ -2348,6 +2364,7 @@ struct LoadedMap {
     collision: CollisionWorld,
     material_stats: MaterialStats,
     prop_stats: PropStats,
+    fx: world_fx::WorldFx,
 }
 
 /// Load a map and (unless `no_textures`) wire real materials onto its
@@ -2355,12 +2372,15 @@ struct LoadedMap {
 /// paths, so both report and render identically. With no usable content
 /// database the scene stays flat and every material counts as missing
 /// (a warning is printed) rather than failing the load.
+#[allow(clippy::too_many_arguments)]
 fn load_map(
     path: &Path,
     content: Option<&Path>,
     no_textures: bool,
     no_sky: bool,
     no_fog: bool,
+    no_particles: bool,
+    no_sprites: bool,
     detailed_stats: bool,
 ) -> anyhow::Result<LoadedMap> {
     let load_start = Instant::now();
@@ -2505,6 +2525,9 @@ fn load_map(
         );
     }
 
+    let fx = world_fx::WorldFx::load(db.as_ref(), &bytes, no_particles, no_sprites, no_textures);
+    eprintln!("{}", fx.log_line(no_particles, no_sprites, no_textures));
+
     Ok(LoadedMap {
         path: path.to_path_buf(),
         bytes,
@@ -2512,6 +2535,7 @@ fn load_map(
         collision,
         material_stats,
         prop_stats,
+        fx,
     })
 }
 
@@ -2519,7 +2543,7 @@ fn load_map(
 // Screenshot mode
 // ---------------------------------------------------------------------------
 
-fn run_screenshot(args: &Args, loaded: &LoadedMap, triangles: usize) -> anyhow::Result<()> {
+fn run_screenshot(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyhow::Result<()> {
     let out = args
         .screenshot
         .as_ref()
@@ -2579,8 +2603,11 @@ fn run_screenshot(args: &Args, loaded: &LoadedMap, triangles: usize) -> anyhow::
         tonemap.exposure = exposure;
         scene.tonemap = Some(tonemap);
     }
+    loaded.fx.advance_to(args.particle_time);
+    let (materials, draws) = loaded.fx.frame(camera.eye);
+    let particle_frame = engine_render::particles::ParticleFrame { materials, draws };
     let rgba = renderer
-        .render_rgba(&scene, &camera, args.width, args.height)
+        .render_rgba_with_particles(&scene, &camera, args.width, args.height, &particle_frame)
         .map_err(|e| anyhow::anyhow!("headless render failed: {e}"))?;
     let ppm = ppm_bytes(&rgba, args.width, args.height)
         .map_err(|e| anyhow::anyhow!("screenshot encode failed: {e}"))?;
@@ -2627,6 +2654,8 @@ struct App {
     /// Most recent measured render-frame dt (seconds), for the walk
     /// accumulator and diagnostics.
     last_frame_dt: f32,
+    /// Map particle / sprite-card effects (PCF systems + legacy emitters).
+    fx: world_fx::WorldFx,
     fatal: Option<String>,
 }
 
@@ -2866,11 +2895,14 @@ impl ApplicationHandler for App {
                         self.fly.aspect = self.aspect;
                     }
                 }
+                self.fx.advance_sim(dt.clamp(0.0, MAX_ACCUMULATED_DT));
                 let camera = self.current_camera();
                 let Some(renderer) = &mut self.renderer else {
                     return;
                 };
-                match renderer.render(&self.scene, &camera) {
+                let (materials, draws) = self.fx.frame(camera.eye);
+                let particle_frame = engine_render::particles::ParticleFrame { materials, draws };
+                match renderer.render_with_particles(&self.scene, &camera, &particle_frame) {
                     Ok(()) => {}
                     Err(e) => {
                         self.fatal = Some(format!("render failed: {e}"));
@@ -2911,7 +2943,8 @@ impl ApplicationHandler for App {
     }
 }
 
-fn run_windowed(args: &Args, loaded: LoadedMap) -> anyhow::Result<()> {
+fn run_windowed(args: &Args, mut loaded: LoadedMap) -> anyhow::Result<()> {
+    loaded.fx.advance_to(args.particle_time);
     let aspect = args.width as f32 / args.height as f32;
     let mode = initial_camera_mode(args.fly);
     let mut fly = initial_fly_camera(
@@ -2975,6 +3008,7 @@ fn run_windowed(args: &Args, loaded: LoadedMap) -> anyhow::Result<()> {
         cursor_grabbed: false,
         last_frame: Instant::now(),
         last_frame_dt: 0.0,
+        fx: loaded.fx,
         fatal: None,
     };
 
@@ -3027,19 +3061,28 @@ fn run() -> anyhow::Result<()> {
                 .map(PathBuf::from)
         });
 
+    if !args.particle_time.is_finite() || args.particle_time < 0.0 {
+        bail!(
+            "--particle-time must be finite and non-negative, got {}",
+            args.particle_time
+        );
+    }
+
     let map_path = resolve_map(content.as_deref(), &args.map).map_err(|e| anyhow::anyhow!(e))?;
-    let loaded = load_map(
+    let mut loaded = load_map(
         &map_path,
         content.as_deref(),
         args.no_textures,
         args.no_sky,
         args.no_fog,
+        args.no_particles,
+        args.no_sprites,
         args.stats,
     )?;
     let triangles = loaded.scene.triangle_count();
 
     if args.screenshot.is_some() {
-        run_screenshot(&args, &loaded, triangles)
+        run_screenshot(&args, &mut loaded, triangles)
     } else {
         run_windowed(&args, loaded)
     }
@@ -5019,8 +5062,17 @@ mod tests {
         let path = resolve_map(Some(&content), "d1_trainstation_01")
             .expect("d1_trainstation_01 resolves under HL2_DIR");
         let started = Instant::now();
-        let loaded = load_map(&path, Some(&content), false, false, false, false)
-            .expect("trainstation loads with static props");
+        let loaded = load_map(
+            &path,
+            Some(&content),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect("trainstation loads with static props");
         println!(
             "props gated: {:?} in {:?}; scene {} triangles, {} chunks",
             loaded.prop_stats,
@@ -5225,8 +5277,17 @@ mod tests {
         let content = PathBuf::from(hl2_dir);
         let path = resolve_map(Some(&content), "d1_trainstation_01")
             .expect("d1_trainstation_01 resolves under HL2_DIR");
-        let loaded = load_map(&path, Some(&content), false, false, false, false)
-            .expect("trainstation loads");
+        let loaded = load_map(
+            &path,
+            Some(&content),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect("trainstation loads");
         let sky = loaded.scene.sky.as_ref().expect("trainstation has a sky");
         let faces = sky.faces.iter().filter(|face| face.is_some()).count();
         println!(
@@ -5289,8 +5350,17 @@ mod tests {
         let content = PathBuf::from(hl2_dir);
         let path =
             resolve_map(Some(&content), "d2_coast_01").expect("d2_coast_01 resolves under HL2_DIR");
-        let loaded = load_map(&path, Some(&content), true, false, false, false)
-            .expect("coast loads with prop collision");
+        let loaded = load_map(
+            &path,
+            Some(&content),
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect("coast loads with prop collision");
         let collision = &loaded.collision;
         println!(
             "coast prop collision: spawned {} props, {} prop OBBs, {} prop triangles, \
@@ -5563,6 +5633,85 @@ mod tests {
         );
     }
 
+    /// HL2_DIR-gated (W4 particles + sprite cards): real maps produce live
+    /// PCF systems / legacy emitters / env_sprite cards, simulate
+    /// deterministically and yield renderable sprite-card draws.
+    #[test]
+    fn hl2_particle_systems_sprites_and_deterministic_simulation() {
+        let Some(hl2_dir) = std::env::var_os("HL2_DIR") else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let content = PathBuf::from(hl2_dir);
+        let db = AssetDb::open(&content).expect("content db opens under HL2_DIR");
+
+        // d3_c17_12 has 21 active env_fire entities mapped onto fire_01.pcf
+        // systems; d1_trainstation_01 contributes env_sprite + env_steam.
+        let fire_path =
+            resolve_map(Some(&content), "d3_c17_12").expect("d3_c17_12 resolves under HL2_DIR");
+        let fire_bytes = std::fs::read(&fire_path).expect("read d3_c17_12");
+        let mut fire_fx = world_fx::WorldFx::load(Some(&db), &fire_bytes, false, false, false);
+        let fire_stats = fire_fx.stats();
+        assert!(fire_stats.pcf_files >= 9, "PCFs loaded: {fire_stats:?}");
+        assert!(fire_stats.particle_defs >= 200, "defs: {fire_stats:?}");
+        assert!(
+            fire_stats.particle_systems >= 10,
+            "active env_fire systems: {fire_stats:?}"
+        );
+        assert!(fire_stats.material_count > 0, "materials: {fire_stats:?}");
+        fire_fx.advance_to(2.0);
+        let (materials, draws) = fire_fx.frame(Vec3::ZERO);
+        assert!(!materials.is_empty());
+        assert!(
+            draws.len() >= 50,
+            "active fires should emit many sprite-card draws, got {}",
+            draws.len()
+        );
+        let sample: Vec<(u32, [f32; 3], f32)> = draws
+            .iter()
+            .take(32)
+            .map(|d| (d.material, d.pos, d.alpha))
+            .collect();
+        let positions: Vec<[f32; 3]> = draws.iter().map(|d| d.pos).collect();
+        // Determinism: same content + same time seed reproduces the frame.
+        let mut fire_fx2 = world_fx::WorldFx::load(Some(&db), &fire_bytes, false, false, false);
+        fire_fx2.advance_to(2.0);
+        let (_, draws2) = fire_fx2.frame(Vec3::ZERO);
+        let sample2: Vec<(u32, [f32; 3], f32)> = draws2
+            .iter()
+            .take(32)
+            .map(|d| (d.material, d.pos, d.alpha))
+            .collect();
+        assert_eq!(sample, sample2, "fixed step/seed must be deterministic");
+        // Advancing further moves the fire particles.
+        fire_fx.advance_to(2.5);
+        let (_, later) = fire_fx.frame(Vec3::ZERO);
+        let moved = later
+            .iter()
+            .zip(positions.iter())
+            .any(|(a, b)| (a.pos[0] - b[0]).abs() + (a.pos[2] - b[2]).abs() > 0.5);
+        assert!(moved, "particles should move as simulation time advances");
+
+        // --no-particles disables systems/emitters but keeps sprites.
+        let station_path = resolve_map(Some(&content), "d1_trainstation_01")
+            .expect("d1_trainstation_01 resolves under HL2_DIR");
+        let station_bytes = std::fs::read(&station_path).expect("read d1_trainstation_01");
+        let station_fx = world_fx::WorldFx::load(Some(&db), &station_bytes, false, false, false);
+        let stats = station_fx.stats();
+        assert!(stats.sprites > 0, "env_sprite entities spawned: {stats:?}");
+        assert!(
+            stats.simple_emitters > 0,
+            "env_steam entities spawned: {stats:?}"
+        );
+        let no_particles = world_fx::WorldFx::load(Some(&db), &station_bytes, true, false, false);
+        let stats = no_particles.stats();
+        assert_eq!(stats.particle_systems, 0);
+        assert_eq!(stats.simple_emitters, 0);
+        assert!(stats.sprites > 0);
+        let no_sprites = world_fx::WorldFx::load(Some(&db), &station_bytes, false, true, false);
+        assert_eq!(no_sprites.stats().sprites, 0);
+    }
+
     /// HL2_DIR-gated (M7 + sprite-alpha follow-up): `d2_coast_01`
     /// resolves its sky, has water chunks, and every
     /// `detail/detailsprites` sprite chunk kept its world-set
@@ -5576,8 +5725,17 @@ mod tests {
         let content = PathBuf::from(hl2_dir);
         let path =
             resolve_map(Some(&content), "d2_coast_01").expect("d2_coast_01 resolves under HL2_DIR");
-        let loaded =
-            load_map(&path, Some(&content), false, false, false, false).expect("coast loads");
+        let loaded = load_map(
+            &path,
+            Some(&content),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect("coast loads");
         let sky = loaded.scene.sky.as_ref().expect("coast has a sky");
         let faces = sky.faces.iter().filter(|face| face.is_some()).count();
         let water_chunks = loaded
@@ -5669,8 +5827,17 @@ mod tests {
         let content = PathBuf::from(hl2_dir);
         let path = resolve_map(Some(&content), "d1_trainstation_01")
             .expect("d1_trainstation_01 resolves under HL2_DIR");
-        let loaded = load_map(&path, Some(&content), false, false, false, false)
-            .expect("trainstation loads with cubemaps");
+        let loaded = load_map(
+            &path,
+            Some(&content),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect("trainstation loads with cubemaps");
 
         // Cubemap catalog: every sample resolved from the pakfile.
         assert_eq!(loaded.scene.cubemap_samples.len(), 79);

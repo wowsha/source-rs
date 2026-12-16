@@ -576,6 +576,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-particles"
+version = "0.1.0"
+dependencies = [
+ "asset-kv",
+ "engine-core",
+ "glam",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "engine-player"
 version = "0.1.0"
 dependencies = [
@@ -592,6 +602,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "engine-core",
+ "engine-particles",
  "glam",
  "pollster",
  "thiserror 2.0.21",
@@ -1972,11 +1983,13 @@ dependencies = [
  "anyhow",
  "asset-bsp",
  "asset-mdl",
+ "asset-vmt",
  "asset-vpk",
  "asset-vtf",
  "clap",
  "engine-assets",
  "engine-core",
+ "engine-particles",
  "engine-player",
  "engine-render",
  "engine-world",
