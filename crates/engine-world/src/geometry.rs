@@ -1528,6 +1528,7 @@ fn emit_detail_sprites(
             vertex_light: Vec::new(),
             translucent: false,
             surface: SurfaceKind::Sprite,
+            ..Default::default()
         });
         let base = u32::try_from(chunk.positions.len()).map_err(|_| {
             geometry_error("detail sprite chunk exceeds u32 vertex indices".to_string())
@@ -1904,6 +1905,7 @@ fn emit_overlays(
                 vertex_light: Vec::new(),
                 translucent: true,
                 surface: SurfaceKind::Opaque,
+                ..Default::default()
             });
             let Ok(base) = u32::try_from(chunk.positions.len()) else {
                 continue;
@@ -2253,6 +2255,7 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
                 vertex_light: Vec::new(),
                 translucent: false,
                 surface,
+                ..Default::default()
             });
         debug_assert_eq!(chunk.surface, surface);
         let base = u32::try_from(chunk.positions.len()).map_err(|_| {
