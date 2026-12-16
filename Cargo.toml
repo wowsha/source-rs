@@ -14,6 +14,7 @@ members = [
     "crates/engine-render",
     "crates/engine-assets",
     "crates/engine-player",
+    "crates/engine-ui",
     "crates/app",
     "xtask",
 ]
@@ -37,6 +38,7 @@ engine-world = { path = "crates/engine-world" }
 engine-particles = { path = "crates/engine-particles" }
 engine-assets = { path = "crates/engine-assets" }
 engine-player = { path = "crates/engine-player" }
+engine-ui = { path = "crates/engine-ui" }
 engine-render = { path = "crates/engine-render" }
 
 wgpu = "31"
