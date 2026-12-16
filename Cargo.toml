@@ -8,7 +8,10 @@ members = [
     "crates/asset-vtf",
     "crates/asset-vmt",
     "crates/asset-mdl",
+    "crates/asset-ain",
     "crates/testkit",
+    "crates/engine-entities",
+    "crates/engine-ai",
     "crates/engine-world",
     "crates/engine-particles",
     "crates/engine-render",
@@ -35,6 +38,9 @@ asset-bsp = { path = "crates/asset-bsp" }
 asset-vtf = { path = "crates/asset-vtf" }
 asset-vmt = { path = "crates/asset-vmt" }
 asset-mdl = { path = "crates/asset-mdl" }
+asset-ain = { path = "crates/asset-ain" }
+engine-entities = { path = "crates/engine-entities" }
+engine-ai = { path = "crates/engine-ai" }
 engine-world = { path = "crates/engine-world" }
 engine-particles = { path = "crates/engine-particles" }
 engine-assets = { path = "crates/engine-assets" }

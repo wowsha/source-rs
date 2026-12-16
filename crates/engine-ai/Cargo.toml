@@ -1,0 +1,18 @@
+[package]
+name = "engine-ai"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+engine-entities.workspace = true
+asset-ain.workspace = true
+glam.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+engine-world.workspace = true
+asset-bsp.workspace = true
+asset-vpk.workspace = true

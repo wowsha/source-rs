@@ -45,6 +45,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
 mod combat;
+mod gameplay;
 mod ui_host;
 mod world_fx;
 
@@ -71,6 +72,12 @@ const MAX_SPAWN_NUDGES: u32 = 8;
 const FEET_HULL_STANDING: Hull = Hull {
     mins: Vec3::new(-16.0, -16.0, 0.0),
     maxs: Vec3::new(16.0, 16.0, 72.0),
+};
+
+/// Ducked feet-origin hull matching `engine_player`'s ducked height.
+const FEET_HULL_DUCKED: Hull = Hull {
+    mins: Vec3::new(-16.0, -16.0, 0.0),
+    maxs: Vec3::new(16.0, 16.0, 36.0),
 };
 
 #[derive(Debug, Parser)]
@@ -200,6 +207,11 @@ struct Args {
     /// (no window is opened).
     #[arg(long, value_name = "N", default_value_t = 0)]
     benchmark_frames: u32,
+
+    /// Disable the gameplay entity/trigger/mover/NPC runtime (map logic and
+    /// NPC rendering); useful for regression screenshots of the static map.
+    #[arg(long)]
+    no_entities: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -2643,14 +2655,13 @@ struct LoadedMap {
     /// M8 P38 chunk culling descriptors (parallel to `scene.chunks`);
     /// `None` when `--no-cull` was requested.
     cull: Option<SceneCull>,
+    /// Gameplay entity/AI runtime (absent with `--no-entities` or on init error).
+    gameplay: Option<gameplay::Gameplay>,
 }
 
-/// Load a map and (unless `no_textures`) wire real materials onto its
-/// chunks from `content` — shared by the windowed and `--screenshot`
-/// paths, so both report and render identically. With no usable content
-/// database the scene stays flat and every material counts as missing
-/// (a warning is printed) rather than failing the load.
-#[allow(clippy::too_many_arguments)]
+/// Load a map with gameplay entities enabled (companion for tests/tools that
+/// use the original 8-argument signature).
+#[allow(dead_code, clippy::too_many_arguments)]
 fn load_map(
     path: &Path,
     content: Option<&Path>,
@@ -2661,6 +2672,38 @@ fn load_map(
     no_sprites: bool,
     detailed_stats: bool,
     enable_cull: bool,
+) -> anyhow::Result<LoadedMap> {
+    load_map_with_entities(
+        path,
+        content,
+        no_textures,
+        no_sky,
+        no_fog,
+        no_particles,
+        no_sprites,
+        detailed_stats,
+        enable_cull,
+        false,
+    )
+}
+
+/// Load a map and (unless `no_textures`) wire real materials onto its
+/// chunks from `content` — shared by the windowed and `--screenshot`
+/// paths, so both report and render identically. With no usable content
+/// database the scene stays flat and every material counts as missing
+/// (a warning is printed) rather than failing the load.
+#[allow(clippy::too_many_arguments)]
+fn load_map_with_entities(
+    path: &Path,
+    content: Option<&Path>,
+    no_textures: bool,
+    no_sky: bool,
+    no_fog: bool,
+    no_particles: bool,
+    no_sprites: bool,
+    detailed_stats: bool,
+    enable_cull: bool,
+    no_entities: bool,
 ) -> anyhow::Result<LoadedMap> {
     let load_start = Instant::now();
     let bytes =
@@ -2846,6 +2889,27 @@ fn load_map(
             cull.chunks.len().saturating_sub(with_clusters),
         );
     }
+    // Gameplay slice: entity runtime + map logic + NPCs (absent with
+    // `--no-entities`; init failures degrade gracefully to the static viewer).
+    let gameplay = if no_entities {
+        eprintln!("[gameplay] disabled (--no-entities)");
+        None
+    } else {
+        let map_name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown");
+        match gameplay::Gameplay::new(&bytes, db.as_ref(), map_name) {
+            Ok(gameplay) => Some(gameplay),
+            Err(e) => {
+                eprintln!(
+                    "warning: failed to initialise gameplay entities for {} ({e}); continuing without entities",
+                    path.display()
+                );
+                None
+            }
+        }
+    };
     let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
     match process_peak_memory_mb() {
         Some(mb) => eprintln!("load complete: {load_ms:.1}ms, peak memory {mb:.1} MB"),
@@ -2861,6 +2925,7 @@ fn load_map(
         prop_stats,
         fx,
         cull,
+        gameplay,
     })
 }
 
@@ -2992,16 +3057,31 @@ fn run_screenshot(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyh
         &mut cull_stats,
     );
     let visible = cull_enabled.then_some(visible_mask.as_slice());
-    let rgba = renderer
-        .render_rgba_with_particles_culled(
+    let model_frame = loaded
+        .gameplay
+        .as_mut()
+        .map(|gameplay| gameplay.dynamic_frame());
+    let rgba = match model_frame.as_ref() {
+        Some(model_frame) => renderer.render_rgba_with_particles_and_models_culled_ui(
+            &scene,
+            &camera,
+            args.width,
+            args.height,
+            &particle_frame,
+            model_frame,
+            visible,
+            None,
+        ),
+        None => renderer.render_rgba_with_particles_culled(
             &scene,
             &camera,
             args.width,
             args.height,
             &particle_frame,
             visible,
-        )
-        .map_err(|e| anyhow::anyhow!("headless render failed: {e}"))?;
+        ),
+    }
+    .map_err(|e| anyhow::anyhow!("headless render failed: {e}"))?;
     let frame_stats = renderer.frame_stats();
     eprintln!(
         "{}",
@@ -3145,6 +3225,7 @@ struct LoadConfig {
     no_sky: bool,
     no_fog: bool,
     no_cull: bool,
+    no_entities: bool,
     detailed_stats: bool,
     particle_time: f32,
 }
@@ -3194,6 +3275,8 @@ struct App {
     fx: world_fx::WorldFx,
     /// Weapons / vitals / HUD snapshot (app combat module).
     combat: combat::AppCombat,
+    /// Gameplay entity/AI runtime (absent with `--no-entities`).
+    gameplay: Option<gameplay::Gameplay>,
     fatal: Option<String>,
     // ---- UI integration (menu / console / HUD) ----
     ui: ui_host::UiHost,
@@ -3227,6 +3310,31 @@ struct App {
     perf_frame_ms_max: f64,
     perf_app_ms_sum: f64,
     perf_cpu_start: Option<f64>,
+}
+
+/// Player view for gameplay triggers/AI from the walk-mode controller.
+fn gameplay_player_from_controller(player: &PlayerController) -> gameplay::PlayerView {
+    gameplay::PlayerView {
+        position: player.state.position,
+        velocity: player.state.velocity,
+        eye: player.state.eye_position(),
+        hull: if player.state.ducked {
+            FEET_HULL_DUCKED
+        } else {
+            FEET_HULL_STANDING
+        },
+    }
+}
+
+/// Player view for gameplay triggers/AI from the free-fly camera.
+fn gameplay_player_from_fly(fly: &FlyCamera) -> gameplay::PlayerView {
+    let position = fly.eye - Vec3::Z * EYE_HEIGHT;
+    gameplay::PlayerView {
+        position,
+        velocity: Vec3::ZERO,
+        eye: fly.eye,
+        hull: FEET_HULL_STANDING,
+    }
 }
 
 impl App {
@@ -3413,12 +3521,25 @@ impl App {
                     || self.held.contains(&KeyCode::ShiftRight);
                 let speed = FLY_SPEED_UNITS_PER_SEC * if shift { 3.0 } else { 1.0 };
                 self.fly.move_by(forward, right, up, speed, dt);
+                // Gameplay still advances on the fixed 120 Hz step in fly mode
+                // so triggers/NPCs stay deterministic while flying.
+                let steps = self.stepper.consume(dt_secs);
+                for _ in 0..steps {
+                    if let Some(gameplay) = self.gameplay.as_mut() {
+                        let view = gameplay_player_from_fly(&self.fly);
+                        gameplay.step(STEP_DT, view, &self.collision);
+                    }
+                }
             }
             CameraMode::Walk => {
                 let input = walk_input(&self.held);
                 let steps = self.stepper.consume(dt_secs);
                 for _ in 0..steps {
                     self.player.step(&input, STEP_DT, &self.collision);
+                    if let Some(gameplay) = self.gameplay.as_mut() {
+                        let view = gameplay_player_from_controller(&self.player);
+                        gameplay.step(STEP_DT, view, &self.collision);
+                    }
                 }
             }
         }
@@ -3492,7 +3613,7 @@ impl App {
     /// `map`), replacing the live scene, collision, FX and spawn state.
     fn load_runtime_map(&mut self, name: &str) -> Result<(), String> {
         let path = resolve_map(self.load_cfg.content.as_deref(), name)?;
-        let loaded = load_map(
+        let loaded = load_map_with_entities(
             &path,
             self.load_cfg.content.as_deref(),
             self.load_cfg.no_textures,
@@ -3502,6 +3623,7 @@ impl App {
             !self.ui.settings.sprites,
             self.load_cfg.detailed_stats,
             !self.load_cfg.no_cull,
+            self.load_cfg.no_entities,
         )
         .map_err(|e| format!("failed to load map `{name}`: {e:#}"))?;
         let map_label = path
@@ -3558,6 +3680,7 @@ impl App {
         self.visible_mask.clear();
         self.last_cull = CullFrameStats::default();
         self.bump_scene_epoch();
+        self.gameplay = loaded.gameplay;
         self.combat
             .set_spawn(player.state.position, player.pitch, player.yaw);
         self.combat.clear_inputs();
@@ -3600,7 +3723,7 @@ impl App {
                     continue;
                 }
             };
-            match load_map(
+            match load_map_with_entities(
                 &path,
                 content.as_deref(),
                 self.load_cfg.no_textures,
@@ -3610,6 +3733,7 @@ impl App {
                 !self.ui.settings.sprites,
                 false,
                 !self.load_cfg.no_cull,
+                true,
             ) {
                 Ok(mut loaded) => {
                     loaded.fx.advance_to(self.load_cfg.particle_time);
@@ -3623,6 +3747,7 @@ impl App {
                     self.visible_mask.clear();
                     self.last_cull = CullFrameStats::default();
                     self.bump_scene_epoch();
+                    self.gameplay = loaded.gameplay;
                     self.stepper.reset();
                     self.held.clear();
                     let (cycle_names, cycle_index) = if idx < names.len() {
@@ -3935,6 +4060,16 @@ impl ApplicationHandler for App {
                                         self.player.pitch
                                     );
                                     tracing::info!("{}", self.combat.log_line());
+                                    if let Some(gameplay) = &self.gameplay {
+                                        eprintln!("{}", gameplay.snapshot_line());
+                                    }
+                                    return;
+                                }
+                                // F4 dumps entity movers / NPCs / recent events.
+                                KeyCode::F4 => {
+                                    if let Some(gameplay) = &self.gameplay {
+                                        eprintln!("{}", gameplay.dump_entities());
+                                    }
                                     return;
                                 }
                                 // F3 toggles walk <-> fly without restarting.
@@ -4174,14 +4309,28 @@ impl ApplicationHandler for App {
                 };
                 let (materials, draws) = self.fx.frame(camera.eye);
                 let particle_frame = engine_render::particles::ParticleFrame { materials, draws };
+                let model_frame = self
+                    .gameplay
+                    .as_mut()
+                    .map(|gameplay| gameplay.dynamic_frame());
                 let visible = cull_enabled.then_some(self.visible_mask.as_slice());
-                let render_result = renderer.render_with_ui_culled(
-                    &self.scene,
-                    &camera,
-                    &particle_frame,
-                    Some(&ui_draw),
-                    visible,
-                );
+                let render_result = match model_frame.as_ref() {
+                    Some(model_frame) => renderer.render_with_ui_culled_models(
+                        &self.scene,
+                        &camera,
+                        &particle_frame,
+                        model_frame,
+                        Some(&ui_draw),
+                        visible,
+                    ),
+                    None => renderer.render_with_ui_culled(
+                        &self.scene,
+                        &camera,
+                        &particle_frame,
+                        Some(&ui_draw),
+                        visible,
+                    ),
+                };
                 let draws_stats = renderer.frame_stats();
                 let rendered_at = Instant::now();
                 match render_result {
@@ -4283,7 +4432,7 @@ fn run_windowed(
     let mut combat = combat::AppCombat::new(weapon_catalog, args.give_all, args.god);
     combat.set_spawn(player.state.position, player.pitch, player.yaw);
     eprintln!(
-        "camera mode: {} (F3 toggles walk/fly); controls: WASD move, Space jump/up, Ctrl crouch/down, Shift sprint/fast, Alt walk (walk mode), mouse look, F1 grab, Esc pause menu, ` / F10 console; combat (walk, grab): LMB fire, RMB alt-fire, R reload, 1-4 weapons, Q last weapon, wheel cycle, F2 status; god={}",
+        "camera mode: {} (F3 toggles walk/fly); controls: WASD move, Space jump/up, Ctrl crouch/down, Shift sprint/fast, Alt walk (walk mode), mouse look, F1 grab, Esc pause menu, ` / F10 console; combat (walk, grab): LMB fire, RMB alt-fire, R reload, 1-4 weapons, Q last weapon, wheel cycle, F2 status, F4 entity/NPC dump; god={}",
         mode.label(),
         args.god
     );
@@ -4385,6 +4534,7 @@ fn run_windowed(
         last_frame_dt: 0.0,
         fx: loaded.fx,
         combat,
+        gameplay: loaded.gameplay,
         fatal: None,
         ui,
         in_main_menu,
@@ -4394,6 +4544,7 @@ fn run_windowed(
             no_sky: args.no_sky,
             no_fog: args.no_fog,
             no_cull: args.no_cull,
+            no_entities: args.no_entities,
             detailed_stats: args.stats,
             particle_time: args.particle_time,
         },
@@ -4590,7 +4741,7 @@ fn run() -> anyhow::Result<()> {
                     continue;
                 }
             };
-            match load_map(
+            match load_map_with_entities(
                 &path,
                 content.as_deref(),
                 args.no_textures,
@@ -4600,6 +4751,7 @@ fn run() -> anyhow::Result<()> {
                 args.no_sprites,
                 args.stats,
                 !args.no_cull,
+                true,
             ) {
                 Ok(map) => {
                     eprintln!("menu background: {name} ({})", path.display());
@@ -4642,7 +4794,7 @@ fn run() -> anyhow::Result<()> {
 
     let map_name = args.map.as_deref().unwrap_or("");
     let map_path = resolve_map(content.as_deref(), map_name).map_err(|e| anyhow::anyhow!(e))?;
-    let mut loaded = load_map(
+    let mut loaded = load_map_with_entities(
         &map_path,
         content.as_deref(),
         args.no_textures,
@@ -4652,6 +4804,7 @@ fn run() -> anyhow::Result<()> {
         args.no_sprites,
         args.stats,
         !args.no_cull,
+        args.no_entities,
     )?;
     let triangles = loaded.scene.triangle_count();
 

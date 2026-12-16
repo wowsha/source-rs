@@ -46,9 +46,12 @@ use engine_core::scene::{
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 
+mod dynamic;
 mod material_fx;
 pub mod particles;
 mod sky3d;
+
+pub use dynamic::{DynamicModel, DynamicModelFrame, DynamicModelInstance, DynamicModelMesh};
 
 use material_fx::{
     MaterialFxUniform, UploadedCubemap, chunk_vertex_normal, fx_digest, make_cubemap_sampler,
@@ -705,6 +708,9 @@ pub struct Renderer {
     particles: particles::ParticleRenderer,
     /// 2D UI overlay pass (optional per frame, see `render_rgba_with_ui`).
     ui: engine_ui::UiRenderer,
+    /// Dynamic model pass (NPCs / movable meshes); separate from the static
+    /// scene cache.
+    dynamic: dynamic::DynamicModelRenderer,
     lightmap_scale: f32,
     lighting_mode: LightingMode,
     /// `min(adapter, device)` limit for texture dimensions, so a request is
@@ -3056,6 +3062,7 @@ fn encode_scene(
     pipelines: &BuiltPipelines,
     cache: &SceneCache,
     particles: &particles::ParticleRenderer,
+    dynamic: &dynamic::DynamicModelRenderer,
     color_texture: &wgpu::Texture,
     color_view: &wgpu::TextureView,
     depth_texture: &wgpu::Texture,
@@ -3159,6 +3166,16 @@ fn encode_scene(
             visible,
         );
     }
+
+    // Dynamic models (NPCs / movable meshes): opaque, depth-tested and
+    // depth-writing against the static world, before water/translucent.
+    dynamic::encode_dynamic_pass(
+        encoder,
+        color_view,
+        depth_view,
+        &uniforms.bind_group,
+        dynamic,
+    );
 
     // Scene-colour/depth copy for water refraction. Skipped when the
     // scene has no water (the common case) so translucent-only and
@@ -3513,6 +3530,7 @@ impl Renderer {
         let cache = SceneCache::new(&device, &queue, &sky3d_params_layout);
         let particles = particles::ParticleRenderer::new(&device, COLOR_FORMAT, &uniform_layout);
         let ui = engine_ui::UiRenderer::new(&device, &queue, COLOR_FORMAT);
+        let dynamic = dynamic::DynamicModelRenderer::new(&device, COLOR_FORMAT, &uniform_layout);
 
         Ok(Self {
             instance,
@@ -3526,6 +3544,7 @@ impl Renderer {
             cache,
             particles,
             ui,
+            dynamic,
             lightmap_scale: DEFAULT_LIGHTMAP_SCALE,
             lighting_mode: DEFAULT_LIGHTING_MODE,
             max_texture_dimension_2d,
@@ -3601,6 +3620,15 @@ impl Renderer {
         self.last_frame_stats
     }
 
+    /// Number of dynamic model instances submitted in the last frame.
+    pub fn dynamic_instance_count(&self) -> usize {
+        self.dynamic.instance_count()
+    }
+
+    /// Number of dynamic model draw batches submitted in the last frame.
+    pub fn dynamic_batch_count(&self) -> usize {
+        self.dynamic.batch_count()
+    }
     /// Rebuild the upload cache (textures, pages, bind groups and
     /// per-chunk geometry) iff `scene`'s signature changed.
     fn ensure_scene_cache(&mut self, scene: &RenderScene) {
@@ -3670,7 +3698,16 @@ impl Renderer {
         height: u32,
         particle_frame: &particles::ParticleFrame<'_>,
     ) -> Result<Vec<u8>, RenderError> {
-        self.render_rgba_with_particles_culled(scene, camera, width, height, particle_frame, None)
+        self.render_rgba_with_particles_and_models_culled_ui(
+            scene,
+            camera,
+            width,
+            height,
+            particle_frame,
+            &DynamicModelFrame::default(),
+            None,
+            None,
+        )
     }
 
     /// [`Self::render_rgba_with_particles`] with an optional per-chunk
@@ -3686,12 +3723,13 @@ impl Renderer {
         particle_frame: &particles::ParticleFrame<'_>,
         visible: Option<&[bool]>,
     ) -> Result<Vec<u8>, RenderError> {
-        self.render_rgba_with_particles_culled_ui(
+        self.render_rgba_with_particles_and_models_culled_ui(
             scene,
             camera,
             width,
             height,
             particle_frame,
+            &DynamicModelFrame::default(),
             visible,
             None,
         )
@@ -3710,19 +3748,43 @@ impl Renderer {
         particle_frame: &particles::ParticleFrame<'_>,
         ui: Option<&engine_ui::DrawList>,
     ) -> Result<Vec<u8>, RenderError> {
-        self.render_rgba_with_particles_culled_ui(
+        self.render_rgba_with_particles_and_models_culled_ui(
             scene,
             camera,
             width,
             height,
             particle_frame,
+            &DynamicModelFrame::default(),
             None,
             ui,
         )
     }
 
-    /// Headless render with both a per-chunk visibility mask and an
-    /// optional 2D UI overlay composited last.
+    /// Render `scene` plus dynamic particles and dynamic models (NPCs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_rgba_with_particles_and_models(
+        &mut self,
+        scene: &RenderScene,
+        camera: &Camera,
+        width: u32,
+        height: u32,
+        particle_frame: &particles::ParticleFrame<'_>,
+        model_frame: &DynamicModelFrame<'_>,
+    ) -> Result<Vec<u8>, RenderError> {
+        self.render_rgba_with_particles_and_models_culled_ui(
+            scene,
+            camera,
+            width,
+            height,
+            particle_frame,
+            model_frame,
+            None,
+            None,
+        )
+    }
+
+    /// Headless render with a per-chunk visibility mask and optional 2D UI
+    /// overlay composited last.
     #[allow(clippy::too_many_arguments)]
     pub fn render_rgba_with_particles_culled_ui(
         &mut self,
@@ -3731,6 +3793,32 @@ impl Renderer {
         width: u32,
         height: u32,
         particle_frame: &particles::ParticleFrame<'_>,
+        visible: Option<&[bool]>,
+        ui: Option<&engine_ui::DrawList>,
+    ) -> Result<Vec<u8>, RenderError> {
+        self.render_rgba_with_particles_and_models_culled_ui(
+            scene,
+            camera,
+            width,
+            height,
+            particle_frame,
+            &DynamicModelFrame::default(),
+            visible,
+            ui,
+        )
+    }
+
+    /// Headless render with dynamic models, optional visibility mask and
+    /// optional 2D UI overlay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_rgba_with_particles_and_models_culled_ui(
+        &mut self,
+        scene: &RenderScene,
+        camera: &Camera,
+        width: u32,
+        height: u32,
+        particle_frame: &particles::ParticleFrame<'_>,
+        model_frame: &DynamicModelFrame<'_>,
         visible: Option<&[bool]>,
         ui: Option<&engine_ui::DrawList>,
     ) -> Result<Vec<u8>, RenderError> {
@@ -3789,6 +3877,7 @@ impl Renderer {
             let queue = self.queue.clone();
             self.particles
                 .prepare_frame(&device, &queue, particle_frame, camera);
+            self.dynamic.prepare_frame(&device, &queue, model_frame);
         }
 
         // M7b scene copies exist only for visible water chunks (the
@@ -3852,6 +3941,7 @@ impl Renderer {
                 built_pipelines,
                 &self.cache,
                 &self.particles,
+                &self.dynamic,
                 &color_texture,
                 &color_view,
                 &depth_texture,
@@ -4063,6 +4153,8 @@ impl Renderer {
                 let queue = self.queue.clone();
                 self.particles
                     .prepare_frame(&device, &queue, particle_frame, camera);
+                self.dynamic
+                    .prepare_frame(&device, &queue, &DynamicModelFrame::default());
             }
             let mut encoder = self
                 .device
@@ -4092,6 +4184,7 @@ impl Renderer {
                     built_pipelines,
                     &self.cache,
                     &self.particles,
+                    &self.dynamic,
                     &color_texture,
                     &color_view,
                     &depth_texture,
@@ -4202,6 +4295,8 @@ pub struct WindowRenderer {
     particles: particles::ParticleRenderer,
     /// 2D UI overlay pass (optional per frame, see `render_with_ui`).
     ui: engine_ui::UiRenderer,
+    /// Dynamic model pass (NPCs / movable meshes).
+    dynamic: dynamic::DynamicModelRenderer,
     lightmap_scale: f32,
     lighting_mode: LightingMode,
     config: wgpu::SurfaceConfiguration,
@@ -4319,6 +4414,7 @@ impl WindowRenderer {
         let cache = SceneCache::new(&device, &queue, &sky3d_params_layout);
         let particles = particles::ParticleRenderer::new(&device, format, &uniform_layout);
         let ui = engine_ui::UiRenderer::new(&device, &queue, format);
+        let dynamic = dynamic::DynamicModelRenderer::new(&device, format, &uniform_layout);
         let depth_texture = make_depth_texture(&device, width, height);
 
         Ok(Self {
@@ -4334,6 +4430,7 @@ impl WindowRenderer {
             cache,
             particles,
             ui,
+            dynamic,
             lightmap_scale: DEFAULT_LIGHTMAP_SCALE,
             lighting_mode: DEFAULT_LIGHTING_MODE,
             config,
@@ -4566,6 +4663,7 @@ impl WindowRenderer {
             scene,
             camera,
             &particles::ParticleFrame::default(),
+            &DynamicModelFrame::default(),
             None,
             None,
         )
@@ -4579,7 +4677,14 @@ impl WindowRenderer {
         camera: &Camera,
         particle_frame: &particles::ParticleFrame<'_>,
     ) -> Result<(), RenderError> {
-        self.render_inner(scene, camera, particle_frame, None, None)
+        self.render_inner(
+            scene,
+            camera,
+            particle_frame,
+            &DynamicModelFrame::default(),
+            None,
+            None,
+        )
     }
 
     /// Render `scene` plus particles and an optional 2D UI overlay
@@ -4592,7 +4697,25 @@ impl WindowRenderer {
         particle_frame: &particles::ParticleFrame<'_>,
         ui: Option<&engine_ui::DrawList>,
     ) -> Result<(), RenderError> {
-        self.render_inner(scene, camera, particle_frame, ui, None)
+        self.render_inner(
+            scene,
+            camera,
+            particle_frame,
+            &DynamicModelFrame::default(),
+            ui,
+            None,
+        )
+    }
+
+    /// Render `scene` plus dynamic particles and dynamic models (NPCs).
+    pub fn render_with_particles_and_models(
+        &mut self,
+        scene: &RenderScene,
+        camera: &Camera,
+        particle_frame: &particles::ParticleFrame<'_>,
+        model_frame: &DynamicModelFrame<'_>,
+    ) -> Result<(), RenderError> {
+        self.render_inner(scene, camera, particle_frame, model_frame, None, None)
     }
 
     /// [`Self::render_with_particles`] with an optional per-chunk
@@ -4606,7 +4729,14 @@ impl WindowRenderer {
         particle_frame: &particles::ParticleFrame<'_>,
         visible: Option<&[bool]>,
     ) -> Result<(), RenderError> {
-        self.render_inner(scene, camera, particle_frame, None, visible)
+        self.render_inner(
+            scene,
+            camera,
+            particle_frame,
+            &DynamicModelFrame::default(),
+            None,
+            visible,
+        )
     }
 
     /// Render with both a 2D UI overlay and a per-chunk visibility mask.
@@ -4619,7 +4749,28 @@ impl WindowRenderer {
         ui: Option<&engine_ui::DrawList>,
         visible: Option<&[bool]>,
     ) -> Result<(), RenderError> {
-        self.render_inner(scene, camera, particle_frame, ui, visible)
+        self.render_inner(
+            scene,
+            camera,
+            particle_frame,
+            &DynamicModelFrame::default(),
+            ui,
+            visible,
+        )
+    }
+
+    /// Render with UI overlay, per-chunk visibility mask and dynamic models.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_ui_culled_models(
+        &mut self,
+        scene: &RenderScene,
+        camera: &Camera,
+        particle_frame: &particles::ParticleFrame<'_>,
+        model_frame: &DynamicModelFrame<'_>,
+        ui: Option<&engine_ui::DrawList>,
+        visible: Option<&[bool]>,
+    ) -> Result<(), RenderError> {
+        self.render_inner(scene, camera, particle_frame, model_frame, ui, visible)
     }
 
     fn render_inner(
@@ -4627,6 +4778,7 @@ impl WindowRenderer {
         scene: &RenderScene,
         camera: &Camera,
         particle_frame: &particles::ParticleFrame<'_>,
+        model_frame: &DynamicModelFrame<'_>,
         ui: Option<&engine_ui::DrawList>,
         visible: Option<&[bool]>,
     ) -> Result<(), RenderError> {
@@ -4705,6 +4857,7 @@ impl WindowRenderer {
             let queue = self.queue.clone();
             self.particles
                 .prepare_frame(&device, &queue, particle_frame, camera);
+            self.dynamic.prepare_frame(&device, &queue, model_frame);
         }
 
         let has_water = scene
@@ -4754,6 +4907,7 @@ impl WindowRenderer {
                 built_pipelines,
                 &self.cache,
                 &self.particles,
+                &self.dynamic,
                 &frame.texture,
                 &color_view,
                 self.depth_texture
@@ -9439,5 +9593,67 @@ mod tests {
             .expect("mutated render");
         assert!(center(&second)[1] > 180);
         assert_eq!(renderer.cache_rebuilds(), 2);
+    }
+
+    #[test]
+    fn dynamic_model_pass_draws_instanced_mesh_and_hides_when_empty() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let models = vec![DynamicModel {
+            key: "test-red-quad".to_string(),
+            revision: 1,
+            meshes: vec![DynamicModelMesh {
+                material: "test".to_string(),
+                positions: vec![
+                    [0.0, -0.5, -0.5],
+                    [0.0, 0.5, -0.5],
+                    [0.0, 0.5, 0.5],
+                    [0.0, -0.5, 0.5],
+                ],
+                normals: vec![[-1.0, 0.0, 0.0]; 4],
+                uv: vec![[0.0, 0.0]; 4],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                texture: None,
+                color: [1.0, 0.0, 0.0],
+            }],
+        }];
+        let instances = vec![DynamicModelInstance {
+            model: 0,
+            transform: glam::Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+            tint: [1.0, 1.0, 1.0],
+        }];
+        let model_frame = DynamicModelFrame {
+            models: &models,
+            instances: &instances,
+        };
+        let image = renderer
+            .render_rgba_with_particles_and_models(
+                &RenderScene::default(),
+                &camera,
+                SIZE,
+                SIZE,
+                &particles::ParticleFrame::default(),
+                &model_frame,
+            )
+            .expect("dynamic model render");
+        assert_eq!(renderer.dynamic_instance_count(), 1);
+        assert_eq!(renderer.dynamic_batch_count(), 1);
+        let px = center(&image);
+        assert!(
+            px[0] > 120 && px[1] < 70 && px[2] < 70,
+            "expected red dynamic quad at centre, got {px:?}"
+        );
+        // An empty dynamic frame clears the instance buffer.
+        let image = renderer
+            .render_rgba(&RenderScene::default(), &camera, SIZE, SIZE)
+            .expect("plain render");
+        assert_eq!(renderer.dynamic_instance_count(), 0);
+        let px = center(&image);
+        assert!(
+            !(px[0] > 120 && px[1] < 70 && px[2] < 70),
+            "dynamic model must not persist into an empty frame: {px:?}"
+        );
     }
 }
