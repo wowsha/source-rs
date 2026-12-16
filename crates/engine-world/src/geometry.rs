@@ -245,6 +245,7 @@ use glam::{Mat4, Vec3};
 use crate::WorldError;
 use crate::lightmap::{self, LightmapAtlas};
 use crate::transform::entity_transform;
+use crate::visibility::{ChunkCull, SceneCull, VisibilityWorld};
 
 /// Counts from one [`build_scene_with_stats`] run.
 ///
@@ -460,6 +461,85 @@ impl From<SurfaceKind> for ChunkSurface {
             SurfaceKind::Opaque => ChunkSurface::Opaque,
             SurfaceKind::Water => ChunkSurface::Water,
             SurfaceKind::Sprite => ChunkSurface::Sprite,
+        }
+    }
+}
+
+/// Chunk-map key: `(material, lightmap_page, surface, has_blend)` plus,
+/// in culling mode, the spatial cell (`1024u` grid, floor-divided) the
+/// face's world-space centroid falls in. Non-culling builds use
+/// `cell = None`, preserving the historical chunk grouping exactly.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ChunkKey {
+    material: String,
+    lightmap_page: Option<u32>,
+    surface: ChunkSurface,
+    has_blend: bool,
+    cell: Option<[i32; 3]>,
+}
+
+/// World builder spatial cell edge for culling chunks (Hammer units,
+/// `docs/WORLD.md` §3.4 / `docs/RENDERER.md`).
+pub const CULL_CELL_SIZE: f32 = 1024.0;
+
+/// Spatial cell of one face after the same world transform used to emit
+/// its positions (sky-box origin subtraction / brush-model transform).
+fn emitted_cull_cell(
+    points: &[[f32; 3]],
+    transform: Option<Mat4>,
+    sky_origin: Option<[f32; 3]>,
+) -> [i32; 3] {
+    let mut sum = [0.0f64; 3];
+    let mut count = 0usize;
+    for p in points {
+        let world = match (transform, sky_origin) {
+            (Some(mat), _) => mat.transform_point3(Vec3::from_array(*p)).to_array(),
+            (None, Some(origin)) => [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]],
+            (None, None) => *p,
+        };
+        if world.iter().all(|c| c.is_finite()) {
+            for axis in 0..3 {
+                sum[axis] += f64::from(world[axis]);
+            }
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return [0, 0, 0];
+    }
+    let cell = |axis: usize| -> i32 {
+        (sum[axis] / count as f64 / f64::from(CULL_CELL_SIZE)).floor() as i32
+    };
+    [cell(0), cell(1), cell(2)]
+}
+
+/// Merge one face's PVS cluster set into a chunk accumulator.
+#[derive(Debug, Clone, Default)]
+struct FaceCullMeta {
+    clusters: Vec<u16>,
+    always_visible: bool,
+}
+
+impl FaceCullMeta {
+    fn merge(&mut self, clusters: Option<&[u16]>) {
+        match clusters {
+            Some(list) if !list.is_empty() => {
+                for &cluster in list {
+                    if !self.clusters.contains(&cluster) {
+                        self.clusters.push(cluster);
+                    }
+                }
+            }
+            _ => self.always_visible = true,
+        }
+    }
+
+    fn build(self, positions: &[[f32; 3]]) -> ChunkCull {
+        let cull = ChunkCull::from_positions(positions);
+        if self.always_visible || self.clusters.is_empty() {
+            cull.always_visible_pvs()
+        } else {
+            cull.with_clusters(self.clusters)
         }
     }
 }
@@ -2090,6 +2170,36 @@ pub fn build_scene_with_stats_and_style_intensities(
     data: &[u8],
     style_intensities: &lightmap::StyleIntensities,
 ) -> Result<(RenderScene, WorldStats), WorldError> {
+    let (scene, stats, _) = build_scene_impl(data, style_intensities, false)?;
+    Ok((scene, stats))
+}
+
+/// Culling-enabled variant of [`build_scene_with_stats`] (M8 P38).
+///
+/// World face chunks are split by a [`CULL_CELL_SIZE`] spatial grid cell
+/// (on top of the regular `(material, lightmap_page, surface, blend)`
+/// split) so each chunk has a tight AABB and a compact cluster union
+/// derived from `LEAFFACES`. Returns a [`SceneCull`] whose `chunks`
+/// vector is parallel to `scene.chunks`; the app appends metadata for
+/// the prop chunks it spawns afterwards. Non-culling callers keep the
+/// exact historical chunking.
+pub fn build_scene_with_culling(
+    data: &[u8],
+) -> Result<(RenderScene, WorldStats, SceneCull), WorldError> {
+    let (scene, stats, cull) =
+        build_scene_impl(data, &lightmap::default_style_intensities(), true)?;
+    Ok((
+        scene,
+        stats,
+        cull.expect("build_scene_impl(true) returns culling"),
+    ))
+}
+
+fn build_scene_impl(
+    data: &[u8],
+    style_intensities: &lightmap::StyleIntensities,
+    split_for_culling: bool,
+) -> Result<(RenderScene, WorldStats, Option<SceneCull>), WorldError> {
     let bsp = BspFile::parse(data)?;
     let vertices = bsp.vertices()?;
     let edges = bsp.edges()?;
@@ -2103,6 +2213,14 @@ pub fn build_scene_with_stats_and_style_intensities(
     let disp_infos = bsp.disp_infos()?;
     let disp_verts = bsp.disp_verts()?;
     let disp_tris = bsp.disp_tris()?;
+    // Culling metadata (M8): per-face cluster unions from LEAFFACES +
+    // BSP lump-4 PVS. Only built in the culling variant; the historical
+    // builder path leaves these empty.
+    let visibility = split_for_culling.then(|| VisibilityWorld::from_bsp(&bsp));
+    let face_clusters: Vec<Option<Vec<u16>>> = visibility
+        .as_ref()
+        .map(|vis| vis.face_clusters(faces.len(), bsp.leaf_faces().unwrap_or(&[])))
+        .unwrap_or_default();
     // Resolve every texinfo through texdata -> name once, up front.
     // Unresolvable chains fall back per-texinfo (see module docs)
     // rather than failing here.
@@ -2157,14 +2275,14 @@ pub fn build_scene_with_stats_and_style_intensities(
     // displacement faces — whose chunks carry per-vertex Paint
     // Alpha weights parallel to positions — out of flat-face
     // chunks, whose `blend` stays empty.
-    let mut chunks: BTreeMap<(String, Option<u32>, ChunkSurface, bool), MeshChunk> =
-        BTreeMap::new();
+    let mut chunks: BTreeMap<ChunkKey, MeshChunk> = BTreeMap::new();
     // 3D skybox chunks live in the same key space but a separate map:
     // their positions are translated into skybox space (-sky_camera
     // origin) before emission, so they can never merge with main-world
     // chunks even if they share a material/lightmap page.
-    let mut sky_chunks: BTreeMap<(String, Option<u32>, ChunkSurface, bool), MeshChunk> =
-        BTreeMap::new();
+    let mut sky_chunks: BTreeMap<ChunkKey, MeshChunk> = BTreeMap::new();
+    // Per-face-chunk PVS cluster accumulator (culling build only).
+    let mut chunk_meta: BTreeMap<ChunkKey, FaceCullMeta> = BTreeMap::new();
     // Packed lightmap rect per emitted face, for detail-sprite
     // tint sampling at their placement points (below).
     let mut face_rects: std::collections::HashMap<usize, lightmap::PackedRect> =
@@ -2398,31 +2516,43 @@ pub fn build_scene_with_stats_and_style_intensities(
         let surface = face_surface_kind(resolved, &material, is_water_brush);
         let has_blend = disp_grid.is_some();
         let is_sky_face = !is_brush && sky_face_set.contains(&face_index);
+        let sky_origin = is_sky_face.then(|| sky_camera.map_or([0.0; 3], |camera| camera.origin));
+        let emit_positions_pre: &[[f32; 3]] = match &disp_grid {
+            Some(grid) => &grid.positions,
+            None => &polygon,
+        };
+        let cell = (split_for_culling && !is_sky_face)
+            .then(|| emitted_cull_cell(emit_positions_pre, transform, sky_origin));
+        let key = ChunkKey {
+            material: material.clone(),
+            lightmap_page,
+            surface: surface.into(),
+            has_blend,
+            cell,
+        };
         let side_chunks = if is_sky_face {
             &mut sky_chunks
         } else {
             &mut chunks
         };
-        let chunk = side_chunks
-            .entry((material.clone(), lightmap_page, surface.into(), has_blend))
-            .or_insert_with(|| MeshChunk {
-                positions: Vec::new(),
-                uv: Vec::new(),
-                indices: Vec::new(),
-                color: color_for_material(&material),
-                material: Some(material),
-                texture: None,
-                lm_uv: Vec::new(),
-                lightmap_page,
-                alpha_test: None,
-                blend: Vec::new(),
-                texture2: None,
-                tint: None,
-                vertex_light: Vec::new(),
-                translucent: false,
-                surface,
-                ..Default::default()
-            });
+        let chunk = side_chunks.entry(key.clone()).or_insert_with(|| MeshChunk {
+            positions: Vec::new(),
+            uv: Vec::new(),
+            indices: Vec::new(),
+            color: color_for_material(&material),
+            material: Some(material),
+            texture: None,
+            lm_uv: Vec::new(),
+            lightmap_page,
+            alpha_test: None,
+            blend: Vec::new(),
+            texture2: None,
+            tint: None,
+            vertex_light: Vec::new(),
+            translucent: false,
+            surface,
+            ..Default::default()
+        });
         debug_assert_eq!(chunk.surface, surface);
         let base = u32::try_from(chunk.positions.len()).map_err(|_| {
             geometry_error(format!(
@@ -2502,6 +2632,18 @@ pub fn build_scene_with_stats_and_style_intensities(
                 polygon.len() - 2
             }
         };
+        if split_for_culling && !is_sky_face {
+            let entry = chunk_meta.entry(key).or_default();
+            if is_brush {
+                entry.merge(None);
+            } else {
+                entry.merge(
+                    face_clusters
+                        .get(face_index)
+                        .and_then(|clusters| clusters.as_deref()),
+                );
+            }
+        }
         debug_assert_eq!(chunk.uv.len(), chunk.positions.len());
         if is_sky_face {
             stats.sky_faces += 1;
@@ -2561,11 +2703,27 @@ pub fn build_scene_with_stats_and_style_intensities(
         sprite_chunks = emit_detail_sprites(&ctx, &detail_props, &material, &mut stats)?;
     }
 
-    let mut chunk_vec: Vec<MeshChunk> = chunks.into_values().collect();
+    // Pair every chunk with its culling metadata (when requested) before
+    // the final sort, so the parallel `SceneCull::chunks` vector stays
+    // aligned with `RenderScene::chunks`.
+    let mut entries: Vec<(MeshChunk, Option<ChunkCull>)> = Vec::new();
+    if split_for_culling {
+        for (key, chunk) in chunks {
+            let meta = chunk_meta.remove(&key).unwrap_or_default();
+            let meta = meta.build(&chunk.positions);
+            entries.push((chunk, Some(meta)));
+        }
+    } else {
+        entries.extend(chunks.into_values().map(|chunk| (chunk, None)));
+    }
     for chunk in &sprite_chunks {
         debug_assert_eq!(chunk.uv.len(), chunk.positions.len());
     }
-    chunk_vec.extend(sprite_chunks);
+    for chunk in sprite_chunks {
+        let meta = split_for_culling
+            .then(|| ChunkCull::from_positions(&chunk.positions).always_visible_pvs());
+        entries.push((chunk, meta));
+    }
     // Overlays (lump 45): translucent chunks after all faces, in
     // lump order. A malformed lump length is a typed Bsp error like
     // every other lump; per-overlay/per-face damage skips locally.
@@ -2580,19 +2738,31 @@ pub fn build_scene_with_stats_and_style_intensities(
         &sky_face_set,
         &mut stats,
     );
-    chunk_vec.extend(overlay_chunks);
+    for chunk in overlay_chunks {
+        let meta = split_for_culling
+            .then(|| ChunkCull::from_positions(&chunk.positions).always_visible_pvs());
+        entries.push((chunk, meta));
+    }
     // Re-establish the documented (material, page) chunk order with
     // the sprite/overlay chunks included. Tie-breaks keep it
     // deterministic: opaque before water, opaque before
     // translucent (stable sort alone would also preserve the
     // insertion order above).
-    chunk_vec.sort_by(|a, b| {
+    entries.sort_by(|(a, _), (b, _)| {
         a.material
             .cmp(&b.material)
             .then_with(|| a.lightmap_page.cmp(&b.lightmap_page))
             .then_with(|| ChunkSurface::from(a.surface).cmp(&ChunkSurface::from(b.surface)))
             .then_with(|| a.translucent.cmp(&b.translucent))
     });
+    let mut chunk_vec: Vec<MeshChunk> = Vec::with_capacity(entries.len());
+    let mut cull_chunks: Vec<ChunkCull> = Vec::with_capacity(entries.len());
+    for (chunk, meta) in entries {
+        chunk_vec.push(chunk);
+        if let Some(meta) = meta {
+            cull_chunks.push(meta);
+        }
+    }
     stats.materials = chunk_vec
         .iter()
         .filter_map(|c| c.material.as_deref())
@@ -2625,6 +2795,16 @@ pub fn build_scene_with_stats_and_style_intensities(
     // presence-only notes (color correction, light environments).
     let _ = note_color_correction(&entities);
     note_light_environments(&entities);
+    let cull = if split_for_culling {
+        let world = visibility.expect("culling build constructed the visibility world");
+        debug_assert_eq!(cull_chunks.len(), chunk_vec.len());
+        Some(SceneCull {
+            world,
+            chunks: cull_chunks,
+        })
+    } else {
+        None
+    };
     let scene = RenderScene {
         chunks: chunk_vec,
         lightmap_pages: pages,
@@ -2634,7 +2814,7 @@ pub fn build_scene_with_stats_and_style_intensities(
         tonemap: env_tonemap(&entities),
         ..Default::default()
     };
-    Ok((scene, stats))
+    Ok((scene, stats, cull))
 }
 
 #[cfg(test)]
@@ -3014,6 +3194,73 @@ mod tests {
         assert_eq!(scene2.chunks[0].positions, chunk.positions);
         assert_eq!(scene2.chunks[0].uv, chunk.uv);
         assert_eq!(scene2.chunks[0].indices, chunk.indices);
+    }
+
+    /// M8 P38: culling build splits world face chunks by 1024u spatial
+    /// cell and returns one metadata entry per chunk; the historical
+    /// build_scene_with_stats path keeps one merged material chunk.
+    #[test]
+    fn culling_build_splits_world_chunks_by_spatial_cell() {
+        let quad1 = [
+            [0.0f32, 0.0, 0.0],
+            [128.0, 0.0, 0.0],
+            [128.0, 128.0, 0.0],
+            [0.0, 128.0, 0.0],
+        ];
+        let quad2 = [
+            [2048.0f32, 0.0, 0.0],
+            [2176.0, 0.0, 0.0],
+            [2176.0, 128.0, 0.0],
+            [2048.0, 128.0, 0.0],
+        ];
+        let mut vertices = Vec::new();
+        vertices.extend_from_slice(&quad1);
+        vertices.extend_from_slice(&quad2);
+        let edges = [
+            [0u16, 0],
+            [0, 1],
+            [2, 1],
+            [2, 3],
+            [0, 3],
+            [4, 5],
+            [6, 5],
+            [6, 7],
+            [4, 7],
+        ];
+        let surfedges = [1, -2, 3, -4, 5, -6, 7, -8];
+        let bytes = make_bsp_lit(
+            &vertices,
+            &edges,
+            &surfedges,
+            &[face_record(0, 4, 0), face_record(4, 4, 0)],
+            &[(0, 2)],
+            &[texinfo_record(
+                [0.25, 0.0, 0.0, 0.0],
+                [0.0, 0.25, 0.0, 0.0],
+                0,
+                0,
+            )],
+            &[texdata_record(0, 64, 128)],
+            &["DEV/DEFAULT"],
+            &[],
+        );
+        let (merged, _) = build_scene_with_stats(&bytes).expect("merged build");
+        assert_eq!(merged.chunks.len(), 1, "legacy build merges same material");
+        let (split, stats, cull) = build_scene_with_culling(&bytes).expect("culling build");
+        assert_eq!(stats.triangles, 4);
+        assert_eq!(split.chunks.len(), 2, "two cells -> two chunks");
+        assert_eq!(cull.chunks.len(), split.chunks.len());
+        assert!(split.chunks.iter().all(|chunk| chunk.indices.len() == 6));
+        let mut bounds: Vec<[f32; 3]> = cull.chunks.iter().map(|c| c.bounds_min).collect();
+        bounds.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        assert!(bounds[0][0] < 1.0 && bounds[1][0] > 2047.0, "{bounds:?}");
+        // No BSP nodes/LEAFFACES in this synthetic map: faces get no
+        // cluster data and are conservatively always-PVS, frustum-tested.
+        assert!(
+            cull.chunks
+                .iter()
+                .all(|c| c.pv_always_visible && c.has_bounds)
+        );
     }
 
     #[test]

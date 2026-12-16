@@ -15,8 +15,33 @@ env:
   # ever (docs/RISKS.md R-12). There is nothing to download or upload.
 
 jobs:
+  verify:
+    name: verify (fmt, clippy, no-assets)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: No game content or screenshots tracked
+        run: |
+          allowed='^crates/testkit/fixtures/'
+          bad=$(git ls-files | grep -Ev "$allowed" | grep -Ei '\.(bsp|vpk|vtf|vmt|mdl|vvd|vtx|phy|vbsp|dem|gma|ppm|png|jpg|jpeg|bmp|tga|dds)$' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::Tracked game content or screenshot files are not allowed:"
+            echo "$bad"
+            exit 1
+          fi
+          echo "no game content or screenshots tracked"
+
   build:
     name: build (${{ matrix.os }})
+    needs: verify
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -67,6 +92,18 @@ jobs:
           Copy-Item "target/release/source-rs.exe" $dist
           Copy-Item "README.md", "LICENSE", "NOTICE" $dist
           Compress-Archive -Path "$dist/*" -DestinationPath "$name.zip"
+          # Release guard (docs/PACKAGING.md): exactly the four allowed files.
+          $check = Join-Path "dist" "verify-$name"
+          Expand-Archive -Path "$name.zip" -DestinationPath $check
+          $files = @(Get-ChildItem -Recurse -File $check | ForEach-Object { $_.Name } | Sort-Object)
+          $expected = @("LICENSE", "NOTICE", "README.md", "source-rs.exe")
+          if (Compare-Object $files $expected) {
+            throw "unexpected release archive contents: $($files -join ', ')"
+          }
+          if ($files | Where-Object { $_ -match '\.(bsp|vpk|vtf|vmt|mdl|vvd|vtx|phy|dem|ppm|png|jpg|jpeg|bmp|tga|dds)$' }) {
+            throw "game content or screenshot found in release archive"
+          }
+          Write-Host "release archive verified: $($files -join ', ')"
       - name: Package (Unix)
         if: runner.os != 'Windows'
         shell: bash
@@ -75,7 +112,21 @@ jobs:
           dist="dist/$name"
           mkdir -p "$dist"
           cp target/release/source-rs README.md LICENSE NOTICE "$dist/"
-          tar -czf "$name.tar.gz" -C "$dist" .
+          # Explicit member list: the archive has exactly four entries, no
+          # directory entry or stray files.
+          tar -czf "$name.tar.gz" -C "$dist" source-rs README.md LICENSE NOTICE
+          # Release guard (docs/PACKAGING.md): exactly the four allowed files.
+          entries=$(tar -tzf "$name.tar.gz" | sort | tr '\n' ' ')
+          expected="LICENSE NOTICE README.md source-rs "
+          if [ "$entries" != "$expected" ]; then
+            echo "::error::unexpected release archive contents: $entries"
+            exit 1
+          fi
+          if echo "$entries" | grep -Eiq '\.(bsp|vpk|vtf|vmt|mdl|vvd|vtx|phy|dem|ppm|png|jpg|jpeg|bmp|tga|dds)( |$)'; then
+            echo "::error::game content or screenshot found in release archive"
+            exit 1
+          fi
+          echo "release archive verified: $entries"
       - name: Upload archive
         uses: actions/upload-artifact@v4
         with:

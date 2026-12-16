@@ -27,6 +27,9 @@ pub const LUMP_ENTITIES: usize = 0;
 pub const LUMP_PLANES: usize = 1;
 pub const LUMP_TEXDATA: usize = 2;
 pub const LUMP_VERTEXES: usize = 3;
+/// Visibility lump (`dvis_t` header + per-cluster RLE PVS/PAS rows).
+/// `docs/FORMATS.md` §5; access via [`BspFile::visibility_lump`].
+pub const LUMP_VISIBILITY: usize = 4;
 pub const LUMP_NODES: usize = 5;
 pub const LUMP_TEXINFO: usize = 6;
 /// Per-leaf face lists (`LEAFFACES`, `u16` face index per entry;
@@ -1675,6 +1678,13 @@ impl<'a> BspFile<'a> {
         Ok(leaves)
     }
 
+    /// Visibility lump (lump 4): cluster count, PVS/PAS row offsets and
+    /// the RLE stream. Parsed once; invalid header counts/offsets are
+    /// typed errors.
+    pub fn visibility_lump(&self) -> Result<VisLump, BspError> {
+        VisLump::parse(self.lump_bytes(LUMP_VISIBILITY)?)
+    }
+
     /// World lights (lump 54 HDR preferred, else lump 15), normalised
     /// to owned [`DWorldLight`] records like [`BspFile::leaves`]: the
     /// lump version selects the stride (v0 = 88 bytes, v1 = 100 bytes
@@ -1842,6 +1852,208 @@ impl<'a> BspFile<'a> {
             Some(e) => Ok(Some(DetailPropLighting::parse(e.data, e.version)?)),
             None => Ok(None),
         }
+    }
+}
+
+/// Parsed visibility lump (lump 4, `dvis_t` + RLE stream; shipped layout
+/// verified in `docs/FORMATS.md` §5).
+///
+/// Header: `i32 num_clusters`, then `num_clusters` pairs of `i32`
+/// `(pvs_offset, pas_offset)` relative to the lump start. Each row is an
+/// RLE stream of `(num_clusters + 7) / 8` output bytes:
+/// - a non-zero byte emits that byte's 8 cluster bits (LSB = lower
+///   cluster id);
+/// - a zero byte is followed by a count byte `c` and emits `c` zero
+///   bytes (skipping `8 * c` clusters).
+///
+/// A row offset of 0 means "every cluster visible" (no stored row). The
+/// PAS (potentially audible set) offsets are kept for completeness; the
+/// renderer only consumes PVS rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisLump {
+    num_clusters: usize,
+    pvs_offsets: Vec<u32>,
+    pas_offsets: Vec<u32>,
+    data: Vec<u8>,
+}
+
+impl VisLump {
+    /// Parse the raw lump-4 bytes. Empty input yields an empty lump
+    /// (`num_clusters == 0`). Negative cluster counts, truncated headers,
+    /// out-of-range row offsets and malformed RLE rows are typed errors.
+    pub fn parse(bytes: &[u8]) -> Result<Self, BspError> {
+        let invalid = |message: String| BspError::InvalidLumpData {
+            lump: LUMP_VISIBILITY,
+            message,
+        };
+        if bytes.is_empty() {
+            return Ok(Self {
+                num_clusters: 0,
+                pvs_offsets: Vec::new(),
+                pas_offsets: Vec::new(),
+                data: Vec::new(),
+            });
+        }
+        if bytes.len() < 4 {
+            return Err(invalid(format!(
+                "visibility header truncated: {} bytes",
+                bytes.len()
+            )));
+        }
+        let raw_clusters = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let num_clusters = usize::try_from(raw_clusters)
+            .map_err(|_| invalid(format!("negative cluster count {raw_clusters}")))?;
+        let header_len = 4usize
+            .checked_add(
+                num_clusters
+                    .checked_mul(8)
+                    .ok_or_else(|| invalid("cluster table length overflows".to_string()))?,
+            )
+            .ok_or_else(|| invalid("cluster table length overflows".to_string()))?;
+        if bytes.len() < header_len {
+            return Err(invalid(format!(
+                "visibility header truncated: need {header_len} bytes for {num_clusters} clusters, have {}",
+                bytes.len()
+            )));
+        }
+        let mut pvs_offsets = Vec::with_capacity(num_clusters);
+        let mut pas_offsets = Vec::with_capacity(num_clusters);
+        for i in 0..num_clusters {
+            let base = 4 + i * 8;
+            let pvs = i32::from_le_bytes([
+                bytes[base],
+                bytes[base + 1],
+                bytes[base + 2],
+                bytes[base + 3],
+            ]);
+            let pas = i32::from_le_bytes([
+                bytes[base + 4],
+                bytes[base + 5],
+                bytes[base + 6],
+                bytes[base + 7],
+            ]);
+            if pvs < 0 || pas < 0 {
+                return Err(invalid(format!(
+                    "cluster {i} has negative row offset (pvs {pvs}, pas {pas})"
+                )));
+            }
+            pvs_offsets.push(pvs as u32);
+            pas_offsets.push(pas as u32);
+        }
+        let lump = Self {
+            num_clusters,
+            pvs_offsets,
+            pas_offsets,
+            data: bytes.to_vec(),
+        };
+        // Validate every stored row once, so `pvs_row` never surprises a
+        // render loop with corrupt offsets (offset 0 = all visible).
+        for cluster in 0..num_clusters {
+            let offset = lump.pvs_offsets[cluster] as usize;
+            if offset != 0 && offset >= bytes.len() {
+                return Err(invalid(format!(
+                    "cluster {cluster} pvs offset {offset} out of bounds ({} bytes)",
+                    bytes.len()
+                )));
+            }
+            // Validate decodability of non-zero rows (cheap: rows are small).
+            let _ = lump.decode_row(lump.pvs_offsets[cluster])?;
+        }
+        Ok(lump)
+    }
+
+    pub fn num_clusters(&self) -> usize {
+        self.num_clusters
+    }
+
+    pub fn pvs_offset(&self, cluster: usize) -> Option<u32> {
+        self.pvs_offsets.get(cluster).copied()
+    }
+
+    pub fn pas_offset(&self, cluster: usize) -> Option<u32> {
+        self.pas_offsets.get(cluster).copied()
+    }
+
+    /// True when `cluster`'s PVS row is the special offset-0 "all
+    /// clusters visible" marker.
+    pub fn pvs_all_visible(&self, cluster: usize) -> Option<bool> {
+        self.pvs_offsets.get(cluster).map(|&offset| offset == 0)
+    }
+
+    /// Row length in bytes (`ceil(num_clusters / 8)`).
+    pub fn row_bytes(&self) -> usize {
+        self.num_clusters.div_ceil(8)
+    }
+
+    /// Decode the PVS row for `cluster`: `Ok(None)` when the row is
+    /// "all clusters visible" (offset 0), otherwise `Ok(Some(bytes))`
+    /// with one bit per cluster, LSB-first, `row_bytes()` bytes long.
+    pub fn pvs_row(&self, cluster: usize) -> Result<Option<Vec<u8>>, BspError> {
+        let offset =
+            self.pvs_offsets
+                .get(cluster)
+                .copied()
+                .ok_or_else(|| BspError::InvalidLumpData {
+                    lump: LUMP_VISIBILITY,
+                    message: format!("cluster {cluster} out of range (max {})", self.num_clusters),
+                })?;
+        self.decode_row(offset)
+    }
+
+    /// Decode a raw PAS row (same RLE encoding as PVS).
+    pub fn pas_row(&self, cluster: usize) -> Result<Option<Vec<u8>>, BspError> {
+        let offset =
+            self.pas_offsets
+                .get(cluster)
+                .copied()
+                .ok_or_else(|| BspError::InvalidLumpData {
+                    lump: LUMP_VISIBILITY,
+                    message: format!("cluster {cluster} out of range (max {})", self.num_clusters),
+                })?;
+        self.decode_row(offset)
+    }
+
+    fn decode_row(&self, offset: u32) -> Result<Option<Vec<u8>>, BspError> {
+        let invalid = |message: String| BspError::InvalidLumpData {
+            lump: LUMP_VISIBILITY,
+            message,
+        };
+        if offset == 0 {
+            return Ok(None);
+        }
+        let row_bytes = self.row_bytes();
+        if row_bytes == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let mut out = Vec::with_capacity(row_bytes);
+        let mut pos = offset as usize;
+        while out.len() < row_bytes {
+            let Some(&b) = self.data.get(pos) else {
+                return Err(invalid(format!(
+                    "visibility row at offset {offset} truncated after {} of {row_bytes} bytes",
+                    out.len()
+                )));
+            };
+            pos += 1;
+            if b != 0 {
+                out.push(b);
+            } else {
+                let Some(&run) = self.data.get(pos) else {
+                    return Err(invalid(format!(
+                        "visibility row at offset {offset} truncated in zero run"
+                    )));
+                };
+                pos += 1;
+                if run == 0 {
+                    return Err(invalid(format!(
+                        "visibility row at offset {offset} has a zero-length zero run"
+                    )));
+                }
+                let remaining = row_bytes - out.len();
+                out.extend(std::iter::repeat_n(0u8, usize::from(run).min(remaining)));
+            }
+        }
+        Ok(Some(out))
     }
 }
 
@@ -5038,5 +5250,143 @@ mod tests {
                 assert_eq!(vpk_hdr, 0, "{map}: no HDR cubemaps in hl2_textures");
             }
         }
+    }
+
+    // ---------- visibility lump (lump 4) ----------
+
+    /// Synthetic VIS lump: 20 clusters, header 4 + 20*8 = 164 bytes.
+    /// cluster 0: offset 0 (all visible); cluster 1: RLE row at 164
+    /// = [0b00000101, 0, 1, 0b00000001] -> bytes [5, 0, 1];
+    /// cluster 2: same row offset 164; all others offset 0.
+    fn synthetic_vis_lump() -> Vec<u8> {
+        let clusters = 20usize;
+        let header_len = 4 + clusters * 8;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(clusters as i32).to_le_bytes());
+        for i in 0..clusters {
+            let pvs = if i == 1 || i == 2 {
+                header_len as i32
+            } else {
+                0
+            };
+            let pas = 0i32;
+            bytes.extend_from_slice(&pvs.to_le_bytes());
+            bytes.extend_from_slice(&pas.to_le_bytes());
+        }
+        assert_eq!(bytes.len(), header_len);
+        bytes.extend_from_slice(&[0b0000_0101, 0, 1, 0b0000_0001]);
+        bytes
+    }
+
+    #[test]
+    fn visibility_lump_decodes_rle_and_all_visible_rows() {
+        let raw = synthetic_vis_lump();
+        let vis = VisLump::parse(&raw).expect("synthetic vis parses");
+        assert_eq!(vis.num_clusters(), 20);
+        assert_eq!(vis.row_bytes(), 3);
+        assert_eq!(vis.pvs_all_visible(0), Some(true));
+        assert_eq!(vis.pvs_row(0).expect("cluster 0"), None);
+        // LSB-first: byte 5 = clusters 0 and 2; zero run of 1 byte skips
+        // clusters 8..15; byte 1 = cluster 16.
+        let row = vis.pvs_row(1).expect("cluster 1").expect("stored row");
+        assert_eq!(row, vec![0b0000_0101, 0, 0b0000_0001]);
+        assert_eq!(vis.pvs_row(2).expect("cluster 2"), Some(row.clone()));
+        assert_eq!(vis.pvs_row(19).expect("cluster 19"), None);
+        assert!(vis.pvs_row(20).is_err(), "out-of-range cluster is an error");
+
+        // Empty lump parses as zero clusters; malformed headers/offsets/
+        // RLE rows are typed errors, never panics.
+        let empty = VisLump::parse(&[]).expect("empty vis");
+        assert_eq!(empty.num_clusters(), 0);
+        assert!(VisLump::parse(&[1, 0]).is_err(), "short header");
+        assert!(
+            VisLump::parse(&(-1i32).to_le_bytes()).is_err(),
+            "negative cluster count"
+        );
+
+        // Stored offset pointing past the lump.
+        let mut bad_offset = raw.clone();
+        let base = 4 + 8;
+        bad_offset[base..base + 4].copy_from_slice(&9999i32.to_le_bytes());
+        assert!(matches!(
+            VisLump::parse(&bad_offset),
+            Err(BspError::InvalidLumpData {
+                lump: LUMP_VISIBILITY,
+                ..
+            })
+        ));
+
+        // Truncated RLE row (header_len is 164, row needs bytes 164..168).
+        let mut cut = raw[..166].to_vec();
+        cut[base..base + 4].copy_from_slice(&164i32.to_le_bytes());
+        assert!(VisLump::parse(&cut).is_err(), "truncated RLE row");
+
+        let mut zero_run = raw.clone();
+        let row_start = 164;
+        zero_run[row_start..].copy_from_slice(&[0, 0, 0, 0]);
+        assert!(VisLump::parse(&zero_run).is_err(), "zero-length run");
+
+        // Round-trip through a BSP container (`BspFile::visibility_lump`).
+        let file = assemble_versioned_lumps(&[(LUMP_VISIBILITY, 0, raw.clone())]);
+        let bsp = BspFile::parse(&file).expect("BSP with vis lump parses");
+        let vis = bsp.visibility_lump().expect("vis lump accessor");
+        assert_eq!(vis, VisLump::parse(&raw).expect("standalone parse"));
+    }
+
+    /// HL2_DIR-gated census: every shipped map's lump-4 visibility
+    /// header parses and every non-zero PVS row decodes cleanly (M8 P38).
+    #[test]
+    fn hl2_visibility_lump_census() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(&maps)
+            .expect("read maps dir")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("bsp"))
+            })
+            .collect();
+        paths.sort();
+        let mut parsed = 0usize;
+        let mut total_clusters = 0usize;
+        let mut total_rows = 0usize;
+        for path in &paths {
+            let bytes = std::fs::read(path).expect("read map");
+            if bytes.is_empty() {
+                continue;
+            }
+            let bsp = BspFile::parse(&bytes).expect("parse map");
+            let vis = bsp
+                .visibility_lump()
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert!(
+                vis.num_clusters() > 0,
+                "{}: expected clusters",
+                path.display()
+            );
+            // Decode every PVS row once (parse already validates them, this
+            // pins the row length contract on shipped content).
+            for cluster in 0..vis.num_clusters() {
+                if vis.pvs_all_visible(cluster) == Some(false) {
+                    let row = vis
+                        .pvs_row(cluster)
+                        .expect("stored row decodes")
+                        .expect("non-zero offset yields bits");
+                    assert_eq!(row.len(), vis.row_bytes());
+                    total_rows += 1;
+                }
+            }
+            total_clusters += vis.num_clusters();
+            parsed += 1;
+        }
+        eprintln!(
+            "visibility census: {parsed} maps, {total_clusters} clusters, {total_rows} stored rows decoded"
+        );
+        assert!(parsed >= 70, "expected shipped map set, parsed {parsed}");
+        assert!(total_rows > 0);
     }
 }

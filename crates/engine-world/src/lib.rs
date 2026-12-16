@@ -11,6 +11,7 @@ pub mod geometry;
 pub mod lighting;
 pub mod lightmap;
 pub mod transform;
+pub mod visibility;
 
 #[derive(Debug, Error)]
 pub enum WorldError {
@@ -22,11 +23,14 @@ pub enum WorldError {
 
 pub use collision::{CollisionStats, CollisionWorld};
 pub use geometry::{
-    WorldStats, build_scene, build_scene_with_stats, build_scene_with_stats_and_style_intensities,
-    build_scene_with_style_intensities,
+    WorldStats, build_scene, build_scene_with_culling, build_scene_with_stats,
+    build_scene_with_stats_and_style_intensities, build_scene_with_style_intensities,
 };
 pub use lightmap::{
     LIGHTMAP_PADDING, LIGHTMAP_PAGE_SIZE, MAX_LIGHTSTYLES, RGBM_SCALE, StyleIntensities,
     default_style_intensities,
 };
 pub use transform::{entity_angle_matrix, entity_transform};
+pub use visibility::{
+    ChunkCull, CullFrameStats, Frustum, PvsView, SceneCull, VisibilityWorld, parse_visibility,
+};

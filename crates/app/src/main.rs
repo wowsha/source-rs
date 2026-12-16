@@ -33,9 +33,9 @@ use engine_core::scene::{
     RenderScene, SurfaceKind, TextureData,
 };
 use engine_player::{MoveInput, PlayerController};
-use engine_render::{Renderer, WindowRenderer};
-use engine_world::CollisionWorld;
+use engine_render::{FrameStats, Renderer, WindowRenderer};
 use engine_world::collision::CollisionSource;
+use engine_world::{ChunkCull, CollisionWorld, CullFrameStats, SceneCull};
 use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -161,6 +161,207 @@ struct Args {
     /// the always-printed resolution counts line.
     #[arg(long)]
     stats: bool,
+
+    /// Maximum rendered frames per second while focused (0 = uncapped;
+    /// vsync/FIFO still applies). Unfocused, occluded or minimized
+    /// windows pause rendering entirely. Alias: `--max-fps`.
+    #[arg(
+        long = "fps-cap",
+        visible_alias = "max-fps",
+        value_name = "FPS",
+        default_value_t = 60
+    )]
+    fps_cap: u32,
+
+    /// Disable PVS + frustum chunk culling (A/B screenshot comparison /
+    /// debugging); default is culling enabled.
+    #[arg(long)]
+    no_cull: bool,
+
+    /// Headless benchmark: render N frames at --width x --height after
+    /// loading, print frame-time/fps + draw/cull statistics, and exit
+    /// (no window is opened).
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    benchmark_frames: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Process resource helpers (M8: load time / peak memory / CPU stats)
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+mod win_proc {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    impl FileTime {
+        fn to_u64(&self) -> u64 {
+            (u64::from(self.high) << 32) | u64::from(self.low)
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetProcessTimes(
+            process: *mut c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+    }
+
+    #[link(name = "psapi")]
+    unsafe extern "system" {
+        fn GetProcessMemoryInfo(
+            process: *mut c_void,
+            counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    pub fn cpu_seconds() -> Option<f64> {
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        // SAFETY: all pointers are valid for the duration of the call;
+        // GetCurrentProcess returns the pseudo-handle -1.
+        let ok = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        Some((kernel.to_u64() + user.to_u64()) as f64 * 1e-7)
+    }
+
+    pub fn peak_memory_mb() -> Option<f64> {
+        let mut counters = ProcessMemoryCounters {
+            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: counters is a valid PROCESS_MEMORY_COUNTERS with cb set.
+        let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+        if ok == 0 {
+            return None;
+        }
+        Some(counters.peak_working_set_size as f64 / (1024.0 * 1024.0))
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod win_proc {
+    pub fn cpu_seconds() -> Option<f64> {
+        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+        // Fields after the final ')' are indexed from field 3 (state).
+        let rest = stat.rsplit_once(')')?.1;
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let utime: u64 = fields.get(11)?.parse().ok()?;
+        let stime: u64 = fields.get(12)?.parse().ok()?;
+        Some((utime + stime) as f64 / 100.0)
+    }
+
+    pub fn peak_memory_mb() -> Option<f64> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                let kb: f64 = rest.trim().trim_end_matches("kB").trim().parse().ok()?;
+                return Some(kb / 1024.0);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+mod win_proc {
+    pub fn cpu_seconds() -> Option<f64> {
+        None
+    }
+
+    pub fn peak_memory_mb() -> Option<f64> {
+        None
+    }
+}
+
+fn process_cpu_seconds() -> Option<f64> {
+    win_proc::cpu_seconds()
+}
+
+fn process_peak_memory_mb() -> Option<f64> {
+    win_proc::peak_memory_mb()
+}
+
+/// Frame-rate cap / pacing helper (M8 desktop-friendly resource use).
+///
+/// `fps_cap == 0` means uncapped (still throttled by FIFO vsync and by
+/// the event loop; the app still pauses when unfocused). A non-zero cap
+/// paces redraw requests on a monotonically increasing deadline; a slow
+/// frame resets the deadline to `now` instead of accumulating a burst.
+#[derive(Debug, Clone)]
+struct FramePacer {
+    interval: Option<Duration>,
+    next_deadline: Instant,
+}
+
+impl FramePacer {
+    fn new(fps_cap: u32, now: Instant) -> Self {
+        Self {
+            interval: (fps_cap > 0).then(|| Duration::from_secs_f64(1.0 / f64::from(fps_cap))),
+            next_deadline: now,
+        }
+    }
+
+    fn reset(&mut self, now: Instant) {
+        self.next_deadline = now;
+    }
+
+    fn deadline(&self) -> Instant {
+        self.next_deadline
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        now >= self.next_deadline
+    }
+
+    fn frame_rendered(&mut self, now: Instant) {
+        self.next_deadline = match self.interval {
+            Some(interval) => {
+                let candidate = self.next_deadline + interval;
+                if candidate <= now { now } else { candidate }
+            }
+            None => now,
+        };
+    }
 }
 
 fn parse_f32s(s: &str, count: usize, what: &str) -> Result<Vec<f32>, String> {
@@ -2049,7 +2250,24 @@ where
 {
     spawn_static_props_with_sun(scene, collision, prps, load_model, lighting, None)
 }
+#[cfg(test)]
 fn spawn_static_props_with_sun<F, T>(
+    scene: &mut RenderScene,
+    collision: Option<&mut CollisionWorld>,
+    prps: &asset_bsp::StaticProps,
+    load_model: F,
+    lighting: T,
+    sun: Option<([f32; 3], [f32; 3])>,
+) -> PropStats
+where
+    F: FnMut(&str) -> Option<Vec<asset_mdl::ModelMesh>>,
+    T: Fn(&asset_bsp::StaticProp) -> ([f32; 3], Option<engine_world::lighting::AmbientCube>),
+{
+    spawn_static_props_with_sun_impl(scene, collision, prps, load_model, lighting, sun, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_static_props_with_sun_impl<F, T>(
     scene: &mut RenderScene,
     mut collision: Option<&mut CollisionWorld>,
     prps: &asset_bsp::StaticProps,
@@ -2060,6 +2278,7 @@ fn spawn_static_props_with_sun<F, T>(
     // vertex's normal (normal·sun / half-Lambert) instead of baking an
     // orientation-independent term into the prop's ambient tint.
     _sun: Option<([f32; 3], [f32; 3])>,
+    mut cull: Option<&mut SceneCull>,
 ) -> PropStats
 where
     F: FnMut(&str) -> Option<Vec<asset_mdl::ModelMesh>>,
@@ -2139,6 +2358,12 @@ where
         } else {
             prop.origin
         };
+        // M8 P38: PVS cluster union from the prop's prps leaf list;
+        // missing/unusable leaf data falls back to always-visible-PVS
+        // (frustum culling still applies to every prop chunk).
+        let prop_clusters = cull
+            .as_ref()
+            .and_then(|cull| cull.world.clusters_for_leaves(prop.leaves(&prps.leaves)));
         let rotation3 = glam::Mat3::from_mat4(rotation);
         for mesh in meshes {
             let positions: Vec<[f32; 3]> = mesh
@@ -2177,6 +2402,15 @@ where
                 "prop vertex_light must stay parallel to positions"
             );
             stats.triangles += mesh.indices.len() / 3;
+            let cull_meta = cull.is_some().then(|| {
+                let cull_chunk = ChunkCull::from_positions(&positions);
+                match &prop_clusters {
+                    Some(clusters) if !clusters.is_empty() => {
+                        cull_chunk.with_clusters(clusters.clone())
+                    }
+                    _ => cull_chunk.always_visible_pvs(),
+                }
+            });
             scene.chunks.push(MeshChunk {
                 positions,
                 uv: mesh.uv.clone(),
@@ -2201,6 +2435,9 @@ where
                 vertex_lit: false,
                 lighting_origin: Some(light_origin),
             });
+            if let (Some(cull), Some(meta)) = (cull.as_deref_mut(), cull_meta) {
+                cull.chunks.push(meta);
+            }
         }
         stats.spawned += 1;
     }
@@ -2217,6 +2454,26 @@ fn spawn_static_props(
     bytes: &[u8],
     db: Option<&AssetDb>,
 ) -> PropStats {
+    spawn_static_props_impl(scene, collision, bytes, db, None)
+}
+
+fn spawn_static_props_culled(
+    scene: &mut RenderScene,
+    collision: Option<&mut CollisionWorld>,
+    bytes: &[u8],
+    db: Option<&AssetDb>,
+    cull: &mut SceneCull,
+) -> PropStats {
+    spawn_static_props_impl(scene, collision, bytes, db, Some(cull))
+}
+
+fn spawn_static_props_impl(
+    scene: &mut RenderScene,
+    collision: Option<&mut CollisionWorld>,
+    bytes: &[u8],
+    db: Option<&AssetDb>,
+    cull: Option<&mut SceneCull>,
+) -> PropStats {
     let bsp = match BspFile::parse(bytes) {
         Ok(bsp) => bsp,
         Err(e) => {
@@ -2232,7 +2489,7 @@ fn spawn_static_props(
             return PropStats::default();
         }
     };
-    spawn_static_props_with_sun(
+    spawn_static_props_with_sun_impl(
         scene,
         collision,
         &prps,
@@ -2251,6 +2508,7 @@ fn spawn_static_props(
             )
         },
         scene.sun.map(|s| (s.direction, s.color)),
+        cull,
     )
 }
 
@@ -2365,6 +2623,9 @@ struct LoadedMap {
     material_stats: MaterialStats,
     prop_stats: PropStats,
     fx: world_fx::WorldFx,
+    /// M8 P38 chunk culling descriptors (parallel to `scene.chunks`);
+    /// `None` when `--no-cull` was requested.
+    cull: Option<SceneCull>,
 }
 
 /// Load a map and (unless `no_textures`) wire real materials onto its
@@ -2382,6 +2643,7 @@ fn load_map(
     no_particles: bool,
     no_sprites: bool,
     detailed_stats: bool,
+    enable_cull: bool,
 ) -> anyhow::Result<LoadedMap> {
     let load_start = Instant::now();
     let bytes =
@@ -2391,8 +2653,15 @@ fn load_map(
     }
     let version = BspFile::parse(&bytes).map(|bsp| bsp.version).unwrap_or(0);
     let start = Instant::now();
-    let (mut scene, stats) = engine_world::build_scene_with_stats(&bytes)
-        .with_context(|| format!("failed to build geometry from {}", path.display()))?;
+    let (mut scene, stats, mut cull) = if enable_cull {
+        let (scene, stats, cull) = engine_world::build_scene_with_culling(&bytes)
+            .with_context(|| format!("failed to build geometry from {}", path.display()))?;
+        (scene, stats, Some(cull))
+    } else {
+        let (scene, stats) = engine_world::build_scene_with_stats(&bytes)
+            .with_context(|| format!("failed to build geometry from {}", path.display()))?;
+        (scene, stats, None)
+    };
     let elapsed = start.elapsed();
 
     // Open the content database once: it serves prop model bytes below
@@ -2458,7 +2727,11 @@ fn load_map(
     // the collision world (tagged with the prop instance index).
     let world_chunks = scene.chunks.len();
     let props_start = Instant::now();
-    let prop_stats = spawn_static_props(&mut scene, Some(&mut collision), &bytes, db.as_ref());
+    let prop_stats = if let Some(cull) = cull.as_mut() {
+        spawn_static_props_culled(&mut scene, Some(&mut collision), &bytes, db.as_ref(), cull)
+    } else {
+        spawn_static_props(&mut scene, Some(&mut collision), &bytes, db.as_ref())
+    };
     eprintln!("{}", prop_stats.log_line(props_start.elapsed()));
 
     // Build the spatial grids once, now that terrain and every
@@ -2528,6 +2801,40 @@ fn load_map(
     let fx = world_fx::WorldFx::load(db.as_ref(), &bytes, no_particles, no_sprites, no_textures);
     eprintln!("{}", fx.log_line(no_particles, no_sprites, no_textures));
 
+    let cull_mismatch = cull
+        .as_ref()
+        .is_some_and(|cull| cull.chunks.len() != scene.chunks.len());
+    if cull_mismatch {
+        let described = cull.as_ref().map_or(0, |cull| cull.chunks.len());
+        eprintln!(
+            "warning: culling metadata length {described} != scene chunks {}; disabling culling",
+            scene.chunks.len()
+        );
+        cull = None;
+    }
+    if let Some(cull) = &cull {
+        let pvs = if cull.world.pvs_available() {
+            format!("{} clusters", cull.world.cluster_count())
+        } else {
+            "unavailable (fallback: all visible)".to_string()
+        };
+        let with_clusters = cull
+            .chunks
+            .iter()
+            .filter(|chunk| !chunk.pv_always_visible)
+            .count();
+        eprintln!(
+            "visibility: PVS {pvs}; {} chunks ({with_clusters} PVS-linked, {} always-PVS, frustum-tested)",
+            cull.chunks.len(),
+            cull.chunks.len().saturating_sub(with_clusters),
+        );
+    }
+    let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
+    match process_peak_memory_mb() {
+        Some(mb) => eprintln!("load complete: {load_ms:.1}ms, peak memory {mb:.1} MB"),
+        None => eprintln!("load complete: {load_ms:.1}ms (peak memory unavailable on this OS)"),
+    }
+
     Ok(LoadedMap {
         path: path.to_path_buf(),
         bytes,
@@ -2536,6 +2843,7 @@ fn load_map(
         material_stats,
         prop_stats,
         fx,
+        cull,
     })
 }
 
@@ -2543,14 +2851,10 @@ fn load_map(
 // Screenshot mode
 // ---------------------------------------------------------------------------
 
-fn run_screenshot(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyhow::Result<()> {
-    let out = args
-        .screenshot
-        .as_ref()
-        .expect("caller checked screenshot is set");
+/// Resolve the screenshot/benchmark camera exactly like the windowed path
+/// (walk spawn or `--fly` camera => deterministic eye/angles).
+fn resolve_view_camera(args: &Args, loaded: &LoadedMap) -> (CameraMode, Camera) {
     let aspect = args.width as f32 / args.height as f32;
-    // Same spawn/eye as the windowed path for the chosen mode, so a
-    // screenshot is comparable with what walk (or --fly) shows live.
     let mode = initial_camera_mode(args.fly);
     let camera = match mode {
         CameraMode::Fly => initial_fly_camera(
@@ -2574,7 +2878,10 @@ fn run_screenshot(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyh
             player_camera(&player_from_spawn(&spawn), args.fov, aspect)
         }
     };
+    (mode, camera)
+}
 
+fn prepare_headless_renderer(args: &Args) -> anyhow::Result<Renderer> {
     let mut renderer = Renderer::new_headless()
         .map_err(|e| anyhow::anyhow!("headless renderer creation failed: {e}"))?;
     if let Some(scale) = args.lightmap_scale {
@@ -2591,8 +2898,12 @@ fn run_screenshot(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyh
             renderer.set_lighting_mode(mode);
         }
     }
-    let mut scene = loaded.scene.clone();
-    if let Some(exposure) = args.exposure {
+    Ok(renderer)
+}
+
+fn scene_with_exposure(scene: &RenderScene, exposure: Option<f32>) -> RenderScene {
+    let mut scene = scene.clone();
+    if let Some(exposure) = exposure {
         let mut tonemap = scene.tonemap.unwrap_or(engine_core::scene::TonemapDesc {
             exposure: 1.0,
             percent_target: 0.5,
@@ -2603,12 +2914,82 @@ fn run_screenshot(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyh
         tonemap.exposure = exposure;
         scene.tonemap = Some(tonemap);
     }
+    scene
+}
+
+fn compute_visible_mask(
+    cull: Option<&SceneCull>,
+    camera: &Camera,
+    mask: &mut Vec<bool>,
+    stats: &mut CullFrameStats,
+) -> bool {
+    match cull {
+        Some(cull) => {
+            let _pvs = cull.fill_visible(camera, mask, stats);
+            true
+        }
+        None => {
+            mask.clear();
+            *stats = CullFrameStats::default();
+            false
+        }
+    }
+}
+
+fn frame_stats_line(cull: Option<&CullFrameStats>, draws: FrameStats) -> String {
+    let draws_part = format!(
+        "draws: {}/{} chunks, {}/{} tris",
+        draws.chunks_drawn, draws.chunks_total, draws.triangles_drawn, draws.triangles_total
+    );
+    match cull {
+        Some(cull) => format!(
+            "{draws_part}; cull: {}/{} chunks visible (pvs {}, frustum {}; cluster {:?}, fallback {})",
+            cull.visible_chunks,
+            cull.total_chunks,
+            cull.pvs_culled,
+            cull.frustum_culled,
+            cull.camera_cluster,
+            cull.pvs_fallback,
+        ),
+        None => format!("{draws_part}; cull: off"),
+    }
+}
+
+fn run_screenshot(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyhow::Result<()> {
+    let out = args
+        .screenshot
+        .as_ref()
+        .expect("caller checked screenshot is set");
+    let (mode, camera) = resolve_view_camera(args, loaded);
+    let mut renderer = prepare_headless_renderer(args)?;
+    let scene = scene_with_exposure(&loaded.scene, args.exposure);
     loaded.fx.advance_to(args.particle_time);
     let (materials, draws) = loaded.fx.frame(camera.eye);
     let particle_frame = engine_render::particles::ParticleFrame { materials, draws };
+    let mut visible_mask = Vec::new();
+    let mut cull_stats = CullFrameStats::default();
+    let cull_enabled = compute_visible_mask(
+        loaded.cull.as_ref(),
+        &camera,
+        &mut visible_mask,
+        &mut cull_stats,
+    );
+    let visible = cull_enabled.then_some(visible_mask.as_slice());
     let rgba = renderer
-        .render_rgba_with_particles(&scene, &camera, args.width, args.height, &particle_frame)
+        .render_rgba_with_particles_culled(
+            &scene,
+            &camera,
+            args.width,
+            args.height,
+            &particle_frame,
+            visible,
+        )
         .map_err(|e| anyhow::anyhow!("headless render failed: {e}"))?;
+    let frame_stats = renderer.frame_stats();
+    eprintln!(
+        "{}",
+        frame_stats_line(cull_enabled.then_some(&cull_stats), frame_stats)
+    );
     let ppm = ppm_bytes(&rgba, args.width, args.height)
         .map_err(|e| anyhow::anyhow!("screenshot encode failed: {e}"))?;
     std::fs::write(out, &ppm)
@@ -2626,6 +3007,111 @@ fn run_screenshot(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyh
         camera.eye.x,
         camera.eye.y,
         camera.eye.z,
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Headless benchmark mode (M8 measurements)
+// ---------------------------------------------------------------------------
+
+fn run_benchmark(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyhow::Result<()> {
+    let (mode, camera) = resolve_view_camera(args, loaded);
+    let camera_for_cull = camera;
+    let mut renderer = prepare_headless_renderer(args)?;
+    let scene = scene_with_exposure(&loaded.scene, args.exposure);
+    renderer.set_scene_epoch(Some(1));
+    loaded.fx.advance_to(args.particle_time);
+    let (materials, draws) = loaded.fx.frame(camera.eye);
+    let particle_frame = engine_render::particles::ParticleFrame { materials, draws };
+
+    let mut visible_mask = Vec::new();
+    let mut cull_stats = CullFrameStats::default();
+    let cull_enabled = compute_visible_mask(
+        loaded.cull.as_ref(),
+        &camera_for_cull,
+        &mut visible_mask,
+        &mut cull_stats,
+    );
+    let cull_time = if let Some(cull) = loaded.cull.as_ref() {
+        let start = Instant::now();
+        let iterations = 200u32;
+        for _ in 0..iterations {
+            let _ = cull.fill_visible(&camera_for_cull, &mut visible_mask, &mut cull_stats);
+        }
+        let per = start.elapsed().as_secs_f64() * 1000.0 / f64::from(iterations);
+        Some(per)
+    } else {
+        None
+    };
+    let visible = cull_enabled.then_some(visible_mask.as_slice());
+
+    // One untimed warm-up frame builds the scene cache (textures/pages +
+    // per-chunk GPU buffers) so steady-state fps excludes load uploads.
+    let warm = renderer
+        .benchmark_frames(
+            &scene,
+            &camera,
+            args.width,
+            args.height,
+            &particle_frame,
+            visible,
+            1,
+        )
+        .map_err(|e| anyhow::anyhow!("benchmark warm-up failed: {e}"))?;
+    let frames = args.benchmark_frames.max(1);
+    let cpu_before = process_cpu_seconds();
+    let wall_before = Instant::now();
+    let bench = renderer
+        .benchmark_frames(
+            &scene,
+            &camera,
+            args.width,
+            args.height,
+            &particle_frame,
+            visible,
+            frames,
+        )
+        .map_err(|e| anyhow::anyhow!("benchmark failed: {e}"))?;
+    let wall = wall_before.elapsed().as_secs_f64().max(1e-6);
+    let cpu_after = process_cpu_seconds();
+    let cpu_text = match (cpu_before, cpu_after) {
+        (Some(before), Some(after)) => {
+            let cpu_per_frame_ms = (after - before).max(0.0) * 1000.0 / f64::from(frames);
+            let cpu_pct = (after - before).max(0.0) / wall * 100.0;
+            format!("cpu {cpu_per_frame_ms:.2} ms/frame ({cpu_pct:.1}% of one core)")
+        }
+        _ => "cpu n/a".to_string(),
+    };
+    eprintln!(
+        "{}",
+        frame_stats_line(cull_enabled.then_some(&cull_stats), bench.frame_stats)
+    );
+    if let Some(per_frame_ms) = cull_time {
+        eprintln!(
+            "cull cost: {per_frame_ms:.3} ms/frame ({} chunks)",
+            cull_stats.total_chunks
+        );
+    }
+    println!(
+        "benchmark: {}x{} frames {} mode {} eye ({:.1},{:.1},{:.1}) \
+         avg {:.2} ms ({:.1} fps), p50 {:.2} ms, p95 {:.2} ms, min {:.2} ms, max {:.2} ms, {cpu_text} \
+         (warm-up {:.2} ms including scene upload; scene {} tris)",
+        args.width,
+        args.height,
+        bench.frames,
+        mode.label(),
+        camera.eye.x,
+        camera.eye.y,
+        camera.eye.z,
+        bench.avg_ms,
+        1000.0 / bench.avg_ms.max(1e-6),
+        bench.p50_ms,
+        bench.p95_ms,
+        bench.min_ms,
+        bench.max_ms,
+        warm.avg_ms,
+        triangles,
     );
     Ok(())
 }
@@ -2657,9 +3143,118 @@ struct App {
     /// Map particle / sprite-card effects (PCF systems + legacy emitters).
     fx: world_fx::WorldFx,
     fatal: Option<String>,
+    /// M8 desktop-friendly frame pacing / focus state.
+    fps_cap: u32,
+    pacer: FramePacer,
+    focused: bool,
+    occluded: bool,
+    minimized: bool,
+    redraw_pending: bool,
+    /// M8 P38 chunk culling metadata + per-frame visibility mask.
+    cull: Option<SceneCull>,
+    visible_mask: Vec<bool>,
+    last_cull: CullFrameStats,
+    /// Periodic perf log window (fps/frame time/CPU/draws).
+    perf_window_start: Instant,
+    perf_frames: u32,
+    perf_frame_ms_sum: f64,
+    perf_frame_ms_max: f64,
+    perf_app_ms_sum: f64,
+    perf_cpu_start: Option<f64>,
 }
 
 impl App {
+    fn should_render(&self) -> bool {
+        self.focused
+            && !self.occluded
+            && !self.minimized
+            && self
+                .window
+                .as_ref()
+                .is_some_and(|window| !window.is_minimized().unwrap_or(false))
+            && self.renderer.is_some()
+    }
+
+    fn request_redraw(&mut self) {
+        if self.redraw_pending {
+            return;
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+            self.redraw_pending = true;
+        }
+    }
+
+    fn reset_perf_window(&mut self, now: Instant) {
+        self.perf_window_start = now;
+        self.perf_frames = 0;
+        self.perf_frame_ms_sum = 0.0;
+        self.perf_frame_ms_max = 0.0;
+        self.perf_app_ms_sum = 0.0;
+        self.perf_cpu_start = process_cpu_seconds();
+    }
+
+    fn resume_rendering(&mut self) {
+        let now = Instant::now();
+        self.last_frame = now;
+        self.pacer.reset(now);
+        self.reset_perf_window(now);
+        self.request_redraw();
+    }
+
+    fn log_perf_if_due(
+        &mut self,
+        frame_dt: f32,
+        app_work: Duration,
+        draws: FrameStats,
+        now: Instant,
+    ) {
+        self.perf_frames += 1;
+        let frame_ms = f64::from(frame_dt.max(0.0)) * 1000.0;
+        self.perf_frame_ms_sum += frame_ms;
+        self.perf_frame_ms_max = self.perf_frame_ms_max.max(frame_ms);
+        self.perf_app_ms_sum += app_work.as_secs_f64() * 1000.0;
+        let elapsed = now.saturating_duration_since(self.perf_window_start);
+        if elapsed < Duration::from_secs(2) {
+            return;
+        }
+        let wall = elapsed.as_secs_f64().max(1e-6);
+        let frames = f64::from(self.perf_frames.max(1));
+        let fps = frames / wall;
+        let avg_ms = self.perf_frame_ms_sum / frames;
+        let app_ms = self.perf_app_ms_sum / frames;
+        let cpu_pct = match (self.perf_cpu_start, process_cpu_seconds()) {
+            (Some(before), Some(after)) => Some(((after - before) / wall * 100.0).max(0.0)),
+            _ => None,
+        };
+        let cpu_text = match cpu_pct {
+            Some(pct) => format!("process cpu {pct:.1}%"),
+            None => "process cpu n/a".to_string(),
+        };
+        let draws_text = format!(
+            "draws {}/{} chunks, {}/{} tris",
+            draws.chunks_drawn, draws.chunks_total, draws.triangles_drawn, draws.triangles_total
+        );
+        let cull_text = if self.cull.is_some() {
+            format!(
+                "; cull visible {}/{} (pvs {}, frustum {}, cluster {:?}, fallback {})",
+                self.last_cull.visible_chunks,
+                self.last_cull.total_chunks,
+                self.last_cull.pvs_culled,
+                self.last_cull.frustum_culled,
+                self.last_cull.camera_cluster,
+                self.last_cull.pvs_fallback,
+            )
+        } else {
+            "; cull off".to_string()
+        };
+        eprintln!(
+            "perf: {fps:.1} fps, frame avg {avg_ms:.2}ms max {:.2}ms, app cpu {app_ms:.2}ms/frame, {cpu_text}, {draws_text}{cull_text}; fps cap {}",
+            self.perf_frame_ms_max, self.fps_cap
+        );
+        self.reset_perf_window(now);
+    }
+
     fn set_grab(&mut self, grabbed: bool) {
         let Some(window) = &self.window else {
             return;
@@ -2779,21 +3374,38 @@ impl ApplicationHandler for App {
             }
         };
         match WindowRenderer::new(window.clone()) {
-            Ok(renderer) => {
+            Ok(mut renderer) => {
                 let (w, h) = renderer.size();
                 if h > 0 {
                     self.aspect = w as f32 / h as f32;
                     self.fly.aspect = self.aspect;
                 }
+                // The scene is immutable after load: skip the per-frame
+                // scene-signature scan (uniform-only cvars stay live).
+                renderer.set_scene_epoch(Some(1));
+                let present = renderer.present_mode_label();
                 self.renderer = Some(renderer);
                 self.window = Some(window);
-                self.last_frame = Instant::now();
+                eprintln!(
+                    "renderer: present mode {present}; fps cap {} ({}); rendering pauses when unfocused/occluded/minimized",
+                    self.fps_cap,
+                    if self.fps_cap == 0 {
+                        "uncapped, vsync only"
+                    } else {
+                        "active"
+                    }
+                );
+                self.focused = true;
+                self.occluded = false;
+                self.minimized = false;
+                let now = Instant::now();
+                self.last_frame = now;
+                self.pacer.reset(now);
+                self.reset_perf_window(now);
                 // Do not grab the pointer at startup: on Windows this can
                 // freeze the cursor before the window has focus. The first
                 // left click inside the window grabs it (see MouseInput).
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
+                self.request_redraw();
             }
             Err(e) => {
                 self.fatal = Some(format!("windowed renderer creation failed: {e}"));
@@ -2810,17 +3422,36 @@ impl ApplicationHandler for App {
     ) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Focused(false) => {
-                self.held.clear();
-                self.stepper.reset();
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                if focused {
+                    self.stepper.reset();
+                    self.resume_rendering();
+                } else {
+                    self.held.clear();
+                    self.stepper.reset();
+                }
+            }
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                if !occluded && self.focused && !self.minimized {
+                    self.resume_rendering();
+                }
             }
             WindowEvent::Resized(size) => {
+                self.minimized = size.width == 0 || size.height == 0;
                 if let Some(renderer) = &mut self.renderer {
                     renderer.resize(size.width, size.height);
                 }
                 if size.height > 0 {
                     self.aspect = size.width as f32 / size.height as f32;
                     self.fly.aspect = self.aspect;
+                }
+                if self.minimized {
+                    self.held.clear();
+                    self.stepper.reset();
+                } else if self.focused && !self.occluded {
+                    self.resume_rendering();
                 }
             }
             WindowEvent::KeyboardInput { event: key, .. } => {
@@ -2883,9 +3514,14 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                let now = Instant::now();
-                let dt = now.duration_since(self.last_frame).as_secs_f32();
-                self.last_frame = now;
+                self.redraw_pending = false;
+                let frame_start = Instant::now();
+                let dt = frame_start.duration_since(self.last_frame).as_secs_f32();
+                self.last_frame = frame_start;
+                if !self.should_render() {
+                    return;
+                }
+                let app_start = Instant::now();
                 self.update_movement(dt);
 
                 if let Some(renderer) = &self.renderer {
@@ -2897,12 +3533,31 @@ impl ApplicationHandler for App {
                 }
                 self.fx.advance_sim(dt.clamp(0.0, MAX_ACCUMULATED_DT));
                 let camera = self.current_camera();
+                let cull_stats = if let Some(cull) = &self.cull {
+                    let mut stats = CullFrameStats::default();
+                    let _pvs = cull.fill_visible(&camera, &mut self.visible_mask, &mut stats);
+                    stats
+                } else {
+                    self.visible_mask.clear();
+                    CullFrameStats::default()
+                };
+                self.last_cull = cull_stats;
+                let cull_enabled = self.cull.is_some();
                 let Some(renderer) = &mut self.renderer else {
                     return;
                 };
                 let (materials, draws) = self.fx.frame(camera.eye);
                 let particle_frame = engine_render::particles::ParticleFrame { materials, draws };
-                match renderer.render_with_particles(&self.scene, &camera, &particle_frame) {
+                let visible = cull_enabled.then_some(self.visible_mask.as_slice());
+                let render_result = renderer.render_with_particles_culled(
+                    &self.scene,
+                    &camera,
+                    &particle_frame,
+                    visible,
+                );
+                let draws_stats = renderer.frame_stats();
+                let rendered_at = Instant::now();
+                match render_result {
                     Ok(()) => {}
                     Err(e) => {
                         self.fatal = Some(format!("render failed: {e}"));
@@ -2910,11 +3565,25 @@ impl ApplicationHandler for App {
                         return;
                     }
                 }
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
+                let app_work = app_start.elapsed();
+                self.pacer.frame_rendered(rendered_at);
+                self.log_perf_if_due(dt, app_work, draws_stats, rendered_at);
             }
             _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.should_render() || self.redraw_pending {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+        let now = Instant::now();
+        if self.pacer.is_due(now) {
+            self.request_redraw();
+            event_loop.set_control_flow(ControlFlow::Wait);
+        } else {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(self.pacer.deadline()));
         }
     }
 
@@ -2990,6 +3659,7 @@ fn run_windowed(args: &Args, mut loaded: LoadedMap) -> anyhow::Result<()> {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| loaded.path.display().to_string())
     );
+    let now = Instant::now();
     let mut app = App {
         title,
         width: args.width,
@@ -3006,10 +3676,25 @@ fn run_windowed(args: &Args, mut loaded: LoadedMap) -> anyhow::Result<()> {
         renderer: None,
         held: HashSet::new(),
         cursor_grabbed: false,
-        last_frame: Instant::now(),
+        last_frame: now,
         last_frame_dt: 0.0,
         fx: loaded.fx,
         fatal: None,
+        fps_cap: args.fps_cap,
+        pacer: FramePacer::new(args.fps_cap, now),
+        focused: true,
+        occluded: false,
+        minimized: args.width == 0 || args.height == 0,
+        redraw_pending: false,
+        cull: loaded.cull,
+        visible_mask: Vec::new(),
+        last_cull: CullFrameStats::default(),
+        perf_window_start: now,
+        perf_frames: 0,
+        perf_frame_ms_sum: 0.0,
+        perf_frame_ms_max: 0.0,
+        perf_app_ms_sum: 0.0,
+        perf_cpu_start: process_cpu_seconds(),
     };
 
     let event_loop = EventLoop::new().context("failed to create event loop")?;
@@ -3078,11 +3763,14 @@ fn run() -> anyhow::Result<()> {
         args.no_particles,
         args.no_sprites,
         args.stats,
+        !args.no_cull,
     )?;
     let triangles = loaded.scene.triangle_count();
 
     if args.screenshot.is_some() {
         run_screenshot(&args, &mut loaded, triangles)
+    } else if args.benchmark_frames > 0 {
+        run_benchmark(&args, &mut loaded, triangles)
     } else {
         run_windowed(&args, loaded)
     }
@@ -5071,6 +5759,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         )
         .expect("trainstation loads with static props");
         println!(
@@ -5286,6 +5975,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         )
         .expect("trainstation loads");
         let sky = loaded.scene.sky.as_ref().expect("trainstation has a sky");
@@ -5354,6 +6044,7 @@ mod tests {
             &path,
             Some(&content),
             true,
+            false,
             false,
             false,
             false,
@@ -5734,6 +6425,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         )
         .expect("coast loads");
         let sky = loaded.scene.sky.as_ref().expect("coast has a sky");
@@ -5830,6 +6522,7 @@ mod tests {
         let loaded = load_map(
             &path,
             Some(&content),
+            false,
             false,
             false,
             false,
@@ -5973,6 +6666,222 @@ mod tests {
         assert!(
             mean_abs > 0.05,
             "envmap reflections should be visible (mean diff {mean_abs:.4})"
+        );
+    }
+
+    /// M8 desktop-friendly pacing: default 60 fps cap, --max-fps alias,
+    /// no burst after slow frames, uncapped (0) schedules immediately.
+    #[test]
+    fn frame_pacer_caps_default_60_absorbs_slow_frames_and_parses_alias() {
+        let args = <Args as clap::Parser>::parse_from(["source-rs", "--map", "x"]);
+        assert_eq!(args.fps_cap, 60, "default frame cap is 60 fps");
+        assert!(!args.no_cull, "culling is on by default");
+        assert_eq!(args.benchmark_frames, 0);
+        let alias = <Args as clap::Parser>::parse_from([
+            "source-rs",
+            "--map",
+            "x",
+            "--max-fps",
+            "144",
+            "--no-cull",
+        ]);
+        assert_eq!(alias.fps_cap, 144);
+        assert!(alias.no_cull);
+
+        let t0 = Instant::now();
+        let mut pacer = FramePacer::new(60, t0);
+        assert!(pacer.is_due(t0));
+        pacer.frame_rendered(t0);
+        let interval = Duration::from_secs_f64(1.0 / 60.0);
+        assert_eq!(pacer.deadline(), t0 + interval);
+        assert!(!pacer.is_due(t0 + Duration::from_millis(10)));
+        assert!(pacer.is_due(t0 + Duration::from_millis(17)));
+
+        // A slow frame resets the deadline to `now` (no catch-up burst).
+        let slow_now = t0 + Duration::from_millis(50);
+        pacer.frame_rendered(slow_now);
+        assert_eq!(pacer.deadline(), slow_now);
+
+        // Uncapped (0) means immediate redraw scheduling (vsync still
+        // throttles presentation; focus/pause logic still applies).
+        let mut uncapped = FramePacer::new(0, t0);
+        let later = t0 + Duration::from_millis(5);
+        uncapped.frame_rendered(later);
+        assert_eq!(uncapped.deadline(), later);
+        assert!(uncapped.is_due(later));
+        assert_eq!(uncapped.interval, None);
+
+        // 30 fps cap -> 33.33 ms interval.
+        let mut thirty = FramePacer::new(30, t0);
+        thirty.frame_rendered(t0);
+        let ms = thirty.deadline().duration_since(t0).as_secs_f64() * 1000.0;
+        assert!((ms - 33.333).abs() < 0.01, "interval {ms} ms");
+    }
+
+    /// M8 P38 HL2 smoke test: lump-4 PVS + frustum culling on the three
+    /// reference maps; camera at spawn must cull a meaningful share of
+    /// chunks/triangles and metadata must align with scene chunks.
+    #[test]
+    fn hl2_culling_pvs_and_frustum_reduce_spawn_draws_on_three_maps() {
+        let Some(hl2_dir) = std::env::var_os("HL2_DIR") else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let content = PathBuf::from(hl2_dir);
+        for map_name in ["d1_trainstation_01", "d2_coast_01", "d3_citadel_01"] {
+            let path = resolve_map(Some(&content), map_name)
+                .unwrap_or_else(|e| panic!("{map_name} resolves: {e}"));
+            let loaded = load_map(
+                &path,
+                Some(&content),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+            )
+            .unwrap_or_else(|e| panic!("{map_name} loads with culling: {e}"));
+            let cull = loaded.cull.as_ref().expect("culling metadata built");
+            assert_eq!(
+                cull.chunks.len(),
+                loaded.scene.chunks.len(),
+                "{map_name}: metadata aligned with scene chunks"
+            );
+            assert!(
+                cull.world.pvs_available(),
+                "{map_name}: lump-4 visibility parsed"
+            );
+            assert!(
+                cull.world.cluster_count() > 0,
+                "{map_name}: clusters present"
+            );
+            let spawn = resolve_player_spawn(
+                &loaded.scene,
+                &loaded.bytes,
+                Some(&loaded.collision),
+                None,
+                None,
+            );
+            let camera = player_camera(&player_from_spawn(&spawn), 90.0, 640.0 / 360.0);
+            let mut mask = Vec::new();
+            let mut stats = CullFrameStats::default();
+            let pvs = cull.fill_visible(&camera, &mut mask, &mut stats);
+            assert_eq!(mask.len(), loaded.scene.chunks.len());
+            assert!(
+                !pvs.is_all_visible() && !pvs.fallback,
+                "{map_name}: spawn eye resolves a real PVS row (cluster {:?})",
+                pvs.cluster
+            );
+            let total_tris = loaded.scene.triangle_count();
+            let visible_tris: usize = loaded
+                .scene
+                .chunks
+                .iter()
+                .zip(&mask)
+                .filter(|(_, visible)| **visible)
+                .map(|(chunk, _)| chunk.indices.len() / 3)
+                .sum();
+            assert!(
+                stats.visible_chunks < stats.total_chunks,
+                "{map_name}: visible chunks {} < total {}",
+                stats.visible_chunks,
+                stats.total_chunks
+            );
+            assert!(
+                visible_tris < total_tris,
+                "{map_name}: visible tris {visible_tris} < total {total_tris}"
+            );
+            println!(
+                "culling {map_name}: clusters {} cluster {:?}, chunks {}/{}, tris {}/{}, \
+                 pvs-culled {}, frustum-culled {}",
+                cull.world.cluster_count(),
+                pvs.cluster,
+                stats.visible_chunks,
+                stats.total_chunks,
+                visible_tris,
+                total_tris,
+                stats.pvs_culled,
+                stats.frustum_culled,
+            );
+        }
+    }
+
+    /// M8 P38: culling must not change the visible frame on
+    /// d1_trainstation_01 (byte-identical headless render with and
+    /// without the visibility mask).
+    #[test]
+    fn hl2_trainstation_culled_render_is_pixel_identical() {
+        let Some(hl2_dir) = std::env::var_os("HL2_DIR") else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let content = PathBuf::from(hl2_dir);
+        let path = resolve_map(Some(&content), "d1_trainstation_01")
+            .expect("d1_trainstation_01 resolves under HL2_DIR");
+        let loaded = load_map(
+            &path,
+            Some(&content),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+        )
+        .expect("trainstation loads with culling");
+        let mut renderer = match Renderer::new_headless() {
+            Ok(renderer) => renderer,
+            Err(RenderError::NoAdapter) => {
+                println!("SKIP: no GPU adapter available");
+                return;
+            }
+            Err(e) => panic!("headless renderer creation failed: {e}"),
+        };
+        let spawn = resolve_player_spawn(
+            &loaded.scene,
+            &loaded.bytes,
+            Some(&loaded.collision),
+            None,
+            None,
+        );
+        let camera = player_camera(&player_from_spawn(&spawn), 90.0, 320.0 / 180.0);
+        let cull = loaded.cull.as_ref().expect("culling metadata");
+        let mut mask = Vec::new();
+        let mut stats = CullFrameStats::default();
+        let _pvs = cull.fill_visible(&camera, &mut mask, &mut stats);
+        let frame = engine_render::particles::ParticleFrame::default();
+        let culled = renderer
+            .render_rgba_with_particles_culled(
+                &loaded.scene,
+                &camera,
+                320,
+                180,
+                &frame,
+                Some(&mask),
+            )
+            .expect("culled render");
+        let culled_stats = renderer.frame_stats();
+        let unculled = renderer
+            .render_rgba(&loaded.scene, &camera, 320, 180)
+            .expect("unculled render");
+        assert_eq!(
+            culled, unculled,
+            "PVS+frustum culling must not change any pixel on d1_trainstation_01"
+        );
+        assert!(
+            culled_stats.chunks_drawn < culled_stats.chunks_total
+                && culled_stats.triangles_drawn < culled_stats.triangles_total,
+            "culling should reduce draws: {culled_stats:?}"
+        );
+        println!(
+            "trainstation culled render identical: {}/{} chunks, {}/{} tris drawn",
+            culled_stats.chunks_drawn,
+            culled_stats.chunks_total,
+            culled_stats.triangles_drawn,
+            culled_stats.triangles_total
         );
     }
 }
