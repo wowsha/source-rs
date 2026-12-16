@@ -48,6 +48,13 @@ GPU tests are serialized by a global guard (parallel device creation livelocks).
 8. **Sun**: no bloom/halo; disc is a soft dot.
 9. **Tonemap**: fixed exposure only; no auto-adaptation/histogram, no bloom, no color-correction LUT.
 10. **Detail sprite density/scale** may still differ from retail; requires pose comparison.
+11. **Viewer starves the desktop while open (perf/power TODO, reported 2026-12-16):** with the viewer running, the
+    user's machine felt sluggish — Steam downloads dropped to ~2 MB/s and agent shell commands slowed; closing the
+    viewer restored normal behaviour. Suspect an unthrottled redraw/render loop (continuous `request_redraw`,
+    present mode / vsync, per-frame CPU work, or GPU contention). M8 item: measure idle/active CPU+GPU usage and
+    fps, cap frame rate (including when unfocused/minimized), verify vsync/present mode, avoid busy-waiting, and
+    make the viewer polite to the rest of the desktop. Visuals still take priority; investigate before public
+    release / M8 sign-off.
 
 ## 4. Next waves (queued)
 

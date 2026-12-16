@@ -442,6 +442,7 @@ lit props, reflective water, sun/tonemap), measured with `cargo x golden compare
 Acceptance criteria:
 
 - [ ] Largest available HL2 map (~86 MB class) loads, chunks, and renders at ≥60 fps (1080p, spawn area) on the reference machine; load time and peak memory recorded.
+- [ ] Desktop-friendly resource use: idle/active CPU+GPU usage measured, frame rate capped (including unfocused/minimized), vsync/present mode verified, no busy-wait redraw loop — viewer must not degrade other desktop work (Steam downloads, shell commands). Reported 2026-12-16: running viewer coincided with sluggish machine and ~2 MB/s Steam downloads; see `STATUS.md` §3 #11.
 - [ ] PVS/cluster culling proven on the large map (drawn faces ≪ total faces outside the spawn cluster) OR the measured alternative (frustum-only) documented with numbers.
 - [ ] Golden suite: ≥6 poses across maps/systems pass; deliberately breaking a cvar (e.g. gamma) makes `golden compare` fail (harness sanity check).
 - [ ] Float-precision check: far-from-origin area renders without vertex jitter beyond tolerance, or origin-rebasing mitigation from R-08 is active and noted.
