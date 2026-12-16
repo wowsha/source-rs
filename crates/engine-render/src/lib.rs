@@ -170,6 +170,39 @@ pub struct CacheStats {
     pub geometry_uploads: u64,
 }
 
+/// Per-frame draw counters from the last submitted frame (M8 P38).
+///
+/// `chunks_total` / `triangles_total` count every drawable cached
+/// geometry chunk (main scene, opaque + water + translucent; the 2D/3D
+/// sky are not chunks); `chunks_drawn` / `triangles_drawn` count only
+/// the chunks that passed the app's visibility mask (or all of them when
+/// no mask was supplied).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameStats {
+    pub chunks_total: usize,
+    pub chunks_drawn: usize,
+    pub triangles_total: usize,
+    pub triangles_drawn: usize,
+}
+
+fn chunk_visible(visible: Option<&[bool]>, index: usize) -> bool {
+    visible
+        .map(|mask| mask.get(index).copied().unwrap_or(true))
+        .unwrap_or(true)
+}
+
+/// Headless frame-time benchmark result from [`Renderer::benchmark_frames`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BenchStats {
+    pub frames: u32,
+    pub avg_ms: f64,
+    pub min_ms: f64,
+    pub max_ms: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub frame_stats: FrameStats,
+}
+
 /// Neutral dark blue-grey clear colour (linear values written to the
 /// `Rgba8UnormSrgb` target).
 const CLEAR_COLOR: wgpu::Color = wgpu::Color {
@@ -681,6 +714,11 @@ pub struct Renderer {
     /// procedural ripple phase — wall-clock based, like noclip's
     /// global time, and amplitude-small enough that tests are stable).
     started: Instant,
+    /// Draw counters from the last submitted frame.
+    last_frame_stats: FrameStats,
+    /// Optional static-scene epoch (see [`Renderer::set_scene_epoch`]).
+    scene_epoch: Option<u64>,
+    validated_epoch: Option<u64>,
 }
 
 /// Validate a requested readback size without touching the GPU.
@@ -2668,8 +2706,12 @@ impl SceneCache {
     }
 
     /// Refresh the 3D-sky camera/fog uniform for this frame. Uniform-
-    /// only: never rebuilds cached geometry/textures.
+    /// only: never rebuilds cached geometry/textures. Skipped when the
+    /// scene has no drawable 3D-sky geometry.
     fn update_sky3d_params(&self, queue: &wgpu::Queue, camera: &Camera, scene: &RenderScene) {
+        if !self.has_sky3d() {
+            return;
+        }
         self.sky3d_uniforms
             .update(queue, sky3d::Sky3dParams::for_frame(camera, scene));
     }
@@ -3019,15 +3061,29 @@ fn encode_scene(
     depth_texture: &wgpu::Texture,
     depth_view: &wgpu::TextureView,
     scene_copy: Option<SceneCopyTargets<'_>>,
-) {
-    let has_water = scene
-        .chunks
-        .iter()
-        .any(|chunk| chunk.surface == SurfaceKind::Water);
-    let has_translucent = scene
-        .chunks
-        .iter()
-        .any(|chunk| chunk.translucent && chunk.surface != SurfaceKind::Water);
+    visible: Option<&[bool]>,
+) -> FrameStats {
+    let mut stats = FrameStats::default();
+    let mut has_water = false;
+    let mut has_translucent = false;
+    for (index, (chunk, buffers)) in scene.chunks.iter().zip(cache.geometry.iter()).enumerate() {
+        let Some(buffers) = buffers.as_ref() else {
+            continue;
+        };
+        let tris = buffers.index_count as usize / 3;
+        stats.chunks_total += 1;
+        stats.triangles_total += tris;
+        if !chunk_visible(visible, index) {
+            continue;
+        }
+        stats.chunks_drawn += 1;
+        stats.triangles_drawn += tris;
+        if chunk.surface == SurfaceKind::Water {
+            has_water = true;
+        } else if chunk.translucent {
+            has_translucent = true;
+        }
+    }
     // P21 sky prepass: when a 2D sky cube or 3D skybox geometry is
     // present, draw the sky backdrop first (2D cube, opaque 3D sky,
     // sun disc, translucent 3D sky), then clear depth and draw the
@@ -3100,6 +3156,7 @@ fn encode_scene(
             pipelines,
             cache,
             !has_sky_prepass,
+            visible,
         );
     }
 
@@ -3180,12 +3237,13 @@ fn encode_scene(
                     true,
                     Some(bind_group),
                     cache.water_sky_bind_group(),
+                    visible,
                 );
             }
         }
         if has_translucent {
             draw_sorted_chunks(
-                &mut pass, scene, camera, uniforms, pipelines, cache, false, None, None,
+                &mut pass, scene, camera, uniforms, pipelines, cache, false, None, None, visible,
             );
         }
     }
@@ -3197,6 +3255,7 @@ fn encode_scene(
         &uniforms.bind_group,
         particles,
     );
+    stats
 }
 
 /// Pass 1: opaque chunks (depth-writing), then the 2D sky cube
@@ -3211,9 +3270,10 @@ fn draw_opaque_sky_sun(
     pipelines: &BuiltPipelines,
     cache: &SceneCache,
     draw_sky_and_sun: bool,
+    visible: Option<&[bool]>,
 ) {
-    for (chunk, buffers) in scene.chunks.iter().zip(cache.geometry.iter()) {
-        if buffers.is_none() {
+    for (index, (chunk, buffers)) in scene.chunks.iter().zip(cache.geometry.iter()).enumerate() {
+        if buffers.is_none() || !chunk_visible(visible, index) {
             continue;
         }
         if chunk.translucent || chunk.surface == SurfaceKind::Water {
@@ -3288,10 +3348,11 @@ fn draw_sorted_chunks(
     water: bool,
     scene_copy_bind_group: Option<&wgpu::BindGroup>,
     sky_bind_group: Option<&wgpu::BindGroup>,
+    visible: Option<&[bool]>,
 ) {
     let mut order: Vec<(usize, f32)> = Vec::new();
     for (index, (chunk, buffers)) in scene.chunks.iter().zip(cache.geometry.iter()).enumerate() {
-        if buffers.is_none() {
+        if buffers.is_none() || !chunk_visible(visible, index) {
             continue;
         }
         let selected = if water {
@@ -3469,7 +3530,20 @@ impl Renderer {
             lighting_mode: DEFAULT_LIGHTING_MODE,
             max_texture_dimension_2d,
             started: Instant::now(),
+            last_frame_stats: FrameStats::default(),
+            scene_epoch: None,
+            validated_epoch: None,
         })
+    }
+
+    /// Declare a static scene epoch; repeated renders with the same
+    /// epoch skip the per-frame scene-signature scan. Pass `None` (the
+    /// default) to keep verifying the signature on every render.
+    pub fn set_scene_epoch(&mut self, epoch: Option<u64>) {
+        if self.scene_epoch != epoch {
+            self.scene_epoch = epoch;
+            self.validated_epoch = None;
+        }
     }
 
     /// Current lightmap overbright scale (see [`DEFAULT_LIGHTMAP_SCALE`]).
@@ -3522,9 +3596,20 @@ impl Renderer {
         self.cache.stats.geometry_uploads
     }
 
+    /// Draw counters from the last submitted frame (see [`FrameStats`]).
+    pub fn frame_stats(&self) -> FrameStats {
+        self.last_frame_stats
+    }
+
     /// Rebuild the upload cache (textures, pages, bind groups and
     /// per-chunk geometry) iff `scene`'s signature changed.
     fn ensure_scene_cache(&mut self, scene: &RenderScene) {
+        if let Some(epoch) = self.scene_epoch
+            && self.validated_epoch == Some(epoch)
+            && self.cache.signature.is_some()
+        {
+            return;
+        }
         let device = self.device.clone();
         let queue = self.queue.clone();
         // Pipelines (and thus this layout) are built once per target
@@ -3553,6 +3638,9 @@ impl Renderer {
             &sampler,
             &lightmap_sampler,
         );
+        if self.scene_epoch.is_some() {
+            self.validated_epoch = self.scene_epoch;
+        }
     }
 
     /// Render `scene` at `width`x`height` and return tightly packed RGBA8.
@@ -3582,7 +3670,31 @@ impl Renderer {
         height: u32,
         particle_frame: &particles::ParticleFrame<'_>,
     ) -> Result<Vec<u8>, RenderError> {
-        self.render_rgba_with_ui(scene, camera, width, height, particle_frame, None)
+        self.render_rgba_with_particles_culled(scene, camera, width, height, particle_frame, None)
+    }
+
+    /// [`Self::render_rgba_with_particles`] with an optional per-chunk
+    /// visibility mask (parallel to `scene.chunks`; missing entries are
+    /// visible). Hidden chunks are skipped by every pass and the water
+    /// scene-copy pass is skipped when no visible water chunk remains.
+    pub fn render_rgba_with_particles_culled(
+        &mut self,
+        scene: &RenderScene,
+        camera: &Camera,
+        width: u32,
+        height: u32,
+        particle_frame: &particles::ParticleFrame<'_>,
+        visible: Option<&[bool]>,
+    ) -> Result<Vec<u8>, RenderError> {
+        self.render_rgba_with_particles_culled_ui(
+            scene,
+            camera,
+            width,
+            height,
+            particle_frame,
+            visible,
+            None,
+        )
     }
 
     /// Render `scene` plus dynamic sprite-card/particle instances and an
@@ -3596,6 +3708,30 @@ impl Renderer {
         width: u32,
         height: u32,
         particle_frame: &particles::ParticleFrame<'_>,
+        ui: Option<&engine_ui::DrawList>,
+    ) -> Result<Vec<u8>, RenderError> {
+        self.render_rgba_with_particles_culled_ui(
+            scene,
+            camera,
+            width,
+            height,
+            particle_frame,
+            None,
+            ui,
+        )
+    }
+
+    /// Headless render with both a per-chunk visibility mask and an
+    /// optional 2D UI overlay composited last.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_rgba_with_particles_culled_ui(
+        &mut self,
+        scene: &RenderScene,
+        camera: &Camera,
+        width: u32,
+        height: u32,
+        particle_frame: &particles::ParticleFrame<'_>,
+        visible: Option<&[bool]>,
         ui: Option<&engine_ui::DrawList>,
     ) -> Result<Vec<u8>, RenderError> {
         let (padded_row_bytes, padded_total) = validate_dimensions(
@@ -3655,13 +3791,19 @@ impl Renderer {
                 .prepare_frame(&device, &queue, particle_frame, camera);
         }
 
-        // M7b scene copies exist only for water scenes (the headless
-        // colour/depth targets are already recreated per call, so the
-        // copies simply join them; the bind group is per-call here).
+        // M7b scene copies exist only for visible water chunks (the
+        // headless colour/depth targets are already recreated per call,
+        // so the copies simply join them; the bind group is per-call).
         let has_water = scene
             .chunks
             .iter()
-            .any(|chunk| chunk.surface == SurfaceKind::Water);
+            .zip(self.cache.geometry.iter())
+            .enumerate()
+            .any(|(index, (chunk, buffers))| {
+                buffers.is_some()
+                    && chunk_visible(visible, index)
+                    && chunk.surface == SurfaceKind::Water
+            });
         let (copy_color, copy_depth, copy_bind_group) = if has_water {
             let (color, depth) =
                 make_scene_copy_textures(&self.device, width, height, COLOR_FORMAT);
@@ -3702,7 +3844,7 @@ impl Renderer {
                 .pipelines
                 .get(self.color_format)
                 .expect("pipelines for the target format are built at construction");
-            encode_scene(
+            self.last_frame_stats = encode_scene(
                 &mut encoder,
                 scene,
                 camera,
@@ -3715,6 +3857,7 @@ impl Renderer {
                 &depth_texture,
                 &depth_view,
                 scene_copy,
+                visible,
             );
         }
         if let Some(draw_list) = ui {
@@ -3811,6 +3954,228 @@ impl Renderer {
 
         Ok(output)
     }
+
+    /// Headless offscreen frame-time benchmark (M8): renders `frames`
+    /// frames at `width`x`height` without readback, waiting for the GPU
+    /// after each submission so the measured wall time approximates the
+    /// frame time on this machine. Returns percentiles plus the last
+    /// frame's [`FrameStats`]. `visible` is the optional per-chunk mask.
+    #[allow(clippy::too_many_arguments)]
+    pub fn benchmark_frames(
+        &mut self,
+        scene: &RenderScene,
+        camera: &Camera,
+        width: u32,
+        height: u32,
+        particle_frame: &particles::ParticleFrame<'_>,
+        visible: Option<&[bool]>,
+        frames: u32,
+    ) -> Result<BenchStats, RenderError> {
+        let frames = frames.max(1);
+        let _ = validate_dimensions(
+            width,
+            height,
+            self.max_texture_dimension_2d,
+            self.device.limits().max_buffer_size,
+        )?;
+        let color_texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("engine-render:bench-target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: COLOR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_texture = make_depth_texture(&self.device, width, height);
+        let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        self.ensure_scene_cache(scene);
+        let has_water = scene
+            .chunks
+            .iter()
+            .zip(self.cache.geometry.iter())
+            .enumerate()
+            .any(|(index, (chunk, buffers))| {
+                buffers.is_some()
+                    && chunk_visible(visible, index)
+                    && chunk.surface == SurfaceKind::Water
+            });
+        let (copy_color, copy_depth, copy_bind_group) = if has_water {
+            let (color, depth) =
+                make_scene_copy_textures(&self.device, width, height, COLOR_FORMAT);
+            let layout = self
+                .pipelines
+                .get(self.color_format)
+                .expect("pipelines for the target format are built at construction")
+                .water_copy_bind_group_layout
+                .clone();
+            let bind_group = make_scene_copy_bind_group(
+                &self.device,
+                &layout,
+                &color.create_view(&wgpu::TextureViewDescriptor::default()),
+                &depth.create_view(&wgpu::TextureViewDescriptor::default()),
+                &self.lightmap_sampler,
+            );
+            (Some(color), Some(depth), Some(bind_group))
+        } else {
+            (None, None, None)
+        };
+
+        // 1x1 fence readback: forces GPU completion each frame so the
+        // measured wall time is a real frame time, not just submit cost.
+        let fence_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("engine-render:bench-fence"),
+            size: 256,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut times = Vec::with_capacity(frames as usize);
+        let mut last_stats = FrameStats::default();
+        for _ in 0..frames {
+            let start = Instant::now();
+            let sky_enabled = if self.cache.sky_bind_group.is_some() {
+                1.0
+            } else {
+                0.0
+            };
+            self.uniforms.update(
+                &self.queue,
+                camera,
+                self.lightmap_scale,
+                self.lighting_mode,
+                scene.fog.as_ref(),
+                scene.sun.as_ref(),
+                scene.tonemap.as_ref(),
+                self.started.elapsed().as_secs_f32(),
+                sky_enabled,
+            );
+            self.cache.update_sky3d_params(&self.queue, camera, scene);
+            {
+                let device = self.device.clone();
+                let queue = self.queue.clone();
+                self.particles
+                    .prepare_frame(&device, &queue, particle_frame, camera);
+            }
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("engine-render:bench-encoder"),
+                });
+            let scene_copy = match (&copy_color, &copy_depth, &copy_bind_group) {
+                (Some(color), Some(depth), Some(bind_group)) if has_water => {
+                    Some(SceneCopyTargets {
+                        color,
+                        depth,
+                        bind_group,
+                    })
+                }
+                _ => None,
+            };
+            {
+                let built_pipelines = self
+                    .pipelines
+                    .get(self.color_format)
+                    .expect("pipelines for the target format are built at construction");
+                last_stats = encode_scene(
+                    &mut encoder,
+                    scene,
+                    camera,
+                    &self.uniforms,
+                    built_pipelines,
+                    &self.cache,
+                    &self.particles,
+                    &color_texture,
+                    &color_view,
+                    &depth_texture,
+                    &depth_view,
+                    scene_copy,
+                    visible,
+                );
+            }
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &color_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &fence_buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(1),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let _submission_index = self.queue.submit(std::iter::once(encoder.finish()));
+            let (sender, receiver) = mpsc::channel::<Result<(), wgpu::BufferAsyncError>>();
+            fence_buffer
+                .slice(0..4)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    let _ = sender.send(result);
+                });
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|e| RenderError::Readback(format!("benchmark poll failed: {e:?}")))?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let map_result = loop {
+                match receiver.recv_timeout(Duration::from_millis(10)) {
+                    Ok(result) => break result,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if Instant::now() >= deadline {
+                            return Err(RenderError::Readback(
+                                "benchmark timed out waiting for GPU fence".to_string(),
+                            ));
+                        }
+                        let _ = self.device.poll(wgpu::PollType::Poll);
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(RenderError::Readback(
+                            "benchmark fence callback dropped".to_string(),
+                        ));
+                    }
+                }
+            };
+            map_result
+                .map_err(|e| RenderError::Readback(format!("benchmark fence map failed: {e:?}")))?;
+            fence_buffer.unmap();
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        self.last_frame_stats = last_stats;
+        times.sort_by(f64::total_cmp);
+        let sum: f64 = times.iter().sum();
+        let percentile = |p: f64| -> f64 {
+            if times.is_empty() {
+                0.0
+            } else {
+                let index = ((times.len() - 1) as f64 * p).round() as usize;
+                times[index.min(times.len() - 1)]
+            }
+        };
+        Ok(BenchStats {
+            frames,
+            avg_ms: sum / times.len() as f64,
+            min_ms: times.first().copied().unwrap_or(0.0),
+            max_ms: times.last().copied().unwrap_or(0.0),
+            p50_ms: percentile(0.50),
+            p95_ms: percentile(0.95),
+            frame_stats: last_stats,
+        })
+    }
 }
 
 /// Windowed renderer: presents the same flat/textured pipelines to a
@@ -3848,6 +4213,14 @@ pub struct WindowRenderer {
     scene_copy_bind_group: Option<wgpu::BindGroup>,
     /// Construction instant for the water ripple `water_time` uniform.
     started: Instant,
+    /// Optional caller-supplied static-scene epoch. When `scene_epoch` is
+    /// `Some(e)` and `validated_epoch == Some(e)` with a built cache, the
+    /// renderer skips the per-frame scene-signature scan entirely (the
+    /// app's scene is immutable after load; bump the epoch if it changes).
+    scene_epoch: Option<u64>,
+    validated_epoch: Option<u64>,
+    /// Draw counters from the last submitted frame.
+    last_frame_stats: FrameStats,
 }
 
 impl WindowRenderer {
@@ -3969,7 +4342,38 @@ impl WindowRenderer {
             scene_depth_texture: None,
             scene_copy_bind_group: None,
             started: Instant::now(),
+            scene_epoch: None,
+            validated_epoch: None,
+            last_frame_stats: FrameStats::default(),
         })
+    }
+
+    /// Declare the caller's static scene epoch. When set, repeated
+    /// renders with the same epoch skip the scene-signature rebuild
+    /// check (the scene must not change without bumping the epoch; pass
+    /// `None` to restore the always-verify behavior).
+    pub fn set_scene_epoch(&mut self, epoch: Option<u64>) {
+        if self.scene_epoch != epoch {
+            self.scene_epoch = epoch;
+            self.validated_epoch = None;
+        }
+    }
+
+    /// Human-readable swap-chain present mode (vsync verification).
+    pub fn present_mode_label(&self) -> &'static str {
+        match self.config.present_mode {
+            wgpu::PresentMode::Fifo => "fifo (vsync)",
+            wgpu::PresentMode::FifoRelaxed => "fifo-relaxed (vsync)",
+            wgpu::PresentMode::Immediate => "immediate (no vsync)",
+            wgpu::PresentMode::Mailbox => "mailbox",
+            wgpu::PresentMode::AutoVsync => "auto-vsync",
+            wgpu::PresentMode::AutoNoVsync => "auto-novsync",
+        }
+    }
+
+    /// Draw counters from the last submitted frame (see [`FrameStats`]).
+    pub fn frame_stats(&self) -> FrameStats {
+        self.last_frame_stats
     }
 
     /// Current lightmap overbright scale (see [`DEFAULT_LIGHTMAP_SCALE`]).
@@ -4021,6 +4425,15 @@ impl WindowRenderer {
     /// Rebuild the upload cache (textures, pages, bind groups and
     /// per-chunk geometry) iff `scene`'s signature changed.
     fn ensure_scene_cache(&mut self, scene: &RenderScene) {
+        // Fast path for the app's immutable scene: once a scene epoch
+        // has been validated, skip the O(chunks + verts) signature scan
+        // on every frame. `set_scene_epoch` resets validation on change.
+        if let Some(epoch) = self.scene_epoch
+            && self.validated_epoch == Some(epoch)
+            && self.cache.signature.is_some()
+        {
+            return;
+        }
         let device = self.device.clone();
         let queue = self.queue.clone();
         // Pipelines (and thus this layout) are built once per target
@@ -4049,6 +4462,9 @@ impl WindowRenderer {
             &sampler,
             &lightmap_sampler,
         );
+        if self.scene_epoch.is_some() {
+            self.validated_epoch = self.scene_epoch;
+        }
     }
 
     /// Current swap-chain size `(width, height)`.
@@ -4146,7 +4562,13 @@ impl WindowRenderer {
     /// retried once. `Timeout`/`Occluded` (minimised window) skip the
     /// frame and return `Ok(())`.
     pub fn render(&mut self, scene: &RenderScene, camera: &Camera) -> Result<(), RenderError> {
-        self.render_inner(scene, camera, &particles::ParticleFrame::default(), None)
+        self.render_inner(
+            scene,
+            camera,
+            &particles::ParticleFrame::default(),
+            None,
+            None,
+        )
     }
 
     /// Render `scene` plus dynamic sprite-card/particle instances into the
@@ -4157,7 +4579,7 @@ impl WindowRenderer {
         camera: &Camera,
         particle_frame: &particles::ParticleFrame<'_>,
     ) -> Result<(), RenderError> {
-        self.render_inner(scene, camera, particle_frame, None)
+        self.render_inner(scene, camera, particle_frame, None, None)
     }
 
     /// Render `scene` plus particles and an optional 2D UI overlay
@@ -4170,7 +4592,34 @@ impl WindowRenderer {
         particle_frame: &particles::ParticleFrame<'_>,
         ui: Option<&engine_ui::DrawList>,
     ) -> Result<(), RenderError> {
-        self.render_inner(scene, camera, particle_frame, ui)
+        self.render_inner(scene, camera, particle_frame, ui, None)
+    }
+
+    /// [`Self::render_with_particles`] with an optional per-chunk
+    /// visibility mask (parallel to `scene.chunks`; missing entries are
+    /// visible). Hidden chunks are skipped in every pass and no water
+    /// scene-copy is issued when no visible water remains.
+    pub fn render_with_particles_culled(
+        &mut self,
+        scene: &RenderScene,
+        camera: &Camera,
+        particle_frame: &particles::ParticleFrame<'_>,
+        visible: Option<&[bool]>,
+    ) -> Result<(), RenderError> {
+        self.render_inner(scene, camera, particle_frame, None, visible)
+    }
+
+    /// Render with both a 2D UI overlay and a per-chunk visibility mask.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_ui_culled(
+        &mut self,
+        scene: &RenderScene,
+        camera: &Camera,
+        particle_frame: &particles::ParticleFrame<'_>,
+        ui: Option<&engine_ui::DrawList>,
+        visible: Option<&[bool]>,
+    ) -> Result<(), RenderError> {
+        self.render_inner(scene, camera, particle_frame, ui, visible)
     }
 
     fn render_inner(
@@ -4179,6 +4628,7 @@ impl WindowRenderer {
         camera: &Camera,
         particle_frame: &particles::ParticleFrame<'_>,
         ui: Option<&engine_ui::DrawList>,
+        visible: Option<&[bool]>,
     ) -> Result<(), RenderError> {
         if self.config.width == 0 || self.config.height == 0 {
             return Err(RenderError::InvalidDimensions(format!(
@@ -4260,7 +4710,13 @@ impl WindowRenderer {
         let has_water = scene
             .chunks
             .iter()
-            .any(|chunk| chunk.surface == SurfaceKind::Water);
+            .zip(self.cache.geometry.iter())
+            .enumerate()
+            .any(|(index, (chunk, buffers))| {
+                buffers.is_some()
+                    && chunk_visible(visible, index)
+                    && chunk.surface == SurfaceKind::Water
+            });
         if has_water {
             self.ensure_scene_copy_targets();
         }
@@ -4290,7 +4746,7 @@ impl WindowRenderer {
                 .pipelines
                 .get(self.color_format)
                 .expect("pipelines for the target format are built at construction");
-            encode_scene(
+            self.last_frame_stats = encode_scene(
                 &mut encoder,
                 scene,
                 camera,
@@ -4305,6 +4761,7 @@ impl WindowRenderer {
                     .expect("depth texture ensured above"),
                 &depth_view,
                 scene_copy,
+                visible,
             );
         }
         if let Some(draw_list) = ui {
@@ -8862,5 +9319,125 @@ mod tests {
             })
             .count();
         assert!(white_pixels > 10, "text glyph pixels: {white_pixels}");
+    }
+
+    /// M8 P38: a per-chunk visibility mask skips hidden chunks in the
+    /// opaque/translucent passes, reports accurate frame draw stats, and
+    /// treats missing mask entries as visible.
+    #[test]
+    fn visibility_mask_skips_hidden_chunks_and_reports_frame_stats() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let scene = RenderScene {
+            chunks: vec![
+                triangle_at(10.0, 3.0, [1.0, 0.0, 0.0]),
+                triangle_at(20.0, 6.0, [0.0, 1.0, 0.0]),
+            ],
+            ..Default::default()
+        };
+        let camera = camera_looking_plus_x();
+        let frame = particles::ParticleFrame::default();
+
+        let all = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("unmasked render");
+        let near = center(&all);
+        assert!(
+            near[0] > 180 && near[1] < 80,
+            "near red triangle wins without culling: {near:?}"
+        );
+        let stats = renderer.frame_stats();
+        assert_eq!(
+            stats,
+            FrameStats {
+                chunks_total: 2,
+                chunks_drawn: 2,
+                triangles_total: 2,
+                triangles_drawn: 2,
+            }
+        );
+
+        let culled = renderer
+            .render_rgba_with_particles_culled(
+                &scene,
+                &camera,
+                SIZE,
+                SIZE,
+                &frame,
+                Some(&[false, true]),
+            )
+            .expect("masked render");
+        let far = center(&culled);
+        assert!(
+            far[1] > 180 && far[0] < 80,
+            "hiding the near chunk reveals the far green triangle: {far:?}"
+        );
+        let stats = renderer.frame_stats();
+        assert_eq!(
+            stats,
+            FrameStats {
+                chunks_total: 2,
+                chunks_drawn: 1,
+                triangles_total: 2,
+                triangles_drawn: 1,
+            }
+        );
+
+        // Short mask (missing entries default to visible) and hidden-last.
+        let short = renderer
+            .render_rgba_with_particles_culled(&scene, &camera, SIZE, SIZE, &frame, Some(&[true]))
+            .expect("short mask render");
+        assert!(center(&short)[0] > 180);
+        assert_eq!(renderer.frame_stats().chunks_drawn, 2);
+        let hide_far = renderer
+            .render_rgba_with_particles_culled(
+                &scene,
+                &camera,
+                SIZE,
+                SIZE,
+                &frame,
+                Some(&[true, false]),
+            )
+            .expect("hidden-last render");
+        assert!(center(&hide_far)[0] > 180);
+        assert_eq!(renderer.frame_stats().chunks_drawn, 1);
+        assert_eq!(renderer.frame_stats().triangles_drawn, 1);
+    }
+
+    /// M8: a static scene epoch skips the per-frame scene-signature scan
+    /// (no cache rebuild on repeated renders) and still rebuilds when the
+    /// epoch is bumped after a scene mutation.
+    #[test]
+    fn scene_epoch_skips_signature_scan_and_rebuilds_on_epoch_change() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let mut scene = RenderScene {
+            chunks: vec![triangle_at(10.0, 3.0, [1.0, 0.0, 0.0])],
+            ..Default::default()
+        };
+        renderer.set_scene_epoch(Some(1));
+        let first = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("first render");
+        assert!(center(&first)[0] > 180);
+        assert_eq!(renderer.cache_rebuilds(), 1);
+        for _ in 0..3 {
+            renderer
+                .render_rgba(&scene, &camera, SIZE, SIZE)
+                .expect("cached render");
+        }
+        assert_eq!(renderer.cache_rebuilds(), 1);
+        // Bump the epoch after an in-place scene mutation -> signature
+        // verification runs again and rebuilds the cache.
+        scene.chunks[0].color = [0.0, 1.0, 0.0];
+        renderer.set_scene_epoch(Some(2));
+        let second = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("mutated render");
+        assert!(center(&second)[1] > 180);
+        assert_eq!(renderer.cache_rebuilds(), 2);
     }
 }

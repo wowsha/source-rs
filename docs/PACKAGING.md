@@ -117,14 +117,18 @@ anything from `HL2_DIR`. Extract, then run the binary with `--content` /
 ## How releases are made
 
 `.github/workflows/release.yml` triggers on tags matching `v*` (and
-`workflow_dispatch` for a manual run). For each of `windows-latest`,
-`ubuntu-latest` and `macos-latest` it: installs stable Rust, runs
-`cargo test --workspace` with `HL2_DIR` unset (the same test run as CI),
-builds with `cargo build --release -p source-rs`, and packages the four
-files above. A final job (the only one with `contents: write`) attaches all
-three archives to a GitHub Release named after the tag. Manual dispatch from
-a non-tag ref packages the workspace version (`Cargo.toml`) as `v<version>` —
-dispatch from the intended release tag/commit only.
+`workflow_dispatch` for a manual run). A `verify` job on Ubuntu first runs
+`cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D
+warnings` and the tracked-assets check (the same gates as CI). For each of
+`windows-latest`, `ubuntu-latest` and `macos-latest` it then: installs stable
+Rust, runs `cargo test --workspace` with `HL2_DIR` unset (the same test run as
+CI), builds with `cargo build --release -p source-rs`, packages the four files
+above, and verifies the archive contains exactly those four entries (and no
+game-content/screenshot extensions) before uploading it. A final job (the only
+one with `contents: write`) attaches all three archives to a GitHub Release
+named after the tag. Manual dispatch from a non-tag ref packages the workspace
+version (`Cargo.toml`) as `v<version>` — dispatch from the intended release
+tag/commit only.
 
 ## Release checklist
 
