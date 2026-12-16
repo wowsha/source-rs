@@ -556,6 +556,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
+name = "engine-anim"
+version = "0.1.0"
+dependencies = [
+ "asset-mdl",
+ "asset-vpk",
+ "engine-core",
+ "glam",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "engine-assets"
 version = "0.1.0"
 dependencies = [
@@ -2010,6 +2022,7 @@ dependencies = [
  "asset-vpk",
  "asset-vtf",
  "clap",
+ "engine-anim",
  "engine-assets",
  "engine-combat",
  "engine-core",

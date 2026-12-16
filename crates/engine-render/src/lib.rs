@@ -48,6 +48,7 @@ use wgpu::util::DeviceExt;
 
 mod material_fx;
 pub mod particles;
+pub mod skinned;
 mod sky3d;
 
 use material_fx::{
@@ -670,6 +671,8 @@ pub struct Renderer {
     cache: SceneCache,
     /// Dynamic particle / sprite-card pass state.
     particles: particles::ParticleRenderer,
+    /// Dynamic skinned-model pass state (NPCs + viewmodels).
+    skinned: skinned::SkinnedRenderer,
     /// 2D UI overlay pass (optional per frame, see `render_rgba_with_ui`).
     ui: engine_ui::UiRenderer,
     lightmap_scale: f32,
@@ -3014,6 +3017,7 @@ fn encode_scene(
     pipelines: &BuiltPipelines,
     cache: &SceneCache,
     particles: &particles::ParticleRenderer,
+    skinned: &skinned::SkinnedRenderer,
     color_texture: &wgpu::Texture,
     color_view: &wgpu::TextureView,
     depth_texture: &wgpu::Texture,
@@ -3190,6 +3194,7 @@ fn encode_scene(
         }
     }
 
+    skinned.encode_world_pass(encoder, color_view, depth_view, &uniforms.bind_group);
     particles::encode_particle_pass(
         encoder,
         color_view,
@@ -3197,6 +3202,7 @@ fn encode_scene(
         &uniforms.bind_group,
         particles,
     );
+    skinned.encode_viewmodel_pass(encoder, color_view, depth_view, &uniforms.bind_group);
 }
 
 /// Pass 1: opaque chunks (depth-writing), then the 2D sky cube
@@ -3451,6 +3457,7 @@ impl Renderer {
         let lightmap_sampler = make_lightmap_sampler(&device);
         let cache = SceneCache::new(&device, &queue, &sky3d_params_layout);
         let particles = particles::ParticleRenderer::new(&device, COLOR_FORMAT, &uniform_layout);
+        let skinned = skinned::SkinnedRenderer::new(&device, COLOR_FORMAT, &uniform_layout);
         let ui = engine_ui::UiRenderer::new(&device, &queue, COLOR_FORMAT);
 
         Ok(Self {
@@ -3464,6 +3471,7 @@ impl Renderer {
             lightmap_sampler,
             cache,
             particles,
+            skinned,
             ui,
             lightmap_scale: DEFAULT_LIGHTMAP_SCALE,
             lighting_mode: DEFAULT_LIGHTING_MODE,
@@ -3499,6 +3507,11 @@ impl Renderer {
     /// Upload-cache counters (see [`CacheStats`]).
     pub fn cache_stats(&self) -> CacheStats {
         self.cache.stats
+    }
+
+    /// Skinned-pass counters from the last prepared frame.
+    pub fn skinned_stats(&self) -> skinned::SkinnedStats {
+        self.skinned.stats()
     }
 
     /// Number of scene textures/pages uploaded to the GPU so far.
@@ -3588,7 +3601,6 @@ impl Renderer {
     /// Render `scene` plus dynamic sprite-card/particle instances and an
     /// optional 2D UI overlay (`engine_ui::DrawList`, composited last) at
     /// `width`x`height` and return tightly packed RGBA8.
-    #[allow(clippy::too_many_arguments)]
     pub fn render_rgba_with_ui(
         &mut self,
         scene: &RenderScene,
@@ -3596,6 +3608,31 @@ impl Renderer {
         width: u32,
         height: u32,
         particle_frame: &particles::ParticleFrame<'_>,
+        ui: Option<&engine_ui::DrawList>,
+    ) -> Result<Vec<u8>, RenderError> {
+        self.render_rgba_with_scene(
+            scene,
+            camera,
+            width,
+            height,
+            particle_frame,
+            &skinned::SkinnedFrame::default(),
+            ui,
+        )
+    }
+
+    /// Render `scene` plus particles, dynamic skinned models (NPCs and
+    /// viewmodels) and an optional 2D UI overlay at `width`x`height` and
+    /// return tightly packed RGBA8.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_rgba_with_scene(
+        &mut self,
+        scene: &RenderScene,
+        camera: &Camera,
+        width: u32,
+        height: u32,
+        particle_frame: &particles::ParticleFrame<'_>,
+        skinned_frame: &skinned::SkinnedFrame<'_>,
         ui: Option<&engine_ui::DrawList>,
     ) -> Result<Vec<u8>, RenderError> {
         let (padded_row_bytes, padded_total) = validate_dimensions(
@@ -3653,6 +3690,8 @@ impl Renderer {
             let queue = self.queue.clone();
             self.particles
                 .prepare_frame(&device, &queue, particle_frame, camera);
+            self.skinned
+                .prepare_frame(&device, &queue, skinned_frame, camera);
         }
 
         // M7b scene copies exist only for water scenes (the headless
@@ -3710,6 +3749,7 @@ impl Renderer {
                 built_pipelines,
                 &self.cache,
                 &self.particles,
+                &self.skinned,
                 &color_texture,
                 &color_view,
                 &depth_texture,
@@ -3835,6 +3875,8 @@ pub struct WindowRenderer {
     cache: SceneCache,
     /// Dynamic particle / sprite-card pass state.
     particles: particles::ParticleRenderer,
+    /// Dynamic skinned-model pass state (NPCs + viewmodels).
+    skinned: skinned::SkinnedRenderer,
     /// 2D UI overlay pass (optional per frame, see `render_with_ui`).
     ui: engine_ui::UiRenderer,
     lightmap_scale: f32,
@@ -3945,6 +3987,7 @@ impl WindowRenderer {
         let lightmap_sampler = make_lightmap_sampler(&device);
         let cache = SceneCache::new(&device, &queue, &sky3d_params_layout);
         let particles = particles::ParticleRenderer::new(&device, format, &uniform_layout);
+        let skinned = skinned::SkinnedRenderer::new(&device, format, &uniform_layout);
         let ui = engine_ui::UiRenderer::new(&device, &queue, format);
         let depth_texture = make_depth_texture(&device, width, height);
 
@@ -3960,6 +4003,7 @@ impl WindowRenderer {
             lightmap_sampler,
             cache,
             particles,
+            skinned,
             ui,
             lightmap_scale: DEFAULT_LIGHTMAP_SCALE,
             lighting_mode: DEFAULT_LIGHTING_MODE,
@@ -3995,6 +4039,11 @@ impl WindowRenderer {
     /// Upload-cache counters (see [`CacheStats`]).
     pub fn cache_stats(&self) -> CacheStats {
         self.cache.stats
+    }
+
+    /// Skinned-pass counters from the last prepared frame.
+    pub fn skinned_stats(&self) -> skinned::SkinnedStats {
+        self.skinned.stats()
     }
 
     /// Number of scene textures/pages uploaded to the GPU so far.
@@ -4146,7 +4195,13 @@ impl WindowRenderer {
     /// retried once. `Timeout`/`Occluded` (minimised window) skip the
     /// frame and return `Ok(())`.
     pub fn render(&mut self, scene: &RenderScene, camera: &Camera) -> Result<(), RenderError> {
-        self.render_inner(scene, camera, &particles::ParticleFrame::default(), None)
+        self.render_inner(
+            scene,
+            camera,
+            &particles::ParticleFrame::default(),
+            &skinned::SkinnedFrame::default(),
+            None,
+        )
     }
 
     /// Render `scene` plus dynamic sprite-card/particle instances into the
@@ -4157,7 +4212,13 @@ impl WindowRenderer {
         camera: &Camera,
         particle_frame: &particles::ParticleFrame<'_>,
     ) -> Result<(), RenderError> {
-        self.render_inner(scene, camera, particle_frame, None)
+        self.render_inner(
+            scene,
+            camera,
+            particle_frame,
+            &skinned::SkinnedFrame::default(),
+            None,
+        )
     }
 
     /// Render `scene` plus particles and an optional 2D UI overlay
@@ -4170,7 +4231,27 @@ impl WindowRenderer {
         particle_frame: &particles::ParticleFrame<'_>,
         ui: Option<&engine_ui::DrawList>,
     ) -> Result<(), RenderError> {
-        self.render_inner(scene, camera, particle_frame, ui)
+        self.render_inner(
+            scene,
+            camera,
+            particle_frame,
+            &skinned::SkinnedFrame::default(),
+            ui,
+        )
+    }
+
+    /// Render `scene` plus particles, dynamic skinned models (NPCs and
+    /// viewmodels) and an optional 2D UI overlay into the next surface
+    /// texture and present it.
+    pub fn render_with_scene(
+        &mut self,
+        scene: &RenderScene,
+        camera: &Camera,
+        particle_frame: &particles::ParticleFrame<'_>,
+        skinned_frame: &skinned::SkinnedFrame<'_>,
+        ui: Option<&engine_ui::DrawList>,
+    ) -> Result<(), RenderError> {
+        self.render_inner(scene, camera, particle_frame, skinned_frame, ui)
     }
 
     fn render_inner(
@@ -4178,6 +4259,7 @@ impl WindowRenderer {
         scene: &RenderScene,
         camera: &Camera,
         particle_frame: &particles::ParticleFrame<'_>,
+        skinned_frame: &skinned::SkinnedFrame<'_>,
         ui: Option<&engine_ui::DrawList>,
     ) -> Result<(), RenderError> {
         if self.config.width == 0 || self.config.height == 0 {
@@ -4255,6 +4337,8 @@ impl WindowRenderer {
             let queue = self.queue.clone();
             self.particles
                 .prepare_frame(&device, &queue, particle_frame, camera);
+            self.skinned
+                .prepare_frame(&device, &queue, skinned_frame, camera);
         }
 
         let has_water = scene
@@ -4298,6 +4382,7 @@ impl WindowRenderer {
                 built_pipelines,
                 &self.cache,
                 &self.particles,
+                &self.skinned,
                 &frame.texture,
                 &color_view,
                 self.depth_texture

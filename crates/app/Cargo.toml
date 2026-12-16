@@ -17,6 +17,7 @@ engine-particles.workspace = true
 engine-render.workspace = true
 engine-player.workspace = true
 engine-combat.workspace = true
+engine-anim.workspace = true
 engine-ui.workspace = true
 asset-bsp.workspace = true
 asset-vtf.workspace = true

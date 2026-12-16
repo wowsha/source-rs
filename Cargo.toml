@@ -8,6 +8,7 @@ members = [
     "crates/asset-vtf",
     "crates/asset-vmt",
     "crates/asset-mdl",
+    "crates/engine-anim",
     "crates/testkit",
     "crates/engine-world",
     "crates/engine-particles",
@@ -35,6 +36,7 @@ asset-bsp = { path = "crates/asset-bsp" }
 asset-vtf = { path = "crates/asset-vtf" }
 asset-vmt = { path = "crates/asset-vmt" }
 asset-mdl = { path = "crates/asset-mdl" }
+engine-anim = { path = "crates/engine-anim" }
 engine-world = { path = "crates/engine-world" }
 engine-particles = { path = "crates/engine-particles" }
 engine-assets = { path = "crates/engine-assets" }
