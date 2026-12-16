@@ -25,6 +25,7 @@ use engine_entities::{
 };
 use engine_interact::{InteractEvent, Vitals};
 use engine_render::{DynamicModel, DynamicModelFrame, DynamicModelInstance, DynamicModelMesh};
+use engine_story::{StoryEvent, StoryNpc, StoryPlayer, StoryRuntime, StoryTickContext};
 use engine_world::CollisionWorld;
 use glam::{Mat4, Vec3};
 
@@ -312,6 +313,10 @@ pub enum GameplayEvent {
         brush: bool,
         is_crate: bool,
     },
+    /// Story runtime event summary line (dialogue, sequence, fade, ...).
+    Story {
+        text: String,
+    },
 }
 
 /// Public summary snapshot for HUD/console integration.
@@ -388,6 +393,14 @@ pub struct Gameplay {
     intro: Option<TrainIntro>,
     dynamic_colliders: Vec<DynamicBox>,
     pending_player_teleport: Option<IntroPose>,
+    // Story / sequence / environment runtime + app event queue.
+    story: StoryRuntime,
+    app_story_events: Vec<StoryEvent>,
+    story_log_lines: usize,
+    story_player_forward: Vec3,
+    // Simulated weapon projectile visuals (placeholder dynamic models).
+    projectile_model_indices: [u32; 4],
+    projectile_instances: Vec<DynamicModelInstance>,
 }
 
 #[allow(dead_code)]
@@ -549,6 +562,52 @@ impl Gameplay {
         // Spawn interactable map entities and load their dynamic models into
         // the shared palette (after NPC models so existing indices are stable).
         let interact = interact::InteractRuntime::new(&entities, db, &mut model_assets);
+
+        // Story / sequence / environment runtime built from the parsed map
+        // entities (scripted sequences, env hooks, logic extras, triggers).
+        let story = StoryRuntime::with_map(&entities, map_name);
+        let story_counts = story
+            .class_counts()
+            .into_iter()
+            .map(|(name, count)| format!("{name}={count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!(
+            "[story] map {}: {} story entities ({}); chapter={:?} objective={:?}",
+            if map_name.is_empty() { "-" } else { map_name },
+            story.state_count(),
+            story_counts,
+            story.chapter().map(|c| c.title),
+            story.objective(),
+        );
+
+        // Placeholder dynamic models for simulated weapon projectiles.
+        let projectile_specs: [(&str, [f32; 3], f32); 4] = [
+            ("placeholder:proj_grenade", [0.36, 0.42, 0.30], 5.0),
+            ("placeholder:proj_rocket", [0.78, 0.46, 0.20], 6.0),
+            ("placeholder:proj_energy_orb", [0.25, 0.72, 1.0], 8.0),
+            ("placeholder:proj_smg_grenade", [0.42, 0.44, 0.30], 4.0),
+        ];
+        let mut projectile_model_indices = [0u32; 4];
+        for (slot, (key, color, half)) in projectile_specs.iter().enumerate() {
+            let (positions, normals, uv, indices) =
+                box_mesh(Vec3::splat(-*half), Vec3::splat(*half));
+            projectile_model_indices[slot] = model_assets.len() as u32;
+            model_assets.push(DynamicModel {
+                key: (*key).to_string(),
+                revision: 1,
+                meshes: vec![DynamicModelMesh {
+                    material: (*key).to_string(),
+                    positions,
+                    normals,
+                    uv,
+                    indices,
+                    texture: None,
+                    color: *color,
+                }],
+            });
+        }
+
         let mut game = Self {
             entities,
             npc_world,
@@ -579,7 +638,14 @@ impl Gameplay {
             intro: None,
             dynamic_colliders: Vec::new(),
             pending_player_teleport: None,
+            story,
+            app_story_events: Vec::new(),
+            story_log_lines: 0,
+            story_player_forward: Vec3::X,
+            projectile_model_indices,
+            projectile_instances: Vec::new(),
         };
+        game.collect_story_events();
         // Spawn-time map logic: logic_auto fires OnNewGame/OnMapSpawn on its
         // first think (time 0). Train path initialization and parent
         // transforms also run on this first think.
@@ -917,6 +983,62 @@ impl Gameplay {
         self.interact.as_mut()
     }
 
+    /// Story / sequence / environment runtime.
+    pub fn story(&self) -> &StoryRuntime {
+        &self.story
+    }
+
+    pub fn story_mut(&mut self) -> &mut StoryRuntime {
+        &mut self.story
+    }
+
+    /// Drain story events for the app side effects (HUD, camera, audio hooks).
+    pub fn drain_story_events(&mut self) -> Vec<StoryEvent> {
+        std::mem::take(&mut self.app_story_events)
+    }
+
+    /// Look direction used by `trigger_look` cone checks.
+    pub fn set_player_look_forward(&mut self, forward: Vec3) {
+        if forward.is_finite() {
+            let normalized = forward.normalize_or_zero();
+            if normalized.length_squared() > 0.5 {
+                self.story_player_forward = normalized;
+            }
+        }
+    }
+
+    /// Sync simulated combat projectiles for the dynamic-model render pass.
+    pub fn sync_combat_projectiles(&mut self, projectiles: &[engine_combat::Grenade]) {
+        self.projectile_instances.clear();
+        for projectile in projectiles {
+            if !projectile.position.is_finite() {
+                continue;
+            }
+            let slot = match projectile.kind {
+                engine_combat::ProjectileKind::FragGrenade => 0,
+                engine_combat::ProjectileKind::Rocket => 1,
+                engine_combat::ProjectileKind::EnergyOrb => 2,
+                engine_combat::ProjectileKind::SmgGrenade => 3,
+            };
+            let tint = match projectile.kind {
+                engine_combat::ProjectileKind::EnergyOrb => [0.75, 0.92, 1.0],
+                engine_combat::ProjectileKind::Rocket => [1.0, 0.9, 0.8],
+                _ => [1.0, 1.0, 1.0],
+            };
+            let mut transform = Mat4::from_translation(projectile.position);
+            if projectile.velocity.length_squared() > 1.0 {
+                let dir = projectile.velocity.normalize();
+                transform =
+                    Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::X, dir)) * transform;
+            }
+            self.projectile_instances.push(DynamicModelInstance {
+                model: self.projectile_model_indices[slot],
+                transform,
+                tint,
+            });
+        }
+    }
+
     /// `E` hold state for wall chargers / ammo crates.
     pub fn set_use_held(&mut self, held: bool) {
         self.use_held = held;
@@ -1087,6 +1209,31 @@ impl Gameplay {
         self.pump_events(collision);
         self.advance_intro(dt);
         self.rebuild_dynamic_colliders();
+
+        // Story runtime tick: scripted sequences/scenes, dialogue queue,
+        // env fades/shakes/flashes, story triggers and logic extras.
+        let story_player = ctx.player.map(|actor| StoryPlayer {
+            position: actor.position,
+            eye: player.eye,
+            forward: self.story_player_forward,
+            hull: actor.hull,
+        });
+        let story_npcs: Vec<StoryNpc> = npc_actors
+            .iter()
+            .map(|npc| StoryNpc {
+                id: npc.id,
+                position: npc.position,
+                hull: npc.hull,
+                alive: npc.alive,
+            })
+            .collect();
+        let story_ctx = StoryTickContext {
+            player: story_player,
+            npcs: &story_npcs,
+        };
+        self.story.tick(dt, &self.entities, &story_ctx);
+        self.flush_story();
+        self.pump_events(collision);
 
         let input = AiTickInput {
             player: Some(PlayerTarget {
@@ -1379,19 +1526,74 @@ impl Gameplay {
     /// drained (bounded to avoid cascading output loops).
     fn pump_events(&mut self, collision: &CollisionWorld) {
         let _ = collision;
-        for _ in 0..8 {
+        for _ in 0..16 {
             let entity_events = self.entities.drain_events();
             let has_npc_events = !self.npc_world.events().is_empty();
-            if entity_events.is_empty() && !has_npc_events {
+            let has_story_outputs = !self.story.has_pending_outputs();
+            if entity_events.is_empty() && !has_npc_events && !has_story_outputs {
                 break;
             }
             for event in entity_events {
-                self.handle_entity_event(event);
+                match event {
+                    EntityEvent::EntityInput {
+                        entity,
+                        input,
+                        param,
+                        activator,
+                    } => {
+                        // Route inert-entity inputs to the story runtime.
+                        self.story
+                            .handle_input(entity, &input, &param, activator, &self.entities);
+                    }
+                    other => self.handle_entity_event(other),
+                }
             }
+            self.flush_story();
             let npc_events = self.npc_world.drain_events();
             for event in npc_events {
                 self.handle_npc_event(event);
             }
+        }
+    }
+
+    /// Forward story outputs back into the entity system and collect story
+    /// events for the app/HUD/log.
+    fn flush_story(&mut self) {
+        loop {
+            let outputs = self.story.take_outputs();
+            if outputs.is_empty() {
+                break;
+            }
+            for output in outputs {
+                if let Some(param) = output.param {
+                    self.entities.fire_output_with_param(
+                        output.caller,
+                        &output.output,
+                        &param,
+                        output.activator,
+                    );
+                } else {
+                    self.entities
+                        .fire_output(output.caller, &output.output, output.activator);
+                }
+            }
+        }
+        self.collect_story_events();
+    }
+
+    fn collect_story_events(&mut self) {
+        let events = self.story.drain_events();
+        for event in events {
+            let line = story_event_summary(&event);
+            if self.story_log_lines < MAX_STORY_LOG_LINES {
+                eprintln!("[story] {line}");
+                self.story_log_lines += 1;
+            }
+            self.push_event(GameplayEvent::Story { text: line });
+            if self.app_story_events.len() >= 1024 {
+                self.app_story_events.drain(0..256);
+            }
+            self.app_story_events.push(event);
         }
     }
 
@@ -1614,6 +1816,7 @@ impl Gameplay {
                 eprintln!("[gameplay] player input: {}({})", input, param);
                 self.push_event(GameplayEvent::PlayerInput { input, param });
             }
+            EntityEvent::EntityInput { .. } => {}
             EntityEvent::OutputLimitExceeded { limit } => {
                 eprintln!("[gameplay] warning: output action limit {limit} reached");
             }
@@ -1787,6 +1990,10 @@ impl Gameplay {
                 });
             }
         }
+        if include_interact {
+            self.model_instances
+                .extend(self.projectile_instances.iter().copied());
+        }
     }
 
     /// Snapshot for HUD / console / tests.
@@ -1939,6 +2146,10 @@ impl Gameplay {
                 out.push('\n');
             }
         }
+        for line in self.story.dump_lines() {
+            out.push_str(&line);
+            out.push('\n');
+        }
         out
     }
 }
@@ -1969,6 +2180,172 @@ fn transform_aabb(transform: Mat4, mins: Vec3, maxs: Vec3) -> (Vec3, Vec3) {
     }
     (world_min, world_max)
 }
+
+/// Console/F4-style one-line summary of a story event (also used for
+/// `[story] ...` logs).
+pub fn story_event_summary(event: &StoryEvent) -> String {
+    match event {
+        StoryEvent::Dialogue {
+            speaker,
+            subtitle,
+            sound,
+            duration,
+            ..
+        } => format!(
+            "dialogue {speaker:?}: {subtitle:?} (sound={}, {duration:.1}s)",
+            sound.as_deref().unwrap_or("-")
+        ),
+        StoryEvent::Subtitle { text, duration, .. } => {
+            format!("subtitle {text:?} ({duration:.1}s)")
+        }
+        StoryEvent::SubtitleCleared => "subtitle cleared".to_string(),
+        StoryEvent::Sound {
+            name,
+            entity,
+            looping,
+            ..
+        } => format!(
+            "sound {} (entity={}, looping={})",
+            name,
+            entity.map_or("-".to_string(), |e| format!("#{}", e.0)),
+            looping
+        ),
+        StoryEvent::SoundStop { name, .. } => format!("sound stop {name}"),
+        StoryEvent::PlayerControlLock { locked } => {
+            format!(
+                "player control {}",
+                if *locked { "locked" } else { "unlocked" }
+            )
+        }
+        StoryEvent::CameraOverride {
+            active,
+            entity,
+            fov_deg,
+            ..
+        } => format!(
+            "camera override {} (entity #{}, fov {:.0})",
+            if *active { "on" } else { "off" },
+            entity.0,
+            fov_deg
+        ),
+        StoryEvent::TeleportPlayer {
+            target,
+            destination,
+            yaw_deg,
+            ..
+        } => format!(
+            "teleport player -> {target} ({:.0},{:.0},{:.0}) yaw={yaw_deg:.0}",
+            destination.x, destination.y, destination.z
+        ),
+        StoryEvent::NpcSequence {
+            entity,
+            sequence_entity,
+            action,
+            phase,
+            duration,
+            ..
+        } => format!(
+            "sequence {phase:?} actor#{}({action:?}) by seq#{} duration={duration:.1}",
+            entity.0, sequence_entity.0
+        ),
+        StoryEvent::Scene {
+            entity,
+            scene_file,
+            phase,
+            actors,
+            duration,
+        } => format!(
+            "scene {phase:?} #{}({scene_file}) actors=[{}] duration={duration:.1}",
+            entity.0,
+            actors.join("|")
+        ),
+        StoryEvent::SceneTrigger { entity, index } => {
+            format!("scene trigger {index} on entity #{}", entity.0)
+        }
+        StoryEvent::MoveEntity { entity, origin, .. } => format!(
+            "move entity #{} -> ({:.1},{:.1},{:.1})",
+            entity.0, origin.x, origin.y, origin.z
+        ),
+        StoryEvent::AiGoal { goal, achieved, .. } => {
+            format!("ai goal {goal:?} achieved={achieved}")
+        }
+        StoryEvent::Fade {
+            duration,
+            hold,
+            from_alpha,
+            to_alpha,
+            ..
+        } => format!("fade {from_alpha:.2}->{to_alpha:.2} over {duration:.2}s hold {hold:.2}s"),
+        StoryEvent::FadeAlpha { alpha } => format!("fade alpha {alpha:.2}"),
+        StoryEvent::Shake {
+            amplitude,
+            duration,
+            frequency,
+            ..
+        } => format!("shake amp={amplitude:.2} dur={duration:.2} freq={frequency:.1}"),
+        StoryEvent::Flash {
+            color,
+            alpha,
+            duration,
+            ..
+        } => format!(
+            "flash rgb=({:.2},{:.2},{:.2}) alpha={alpha:.2} dur={duration:.2}",
+            color[0], color[1], color[2]
+        ),
+        StoryEvent::Tonemap { state } => format!(
+            "tonemap min={:?} max={:?} bloom={:?} rate={:?}",
+            state.auto_exposure_min, state.auto_exposure_max, state.bloom_scale, state.tonemap_rate
+        ),
+        StoryEvent::ColorCorrection {
+            filename,
+            enabled,
+            weight,
+            ..
+        } => format!("color_correction {filename:?} enabled={enabled} weight={weight:.2}"),
+        StoryEvent::ChapterTitle {
+            index,
+            title,
+            objective,
+        } => format!("chapter {index} \"{title}\": {objective}"),
+        StoryEvent::GameText {
+            text,
+            channel,
+            duration,
+            ..
+        } => format!("text[ch{channel}]: {text:?} ({duration:.1}s)"),
+        StoryEvent::EnvMessage { caption, .. } => format!("message {caption:?}"),
+        StoryEvent::ClientCommand { command, .. } => format!("clientcommand {command:?}"),
+        StoryEvent::ServerCommand { command, .. } => format!("servercommand {command:?}"),
+        StoryEvent::PlayMovie { movie, .. } => format!("playmovie {movie:?}"),
+        StoryEvent::TemplateSpawn { templates, .. } => {
+            format!("template spawn [{}]", templates.join(", "))
+        }
+        StoryEvent::Gravity { scale, inside, .. } => {
+            format!("gravity scale={scale:.2} inside={inside}")
+        }
+        StoryEvent::PhysicsTrap {
+            entity,
+            dissolve_type,
+            ..
+        } => format!("physics trap #{} dissolve={dissolve_type}", entity.0),
+        StoryEvent::RemoveEntities { entity, .. } => {
+            format!("trigger_remove #{}", entity.0)
+        }
+        StoryEvent::BrushState {
+            entity,
+            enabled,
+            solid,
+        } => format!("func_brush #{} enabled={enabled} solid={solid}", entity.0),
+        StoryEvent::Proximity { entity, inside } => {
+            format!("proximity #{} inside={inside}", entity.0)
+        }
+        StoryEvent::GameEnd { .. } => "game end".to_string(),
+        StoryEvent::Credits { .. } => "credits".to_string(),
+        StoryEvent::ObjectiveChanged { objective } => format!("objective {objective:?}"),
+    }
+}
+
+const MAX_STORY_LOG_LINES: usize = 200;
 
 fn all_classes() -> [NpcClass; 4] {
     [

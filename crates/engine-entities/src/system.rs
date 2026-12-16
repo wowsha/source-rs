@@ -699,6 +699,17 @@ impl EntitySystem {
         if let Some((entity, delay)) = relay_reenable {
             self.schedule_relay_enable(entity, delay);
         }
+        // Inert entities are owned by higher-level runtimes (engine-story):
+        // surface every delivered input so they can drive their state
+        // machines and fire outputs back through this system.
+        if matches!(self.entities[index].state, crate::types::EntityState::Inert) {
+            self.events.push(EntityEvent::EntityInput {
+                entity: target,
+                input: input.to_string(),
+                param: param.to_string(),
+                activator,
+            });
+        }
         if !self.in_pump {
             self.pump_pending();
         }

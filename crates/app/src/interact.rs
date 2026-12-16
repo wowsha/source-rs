@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 
 use engine_assets::AssetDb;
-use engine_combat::{AmmoType, CombatTargets, DamageEvent, DamageResult, TargetHit, TargetId};
+use engine_combat::{CombatTargets, DamageEvent, DamageResult, TargetHit, TargetId};
 use engine_core::ids::EntityId;
 use engine_entities::{EntitySystem, PLAYER_ENTITY};
 use engine_interact::{DEBRIS_MODEL, InteractEvent, InteractWorld, StationKind};
@@ -574,7 +574,20 @@ impl App {
         let objective = self
             .gameplay
             .as_ref()
-            .map(|gameplay| gameplay.objective().to_string())
+            .map(|gameplay| {
+                if gameplay.story().game_ended() {
+                    "Half-Life 2 — complete".to_string()
+                } else if !gameplay.objective().is_empty() {
+                    gameplay.objective().to_string()
+                } else if let Some(chapter) = gameplay.story().chapter() {
+                    format!(
+                        "Chapter {}: {} — {}",
+                        chapter.index, chapter.title, chapter.objective
+                    )
+                } else {
+                    gameplay.story().objective().unwrap_or("").to_string()
+                }
+            })
             .unwrap_or_default();
         self.ui
             .hud
@@ -626,12 +639,7 @@ impl App {
                     {
                         let added = self.combat.give_ammo(ammo, batch);
                         if added > 0 {
-                            let label = match ammo {
-                                AmmoType::Pistol => "PISTOL",
-                                AmmoType::Smg1 => "SMG1",
-                                AmmoType::Buckshot => "BUCKSHOT",
-                                AmmoType::Smg1Grenade => "SMG GRENADE",
-                            };
+                            let label = ammo.label();
                             let text = format!("{added} {label} AMMO");
                             eprintln!("[gameplay] ammo crate: {text}");
                             self.ui.hud.notify(text.clone());
@@ -832,7 +840,7 @@ pub fn interact_summary(gameplay: &Gameplay) -> Option<engine_interact::Interact
 mod tests {
     use super::*;
     use crate::{LoadConfig, ui_host};
-    use engine_combat::{CombatState, DamageType, WeaponCatalog, WeaponId};
+    use engine_combat::{AmmoType, CombatState, DamageType, WeaponCatalog, WeaponId};
     use engine_core::collision::Hull;
     use engine_entities::EntityState;
     use std::collections::HashSet;

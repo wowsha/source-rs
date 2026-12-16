@@ -1208,6 +1208,9 @@ impl AudioSystem {
                         .reason("combat.respawn"),
                 );
             }
+            CombatEvent::ProjectileFired { .. }
+            | CombatEvent::ScopeToggled { .. }
+            | CombatEvent::PhysicsGunPulse { .. } => {}
         }
     }
 
@@ -1304,7 +1307,8 @@ impl AudioSystem {
             | GameplayEvent::PlayerInput { .. }
             | GameplayEvent::NpcInput { .. }
             | GameplayEvent::Interact { .. }
-            | GameplayEvent::BreakableBroken { .. } => {}
+            | GameplayEvent::BreakableBroken { .. }
+            | GameplayEvent::Story { .. } => {}
         }
     }
 
@@ -1922,6 +1926,7 @@ mod tests {
                 radius: 250.0,
                 targets_hit: 0,
                 total_damage: 0.0,
+                kind: engine_combat::ProjectileKind::SmgGrenade,
             },
             &catalog,
         );

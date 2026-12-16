@@ -49,10 +49,13 @@ impl PickupKind {
             PickupKind::Ammo(AmmoType::Smg1, _) => "models/items/boxsrounds.mdl",
             PickupKind::Ammo(AmmoType::Buckshot, _) => "models/items/boxbuckshot.mdl",
             PickupKind::Ammo(AmmoType::Smg1Grenade, _) => "models/items/grenadeammo.mdl",
-            PickupKind::Weapon(WeaponId::Crowbar) => "models/weapons/w_crowbar.mdl",
-            PickupKind::Weapon(WeaponId::Pistol) => "models/weapons/w_pistol.mdl",
-            PickupKind::Weapon(WeaponId::Smg1) => "models/weapons/w_smg1.mdl",
-            PickupKind::Weapon(WeaponId::Shotgun) => "models/weapons/w_shotgun.mdl",
+            PickupKind::Ammo(AmmoType::Mag357, _) => "models/items/357ammo.mdl",
+            PickupKind::Ammo(AmmoType::Ar2, _) => "models/items/combine_rifle_cartridge01.mdl",
+            PickupKind::Ammo(AmmoType::Ar2AltFire, _) => "models/items/combine_rifle_ammo01.mdl",
+            PickupKind::Ammo(AmmoType::Crossbow, _) => "models/items/crossbowrounds.mdl",
+            PickupKind::Ammo(AmmoType::Rpg, _) => "models/items/rocket_small.mdl",
+            PickupKind::Ammo(AmmoType::Grenade, _) => "models/items/grenadeammo.mdl",
+            PickupKind::Weapon(id) => id.default_worldmodel(),
             PickupKind::DynamicResupply => "models/items/healthkit.mdl",
         }
     }
@@ -64,7 +67,7 @@ impl PickupKind {
             PickupKind::HealthVial => "healthvial".to_string(),
             PickupKind::Battery => "battery".to_string(),
             PickupKind::Suit => "suit".to_string(),
-            PickupKind::Ammo(ammo, n) => format!("ammo_{}({n})", ammo_tag(ammo)),
+            PickupKind::Ammo(ammo, n) => format!("ammo_{}({n})", ammo.tag()),
             PickupKind::Weapon(id) => id.classname().to_string(),
             PickupKind::DynamicResupply => "dynamic_resupply".to_string(),
         }
@@ -80,20 +83,32 @@ impl PickupKind {
             "item_battery" => PickupKind::Battery,
             "item_suit" => PickupKind::Suit,
             "item_ammo_pistol" => PickupKind::Ammo(AmmoType::Pistol, 30),
+            "item_ammo_pistol_large" | "item_box_srounds" => PickupKind::Ammo(AmmoType::Pistol, 60),
             "item_ammo_smg1" => PickupKind::Ammo(AmmoType::Smg1, 45),
+            "item_ammo_smg1_large" | "item_box_mrounds" => PickupKind::Ammo(AmmoType::Smg1, 90),
             "item_ammo_shotgun" | "item_box_buckshot" => PickupKind::Ammo(AmmoType::Buckshot, 12),
             "item_ammo_smg1_grenade" => PickupKind::Ammo(AmmoType::Smg1Grenade, 1),
-            // HL2 ammo types without a dedicated pool in engine-combat map
-            // onto the closest modeled pool.
-            "item_ammo_ar2" | "item_ammo_ar2_altfire" | "item_ammo_crossbow" => {
-                PickupKind::Ammo(AmmoType::Smg1, 30)
+            "item_ammo_ar2" => PickupKind::Ammo(AmmoType::Ar2, 30),
+            "item_ammo_ar2_large" => PickupKind::Ammo(AmmoType::Ar2, 60),
+            "item_ammo_ar2_altfire" | "item_ar2_grenade" => {
+                PickupKind::Ammo(AmmoType::Ar2AltFire, 1)
             }
-            "item_ammo_357" => PickupKind::Ammo(AmmoType::Pistol, 12),
+            "item_ammo_crossbow" => PickupKind::Ammo(AmmoType::Crossbow, 5),
+            "item_ammo_357" | "item_box_lrounds" => PickupKind::Ammo(AmmoType::Mag357, 6),
+            "item_ammo_357_large" => PickupKind::Ammo(AmmoType::Mag357, 12),
+            "item_rpg_round" | "item_ammo_rocket" => PickupKind::Ammo(AmmoType::Rpg, 1),
+            "item_ammo_grenade" => PickupKind::Ammo(AmmoType::Grenade, 1),
             "item_dynamic_resupply" => PickupKind::DynamicResupply,
             "weapon_crowbar" => PickupKind::Weapon(WeaponId::Crowbar),
             "weapon_pistol" => PickupKind::Weapon(WeaponId::Pistol),
+            "weapon_357" => PickupKind::Weapon(WeaponId::Mag357),
             "weapon_smg1" => PickupKind::Weapon(WeaponId::Smg1),
+            "weapon_ar2" => PickupKind::Weapon(WeaponId::Ar2),
             "weapon_shotgun" => PickupKind::Weapon(WeaponId::Shotgun),
+            "weapon_crossbow" => PickupKind::Weapon(WeaponId::Crossbow),
+            "weapon_rpg" => PickupKind::Weapon(WeaponId::Rpg),
+            "weapon_frag" => PickupKind::Weapon(WeaponId::FragGrenade),
+            "weapon_physcannon" => PickupKind::Weapon(WeaponId::GravityGun),
             _ => return None,
         };
         Some(kind)
@@ -216,18 +231,21 @@ pub fn apply_pickup(kind: PickupKind, state: &mut CombatState) -> Option<PickupO
         PickupKind::Ammo(ammo, amount) => {
             let added = state.give_ammo(ammo, amount);
             (added > 0).then(|| PickupOutcome {
-                text: format!("{added} {} AMMO", ammo_label(ammo)),
+                text: format!("{added} {} AMMO", ammo.label()),
                 kind,
             })
         }
         PickupKind::Weapon(id) => {
             if state.has_weapon(id) {
-                let (ammo, amount) = weapon_ammo(id)?;
-                let added = state.give_ammo(ammo, amount);
-                (added > 0).then(|| PickupOutcome {
-                    text: format!("{added} {} AMMO", ammo_label(ammo)),
-                    kind,
-                })
+                if let Some((ammo, amount)) = weapon_ammo(id) {
+                    let added = state.give_ammo(ammo, amount);
+                    (added > 0).then(|| PickupOutcome {
+                        text: format!("{added} {} AMMO", ammo.label()),
+                        kind,
+                    })
+                } else {
+                    None
+                }
             } else {
                 state.give_weapon(id);
                 Some(PickupOutcome {
@@ -279,28 +297,15 @@ fn armor_outcome(kind: PickupKind, state: &mut CombatState, amount: f32) -> Opti
 /// Ammo pool and batch granted when a duplicate weapon is picked up.
 pub fn weapon_ammo(id: WeaponId) -> Option<(AmmoType, u32)> {
     match id {
-        WeaponId::Crowbar => None,
+        WeaponId::Crowbar | WeaponId::GravityGun => None,
         WeaponId::Pistol => Some((AmmoType::Pistol, 18)),
+        WeaponId::Mag357 => Some((AmmoType::Mag357, 6)),
         WeaponId::Smg1 => Some((AmmoType::Smg1, 45)),
+        WeaponId::Ar2 => Some((AmmoType::Ar2, 30)),
         WeaponId::Shotgun => Some((AmmoType::Buckshot, 6)),
-    }
-}
-
-fn ammo_tag(ammo: AmmoType) -> &'static str {
-    match ammo {
-        AmmoType::Pistol => "pistol",
-        AmmoType::Smg1 => "smg1",
-        AmmoType::Buckshot => "buckshot",
-        AmmoType::Smg1Grenade => "smg1_grenade",
-    }
-}
-
-fn ammo_label(ammo: AmmoType) -> &'static str {
-    match ammo {
-        AmmoType::Pistol => "PISTOL",
-        AmmoType::Smg1 => "SMG1",
-        AmmoType::Buckshot => "BUCKSHOT",
-        AmmoType::Smg1Grenade => "SMG GRENADE",
+        WeaponId::Crossbow => Some((AmmoType::Crossbow, 5)),
+        WeaponId::Rpg => Some((AmmoType::Rpg, 1)),
+        WeaponId::FragGrenade => Some((AmmoType::Grenade, 1)),
     }
 }
 
@@ -309,19 +314,24 @@ fn ammo_label(ammo: AmmoType) -> &'static str {
 pub fn ammo_crate_profile(ammo_type_key: i64) -> (AmmoType, u32, &'static str) {
     match ammo_type_key {
         // HL2 item_ammo_crate AmmoType values: 1 = 9mm, 2 = .357,
-        // 3 = SMG1, 4 = AR2, 5 = buckshot, 6 = SMG1 grenade, 7 = rockets.
-        // Pools without an engine-combat reserve map to the nearest one.
+        // 3 = SMG1, 4 = AR2, 5 = buckshot, 6 = SMG1 grenade, 7 = rockets,
+        // 8 = AR2 alt-fire energy balls.
         1 => (AmmoType::Pistol, 40, "models/items/ammocrate_smg1.mdl"),
-        2 => (AmmoType::Pistol, 12, "models/items/ammocrate_smg1.mdl"),
+        2 => (AmmoType::Mag357, 12, "models/items/ammocrate_smg1.mdl"),
         3 => (AmmoType::Smg1, 60, "models/items/ammocrate_smg1.mdl"),
-        4 => (AmmoType::Smg1, 60, "models/items/ammocrate_ar2.mdl"),
+        4 => (AmmoType::Ar2, 30, "models/items/ammocrate_ar2.mdl"),
         5 => (AmmoType::Buckshot, 20, "models/items/ammocrate_smg1.mdl"),
         6 => (
             AmmoType::Smg1Grenade,
             2,
             "models/items/ammocrate_grenade.mdl",
         ),
-        7 => (AmmoType::Smg1, 60, "models/items/ammocrate_rockets.mdl"),
+        7 => (AmmoType::Rpg, 1, "models/items/ammocrate_rockets.mdl"),
+        8 => (
+            AmmoType::Ar2AltFire,
+            1,
+            "models/items/ammocrate_rockets.mdl",
+        ),
         _ => (AmmoType::Pistol, 40, "models/items/ammocrate_smg1.mdl"),
     }
 }
@@ -378,7 +388,31 @@ mod tests {
         );
         assert_eq!(
             PickupKind::from_classname("item_ammo_ar2"),
-            Some(PickupKind::Ammo(AmmoType::Smg1, 30))
+            Some(PickupKind::Ammo(AmmoType::Ar2, 30))
+        );
+        assert_eq!(
+            PickupKind::from_classname("item_ammo_357"),
+            Some(PickupKind::Ammo(AmmoType::Mag357, 6))
+        );
+        assert_eq!(
+            PickupKind::from_classname("item_ammo_crossbow"),
+            Some(PickupKind::Ammo(AmmoType::Crossbow, 5))
+        );
+        assert_eq!(
+            PickupKind::from_classname("item_rpg_round"),
+            Some(PickupKind::Ammo(AmmoType::Rpg, 1))
+        );
+        assert_eq!(
+            PickupKind::from_classname("item_ar2_grenade"),
+            Some(PickupKind::Ammo(AmmoType::Ar2AltFire, 1))
+        );
+        assert_eq!(
+            PickupKind::from_classname("weapon_ar2"),
+            Some(PickupKind::Weapon(WeaponId::Ar2))
+        );
+        assert_eq!(
+            PickupKind::from_classname("weapon_physcannon"),
+            Some(PickupKind::Weapon(WeaponId::GravityGun))
         );
         assert_eq!(
             PickupKind::from_classname("item_dynamic_resupply"),
@@ -393,5 +427,66 @@ mod tests {
         let dyn_loot = LootSpec::from_keys(Some("item_dynamic_resupply"), 2).resolve();
         assert_eq!(dyn_loot.len(), 2);
         assert_eq!(dyn_loot[0], PickupKind::HealthKit);
+
+        // Extended HL2 roster pickups map onto dedicated ammo pools/weapons.
+        let mut s = state();
+        let out = apply_pickup(PickupKind::Ammo(AmmoType::Ar2, 30), &mut s).expect("ar2 ammo");
+        assert!(out.text.contains("AR2 AMMO"), "{}", out.text);
+        assert_eq!(s.reserve(AmmoType::Ar2), 30);
+        let out = apply_pickup(PickupKind::Weapon(WeaponId::Ar2), &mut s).expect("ar2");
+        assert_eq!(out.text, "AR2 PULSE RIFLE");
+        assert!(s.has_weapon(WeaponId::Ar2));
+        assert_eq!(s.clip(WeaponId::Ar2), 30);
+        let before = s.reserve(AmmoType::Ar2);
+        let out = apply_pickup(PickupKind::Weapon(WeaponId::Ar2), &mut s).expect("dup ar2");
+        assert!(out.text.contains("AR2 AMMO"), "{}", out.text);
+        assert_eq!(s.reserve(AmmoType::Ar2), before + 30);
+        // Frag grenade weapon grants one grenade; duplicate adds another.
+        let out = apply_pickup(PickupKind::Weapon(WeaponId::FragGrenade), &mut s).expect("frag");
+        assert_eq!(out.text, "FRAG GRENADE");
+        assert_eq!(s.reserve(AmmoType::Grenade), 1);
+        let out =
+            apply_pickup(PickupKind::Weapon(WeaponId::FragGrenade), &mut s).expect("dup frag");
+        assert!(out.text.contains("FRAG GRENADE AMMO"), "{}", out.text);
+        assert_eq!(s.reserve(AmmoType::Grenade), 2);
+        // Gravity gun duplicate grants no ammo.
+        apply_pickup(PickupKind::Weapon(WeaponId::GravityGun), &mut s).expect("gravity gun");
+        assert!(apply_pickup(PickupKind::Weapon(WeaponId::GravityGun), &mut s).is_none());
+        // Models/labels for every extended pickup are non-empty.
+        for kind in [
+            PickupKind::Ammo(AmmoType::Mag357, 6),
+            PickupKind::Ammo(AmmoType::Ar2AltFire, 1),
+            PickupKind::Ammo(AmmoType::Crossbow, 5),
+            PickupKind::Ammo(AmmoType::Rpg, 1),
+            PickupKind::Ammo(AmmoType::Grenade, 1),
+            PickupKind::Weapon(WeaponId::Mag357),
+            PickupKind::Weapon(WeaponId::Crossbow),
+            PickupKind::Weapon(WeaponId::Rpg),
+            PickupKind::Weapon(WeaponId::GravityGun),
+        ] {
+            assert!(!kind.model().is_empty());
+            assert!(!kind.label().is_empty());
+        }
+        // Ammo crate profiles for the extended pools.
+        assert_eq!(ammo_crate_profile(2).0, AmmoType::Mag357);
+        assert_eq!(ammo_crate_profile(4).0, AmmoType::Ar2);
+        assert_eq!(ammo_crate_profile(7).0, AmmoType::Rpg);
+        assert_eq!(ammo_crate_profile(8).0, AmmoType::Ar2AltFire);
+        assert_eq!(
+            PickupKind::from_classname("item_ammo_357_large"),
+            Some(PickupKind::Ammo(AmmoType::Mag357, 12))
+        );
+        assert_eq!(
+            PickupKind::from_classname("item_ammo_ar2_large"),
+            Some(PickupKind::Ammo(AmmoType::Ar2, 60))
+        );
+        assert_eq!(
+            PickupKind::from_classname("weapon_frag"),
+            Some(PickupKind::Weapon(WeaponId::FragGrenade))
+        );
+        assert_eq!(
+            PickupKind::from_classname("weapon_crossbow"),
+            Some(PickupKind::Weapon(WeaponId::Crossbow))
+        );
     }
 }

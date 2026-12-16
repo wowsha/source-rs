@@ -273,12 +273,7 @@ fn build_skinned_model_impl(
 /// Fallback built-in viewmodel path when the loaded weapon definition has
 /// no `viewmodel` key (e.g. `WeaponCatalog::builtin()` without scripts).
 pub fn default_viewmodel_path(id: WeaponId) -> &'static str {
-    match id {
-        WeaponId::Crowbar => "models/weapons/v_crowbar.mdl",
-        WeaponId::Pistol => "models/weapons/v_pistol.mdl",
-        WeaponId::Smg1 => "models/weapons/v_smg1.mdl",
-        WeaponId::Shotgun => "models/weapons/v_shotgun.mdl",
-    }
+    id.default_viewmodel()
 }
 
 // ===========================================================================
@@ -327,7 +322,7 @@ impl ViewmodelController {
         Self {
             enabled: false,
             visible: false,
-            paths: [None, None, None, None],
+            paths: std::array::from_fn(|_| None),
             content: None,
             db: None,
             db_opened: true,
@@ -345,7 +340,7 @@ impl ViewmodelController {
     /// Model paths come from each `WeaponDef.viewmodel` (shipped scripts)
     /// with built-in fallbacks for the default catalog.
     pub fn from_catalog(catalog: &WeaponCatalog, content: Option<&Path>, enabled: bool) -> Self {
-        let mut paths: [Option<String>; WeaponId::COUNT] = [None, None, None, None];
+        let mut paths: [Option<String>; WeaponId::COUNT] = std::array::from_fn(|_| None);
         for id in WeaponId::ALL {
             let path = catalog
                 .def(id)

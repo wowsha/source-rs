@@ -958,11 +958,12 @@ fn switching_waits_holster_and_draw_delays_and_q_wheel_work() {
     assert!(state.cycle_weapon(-1));
     idle_until_ready(&mut state, &world, &mut targets);
     assert_eq!(state.active_weapon(), Some(WeaponId::Crowbar));
-    // Wheel wraps from crowbar backwards to shotgun.
+    // Wheel wraps from crowbar backwards to the last owned weapon (the
+    // gravity gun in slot 6 with the full HL2 loadout).
     assert!(state.cycle_weapon(-1));
     idle_until_ready(&mut state, &world, &mut targets);
-    assert_eq!(state.active_weapon(), Some(WeaponId::Shotgun));
-    assert_eq!(state.snapshot().slot, 4);
+    assert_eq!(state.active_weapon(), Some(WeaponId::GravityGun));
+    assert_eq!(state.snapshot().slot, 6);
 
     // Direct slot 3 -> smg1; selecting unowned fails.
     assert!(state.select_slot(3));
@@ -1383,7 +1384,7 @@ fn hl2_weapon_scripts_and_map_collision_hitscan() {
         "failures: {:?}",
         report.failed_files
     );
-    assert_eq!(report.roster_from_scripts, 4);
+    assert_eq!(report.roster_from_scripts, WeaponId::COUNT);
     assert_eq!(report.roster_fallback, 0);
     let crowbar = catalog.def(WeaponId::Crowbar);
     assert_eq!(crowbar.provenance, ScriptProvenance::ShippedScript);
@@ -1406,8 +1407,25 @@ fn hl2_weapon_scripts_and_map_collision_hitscan() {
     assert_eq!(shotgun.primary_ammo, Some(AmmoType::Buckshot));
     assert!(
         catalog.script("weapon_ar2").is_some(),
-        "non-roster script retained"
+        "ar2 script parsed into the extended roster"
     );
+    let ar2 = catalog.def(WeaponId::Ar2);
+    assert_eq!(ar2.clip_size, 30);
+    assert_eq!(ar2.primary_ammo, Some(AmmoType::Ar2));
+    assert_eq!(ar2.secondary_ammo, Some(AmmoType::Ar2AltFire));
+    assert_eq!(
+        ar2.viewmodel.as_deref(),
+        Some("models/weapons/v_irifle.mdl")
+    );
+    let rpg = catalog.def(WeaponId::Rpg);
+    assert_eq!(rpg.clip_size, 1, "RPG tube keeps its built-in 1-round clip");
+    assert_eq!(rpg.primary_ammo, Some(AmmoType::Rpg));
+    let frag = catalog.def(WeaponId::FragGrenade);
+    assert_eq!(frag.clip_size, -1);
+    assert_eq!(frag.primary_ammo, Some(AmmoType::Grenade));
+    let gravity = catalog.def(WeaponId::GravityGun);
+    assert_eq!(gravity.clip_size, -1);
+    assert!(gravity.sound("single_shot").is_some());
 
     // Real map collision (same code path as the viewer).
     let map_path = content

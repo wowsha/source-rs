@@ -86,6 +86,13 @@ impl AppCombat {
         &self.state
     }
 
+    /// Live simulated projectiles (grenades, rockets, energy orbs) for the
+    /// dynamic-model render pass.
+    #[allow(dead_code)]
+    pub fn projectiles(&self) -> &[engine_combat::Grenade] {
+        self.state.grenades()
+    }
+
     #[allow(dead_code)] // public hook for HUD / console / tests
     pub fn state_mut(&mut self) -> &mut CombatState {
         &mut self.state
@@ -267,6 +274,16 @@ impl AppCombat {
                 _ => tracing::info!("combat: {description}"),
             }
         }
+        // Weapon sound hooks resolved from the shipped weapon scripts (audio
+        // runtime hook; no audio is implemented here).
+        for sound in self.state.take_sound_events() {
+            tracing::info!(
+                "combat: sound {} {} = {}",
+                sound.weapon.classname(),
+                sound.key,
+                sound.name
+            );
+        }
     }
 
     /// F2 / console-like one-line gameplay status.
@@ -277,7 +294,7 @@ impl AppCombat {
             (None, _) => ("none".to_string(), "None".to_string()),
         };
         format!(
-            "combat: weapon={} \"{}\" clip={}/{} reserve={}/{} alt_ammo={}/{} health={}/{} armor={}/{} god={} alive={} reloading={} switching={} spread={:.2}deg punch=({:.2},{:.2}) hit_marker={:.2}{} shots={} hits={} kills={} damage={:.1} grenades={} last=\"{}\"",
+            "combat: weapon={} \"{}\" clip={}/{} reserve={}/{} alt_ammo={}/{} health={}/{} armor={}/{} god={} alive={} reloading={} switching={} scoped={} spread={:.2}deg punch=({:.2},{:.2}) hit_marker={:.2}{} shots={} hits={} kills={} damage={:.1} grenades={} viewmodel={} last=\"{}\"",
             weapon,
             name,
             s.clip,
@@ -294,6 +311,7 @@ impl AppCombat {
             s.alive,
             s.reloading,
             s.switching,
+            s.scoped,
             s.crosshair_spread,
             s.view_punch[0],
             s.view_punch[1],
@@ -304,6 +322,7 @@ impl AppCombat {
             s.kills,
             s.total_damage_dealt,
             s.grenades,
+            s.viewmodel.as_deref().unwrap_or("-"),
             s.last_event_text,
         )
     }
@@ -433,13 +452,17 @@ mod tests {
         assert_eq!(snap.clip, 45);
         assert!(snap.reserve < 225);
 
-        // Wheel / Q / slot switching still responds.
+        // Wheel / Q / slot switching still responds (full HL2 roster order:
+        // SMG1 -> AR2 -> Shotgun ...).
+        combat.scroll_weapon(1);
+        step_until_ready(&mut combat, &world, origin, forward);
+        assert_eq!(combat.snapshot().weapon, Some(WeaponId::Ar2));
         combat.scroll_weapon(1);
         step_until_ready(&mut combat, &world, origin, forward);
         assert_eq!(combat.snapshot().weapon, Some(WeaponId::Shotgun));
         combat.select_last_weapon();
         step_until_ready(&mut combat, &world, origin, forward);
-        assert_eq!(combat.snapshot().weapon, Some(WeaponId::Smg1));
+        assert_eq!(combat.snapshot().weapon, Some(WeaponId::Ar2));
 
         // God flag blocks damage; turning it off lets lethal damage kill
         // and triggers the respawn reset hook.
