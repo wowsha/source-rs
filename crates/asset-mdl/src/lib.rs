@@ -85,6 +85,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod studio;
+
 use std::collections::HashMap;
 
 use thiserror::Error;

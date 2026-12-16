@@ -1308,6 +1308,7 @@ mod tests {
             fx: loaded.fx,
             combat,
             gameplay: loaded.gameplay,
+            viewmodel: crate::viewmodel::ViewmodelController::disabled(),
             fatal: None,
             ui,
             in_main_menu: false,

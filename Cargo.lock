@@ -578,6 +578,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-anim"
+version = "0.1.0"
+dependencies = [
+ "asset-mdl",
+ "asset-vpk",
+ "engine-core",
+ "glam",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "engine-assets"
 version = "0.1.0"
 dependencies = [
@@ -2058,6 +2070,7 @@ dependencies = [
  "asset-vtf",
  "clap",
  "engine-ai",
+ "engine-anim",
  "engine-assets",
  "engine-combat",
  "engine-core",

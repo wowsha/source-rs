@@ -48,6 +48,7 @@ mod combat;
 mod gameplay;
 mod interact;
 mod ui_host;
+mod viewmodel;
 mod world_fx;
 
 /// Free-fly speed in Hammer units/second (before the 3x Shift multiplier).
@@ -167,6 +168,11 @@ struct Args {
     /// Disable `env_sprite` / `env_glow` billboards.
     #[arg(long)]
     no_sprites: bool,
+
+    /// Disable the first-person weapon viewmodel pass (A/B screenshots and
+    /// tests).
+    #[arg(long)]
+    no_viewmodel: bool,
 
     /// Particle simulation time (seconds) to pre-roll deterministically in
     /// fixed 1/60 s steps before the first rendered frame.
@@ -3042,7 +3048,13 @@ fn frame_stats_line(cull: Option<&CullFrameStats>, draws: FrameStats) -> String 
     }
 }
 
-fn run_screenshot(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyhow::Result<()> {
+fn run_screenshot(
+    args: &Args,
+    loaded: &mut LoadedMap,
+    triangles: usize,
+    weapon_catalog: &engine_combat::WeaponCatalog,
+    content: Option<&Path>,
+) -> anyhow::Result<()> {
     let out = args
         .screenshot
         .as_ref()
@@ -3053,6 +3065,37 @@ fn run_screenshot(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyh
     loaded.fx.advance_to(args.particle_time);
     let (materials, draws) = loaded.fx.frame(camera.eye);
     let particle_frame = engine_render::particles::ParticleFrame { materials, draws };
+    // First-person viewmodel: shown in walk-mode screenshots unless
+    // `--no-viewmodel` (or `--fly`), using the same sandbox loadout as the
+    // windowed game and advancing 0.1s for a deterministic idle pose.
+    let viewmodel = if args.no_viewmodel || mode != CameraMode::Walk {
+        viewmodel::ViewmodelController::disabled()
+    } else {
+        let mut controller =
+            viewmodel::ViewmodelController::from_catalog(weapon_catalog, content, true);
+        let snapshot =
+            combat::AppCombat::new(weapon_catalog.clone(), args.give_all, args.god).snapshot();
+        controller.set_visible(true);
+        controller.update(0.1, &snapshot);
+        controller
+    };
+    eprintln!(
+        "viewmodel: {} ({})",
+        if viewmodel.is_visible() {
+            "visible"
+        } else {
+            "hidden"
+        },
+        if args.no_viewmodel {
+            "--no-viewmodel"
+        } else if mode != CameraMode::Walk {
+            "fly mode"
+        } else if !viewmodel.has_active_model() {
+            "no model/sequence available"
+        } else {
+            "walk mode"
+        }
+    );
     let mut visible_mask = Vec::new();
     let mut cull_stats = CullFrameStats::default();
     let cull_enabled = compute_visible_mask(
@@ -3066,27 +3109,36 @@ fn run_screenshot(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyh
         .gameplay
         .as_mut()
         .map(|gameplay| gameplay.dynamic_frame_with_interact());
-    let rgba = match model_frame.as_ref() {
-        Some(model_frame) => renderer.render_rgba_with_particles_and_models_culled_ui(
-            &scene,
-            &camera,
-            args.width,
-            args.height,
-            &particle_frame,
-            model_frame,
-            visible,
-            None,
-        ),
-        None => renderer.render_rgba_with_particles_culled(
-            &scene,
-            &camera,
-            args.width,
-            args.height,
-            &particle_frame,
-            visible,
-        ),
-    }
-    .map_err(|e| anyhow::anyhow!("headless render failed: {e}"))?;
+    let empty_models = engine_render::DynamicModelFrame::default();
+    let models_ref = model_frame.as_ref().unwrap_or(&empty_models);
+    let rgba = viewmodel
+        .with_skinned(&camera, |skinned_frame| {
+            renderer.render_rgba_with_scene_models_culled_ui(
+                &scene,
+                &camera,
+                args.width,
+                args.height,
+                &particle_frame,
+                models_ref,
+                skinned_frame,
+                visible,
+                None,
+            )
+        })
+        .unwrap_or_else(|| {
+            renderer.render_rgba_with_scene_models_culled_ui(
+                &scene,
+                &camera,
+                args.width,
+                args.height,
+                &particle_frame,
+                models_ref,
+                &engine_render::skinned::SkinnedFrame::default(),
+                visible,
+                None,
+            )
+        })
+        .map_err(|e| anyhow::anyhow!("headless render failed: {e}"))?;
     let frame_stats = renderer.frame_stats();
     eprintln!(
         "{}",
@@ -3282,6 +3334,8 @@ struct App {
     combat: combat::AppCombat,
     /// Gameplay entity/AI runtime (absent with `--no-entities`).
     gameplay: Option<gameplay::Gameplay>,
+    /// First-person weapon viewmodel controller (lazy model load).
+    viewmodel: viewmodel::ViewmodelController,
     fatal: Option<String>,
     // ---- UI integration (menu / console / HUD) ----
     ui: ui_host::UiHost,
@@ -4296,6 +4350,19 @@ impl ApplicationHandler for App {
                     self.combat.set_god(self.ui.god);
                 }
                 let combat_snapshot = self.combat.snapshot();
+                // Viewmodel only while actively playing in walk mode; menu,
+                // pause/console, fly mode and death hide it.
+                let viewmodel_visible = self.mode == CameraMode::Walk
+                    && !self.in_main_menu
+                    && !self.ui.blocks_gameplay()
+                    && combat_snapshot.alive;
+                self.viewmodel.set_visible(viewmodel_visible);
+                let viewmodel_dt = if viewmodel_visible {
+                    dt.clamp(0.0, MAX_ACCUMULATED_DT)
+                } else {
+                    0.0
+                };
+                self.viewmodel.update(viewmodel_dt, &combat_snapshot);
                 self.ui.hud.health = combat_snapshot.health.max(0.0).round() as i32;
                 self.ui.hud.ammo = combat_snapshot.clip.max(0);
                 self.ui.hud.ammo_reserve = if combat_snapshot.clip >= 0 {
@@ -4340,33 +4407,43 @@ impl ApplicationHandler for App {
                 if let Some(alpha) = self.transition_alpha() {
                     interact::draw_transition_fade(&mut ui_draw, w, h, alpha);
                 }
-                let Some(renderer) = &mut self.renderer else {
-                    return;
-                };
                 let (materials, draws) = self.fx.frame(camera.eye);
                 let particle_frame = engine_render::particles::ParticleFrame { materials, draws };
                 let model_frame = self
                     .gameplay
                     .as_mut()
                     .map(|gameplay| gameplay.dynamic_frame_with_interact());
+                let empty_models = engine_render::DynamicModelFrame::default();
+                let models_ref = model_frame.as_ref().unwrap_or(&empty_models);
                 let visible = cull_enabled.then_some(self.visible_mask.as_slice());
-                let render_result = match model_frame.as_ref() {
-                    Some(model_frame) => renderer.render_with_ui_culled_models(
-                        &self.scene,
-                        &camera,
-                        &particle_frame,
-                        model_frame,
-                        Some(&ui_draw),
-                        visible,
-                    ),
-                    None => renderer.render_with_ui_culled(
-                        &self.scene,
-                        &camera,
-                        &particle_frame,
-                        Some(&ui_draw),
-                        visible,
-                    ),
+                let scene = &self.scene;
+                let viewmodel = &self.viewmodel;
+                let Some(renderer) = &mut self.renderer else {
+                    return;
                 };
+                let render_result = viewmodel
+                    .with_skinned(&camera, |skinned_frame| {
+                        renderer.render_with_scene_ui_culled_models(
+                            scene,
+                            &camera,
+                            &particle_frame,
+                            models_ref,
+                            skinned_frame,
+                            Some(&ui_draw),
+                            visible,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        renderer.render_with_scene_ui_culled_models(
+                            scene,
+                            &camera,
+                            &particle_frame,
+                            models_ref,
+                            &engine_render::skinned::SkinnedFrame::default(),
+                            Some(&ui_draw),
+                            visible,
+                        )
+                    });
                 let draws_stats = renderer.frame_stats();
                 let rendered_at = Instant::now();
                 match render_result {
@@ -4465,6 +4542,11 @@ fn run_windowed(
             player
         }
     };
+    let viewmodel = viewmodel::ViewmodelController::from_catalog(
+        &weapon_catalog,
+        content.as_deref(),
+        !args.no_viewmodel,
+    );
     let mut combat = combat::AppCombat::new(weapon_catalog, args.give_all, args.god);
     combat.set_spawn(player.state.position, player.pitch, player.yaw);
     eprintln!(
@@ -4571,6 +4653,7 @@ fn run_windowed(
         fx: loaded.fx,
         combat,
         gameplay: loaded.gameplay,
+        viewmodel,
         fatal: None,
         ui,
         in_main_menu,
@@ -4846,7 +4929,13 @@ fn run() -> anyhow::Result<()> {
     let triangles = loaded.scene.triangle_count();
 
     if args.screenshot.is_some() {
-        run_screenshot(&args, &mut loaded, triangles)
+        run_screenshot(
+            &args,
+            &mut loaded,
+            triangles,
+            &weapon_catalog,
+            content.as_deref(),
+        )
     } else if args.benchmark_frames > 0 {
         run_benchmark(&args, &mut loaded, triangles)
     } else {
