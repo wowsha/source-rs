@@ -3212,6 +3212,10 @@ struct App {
     occluded: bool,
     minimized: bool,
     redraw_pending: bool,
+    /// Scene-cache epoch handed to the renderer: increments whenever the
+    /// live map is replaced (menu Play / map select / console `map` /
+    /// menu-background cycling) so the GPU cache rebuilds for the new scene.
+    scene_epoch: u64,
     /// M8 P38 chunk culling metadata + per-frame visibility mask.
     cull: Option<SceneCull>,
     visible_mask: Vec<bool>,
@@ -3474,6 +3478,16 @@ impl App {
         };
     }
 
+    /// Bump the renderer scene-cache epoch so a newly installed scene
+    /// rebuilds textures/bind groups/geometry instead of reusing the
+    /// previous map's GPU cache.
+    fn bump_scene_epoch(&mut self) {
+        self.scene_epoch = self.scene_epoch.wrapping_add(1);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_scene_epoch(Some(self.scene_epoch));
+        }
+    }
+
     /// Load a map by name/path at runtime (menu PLAY / map select / console
     /// `map`), replacing the live scene, collision, FX and spawn state.
     fn load_runtime_map(&mut self, name: &str) -> Result<(), String> {
@@ -3540,6 +3554,13 @@ impl App {
         self.scene = loaded.scene;
         self.collision = loaded.collision;
         self.fx = loaded.fx;
+        self.cull = loaded.cull;
+        self.visible_mask.clear();
+        self.last_cull = CullFrameStats::default();
+        self.bump_scene_epoch();
+        self.combat
+            .set_spawn(player.state.position, player.pitch, player.yaw);
+        self.combat.clear_inputs();
         self.mode = mode;
         self.fly = fly;
         self.player = player;
@@ -3598,6 +3619,10 @@ impl App {
                     self.scene = loaded.scene;
                     self.collision = loaded.collision;
                     self.fx = loaded.fx;
+                    self.cull = loaded.cull;
+                    self.visible_mask.clear();
+                    self.last_cull = CullFrameStats::default();
+                    self.bump_scene_epoch();
                     self.stepper.reset();
                     self.held.clear();
                     let (cycle_names, cycle_index) = if idx < names.len() {
@@ -3735,6 +3760,7 @@ impl ApplicationHandler for App {
                 // The scene is immutable after load: skip the per-frame
                 // scene-signature scan (uniform-only cvars stay live).
                 renderer.set_scene_epoch(Some(1));
+                self.scene_epoch = 1;
                 let present = renderer.present_mode_label();
                 self.renderer = Some(renderer);
                 self.window = Some(window);
@@ -4382,6 +4408,7 @@ fn run_windowed(
         occluded: false,
         minimized: args.width == 0 || args.height == 0,
         redraw_pending: false,
+        scene_epoch: 1,
         cull: loaded.cull,
         visible_mask: Vec::new(),
         last_cull: CullFrameStats::default(),
