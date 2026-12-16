@@ -44,6 +44,8 @@ use engine_core::scene::{
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 
+pub mod particles;
+
 #[derive(Debug, Error)]
 pub enum RenderError {
     #[error("no suitable GPU adapter")]
@@ -611,6 +613,8 @@ pub struct Renderer {
     lightmap_sampler: wgpu::Sampler,
     /// Cached scene texture/page/geometry uploads, keyed by signature.
     cache: SceneCache,
+    /// Dynamic particle / sprite-card pass state.
+    particles: particles::ParticleRenderer,
     lightmap_scale: f32,
     lighting_mode: LightingMode,
     /// `min(adapter, device)` limit for texture dimensions, so a request is
@@ -2545,6 +2549,7 @@ fn encode_scene(
     uniforms: &UniformCache,
     pipelines: &BuiltPipelines,
     cache: &SceneCache,
+    particles: &particles::ParticleRenderer,
     color_texture: &wgpu::Texture,
     color_view: &wgpu::TextureView,
     depth_texture: &wgpu::Texture,
@@ -2673,6 +2678,14 @@ fn encode_scene(
             );
         }
     }
+
+    particles::encode_particle_pass(
+        encoder,
+        color_view,
+        depth_view,
+        &uniforms.bind_group,
+        particles,
+    );
 }
 
 /// Pass 1: opaque chunks (depth-writing), then the 2D sky cube
@@ -2903,6 +2916,7 @@ impl Renderer {
         let sampler = make_sampler(&device);
         let lightmap_sampler = make_lightmap_sampler(&device);
         let cache = SceneCache::new(&device, &queue);
+        let particles = particles::ParticleRenderer::new(&device, COLOR_FORMAT, &uniform_layout);
 
         Ok(Self {
             instance,
@@ -2914,6 +2928,7 @@ impl Renderer {
             sampler,
             lightmap_sampler,
             cache,
+            particles,
             lightmap_scale: DEFAULT_LIGHTMAP_SCALE,
             lighting_mode: DEFAULT_LIGHTING_MODE,
             max_texture_dimension_2d,
@@ -3012,6 +3027,25 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, RenderError> {
+        self.render_rgba_with_particles(
+            scene,
+            camera,
+            width,
+            height,
+            &particles::ParticleFrame::default(),
+        )
+    }
+
+    /// Render `scene` plus dynamic sprite-card/particle instances at
+    /// `width`x`height` and return tightly packed RGBA8.
+    pub fn render_rgba_with_particles(
+        &mut self,
+        scene: &RenderScene,
+        camera: &Camera,
+        width: u32,
+        height: u32,
+        particle_frame: &particles::ParticleFrame<'_>,
+    ) -> Result<Vec<u8>, RenderError> {
         let (padded_row_bytes, padded_total) = validate_dimensions(
             width,
             height,
@@ -3061,6 +3095,12 @@ impl Renderer {
             self.started.elapsed().as_secs_f32(),
             sky_enabled,
         );
+        {
+            let device = self.device.clone();
+            let queue = self.queue.clone();
+            self.particles
+                .prepare_frame(&device, &queue, particle_frame, camera);
+        }
 
         // M7b scene copies exist only for water scenes (the headless
         // colour/depth targets are already recreated per call, so the
@@ -3116,6 +3156,7 @@ impl Renderer {
                 &self.uniforms,
                 built_pipelines,
                 &self.cache,
+                &self.particles,
                 &color_texture,
                 &color_view,
                 &depth_texture,
@@ -3228,6 +3269,8 @@ pub struct WindowRenderer {
     sampler: wgpu::Sampler,
     lightmap_sampler: wgpu::Sampler,
     cache: SceneCache,
+    /// Dynamic particle / sprite-card pass state.
+    particles: particles::ParticleRenderer,
     lightmap_scale: f32,
     lighting_mode: LightingMode,
     config: wgpu::SurfaceConfiguration,
@@ -3336,6 +3379,7 @@ impl WindowRenderer {
         let sampler = make_sampler(&device);
         let lightmap_sampler = make_lightmap_sampler(&device);
         let cache = SceneCache::new(&device, &queue);
+        let particles = particles::ParticleRenderer::new(&device, format, &uniform_layout);
         let depth_texture = make_depth_texture(&device, width, height);
 
         Ok(Self {
@@ -3349,6 +3393,7 @@ impl WindowRenderer {
             sampler,
             lightmap_sampler,
             cache,
+            particles,
             lightmap_scale: DEFAULT_LIGHTMAP_SCALE,
             lighting_mode: DEFAULT_LIGHTING_MODE,
             config,
@@ -3534,6 +3579,26 @@ impl WindowRenderer {
     /// retried once. `Timeout`/`Occluded` (minimised window) skip the
     /// frame and return `Ok(())`.
     pub fn render(&mut self, scene: &RenderScene, camera: &Camera) -> Result<(), RenderError> {
+        self.render_inner(scene, camera, &particles::ParticleFrame::default())
+    }
+
+    /// Render `scene` plus dynamic sprite-card/particle instances into the
+    /// next surface texture and present it.
+    pub fn render_with_particles(
+        &mut self,
+        scene: &RenderScene,
+        camera: &Camera,
+        particle_frame: &particles::ParticleFrame<'_>,
+    ) -> Result<(), RenderError> {
+        self.render_inner(scene, camera, particle_frame)
+    }
+
+    fn render_inner(
+        &mut self,
+        scene: &RenderScene,
+        camera: &Camera,
+        particle_frame: &particles::ParticleFrame<'_>,
+    ) -> Result<(), RenderError> {
         if self.config.width == 0 || self.config.height == 0 {
             return Err(RenderError::InvalidDimensions(format!(
                 "{}x{}: surface is not configured with a non-zero size",
@@ -3603,6 +3668,13 @@ impl WindowRenderer {
             sky_enabled,
         );
 
+        {
+            let device = self.device.clone();
+            let queue = self.queue.clone();
+            self.particles
+                .prepare_frame(&device, &queue, particle_frame, camera);
+        }
+
         let has_water = scene
             .chunks
             .iter()
@@ -3643,6 +3715,7 @@ impl WindowRenderer {
                 &self.uniforms,
                 built_pipelines,
                 &self.cache,
+                &self.particles,
                 &frame.texture,
                 &color_view,
                 self.depth_texture
@@ -6908,6 +6981,246 @@ mod tests {
         assert!(
             px[0] > 225 && px[0] > px[1] + 120,
             "near water must refract the pre-water copy (bright red), got {px:?}"
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn particle_draw(
+        material: u32,
+        pos: [f32; 3],
+        size: f32,
+        color: [f32; 3],
+        alpha: f32,
+        uv: [[f32; 4]; 5],
+        blend0: f32,
+        blend1: f32,
+    ) -> particles::SpriteCardInstance {
+        particles::SpriteCardInstance {
+            material,
+            pos,
+            size,
+            rotation: 0.0,
+            color,
+            alpha,
+            uv,
+            blend0,
+            blend1,
+            orientation_type: 0,
+        }
+    }
+
+    /// GPU (W4/P17): dynamic sprite-card pass draws camera-facing billboards,
+    /// honours alpha/additive blending, and is depth-tested against opaque
+    /// geometry (no depth write).
+    #[test]
+    fn particle_sprite_card_billboard_blend_and_depth() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let full = particles::SpriteCardInstance::full_uv();
+        let params = particles::SpriteCardParams {
+            blend_frames: false,
+            ..Default::default()
+        };
+        let materials = vec![
+            particles::SpriteCardMaterial {
+                name: "white".into(),
+                texture: solid_color_texture("white", [255, 255, 255, 255]),
+                params,
+            },
+            particles::SpriteCardMaterial {
+                name: "blue-add".into(),
+                texture: solid_color_texture("blue-add", [0, 0, 255, 255]),
+                params: particles::SpriteCardParams {
+                    blend_frames: false,
+                    additive: true,
+                    ..Default::default()
+                },
+            },
+        ];
+        let draws = vec![particle_draw(
+            0,
+            [10.0, 0.0, 0.0],
+            2.0,
+            [1.0, 1.0, 1.0],
+            1.0,
+            full,
+            0.0,
+            0.0,
+        )];
+        let frame = particles::ParticleFrame {
+            materials: &materials,
+            draws: &draws,
+        };
+        let image = renderer
+            .render_rgba_with_particles(&RenderScene::default(), &camera, SIZE, SIZE, &frame)
+            .expect("particle render");
+        let centre = center(&image);
+        assert!(
+            centre[0] > 220 && centre[1] > 220 && centre[2] > 220,
+            "white billboard should paint the centre, got {centre:?}"
+        );
+        let bg = pixel(&image, 0, 0);
+        assert_ne!(centre, bg);
+        assert_eq!(pixel(&image, SIZE - 1, SIZE - 1), bg, "corner stays clear");
+
+        // Additive blue over the clear colour raises blue, leaves red alone.
+        let draws = vec![particle_draw(
+            1,
+            [10.0, 0.0, 0.0],
+            2.0,
+            [1.0, 1.0, 1.0],
+            1.0,
+            full,
+            0.0,
+            0.0,
+        )];
+        let frame = particles::ParticleFrame {
+            materials: &materials,
+            draws: &draws,
+        };
+        let additive = renderer
+            .render_rgba_with_particles(&RenderScene::default(), &camera, SIZE, SIZE, &frame)
+            .expect("additive particle render");
+        let centre = center(&additive);
+        let bg = pixel(&additive, 0, 0);
+        assert!(
+            centre[2] > bg[2] + 80 && (i32::from(centre[0]) - i32::from(bg[0])).abs() < 8,
+            "additive blue should add blue only: centre {centre:?} bg {bg:?}"
+        );
+
+        // Opaque geometry closer than the sprite hides it (depth test), and
+        // a sprite in front of opaque geometry still shows.
+        let scene = RenderScene {
+            chunks: vec![triangle_at(5.0, 3.0, [1.0, 0.0, 0.0])],
+            ..Default::default()
+        };
+        let draws = vec![particle_draw(
+            0,
+            [10.0, 0.0, 0.0],
+            2.0,
+            [0.0, 1.0, 0.0],
+            1.0,
+            full,
+            0.0,
+            0.0,
+        )];
+        let frame = particles::ParticleFrame {
+            materials: &materials,
+            draws: &draws,
+        };
+        let occluded = renderer
+            .render_rgba_with_particles(&scene, &camera, SIZE, SIZE, &frame)
+            .expect("occluded particle render");
+        let centre = center(&occluded);
+        assert!(
+            centre[0] > 180 && centre[1] < 80,
+            "opaque red triangle must occlude sprite behind it, got {centre:?}"
+        );
+        let draws = vec![particle_draw(
+            0,
+            [3.0, 0.0, 0.0],
+            1.0,
+            [0.0, 1.0, 0.0],
+            1.0,
+            full,
+            0.0,
+            0.0,
+        )];
+        let frame = particles::ParticleFrame {
+            materials: &materials,
+            draws: &draws,
+        };
+        let front = renderer
+            .render_rgba_with_particles(&scene, &camera, SIZE, SIZE, &frame)
+            .expect("front particle render");
+        let centre = center(&front);
+        assert!(
+            centre[1] > 180 && centre[0] < 80,
+            "sprite in front of opaque triangle should show, got {centre:?}"
+        );
+    }
+
+    /// GPU (W4/P17): SpriteCard sheet frame blending and max-luminance frame
+    /// selection sample the two frames named by the per-instance UV rects.
+    #[test]
+    fn sprite_card_frame_blend_and_max_lum() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        // 2x1 texture: left texel red, right texel blue.
+        let split = TextureData {
+            name: "red-blue".into(),
+            width: 2,
+            height: 1,
+            rgba8: vec![255, 0, 0, 255, 0, 0, 255, 255],
+        };
+        let params = particles::SpriteCardParams {
+            blend_frames: true,
+            ..Default::default()
+        };
+        let materials = vec![particles::SpriteCardMaterial {
+            name: "sheet".into(),
+            texture: split,
+            params,
+        }];
+        let sheet_uv = [
+            [0.5, 1.0, 0.0, 0.0],
+            [0.5, 1.0, 0.5, 0.0],
+            [1.0, 1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0, 0.0],
+        ];
+        let render_with = |renderer: &mut Renderer,
+                           blend: f32,
+                           materials: &[particles::SpriteCardMaterial]|
+         -> [u8; 4] {
+            let draws = vec![particle_draw(
+                0,
+                [10.0, 0.0, 0.0],
+                2.0,
+                [1.0, 1.0, 1.0],
+                1.0,
+                sheet_uv,
+                blend,
+                0.0,
+            )];
+            let frame = particles::ParticleFrame {
+                materials,
+                draws: &draws,
+            };
+            let image = renderer
+                .render_rgba_with_particles(&RenderScene::default(), &camera, SIZE, SIZE, &frame)
+                .expect("sheet render");
+            center(&image)
+        };
+        let red = render_with(&mut renderer, 0.0, &materials);
+        assert!(red[0] > 200 && red[2] < 80, "blend 0 = red frame: {red:?}");
+        let blue = render_with(&mut renderer, 1.0, &materials);
+        assert!(
+            blue[2] > 200 && blue[0] < 80,
+            "blend 1 = blue frame: {blue:?}"
+        );
+        let half = render_with(&mut renderer, 0.5, &materials);
+        assert!(
+            half[0] > 140 && half[2] > 140 && half[1] < 40,
+            "half blend should mix red+blue: {half:?}"
+        );
+
+        let mut maxlum_params = params;
+        maxlum_params.max_lum_blend1 = true;
+        let maxlum_materials = vec![particles::SpriteCardMaterial {
+            name: "sheet-maxlum".into(),
+            texture: materials[0].texture.clone(),
+            params: maxlum_params,
+        }];
+        let picked = render_with(&mut renderer, 0.5, &maxlum_materials);
+        // Luminance(red) > Luminance(blue), both scaled equally at 0.5.
+        assert!(
+            picked[0] > 200 && picked[2] < 80,
+            "max-lum blend should pick the brighter red frame: {picked:?}"
         );
     }
 }
