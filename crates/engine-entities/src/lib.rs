@@ -941,6 +941,118 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_tracktrain_follows_path_and_fires_onpass() {
+        let text = r#"
+        { "classname" "path_track" "targetname" "p0" "origin" "0 0 0" "target" "p1" }
+        { "classname" "path_track" "targetname" "p1" "origin" "100 0 0" "target" "p2"
+          "OnPass" "train,SetSpeed,0.5,0,1" }
+        { "classname" "path_track" "targetname" "p2" "origin" "200 0 0" }
+        { "classname" "func_tracktrain" "targetname" "train" "target" "p0"
+          "startspeed" "100" "wheels" "50" "height" "0" "origin" "0 0 0" }
+        "#;
+        let mut system = EntitySystem::from_entity_lump_text(text).expect("parse");
+        let train = id_by_name(&system, "train");
+        let ctx = TickContext::default();
+        system.tick(0.0, &ctx);
+        let snap = system.track_train_snapshot(train).expect("train snapshot");
+        assert!(snap.initialized);
+        assert_eq!(snap.current_origin, Vec3::ZERO);
+        assert_eq!(snap.next_node, Some(id_by_name(&system, "p1")));
+        // SetSpeed 1 -> 100 u/s; after 1.5 s it reaches p1 (fires OnPass
+        // which sets speed 50 u/s) and continues to x=125.
+        system.accept_input(train, "SetSpeed", "1.0", PLAYER_ENTITY, PLAYER_ENTITY);
+        system.drain_events();
+        for _ in 0..30 {
+            system.tick(0.05, &ctx);
+        }
+        let snap = system.track_train_snapshot(train).expect("train snapshot");
+        assert!(
+            (snap.current_origin.x - 125.0).abs() < 2.0,
+            "x={}",
+            snap.current_origin.x
+        );
+        assert!(
+            (snap.speed - 50.0).abs() < 1e-3,
+            "OnPass SetSpeed should reduce speed to 50, got {}",
+            snap.speed
+        );
+        assert_eq!(snap.current_node, Some(id_by_name(&system, "p1")));
+        assert!(system.events().iter().any(|e| matches!(
+            e,
+            EntityEvent::OutputFired { output, input, .. }
+                if output == "OnPass" && input == "SetSpeed"
+        )));
+        // Dead end at p2 stops the train.
+        for _ in 0..80 {
+            system.tick(0.05, &ctx);
+        }
+        let snap = system.track_train_snapshot(train).expect("train snapshot");
+        assert!(snap.speed.abs() < 1e-6);
+        assert!((snap.current_origin.x - 200.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn synthetic_point_teleport_emits_event() {
+        let text = r#"
+        { "classname" "point_teleport" "targetname" "dest" "target" "!player"
+          "origin" "-9419 -2483 22" "angles" "0 15 0" }
+        "#;
+        let mut system = EntitySystem::from_entity_lump_text(text).expect("parse");
+        let dest = id_by_name(&system, "dest");
+        system.accept_input(dest, "Teleport", "", PLAYER_ENTITY, PLAYER_ENTITY);
+        assert!(system.events().iter().any(|e| matches!(
+            e,
+            EntityEvent::TeleportPlayer { position, yaw_deg, pitch_deg, .. }
+                if (*position - Vec3::new(-9419.0, -2483.0, 22.0)).length() < 1e-4
+                    && (*yaw_deg - 15.0).abs() < 1e-4
+                    && pitch_deg.abs() < 1e-4
+        )));
+    }
+
+    #[test]
+    fn real_map_trainstation_01_turnstile_and_trains_parse() {
+        let Some(mut system) = load_map_system("d1_trainstation_01") else {
+            eprintln!("HL2_DIR unset: skipping real-map turnstile/train state test");
+            return;
+        };
+        let turnstile = id_by_name(&system, "turnstyle_1");
+        let state = system
+            .hinged_box_state(turnstile)
+            .expect("turnstyle_1 should be a hinged func_physbox");
+        assert_eq!(
+            state.pivot.truncate(),
+            Vec3::new(-4086.0, -1452.0, 0.0).truncate()
+        );
+        let before = system.snapshot(turnstile).expect("snap").transform;
+        system.apply_hinge_angular_impulse(turnstile, 3.0);
+        let ctx = TickContext::default();
+        system.tick(0.0, &ctx);
+        system.tick(0.1, &ctx);
+        let snap = system.snapshot(turnstile).expect("snap");
+        let hinged = snap.hinged_box.expect("hinged snapshot");
+        assert!(hinged.angle > 0.2, "angle={}", hinged.angle);
+        let after = snap.transform;
+        assert!(
+            (after.x_axis - before.x_axis).length() > 1e-3,
+            "turnstile transform should rotate around Z"
+        );
+        assert!(
+            (after.w_axis.z - before.w_axis.z).abs() < 1e-3,
+            "rotation axis should be vertical"
+        );
+        let trains = system.entities_of_class("func_tracktrain");
+        assert!(trains.len() >= 3);
+        let t2 = id_by_name(&system, "intro_train_2");
+        let train_snap = system.track_train_snapshot(t2).expect("train snapshot");
+        assert!(train_snap.initialized);
+        assert!(
+            (train_snap.current_origin - Vec3::new(-9261.0, -2432.0, -31.0)).length() < 1.0,
+            "intro_train_2 should initialize at path_0: {:?}",
+            train_snap.current_origin
+        );
+    }
+
+    #[test]
     fn real_map_coast_01_spawns_without_panic() {
         let Some(mut system) = load_map_system("d2_coast_01") else {
             eprintln!("HL2_DIR unset: skipping d2_coast_01 entity test");

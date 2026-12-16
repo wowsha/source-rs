@@ -646,6 +646,7 @@ pub(crate) fn brush_placements(
     entities: &[EntityEntry],
     models: &[DModel],
     faces: &[DFace],
+    skip_models: &HashSet<usize>,
 ) -> (Vec<BrushPlacement>, usize) {
     let mut placements: Vec<BrushPlacement> = Vec::new();
     let mut placed: HashSet<usize> = HashSet::new();
@@ -665,6 +666,12 @@ pub(crate) fn brush_placements(
             skipped += 1;
             continue;
         };
+        if skip_models.contains(&model_index) {
+            // Dynamic gameplay brush entity: rendered/collided from the
+            // live entity transform by the runtime instead of baked here.
+            skipped += 1;
+            continue;
+        }
         let classname = entity.classname().unwrap_or("").trim().to_ascii_lowercase();
         if classname.starts_with("prop_") || placed.contains(&model_index) {
             skipped += 1;
@@ -2072,6 +2079,21 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
     build_scene_with_stats_and_style_intensities(data, &lightmap::default_style_intensities())
 }
 
+/// [`build_scene_with_stats`] excluding dynamically simulated brush models
+/// (see [`crate::dynamic::dynamic_brush_model_indices`]) from the static
+/// scene. Excluded entities' brush faces are not emitted; the runtime
+/// renders them from live transforms via [`build_brush_model_meshes`].
+pub fn build_scene_with_stats_excluding(
+    data: &[u8],
+    skip_models: &HashSet<usize>,
+) -> Result<(RenderScene, WorldStats), WorldError> {
+    build_scene_with_stats_and_style_intensities_excluding(
+        data,
+        &lightmap::default_style_intensities(),
+        skip_models,
+    )
+}
+
 /// [`build_scene`] with an explicit light-style intensity table (P1):
 /// each face accumulates every listed style block multiplied by
 /// `style_intensities[style_id]` before RGBM packing. Shipped HL2 maps
@@ -2089,6 +2111,16 @@ pub fn build_scene_with_style_intensities(
 pub fn build_scene_with_stats_and_style_intensities(
     data: &[u8],
     style_intensities: &lightmap::StyleIntensities,
+) -> Result<(RenderScene, WorldStats), WorldError> {
+    build_scene_with_stats_and_style_intensities_excluding(data, style_intensities, &HashSet::new())
+}
+
+/// [`build_scene_with_stats_and_style_intensities`] excluding dynamic brush
+/// models from the static scene.
+pub fn build_scene_with_stats_and_style_intensities_excluding(
+    data: &[u8],
+    style_intensities: &lightmap::StyleIntensities,
+    skip_models: &HashSet<usize>,
 ) -> Result<(RenderScene, WorldStats), WorldError> {
     let bsp = BspFile::parse(data)?;
     let vertices = bsp.vertices()?;
@@ -2183,7 +2215,7 @@ pub fn build_scene_with_stats_and_style_intensities(
     let sky_face_set: HashSet<usize> = sky_camera
         .map(|camera| sky_face_indices(&bsp, models, camera.origin))
         .unwrap_or_default();
-    let (placements, skipped) = brush_placements(&entities, models, faces);
+    let (placements, skipped) = brush_placements(&entities, models, faces, skip_models);
     stats.brush_skipped = skipped;
     // (face index, spawn transform, is-brush-model face,
     // is-func_water_analog face)
@@ -2635,6 +2667,148 @@ pub fn build_scene_with_stats_and_style_intensities(
         ..Default::default()
     };
     Ok((scene, stats))
+}
+
+/// Build local-space render meshes for one brush model (`model "*N"`).
+///
+/// Used by the gameplay runtime to draw dynamically simulated brush
+/// entities (train cars, train doors, hinged turnstile) through the dynamic
+/// model pass: positions/normals/UVs/indices/material names are emitted in
+/// model-local space (the caller applies the entity's live transform).
+/// Lightmaps are not sampled (the dynamic pass shades with ambient + sun);
+/// tool/sky faces and displacements are skipped/approximated by the flat
+/// base polygon. A malformed/out-of-range model index returns a typed
+/// [`WorldError::Geometry`] error rather than panicking.
+pub fn build_brush_model_meshes(
+    data: &[u8],
+    model_index: usize,
+) -> Result<Vec<MeshChunk>, WorldError> {
+    let bsp = BspFile::parse(data)?;
+    let vertices = bsp.vertices()?;
+    let edges = bsp.edges()?;
+    let surf_edges = bsp.surf_edges()?;
+    let faces = bsp.faces()?;
+    let models = bsp.models()?;
+    let planes = bsp.planes()?;
+    let tex_infos = bsp.tex_infos()?;
+    let tex_datas = bsp.tex_datas()?;
+    let resolved_texinfos = resolve_texinfos(&bsp, tex_infos, tex_datas);
+    let Some(model) = models.get(model_index) else {
+        return Err(geometry_error(format!(
+            "brush model *{model_index} out of range ({} models)",
+            models.len()
+        )));
+    };
+    let first = usize::try_from(model.firstface)
+        .map_err(|_| geometry_error(format!("model *{model_index} has negative firstface")))?;
+    let count = usize::try_from(model.numfaces)
+        .map_err(|_| geometry_error(format!("model *{model_index} has negative numfaces")))?;
+    let end = first
+        .checked_add(count)
+        .ok_or_else(|| geometry_error(format!("model *{model_index} face range overflows")))?;
+    if end > faces.len() {
+        return Err(geometry_error(format!(
+            "model *{model_index} face range {first}..{end} exceeds {} faces",
+            faces.len()
+        )));
+    }
+    let mut chunks: BTreeMap<String, MeshChunk> = BTreeMap::new();
+    for (face_index, face) in faces.iter().enumerate().take(end).skip(first) {
+        if face.numedges < 3 {
+            continue;
+        }
+        let numedges = face.numedges as usize;
+        let firstedge = usize::try_from(face.firstedge).map_err(|_| {
+            geometry_error(format!(
+                "model *{model_index} face {face_index} has negative firstedge"
+            ))
+        })?;
+        let edge_end = firstedge.checked_add(numedges).ok_or_else(|| {
+            geometry_error(format!(
+                "model *{model_index} face {face_index} edge range overflows"
+            ))
+        })?;
+        let Some(face_surfedges) = surf_edges.get(firstedge..edge_end) else {
+            continue;
+        };
+        let mut polygon: Vec<[f32; 3]> = Vec::with_capacity(numedges);
+        let mut valid = true;
+        for &surfedge in face_surfedges {
+            let Some(edge_index) = surfedge.checked_abs() else {
+                valid = false;
+                break;
+            };
+            let Some(edge) = edges.get(edge_index as usize) else {
+                valid = false;
+                break;
+            };
+            let vertex_index = usize::from(if surfedge >= 0 { edge.v[0] } else { edge.v[1] });
+            let Some(vertex) = vertices.get(vertex_index) else {
+                valid = false;
+                break;
+            };
+            polygon.push(vertex.position);
+        }
+        if !valid || polygon.len() < 3 {
+            continue;
+        }
+        let texinfo_index = i32::from(face.texinfo);
+        let resolved = usize::try_from(texinfo_index)
+            .ok()
+            .and_then(|i| resolved_texinfos.get(i));
+        let material = resolved.map_or_else(
+            || fallback_material_name(texinfo_index),
+            |r| r.material.clone(),
+        );
+        if is_sky_shell(&material, resolved.map_or(0, |r| r.flags)) || is_tool_material(&material) {
+            continue;
+        }
+        let plane_normal = planes
+            .get(usize::from(face.planenum))
+            .map(|plane| {
+                let n = Vec3::from_array(plane.normal);
+                let len = n.length();
+                if n.is_finite() && len > 1e-6 {
+                    if face.side != 0 { -n / len } else { n / len }
+                } else {
+                    Vec3::Z
+                }
+            })
+            .unwrap_or(Vec3::Z);
+        let mut uvs = Vec::with_capacity(polygon.len());
+        for &position in &polygon {
+            let uv = match resolved {
+                Some(r) => vertex_uv(position, r).0,
+                None => [0.0, 0.0],
+            };
+            uvs.push(uv);
+        }
+        let surface = face_surface_kind(resolved, &material, false);
+        let chunk = chunks.entry(material.clone()).or_insert_with(|| MeshChunk {
+            positions: Vec::new(),
+            uv: Vec::new(),
+            indices: Vec::new(),
+            color: color_for_material(&material),
+            material: Some(material),
+            surface,
+            ..Default::default()
+        });
+        let base = chunk.positions.len() as u32;
+        chunk.positions.extend_from_slice(&polygon);
+        chunk.uv.extend_from_slice(&uvs);
+        chunk
+            .normals
+            .extend(std::iter::repeat_n(plane_normal.to_array(), polygon.len()));
+        for i in 1..(polygon.len() as u32 - 1) {
+            chunk
+                .indices
+                .extend_from_slice(&[base, base + i, base + i + 1]);
+        }
+    }
+    Ok(chunks
+        .into_values()
+        .filter(|c| !c.indices.is_empty())
+        .collect())
 }
 
 #[cfg(test)]

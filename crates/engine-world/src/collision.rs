@@ -976,7 +976,8 @@ fn build_terrain_triangles(
     if let Some((first, end)) = model_range(&models[0]) {
         jobs.push((first, end, None));
     }
-    let (placements, _) = crate::geometry::brush_placements(entities, models, faces);
+    let (placements, _) =
+        crate::geometry::brush_placements(entities, models, faces, &HashSet::new());
     for placement in &placements {
         if placement.is_water {
             continue;
@@ -1541,6 +1542,17 @@ impl CollisionWorld {
     /// to parse loses brush-model transforms (models 1..n fall
     /// back to identity at the origin) rather than failing model 0.
     pub fn from_bsp(bsp: &BspFile) -> Result<Self, WorldError> {
+        Self::from_bsp_excluding(bsp, &HashSet::new())
+    }
+
+    /// Build from a BSP while excluding the brush models of dynamically
+    /// simulated entities (see [`crate::dynamic::dynamic_brush_model_indices`]):
+    /// their brushes are omitted from static collision because the runtime
+    /// collides/render them from live transforms instead.
+    pub fn from_bsp_excluding(
+        bsp: &BspFile,
+        skip_models: &HashSet<usize>,
+    ) -> Result<Self, WorldError> {
         let planes = bsp.planes()?;
         let nodes = bsp.nodes()?;
         let leaves = bsp.leaves()?;
@@ -1620,8 +1632,31 @@ impl CollisionWorld {
                 }
             }
         }
+        let skip_model_ids: HashSet<i32> = skip_models
+            .iter()
+            .filter_map(|&index| i32::try_from(index).ok())
+            .collect();
+        // Skip dynamic brush models entirely (both assignment and
+        // collision) so their brushes are not claimed by model 0 either.
+        for &model_index in &skip_model_ids {
+            let Some(model) = models.get(model_index as usize) else {
+                continue;
+            };
+            for leaf_index in collect_model_leaves(model.headnode, nodes, leaves.len()) {
+                let leaf = &leaves[leaf_index];
+                let first = usize::from(leaf.first_leafbrush);
+                let count = usize::from(leaf.num_leafbrushes);
+                for k in 0..count {
+                    if let Some(&brush) = leaf_brushes.get(first + k) {
+                        non_solid_brushes.insert(usize::from(brush));
+                    }
+                }
+            }
+        }
         for (model_index, model) in models.iter().enumerate() {
-            if non_solid_models.contains(&(model_index as i32)) {
+            if non_solid_models.contains(&(model_index as i32))
+                || skip_model_ids.contains(&(model_index as i32))
+            {
                 continue;
             }
             let (rot, origin) = if model_index == 0 {
@@ -1739,6 +1774,15 @@ impl CollisionWorld {
     /// Build from whole BSP bytes.
     pub fn from_bytes(data: &[u8]) -> Result<Self, WorldError> {
         Self::from_bsp(&BspFile::parse(data)?)
+    }
+
+    /// Like [`Self::from_bytes`] but excludes dynamic brush models from
+    /// static collision (see [`Self::from_bsp_excluding`]).
+    pub fn from_bytes_excluding(
+        data: &[u8],
+        skip_models: &HashSet<usize>,
+    ) -> Result<Self, WorldError> {
+        Self::from_bsp_excluding(&BspFile::parse(data)?, skip_models)
     }
 
     /// Swept-hull trace; see [`CollisionQuery::sweep`]. `start` and

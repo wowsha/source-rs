@@ -10,7 +10,8 @@ use glam::{Mat4, Vec3};
 use crate::EntityError;
 use crate::types::{
     ButtonStateData, CaseState, CounterState, DoorState, DoorStateData, Entity, EntityOutput,
-    EntityState, Obb, OutputDef, RelayState, TimerState, TriggerKind, TriggerState,
+    EntityState, HingedBoxState, Obb, OutputDef, PathTrackState, PointTeleportState, RelayState,
+    TimerState, TrackTrainState, TriggerKind, TriggerState,
 };
 
 fn finite_vec3(v: [f32; 3]) -> Vec3 {
@@ -295,7 +296,118 @@ fn build_state(
             classname == "func_door_rotating",
         )),
         "func_button" => EntityState::Button(build_button(fields, spawn_flags, model_bounds)),
+        "func_tracktrain" => {
+            let target_name = fields
+                .get_str("target")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let max_speed = fields
+                .get_f32("startspeed")
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(100.0);
+            let wheels = fields
+                .get_f32("wheels")
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0)
+                .max(0.0);
+            let height = fields
+                .get_f32("height")
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            EntityState::TrackTrain(TrackTrainState {
+                target_name,
+                max_speed,
+                speed: 0.0,
+                old_speed: 0.0,
+                wheels,
+                height,
+                orientation_type: fields.get_i64("orientationtype").unwrap_or(1) as i32,
+                velocity_type: fields.get_i64("velocitytype").unwrap_or(0) as i32,
+                current_node: None,
+                next_node: None,
+                current_origin: Vec3::ZERO,
+                current_yaw: 0.0,
+                initialized: false,
+                distance_travelled: 0.0,
+            })
+        }
+        "path_track" => EntityState::PathTrack(PathTrackState {
+            target_name: fields
+                .get_str("target")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
+        }),
+        "point_teleport" => EntityState::PointTeleport(PointTeleportState {
+            target_name: fields
+                .get_str("target")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
+        }),
         _ => EntityState::Inert,
+    }
+}
+
+fn parse_vec3_text(text: &str) -> Option<Vec3> {
+    let mut it = text.split_whitespace();
+    let x: f32 = it.next()?.trim().parse().ok()?;
+    let y: f32 = it.next()?.trim().parse().ok()?;
+    let z: f32 = it.next()?.trim().parse().ok()?;
+    let v = Vec3::new(x, y, z);
+    v.is_finite().then_some(v)
+}
+
+/// Pair each `func_physbox` with a `phys_hinge` whose `attach1` names it,
+/// turning it into a rotating [`HingedBoxState`]. The hinge's world
+/// `hingeaxis` point defines the vertical (Z) rotation axle through the
+/// box; planar friction drives angular damping.
+pub(crate) fn resolve_hinged_boxes(entities: &mut [Entity]) {
+    let mut hinges: HashMap<String, (Vec3, f32)> = HashMap::new();
+    for entity in entities.iter() {
+        if entity.classname != "phys_hinge" {
+            continue;
+        }
+        let Some(attach) = entity.key_str("attach1") else {
+            continue;
+        };
+        let attach = attach.trim().to_ascii_lowercase();
+        if attach.is_empty() {
+            continue;
+        }
+        let hinge_point = entity
+            .key_str("hingeaxis")
+            .and_then(parse_vec3_text)
+            .unwrap_or(entity.world_origin);
+        let friction = entity
+            .key_f32("hingefriction")
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .unwrap_or(0.0);
+        hinges.insert(attach, (hinge_point, friction));
+    }
+    if hinges.is_empty() {
+        return;
+    }
+    for entity in entities.iter_mut() {
+        if entity.classname != "func_physbox" {
+            continue;
+        }
+        let Some((local_mins, local_maxs)) = entity.model_bounds else {
+            continue;
+        };
+        let name = entity.targetname.trim().to_ascii_lowercase();
+        let Some(&(hinge_point, friction)) = hinges.get(&name) else {
+            continue;
+        };
+        entity.state = EntityState::HingedBox(HingedBoxState {
+            local_mins,
+            local_maxs,
+            pivot: hinge_point,
+            axis: Vec3::Z,
+            angle: 0.0,
+            angular_velocity: 0.0,
+            angular_damping: 1.8 + friction * 0.05,
+            max_angular_speed: 14.0,
+            inertia: 1.0,
+        });
     }
 }
 

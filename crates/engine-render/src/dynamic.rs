@@ -65,6 +65,15 @@ impl Default for DynamicModelInstance {
 pub struct DynamicModelFrame<'a> {
     pub models: &'a [DynamicModel],
     pub instances: &'a [DynamicModelInstance],
+    /// Black fade overlay alpha (`0.0` = none, `1.0` = full black), drawn
+    /// after all scene/particle passes. Used by intro/cinematic sequences.
+    pub fade: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FadeParams {
+    color: [f32; 4],
 }
 
 #[repr(C)]
@@ -161,6 +170,10 @@ fn model_signatures(models: &[DynamicModel]) -> Vec<ModelSignature> {
 pub struct DynamicModelRenderer {
     material_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
+    fade_pipeline: wgpu::RenderPipeline,
+    fade_uniform: wgpu::Buffer,
+    fade_bind_group: wgpu::BindGroup,
+    fade_alpha: f32,
     sampler: wgpu::Sampler,
     signature: Option<Vec<ModelSignature>>,
     models: Vec<UploadedModel>,
@@ -316,6 +329,74 @@ impl DynamicModelRenderer {
             multiview_mask: None,
             cache: None,
         });
+        let fade_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("engine-render:fade-layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let fade_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("engine-render:fade-pipeline-layout"),
+            bind_group_layouts: &[Some(&fade_layout)],
+            immediate_size: 0,
+        });
+        let fade_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("engine-render:fade-pipeline"),
+            layout: Some(&fade_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_fade"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_fade"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::SrcAlpha,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let fade_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("engine-render:fade-uniform"),
+            size: size_of::<FadeParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let fade_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("engine-render:fade-bind-group"),
+            layout: &fade_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: fade_uniform.as_entire_binding(),
+            }],
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("engine-render:dynamic-sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -340,6 +421,10 @@ impl DynamicModelRenderer {
         Self {
             material_layout,
             pipeline,
+            fade_pipeline,
+            fade_uniform,
+            fade_bind_group,
+            fade_alpha: 0.0,
             sampler,
             signature: None,
             models: Vec::new(),
@@ -489,6 +574,18 @@ impl DynamicModelRenderer {
         queue: &wgpu::Queue,
         frame: &DynamicModelFrame<'_>,
     ) {
+        let fade = if frame.fade.is_finite() {
+            frame.fade.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.fade_alpha = fade;
+        if fade > 0.0 {
+            let params = FadeParams {
+                color: [0.0, 0.0, 0.0, fade],
+            };
+            queue.write_buffer(&self.fade_uniform, 0, bytemuck::bytes_of(&params));
+        }
         self.sync_models(device, queue, frame.models);
         self.instances_gpu.clear();
         self.batches.clear();
@@ -594,6 +691,37 @@ impl DynamicModelRenderer {
             );
         }
     }
+}
+
+/// Encode the screen-space fade overlay if `fade_alpha > 0`. Called after
+/// all world/particle passes so the black overlay covers everything.
+pub(crate) fn encode_fade_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    color_view: &wgpu::TextureView,
+    dynamic: &DynamicModelRenderer,
+) {
+    if dynamic.fade_alpha <= 0.001 {
+        return;
+    }
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("engine-render:fade-overlay"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: color_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(&dynamic.fade_pipeline);
+    pass.set_bind_group(0, &dynamic.fade_bind_group, &[]);
+    pass.draw(0..3, 0..1);
 }
 
 /// Encode the dynamic model pass (color/depth loaded, depth tested and
