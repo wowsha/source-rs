@@ -1,8 +1,8 @@
 # STATUS — autonomous session summary
 
 **Status:** living document
-**Last updated:** 2026-12-13 (overnight session, user away)
-**Purpose:** what changed while unattended, what it measures, what is still wrong.
+**Last updated:** 2026-12-16 (W2/W3/W3b/W4 visual wave merged)
+**Purpose:** what changed, what it measures, what is still wrong.
 
 ---
 
@@ -11,8 +11,17 @@
 | Area | State |
 |---|---|
 | Phase 1 viewer (M0–M7) | done, committed, CI green on Win/Linux/macOS |
-| M7b fidelity | W1 (lighting) + sun/tonemap + water + overlays + collision done; envmaps/3D sky/particles/HDR remain |
+| M7b fidelity | W1 lighting, sun/tonemap, water, overlays, collision, **W2** HDR lightmaps/fog, **W3** envmaps/phong, **W3b** 3D skybox, **W4** particles/sprites done |
 | Phase 2 (playable HL2) | planned only (`ROADMAP_PHASE2.md`, `PHASE2_AI_ANIM.md`); no code |
+
+### 2026-12-16 visual wave (W2/W3/W3b/W4)
+
+| Wave | Landed | Notes / remaining |
+|---|---|---|
+| **W2** (`4fbcc71`) | HDR LIGHTING_HDR lump preferred (RGBM ×6, all styles × intensities), default `LightingMode::Linear` and `DEFAULT_LIGHTMAP_SCALE = 1.0`, no upper light clamps; unified P7 fog (`scene_common.wgsl`: squared factor, linear mix, `$nofog`, additive-black) | Runtime lightstyle animation loop and bumped 4-slice shading still missing; default HDR-linear is darker indoors until auto-exposure (P22) |
+| **W3** (`c0d6b96`) | BSP-pakfile cubemaps → cube textures (`engine-assets/cubemap.rs`), `$envmap*` grading/masks/fresnel, `$phong*` specular, half-Lambert; props use normal·sun and ambient-cube-only vertex light (`06d6504`) | Pakfile ZIP reader supports stored entries (all shipped HL2 maps); `.hdr` cubemaps fall back to 8-bit; envmap mask transforms and bump perturbation missing; phong uses env_sun only |
+| **W3b** (`d516bf6`) | `sky_camera` extraction via leaf area/LEAFFACES, world geometry moved into `SkyDesc.chunks`, scaled-camera 3D sky prepass with 2D fallback, sky fog (`d540c79`) | 3D-sky static props/brush entities/detail sprites not extracted; sky shader has no envmap/phong path; `sky_camera` own fog keys/`fogcolor2` unused |
+| **W4** (`7049b64`) | `engine-particles`: PCF/DMX parser, deterministic sim, VTF sheet frames; dynamic sprite-card renderer pass; app spawns `info_particle_system`, `env_steam`/`env_smoke`/`env_smokestack`/`env_fire`/`env_spark`, `env_sprite`/`env_glow`; CLI `--no-particles`, `--no-sprites`, `--particle-time` (`c106e5b`) | Pakfile PCFs not searched; no entity I/O triggering (only start-active); `.spr` without VMT skipped; sprites frame 0 only; rare PCF modules and parented transforms ignored |
 
 **Test/CI:** workspace tests green, `clippy -D warnings` clean, `fmt` clean at every commit.
 GPU tests are serialized by a global guard (parallel device creation livelocks).
@@ -38,15 +47,15 @@ GPU tests are serialized by a global guard (parallel device creation livelocks).
 
 ## 3. Known wrong / still missing (ranked)
 
-1. **Envmap reflections** (glass/metal) — data parsed, no consumer; needs `AssetDb` pakfile path + renderer sampling.
-2. **3D skybox** — `sky_camera` scaled view; extraction needs a leaf-graph partition.
-3. **Particles** (steam/fire/smoke) and sprites-cards — none.
-4. **HDR lightmaps** — LDR+style0 only; HDR lump decode with float pages unstarted.
-5. **Prop per-vertex light is applied per vertex but geometry still uses render LOD0**; `.phy` hulls not used (OBB trade-off: ship interiors solid).
-6. **Camera-facing grass** — sprites are static upright quads; edge-on at some angles.
+1. **Tonemap / post**: fixed exposure only; no auto-adaptation/histogram (P22), bloom (P23), colour-correction LUT (P24). New HDR-linear default reads darker indoors until P22.
+2. **Detail textures (P9), bump normals / ssbump (P10), self-illum (P14)** — large remaining material-fidelity gaps.
+3. **Refract materials (P19)** (`$refract` glass) and **HDR sky** `$hdrcompressedtexture` (P20).
+4. **3D-sky static props / brush entities** not extracted; **skybox shader** lacks envmap/phong parity.
+5. **Prop LOD0 only**; `.phy` hulls not used (OBB trade-off: ship interiors solid); `.vhv` baked prop lighting (P5) and dynamic world lights (P6) missing.
+6. **Camera-facing grass** (P29) — detail sprites still static upright quads; tint discarded.
 7. **Water**: no planar reflection RT, no normal map, no flowmap.
 8. **Sun**: no bloom/halo; disc is a soft dot.
-9. **Tonemap**: fixed exposure only; no auto-adaptation/histogram, no bloom, no color-correction LUT.
+9. **Sprites/particles**: no entity I/O triggering, `.spr` frame animation, pakfile PCF lookup, parented control points.
 10. **Detail sprite density/scale** may still differ from retail; requires pose comparison.
 11. **Viewer starves the desktop while open (perf/power TODO, reported 2026-12-16):** with the viewer running, the
     user's machine felt sluggish — Steam downloads dropped to ~2 MB/s and agent shell commands slowed; closing the
@@ -56,14 +65,18 @@ GPU tests are serialized by a global guard (parallel device creation livelocks).
     make the viewer polite to the rest of the desktop. Visuals still take priority; investigate before public
     release / M8 sign-off.
 
+## 3b. Old note (resolved by 2026-12-16 wave)
+
+Envmap reflections (P11/P12), 3D skybox world geometry (P21), particles/sprites (P17/P31/P32) and HDR lightmaps (P1) landed - see §1 table.
+
 ## 4. Next waves (queued)
 
 | Wave | Items | Crates |
 |---|---|---|
-| W2 | HDR lightmap pages (float) + curve calibration | engine-world, engine-render |
-| W3 | envmap sampling/grading + `$phong`/half-lambert | engine-assets, engine-render, app |
-| W3b | 3D skybox extraction | engine-world, engine-render |
-| W4 | particles/sprites-cards, bloom, LUT, bones/skins | new crate + engine-render |
+| W5 | Auto-exposure (P22) + bloom (P23) + colour-correction LUT (P24) | engine-render, engine-assets, app |
+| W6 | Detail textures (P9) + bump normals/ssbump (P10) + self-illum (P14) | asset-vmt, engine-core, engine-world, engine-render |
+| W7 | Refract (P19), HDR sky (P20), 3D-sky props, camera-facing grass (P29), water planar reflection | engine-render, engine-world, app |
+| W8 | Prop `.vhv` (P5), dynamic world lights (P6), skins (P25), movers (P30) as needed | engine-assets, asset-mdl, engine-world, app |
 
 ## 5. How to verify on return
 
