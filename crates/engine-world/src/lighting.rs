@@ -33,7 +33,7 @@
 //! `TexLightToLinear(byte, signed_exp) = byte * 2^signed_exp / 255`
 //! is the *lightmap* consumer (the `power2_n` table is indexed
 //! `2^(i-128)/255` at `i = signed_exp + 128`, which cancels to the
-//! formula above; cf. `lightmap::decode_luxel`). Ambient cubes are
+//! formula above; cf. `lightmap::decode_luxel_linear`). Ambient cubes are
 //! instead decoded through `ColorRGBExp32ToVector`, which is
 //! `255 * TexLightToLinear(...) = byte * 2^signed_exp` (mathlib's own
 //! "FIXME: why is there a factor of 255 built into this?"; noclip

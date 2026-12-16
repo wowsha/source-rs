@@ -1,30 +1,39 @@
-//! Face lightmap atlas build (M3): decode `ColorRGBExp32` luxels
-//! from the BSP lighting lump into 1024x1024 RGBA8 atlas pages and
+//! Face lightmap atlas build (M3 + P1): decode `ColorRGBExp32` luxels
+//! from the BSP lighting lump, accumulate all light styles × style
+//! intensities, RGBM-pack them into 1024x1024 RGBA8 atlas pages and
 //! compute per-vertex lightmap UVs in atlas space.
 //!
 //! Format facts (verified against shipped HL2 bytes, SDK vrad, and
 //! noclip; `docs/FORMATS.md` §2.1/§3.4/§6):
 //! - Each luxel is 4 bytes: R,G,B mantissas + a **shared signed
 //!   exponent** (the 4th byte sign-extended). Linear channel value is
-//!   `byte * 2^exp / 255`. BOTH LDR (lump 8) and HDR (lump 53) use
-//!   this encoding in shipped v20 maps — there is no luxel normal and
-//!   no RGB16F variant. Same first-face samples decode with exp -1
-//!   (byte 255) to ~0.45 in both lumps; the lumps differ elsewhere
-//!   (trainstation: 74% of bytes differ, HDR carries the wider range).
-//!   Which lump to decode is the caller's choice (`geometry.rs`
-//!   currently prefers LDR lump 8, HDR as fallback, while M3 has no
-//!   HDR tonemap); this module is lump-agnostic.
+//!   `byte * 2^exp / 255`, **not** clamped: HDR luxels legitimately
+//!   exceed 1 (sunlight/bounce). BOTH LDR (lump 8) and HDR (lump 53)
+//!   use this encoding in shipped v20 maps — there is no luxel normal
+//!   and no RGB16F variant. `geometry.rs` prefers HDR lump 53 over LDR
+//!   lump 8 (noclip `BSPFile.ts:1123`; HDR carries linear-light values),
+//!   with LDR as fallback.
 //! - `lightmap_size` stored on the face is the sample **count minus
 //!   one** per axis (SDK vrad: `width = size[0] + 1` uniformly), so a
 //!   face's luxel block is `(size[0]+1) * (size[1]+1)` luxels starting
 //!   at `lightofs`, row-major (s fastest). A stored `[0,0]` is 1x1.
-//! - Only style 0 (the first entry of `DFace::styles()`) is packed.
-//!   Animated/switchable styles (37, 35, ...) and BUMPLIGHT's three
-//!   extra sample sets (which follow style 0's block, x4 total) are
-//!   out of scope for M3 — later milestones may accumulate styles.
-//!   Displacement faces (M6) reuse the same packed rect with
-//!   grid-fraction UVs ([`disp_face_lm_uvs`]); exact lump-34 sample
-//!   positions arrive in M7/M8.
+//! - Faces may carry up to four light styles (`DFace::styles()`,
+//!   255-terminated). The lighting lump stores one full block per
+//!   style, back to back; each style contributes
+//!   `style_intensity[style] * decoded_luxel` to the face (noclip
+//!   `Lightmap.ts:280-286`). BUMPLIGHT faces (`SURF_BUMPLIGHT`,
+//!   texinfo flag 0x800) store four sample slices per style (primary +
+//!   three directional basis slices, `BSPFile.ts:1504-1506`), so the
+//!   per-style stride is 4× the primary block. This module reads the
+//!   primary slice of every style and advances over the extra slices
+//!   correctly; bumped-lightmap shading itself is P10 (needs normals).
+//! - Pages are **RGBM-packed** (noclip `Lightmap.ts:11,133-150`,
+//!   `RGBM_SCALE = 6.0`): `c = saturate(linear / 6)`,
+//!   `a = ceil(max(c) * 255) / 255`, `rgb = c / a`, stored as RGBA8.
+//!   The shader unpacks `rgb * a * 6.0`, preserving linear light up to
+//!   6.0 without the old clamp-to-1 plateau. No scene-format change is
+//!   needed (`LightmapPage` stays RGBA8). Quantisation matches noclip's
+//!   packing exactly (including Uint8Array-style truncation).
 //! - Per-vertex luxel coordinates use the texinfo lightmap vectors
 //!   *including* the `+w` offset term, exactly as texture UVs do:
 //!   `luxel = dot(pos, lmS.xyz) + lmS.w - mins.x` (and T/y), then the
@@ -53,6 +62,12 @@
 //! Pages are created lazily; a rect larger than a page (impossible
 //! for shipped faces, max ~128 luxels) fails and the caller counts
 //! it missing instead of panicking.
+//!
+//! Style accumulation is done at load time with the supplied intensity
+//! table (default `1.0` for every style, matching the authored lump
+//! state and noclip's default `'m'` patterns for HL2's animated style
+//! ids 32–37). Runtime flicker would repack only changed faces; the
+//! `StyleIntensities` table keeps that path open.
 
 use asset_bsp::DFace;
 use engine_core::scene::LightmapPage;
@@ -61,6 +76,24 @@ use engine_core::scene::LightmapPage;
 pub const LIGHTMAP_PAGE_SIZE: u32 = 1024;
 /// Luxels of padding reserved after (right of / below) each rect.
 pub const LIGHTMAP_PADDING: u32 = 1;
+/// RGBM lightmap range: stored luxels cover `[0, 6]` linear.
+pub const RGBM_SCALE: f32 = 6.0;
+/// Source maximum light style count (`MAX_LIGHTSTYLES`).
+pub const MAX_LIGHTSTYLES: usize = 64;
+
+/// Per-style intensity table (`style id -> multiplier`), matching
+/// `WorldLightingState.styleIntensities` in noclip. Index 0 is the
+/// static style; HL2 animated styles (32–37) default to `1.0`.
+pub type StyleIntensities = [f32; MAX_LIGHTSTYLES];
+
+/// Default style intensities: every style at full intensity (the
+/// authored lump snapshot). Shipped HL2 maps only use style 0 and
+/// animated ids ≥ 32 whose noclip patterns are `'m'` (1.0), so this is
+/// exact for static captures; `build_scene_with_stats_and_style_intensities`
+/// accepts a live table for flicker.
+pub fn default_style_intensities() -> StyleIntensities {
+    [1.0; MAX_LIGHTSTYLES]
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PackedRect {
@@ -105,9 +138,9 @@ impl LightmapAtlas {
         self.page_size
     }
 
-    /// Linear (0..1) RGB of texel (`tx`, `ty`) inside `rect`
-    /// (atlas coordinates `rect.x + tx`, `rect.y + ty`), for
-    /// sampling a packed face's lightmap at an arbitrary point
+    /// Linear RGB (RGBM-unpacked, range 0..6) of texel (`tx`, `ty`)
+    /// inside `rect` (atlas coordinates `rect.x + tx`, `rect.y + ty`),
+    /// for sampling a packed face's lightmap at an arbitrary point
     /// (detail-sprite tinting). `None` for out-of-rect texels or a
     /// missing page.
     pub(crate) fn texel_linear(&self, rect: PackedRect, tx: u32, ty: u32) -> Option<[f32; 3]> {
@@ -119,12 +152,8 @@ impl LightmapAtlas {
         let y = (rect.y + ty) as usize;
         let stride = self.page_size as usize;
         let o = (y * stride + x) * 4;
-        let px = page.rgba8.get(o..o + 3)?;
-        Some([
-            f32::from(px[0]) / 255.0,
-            f32::from(px[1]) / 255.0,
-            f32::from(px[2]) / 255.0,
-        ])
+        let px = page.rgba8.get(o..o + 4)?;
+        Some(unpack_rgbm([px[0], px[1], px[2], px[3]]))
     }
 
     pub(crate) fn into_pages(self) -> Vec<LightmapPage> {
@@ -207,21 +236,18 @@ impl LightmapAtlas {
         }
     }
 
-    /// Decode `src` (row-major luxels for `rect`, exactly
-    /// `width*height` samples) into the page's RGBA8 storage.
-    pub(crate) fn write_rect(&mut self, rect: PackedRect, src: &[u8]) {
-        debug_assert_eq!(
-            src.len(),
-            (rect.width as usize) * (rect.height as usize) * 4
-        );
+    /// RGBM-pack accumulated linear luxels (`width*height` entries, row
+    /// major) into the page's RGBA8 storage.
+    fn write_rect_linear(&mut self, rect: PackedRect, src: &[[f32; 3]]) {
+        debug_assert_eq!(src.len(), (rect.width as usize) * (rect.height as usize));
         let stride = self.page_size as usize;
         let page = &mut self.pages[rect.page as usize];
+        let w = rect.width as usize;
         for row in 0..rect.height as usize {
             let dst_row = (rect.y as usize + row) * stride + rect.x as usize;
-            for col in 0..rect.width as usize {
-                let s = (row * rect.width as usize + col) * 4;
+            for col in 0..w {
+                let [r, g, b, a] = pack_rgbm(src[row * w + col]);
                 let d = (dst_row + col) * 4;
-                let [r, g, b, a] = decode_luxel([src[s], src[s + 1], src[s + 2], src[s + 3]]);
                 page.rgba8[d] = r;
                 page.rgba8[d + 1] = g;
                 page.rgba8[d + 2] = b;
@@ -274,47 +300,134 @@ impl LightmapAtlas {
     }
 }
 
-/// Decode one `ColorRGBExp32` luxel to RGBA8: linear
-/// `byte * 2^(signed exp) / 255` per channel, clamped to `[0,1]`,
-/// alpha 255.
-pub(crate) fn decode_luxel(luxel: [u8; 4]) -> [u8; 4] {
-    let scale = 2f32.powi(i32::from(luxel[3] as i8)) / 255.0;
-    let channel = |byte: u8| -> u8 {
+/// Decode one `ColorRGBExp32` luxel to linear RGB:
+/// `byte * 2^(signed exp) / 255` per channel (noclip
+/// `unpackColorRGBExp32`, `Lightmap.ts:114-119`), unclamped above 1 so
+/// HDR luxels survive to RGBM packing. NaN becomes 0; huge positive
+/// exponents clamp to `f32::MAX` (RGBM packing saturates at 6.0).
+pub(crate) fn decode_luxel_linear(luxel: [u8; 4]) -> [f32; 3] {
+    let exp = i32::from(luxel[3] as i8);
+    let scale = 2f32.powi(exp) / 255.0;
+    let channel = |byte: u8| -> f32 {
         let linear = f32::from(byte) * scale;
-        let clamped = if linear.is_finite() {
-            linear.clamp(0.0, 1.0)
+        if linear.is_finite() {
+            linear.max(0.0)
         } else if linear > 0.0 {
-            1.0
+            f32::MAX
         } else {
             0.0
-        };
-        (clamped * 255.0).round() as u8
+        }
     };
-    [channel(luxel[0]), channel(luxel[1]), channel(luxel[2]), 255]
+    [channel(luxel[0]), channel(luxel[1]), channel(luxel[2])]
 }
 
-/// Try to pack `face`'s style-0 block out of `lighting` into the
-/// atlas. Returns the packed rect, or `None` when the face should
-/// count as lightmap-missing: no styles (first style is the 255
-/// terminator), negative stored size, block outside the lighting
-/// lump, or a rect that fits no page. Unlit faces (`lightofs < 0`)
-/// are the caller's case to skip *without* counting missing — this
-/// helper assumes `lightofs >= 0`.
+/// `saturate` with NaN mapped to 0 (noclip `saturate`).
+fn saturate_unit(value: f32) -> f32 {
+    if value.is_nan() || value <= 0.0 {
+        0.0
+    } else if value >= 1.0 {
+        1.0
+    } else {
+        value
+    }
+}
+
+/// RGBM-pack linear RGB (`range 0..RGBM_SCALE`) exactly like noclip's
+/// `packRGBM` (`Lightmap.ts:133-150`): `c = saturate(rgb / 6)`,
+/// `a = ceil(max(c) * 255) / 255`, `rgb = c / a`, stored 8-bit with
+/// Uint8Array truncation. Alpha is always ≥1 so black unpacks to 0
+/// rather than relying on zero alpha being special-cased.
+pub(crate) fn pack_rgbm(rgb: [f32; 3]) -> [u8; 4] {
+    let scale = 1.0 / RGBM_SCALE;
+    let r = saturate_unit(rgb[0] * scale);
+    let g = saturate_unit(rgb[1] * scale);
+    let b = saturate_unit(rgb[2] * scale);
+    let max_c = r.max(g).max(b).max(1.0e-6);
+    let alpha = (max_c * 255.0).ceil().clamp(1.0, 255.0) as u8;
+    let mul = f32::from(alpha) / 255.0;
+    let inv = 1.0 / mul;
+    let byte = |c: f32| (saturate_unit(c * inv) * 255.0) as u8;
+    [byte(r), byte(g), byte(b), alpha]
+}
+
+/// RGBM-unpack stored RGBA8 back to linear RGB (`rgb * a * 6.0`).
+pub(crate) fn unpack_rgbm(px: [u8; 4]) -> [f32; 3] {
+    let a = f32::from(px[3]) / 255.0;
+    let scale = a * RGBM_SCALE / 255.0;
+    [
+        f32::from(px[0]) * scale,
+        f32::from(px[1]) * scale,
+        f32::from(px[2]) * scale,
+    ]
+}
+
+/// Try to pack `face`'s samples out of `lighting` into the atlas,
+/// accumulating every style block × `style_intensities[style_id]`.
+/// Returns the packed rect, or `None` when the face should count as
+/// lightmap-missing: no styles (first style is the 255 terminator),
+/// negative stored size, any style block outside the lighting lump, or
+/// a rect that fits no page. Unlit faces (`lightofs < 0`) are the
+/// caller's case to skip *without* counting missing — this helper
+/// assumes `lightofs >= 0`.
+///
+/// `has_bumpmap_samples` must be true for faces with
+/// `SURF_BUMPLIGHT` (texinfo flag 0x800): their per-style block is four
+/// sample slices (primary + 3 basis slices), so styles 1+ are read
+/// after skipping the extra slices; only the primary slice is packed
+/// (bumped-lightmap shading is P10).
+pub(crate) fn pack_face_with_style(
+    atlas: &mut LightmapAtlas,
+    face: &DFace,
+    lighting: &[u8],
+    style_intensities: &StyleIntensities,
+    has_bumpmap_samples: bool,
+) -> Option<PackedRect> {
+    let styles = face.styles();
+    if styles.is_empty() {
+        return None;
+    }
+    let [width, height] = face.lightmap_sample_count()?;
+    let start = usize::try_from(face.lightofs()).ok()?;
+    let luxels = (width as usize).checked_mul(height as usize)?;
+    let primary_bytes = luxels.checked_mul(4)?;
+    let slices = if has_bumpmap_samples { 4usize } else { 1usize };
+    let style_stride = primary_bytes.checked_mul(slices)?;
+    let total = style_stride.checked_mul(styles.len())?;
+    let end = start.checked_add(total)?;
+    if end > lighting.len() {
+        return None;
+    }
+    let mut accum = vec![[0.0f32; 3]; luxels];
+    for (slot, &style_id) in styles.iter().enumerate() {
+        let Some(&intensity) = style_intensities.get(style_id as usize) else {
+            continue;
+        };
+        if !intensity.is_finite() || intensity <= 0.0 {
+            continue;
+        }
+        let style_primary = start + slot * style_stride;
+        let primary = lighting.get(style_primary..style_primary + primary_bytes)?;
+        for (dst, px) in accum.iter_mut().zip(primary.chunks_exact(4)) {
+            let lin = decode_luxel_linear([px[0], px[1], px[2], px[3]]);
+            dst[0] += lin[0] * intensity;
+            dst[1] += lin[1] * intensity;
+            dst[2] += lin[2] * intensity;
+        }
+    }
+    let rect = atlas.allocate(width, height)?;
+    atlas.write_rect_linear(rect, &accum);
+    Some(rect)
+}
+
+/// [`pack_face_with_style`] with default (all-1.0) style intensities
+/// and no bumpmap slice stride. Convenience for tests.
+#[cfg(test)]
 pub(crate) fn pack_face(
     atlas: &mut LightmapAtlas,
     face: &DFace,
     lighting: &[u8],
 ) -> Option<PackedRect> {
-    face.styles().first()?;
-    let [width, height] = face.lightmap_sample_count()?;
-    let start = usize::try_from(face.lightofs()).ok()?;
-    let luxels = (width as usize).checked_mul(height as usize)?;
-    let bytes = luxels.checked_mul(4)?;
-    let end = start.checked_add(bytes)?;
-    let src = lighting.get(start..end)?;
-    let rect = atlas.allocate(width, height)?;
-    atlas.write_rect(rect, src);
-    Some(rect)
+    pack_face_with_style(atlas, face, lighting, &default_style_intensities(), false)
 }
 
 /// Per-vertex lightmap UVs (atlas space) for one packed face.
@@ -440,17 +553,72 @@ mod tests {
     }
 
     #[test]
-    fn decode_luxel_rgb_exp32() {
-        // exp 0: values pass through the byte range unchanged.
-        assert_eq!(decode_luxel([255, 128, 0, 0]), [255, 128, 0, 255]);
-        // exp -1 (byte 255 signed): halved; 127.5 rounds to 128.
-        assert_eq!(decode_luxel([255, 128, 0, 255]), [128, 64, 0, 255]);
-        // exp +1: doubled, clamped at 1.0 (128*2/255 > 1 -> 255).
-        assert_eq!(decode_luxel([128, 32, 0, 1]), [255, 64, 0, 255]);
+    fn decode_luxel_rgb_exp32_linear() {
+        // exp 0: values pass through the byte range / 255.
+        let [r, g, b] = decode_luxel_linear([255, 128, 0, 0]);
+        assert!((r - 1.0).abs() < 1e-6);
+        assert!((g - 128.0 / 255.0).abs() < 1e-6);
+        assert_eq!(b, 0.0);
+        // exp -1 (byte 255 signed): halved.
+        let [r, g, _] = decode_luxel_linear([255, 128, 0, 255]);
+        assert!((r - 0.5).abs() < 1e-6);
+        assert!((g - 64.0 / 255.0).abs() < 1e-6);
+        // exp +1: values above 1 are preserved (HDR!).
+        let [r, g, _] = decode_luxel_linear([128, 32, 0, 1]);
+        assert!((r - 256.0 / 255.0).abs() < 1e-6);
+        assert!((g - 64.0 / 255.0).abs() < 1e-6);
+        assert!(r > 1.0, "HDR luxel must not clamp at decode");
+        // exp +2 on 255 -> ~4.0; exp +3 -> ~8.0 (RGBM saturates later).
+        let [r, _, _] = decode_luxel_linear([255, 0, 0, 2]);
+        assert!((r - 4.0).abs() < 1e-5);
+        let [r, _, _] = decode_luxel_linear([255, 0, 0, 3]);
+        assert!((r - 8.0).abs() < 1e-4);
         // Large negative exp (seen in shipped padding luxels): ~0.
-        assert_eq!(decode_luxel([183, 189, 193, 235]), [0, 0, 0, 255]);
-        // exp byte 0x80 = -128: still no panic, decodes to 0.
-        assert_eq!(decode_luxel([255, 255, 255, 128]), [0, 0, 0, 255]);
+        let tiny = decode_luxel_linear([183, 189, 193, 235]);
+        assert!(tiny.iter().all(|v| *v >= 0.0 && *v < 1e-6), "{tiny:?}");
+        // exp byte 0x80 = -128: still no panic, effectively zero.
+        let smallest = decode_luxel_linear([255, 255, 255, 128]);
+        assert!(
+            smallest
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.0 && *v < 1e-6)
+        );
+    }
+
+    #[test]
+    fn rgbm_pack_roundtrip_and_saturation() {
+        // Exact packed bytes for linear red 1.0 (noclip RGBM_SCALE=6):
+        // c = 1/6, ceil((1/6)*255)=43, mul=43/255, rgb=trunc((1/6)/(43/255)*255)=252.
+        assert_eq!(pack_rgbm([1.0, 0.0, 0.0]), [252, 0, 0, 43]);
+        // Black still gets alpha 1 (no zero-alpha special case).
+        assert_eq!(pack_rgbm([0.0, 0.0, 0.0]), [0, 0, 0, 1]);
+        // 2.0 round-trips within ~1% (old 8-bit linear pages clamped to 1).
+        let packed = pack_rgbm([2.0, 2.0, 2.0]);
+        let unpacked = unpack_rgbm(packed);
+        assert!(
+            (1.9..=2.1).contains(&unpacked[0]),
+            "2.0 RGBM roundtrip got {unpacked:?}"
+        );
+        // Range up to 6.0 preserved; above 6 saturates at 6 (RGBM cap).
+        let six = unpack_rgbm(pack_rgbm([6.0, 6.0, 6.0]));
+        assert!((six[0] - 6.0).abs() < 0.05, "6.0 roundtrip got {six:?}");
+        let sat = unpack_rgbm(pack_rgbm([10.0, 10.0, 10.0]));
+        assert!(
+            (sat[0] - 6.0).abs() < 0.05,
+            ">6 saturates at 6, got {sat:?}"
+        );
+        // Chromatic values keep relative channels; small values survive.
+        let c = unpack_rgbm(pack_rgbm([0.5, 0.25, 0.125]));
+        assert!((c[0] - 0.5).abs() < 0.025);
+        assert!((c[1] - 0.25).abs() < 0.025);
+        assert!((c[2] - 0.125).abs() < 0.02);
+        let tiny = unpack_rgbm(pack_rgbm([0.001, 0.001, 0.001]));
+        assert!((tiny[0] - 0.001).abs() < 0.001 && tiny[0] > 0.0);
+        // NaN channel -> 0, inf -> saturated 6.
+        let nan = unpack_rgbm(pack_rgbm([f32::NAN, 1.0, 0.0]));
+        assert_eq!(nan[0], 0.0);
+        assert!((nan[1] - 1.0).abs() < 0.05);
+        assert!((unpack_rgbm(pack_rgbm([f32::INFINITY, 0.0, 0.0]))[0] - 6.0).abs() < 0.05);
     }
 
     #[test]
@@ -470,9 +638,98 @@ mod tests {
         // Block running past the lump -> missing, no panic.
         let f = face([0, 255, 255, 255], 8, [1, 1]);
         assert!(pack_face(&mut atlas, &f, &lighting).is_none());
+        // Multi-style face whose later block runs past the lump -> missing.
+        let f = face([0, 37, 255, 255], 0, [1, 1]);
+        assert!(pack_face(&mut atlas, &f, &lighting).is_none());
         // Negative lightofs passed here by mistake -> still no panic.
         let f = face([0, 255, 255, 255], -1, [1, 1]);
         assert!(pack_face(&mut atlas, &f, &lighting).is_none());
+    }
+
+    #[test]
+    fn pack_face_accumulates_all_styles_with_intensities() {
+        // 1x1 face, two styles (0 and 37): style0 red 1.0, style 37 green 0.5.
+        // Each style block is 1 luxel * 4 bytes (no bumpmap slices).
+        let lighting = [
+            255, 0, 0, 0, // style 0: linear (1, 0, 0)
+            0, 128, 0, 255, // style 37: exp -1 -> linear (0, 0.5, 0)
+        ];
+        let f = face([0, 37, 255, 255], 0, [0, 0]);
+        // Default intensities (all 1.0): sum = (1.0, 0.5, 0.0).
+        let mut atlas = LightmapAtlas::new(64);
+        let rect = pack_face(&mut atlas, &f, &lighting).expect("packs both styles");
+        let v = atlas.texel_linear(rect, 0, 0).expect("texel");
+        assert!((v[0] - 1.0).abs() < 0.01, "red {v:?}");
+        assert!(
+            (v[1] - 128.0 / 255.0 / 2.0).abs() < 0.01,
+            "green from style 37 exp -1: {v:?}"
+        );
+        assert!(v[2].abs() < 1e-6, "blue {v:?}");
+
+        // Explicit intensities: style37 at 0.5 -> (1.0, ~0.125, 0.0).
+        let mut styles = default_style_intensities();
+        styles[37] = 0.5;
+        let mut atlas = LightmapAtlas::new(64);
+        let rect = pack_face_with_style(&mut atlas, &f, &lighting, &styles, false).expect("packs");
+        let v = atlas.texel_linear(rect, 0, 0).expect("texel");
+        assert!((v[0] - 1.0).abs() < 0.01, "red {v:?}");
+        assert!((v[1] - 128.0 / 255.0 / 4.0).abs() < 0.01, "green {v:?}");
+
+        // Style 37 off (intensity 0): only style 0 remains.
+        styles[37] = 0.0;
+        let mut atlas = LightmapAtlas::new(64);
+        let rect = pack_face_with_style(&mut atlas, &f, &lighting, &styles, false).expect("packs");
+        let v = atlas.texel_linear(rect, 0, 0).expect("texel");
+        assert!((v[0] - 1.0).abs() < 0.01);
+        assert!(
+            v[1].abs() < 1e-6,
+            "zero-intensity style must not contribute: {v:?}"
+        );
+
+        // Four styles accumulate with HDR values preserved (sum 2.5 keeps >1).
+        let hdr = [
+            128, 0, 0, 1, // 256/255 ~ 1.004
+            128, 0, 0, 0, // 128/255 ~ 0.502
+            128, 0, 0, 0, 128, 0, 0, 0,
+        ];
+        let f4 = face([0, 32, 33, 34], 0, [0, 0]);
+        let mut atlas = LightmapAtlas::new(64);
+        let rect = pack_face(&mut atlas, &f4, &hdr).expect("packs 4 styles");
+        let v = atlas.texel_linear(rect, 0, 0).expect("texel");
+        assert!(v[0] > 2.0 && v[0] < 2.7, "HDR style sum preserved: {v:?}");
+    }
+
+    #[test]
+    fn pack_face_skips_bumpmap_slices_between_styles() {
+        // BUMPLIGHT face: each style occupies 4 slices of 1x1 luxels.
+        // style0 primary red; its 3 basis slices are poison green.
+        // style 37 primary blue must be read 16 bytes later, not at offset 4.
+        let lighting = [
+            255, 0, 0, 0, // style0 slice0: red
+            0, 255, 0, 0, // style0 slice1 (basis)
+            0, 255, 0, 0, // style0 slice2 (basis)
+            0, 255, 0, 0, // style0 slice3 (basis)
+            0, 0, 255, 0, // style 37 slice0: blue
+            0, 255, 0, 0, // style 37 slice1
+            0, 255, 0, 0, 0, 255, 0, 0,
+        ];
+        let f = face([0, 37, 255, 255], 0, [0, 0]);
+        let mut atlas = LightmapAtlas::new(64);
+        let rect = pack_face_with_style(
+            &mut atlas,
+            &f,
+            &lighting,
+            &default_style_intensities(),
+            true,
+        )
+        .expect("packs bumpmap face");
+        let v = atlas.texel_linear(rect, 0, 0).expect("texel");
+        assert!((v[0] - 1.0).abs() < 0.01, "red {v:?}");
+        assert!((v[2] - 1.0).abs() < 0.01, "blue from second style {v:?}");
+        assert!(
+            v[1].abs() < 1e-6,
+            "basis slices must not leak into primary: {v:?}"
+        );
     }
 
     #[test]
@@ -548,11 +805,23 @@ mod tests {
             let o = (y * 64 + x) * 4;
             pages[0].rgba8[o..o + 4].try_into().expect("texel")
         };
-        assert_eq!(px(2, 0), [0, 255, 0, 255], "right pad = right edge");
-        assert_eq!(px(0, 2), [0, 0, 255, 255], "bottom pad = bottom edge");
-        assert_eq!(px(2, 2), [128, 64, 32, 255], "corner pad = corner luxel");
+        assert_eq!(px(2, 0), px(1, 0), "right pad = right edge");
+        assert_eq!(px(0, 2), px(0, 1), "bottom pad = bottom edge");
+        assert_eq!(px(2, 2), px(1, 1), "corner pad = corner luxel");
         assert_eq!(px(3, 0), [0, 0, 0, 0], "beyond the 1px pad: untouched");
         assert_eq!(px(0, 3), [0, 0, 0, 0]);
+        // Content texels decode to the expected linear colours.
+        let lin = |p: [u8; 4]| unpack_rgbm(p);
+        let red = lin(px(0, 0));
+        assert!((red[0] - 1.0).abs() < 0.01 && red[1] < 0.01);
+        let green = lin(px(1, 0));
+        assert!((green[1] - 1.0).abs() < 0.01);
+        let blue = lin(px(0, 1));
+        assert!((blue[2] - 1.0).abs() < 0.01);
+        let mix = lin(px(1, 1));
+        assert!((mix[0] - 128.0 / 255.0).abs() < 0.01);
+        assert!((mix[1] - 64.0 / 255.0).abs() < 0.01);
+        assert!((mix[2] - 32.0 / 255.0).abs() < 0.01);
     }
 
     #[test]

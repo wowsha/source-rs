@@ -388,6 +388,23 @@ impl VmtMaterial {
         self.param_bool("$vertexalpha")
     }
 
+    /// `$nofog`: the material opts out of scene distance fog (noclip
+    /// `MaterialBase.ts:606`, `USE_FOG` define).
+    pub fn is_no_fog(&self) -> bool {
+        self.param_bool("$nofog")
+    }
+
+    /// Additive blending: `$additive`, or the additive Source
+    /// `$rendermode` values (Glow 3, TransAdd 5, TransAddFrameBlend 7,
+    /// TransAddAlphaAdd 8, WorldGlow 9). Used for additive-black fog.
+    pub fn is_additive(&self) -> bool {
+        if self.param_bool("$additive") {
+            return true;
+        }
+        let render_mode = self.params.get_f32("$rendermode").unwrap_or(0.0).round() as i32;
+        matches!(render_mode, 3 | 5 | 7 | 8 | 9)
+    }
+
     /// Source booleans are `1`/`0` (via `get_bool`); also accept any other
     /// numeric spelling (`1.0`, …) as truthy when nonzero.
     fn param_bool(&self, name: &str) -> bool {
@@ -1032,6 +1049,33 @@ mod tests {
         let m = VmtMaterial::parse(r##""Water" { "$basetexture" "water/water" }"##).unwrap();
         assert_eq!(m.shader_kind(), ShaderKind::Water);
         assert!(m.is_translucent());
+
+        // P7 fog flags: $nofog and additive (param or Source rendermode).
+        let m = VmtMaterial::parse(r##""UnlitGeneric" { "$basetexture" "x/y" "$nofog" "1" }"##)
+            .unwrap();
+        assert!(m.is_no_fog());
+        assert!(!m.is_additive());
+        let m = VmtMaterial::parse(r##""UnlitGeneric" { "$basetexture" "x/y" "$additive" "1" }"##)
+            .unwrap();
+        assert!(!m.is_no_fog());
+        assert!(m.is_additive());
+        let m =
+            VmtMaterial::parse(r##""UnlitGeneric" { "$basetexture" "x/y" "$rendermode" "5" }"##)
+                .unwrap();
+        assert!(m.is_additive());
+        let m =
+            VmtMaterial::parse(r##""UnlitGeneric" { "$basetexture" "x/y" "$rendermode" "2" }"##)
+                .unwrap();
+        assert!(
+            !m.is_additive(),
+            "TransTexture rendermode is blend, not additive"
+        );
+        let m = VmtMaterial::parse(
+            r##""UnlitGeneric" { "$basetexture" "x/y" "$nofog" "0" "$additive" "0" }"##,
+        )
+        .unwrap();
+        assert!(!m.is_no_fog());
+        assert!(!m.is_additive());
     }
 
     #[test]

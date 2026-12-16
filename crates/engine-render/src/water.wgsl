@@ -22,7 +22,7 @@
 //             fragment (world-Z difference, see below)
 //   refl    = sample_sky_cube(reflect(-V, N)) (fallback: water_fog)
 //   color   = mix(fogged, refl, schlick_fresnel(NdotV))
-//   out     = apply_fog(color) * exposure     alpha = 0.85
+//   out     = apply_fog_scene(color) * exposure     alpha = 0.85
 // Alpha testing, when set, still discards first. The shared-layout
 // `light` attribute (location 7) is carried but ignored here: water
 // is unaffected by chunk tint/vertex light (see `lib.rs`). `tint` is
@@ -35,7 +35,7 @@
 // in the uniform block); `height_depth = max(water_z - scene_z, 0)`
 // is fogged over `fog.start..fog.end` (scaled by `fog.max_density`)
 // when a fog is configured, else over `0..200` units unscaled. The
-// ordinary distance scene fog (`apply_fog`) still runs afterwards.
+// ordinary distance scene fog (`apply_fog_scene`) still runs afterwards.
 //
 // Cheap-water LOD (P18): beyond 800 units from the eye the 23-unit
 // octave fades out by 1600 units (`water_lod_factor`, smoothstep),
@@ -115,6 +115,8 @@ struct VertexInput {
     @location(5) alpha_test: f32,
     @location(6) blend: f32,
     @location(7) light: vec3<f32>,
+    // P7 fog policy: 0 normal, 1 $nofog, 2 additive-black.
+    @location(8) fog_mode: f32,
 };
 
 struct VertexOutput {
@@ -128,6 +130,7 @@ struct VertexOutput {
     @location(6) blend: f32,
     @location(7) screen_uv: vec2<f32>,
     @location(8) light: vec3<f32>,
+    @location(9) fog_mode: f32,
 };
 
 @vertex
@@ -144,26 +147,8 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     output.world_pos = input.position;
     output.blend = input.blend;
     output.light = input.light;
+    output.fog_mode = input.fog_mode;
     return output;
-}
-
-// Linear fog in gamma space (see `shader.wgsl`).
-fn apply_fog(color: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
-    if (uniforms.fog_max_density <= 0.0) {
-        return color;
-    }
-    let dist = length(world_pos - uniforms.camera_eye);
-    let range = uniforms.fog_end - uniforms.fog_start;
-    var factor = 1.0;
-    if (range > 0.0001) {
-        factor = clamp((dist - uniforms.fog_start) / range, 0.0, 1.0);
-    } else if (dist < uniforms.fog_end) {
-        factor = 0.0;
-    }
-    factor *= clamp(uniforms.fog_max_density, 0.0, 1.0);
-    let color_gamma = pow(max(color, vec3<f32>(0.0)), vec3<f32>(0.45454545));
-    let fog_gamma = clamp(uniforms.fog_color, vec3<f32>(0.0), vec3<f32>(1.0));
-    return pow(mix(color_gamma, fog_gamma, factor), vec3<f32>(2.2));
 }
 
 // Geometric normal from screen-space derivatives (the vertex layout
@@ -357,29 +342,14 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let albedo = texel.rgb * input.color;
     var base = albedo;
     if (input.lm_enabled > 0.5) {
-        let lm = textureSample(lightmap_texture, lightmap_sampler, input.lm_uv);
-        if (uniforms.lighting_mode == 2u) {
-            let light = clamp(
-                pow(max(lm.rgb, vec3<f32>(0.0)), vec3<f32>(0.45454545)) * uniforms.lightmap_scale,
-                vec3<f32>(0.0),
-                vec3<f32>(1.0),
-            );
-            base = albedo * light;
-        } else if (uniforms.lighting_mode == 1u) {
-            // Same P2 plateau fix as `textured.wgsl`: the GammaSpace
-            // light term is unclamped, only the final colour is.
-            let albedo_gamma = pow(max(albedo, vec3<f32>(0.0)), vec3<f32>(0.45454545));
-            let light_gamma =
-                pow(max(lm.rgb, vec3<f32>(0.0)), vec3<f32>(0.45454545)) * uniforms.lightmap_scale;
-            base = clamp(
-                pow(albedo_gamma * light_gamma, vec3<f32>(2.2)),
-                vec3<f32>(0.0),
-                vec3<f32>(1.0),
-            );
-        } else {
-            let light = clamp(lm.rgb * uniforms.lightmap_scale, vec3<f32>(0.0), vec3<f32>(1.0));
-            base = albedo * light;
-        }
+        let lm_sample = textureSample(lightmap_texture, lightmap_sampler, input.lm_uv);
+        let light_linear = lightmap_unpack(lm_sample);
+        base = lightmap_apply_curve(
+            albedo,
+            light_linear,
+            uniforms.lightmap_scale,
+            uniforms.lighting_mode,
+        );
     }
 
     var geo_n = geometric_normal(input.world_pos);
@@ -399,12 +369,9 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let ndv = clamp(dot(n, v), 0.0, 1.0);
     // Water fog / reflection fallback colour: `fog_color` when a fog
     // is configured, else the uniform's blue-grey default (lib.rs).
-    // Display/gamma -> linear for this working-space composition
-    // (scene fog below treats it in gamma space like everyone else).
-    let water_fog_linear = pow(
-        clamp(uniforms.fog_color, vec3<f32>(0.0), vec3<f32>(1.0)),
-        vec3<f32>(2.2),
-    );
+    // The uniform carries linear light (CPU linearises display colours
+    // once, P7), matching the linear scene-fog mix below.
+    let water_fog_linear = clamp(uniforms.fog_color, vec3<f32>(0.0), vec3<f32>(1.0));
     let exposure = max(uniforms.exposure, 1e-4);
     let water_view_depth = dot(input.world_pos - uniforms.camera_eye, uniforms.cam_forward);
     // Undistorted depth first: the shallow/deep factor scales the
@@ -447,5 +414,15 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     var reflection = mix(water_fog_linear, sky_reflection, clamp(uniforms.sky_enabled, 0.0, 1.0));
     reflection = mix(reflection, water_fog_linear, (1.0 - lod) * 0.5);
     let mixed = mix(refracted, reflection, schlick_fresnel(ndv));
-    return vec4<f32>(apply_fog(mixed, input.world_pos) * uniforms.exposure, 0.85);
+    let fogged = apply_fog_scene(
+        mixed,
+        input.world_pos,
+        uniforms.camera_eye,
+        uniforms.fog_start,
+        uniforms.fog_end,
+        uniforms.fog_max_density,
+        uniforms.fog_color,
+        input.fog_mode,
+    );
+    return vec4<f32>(fogged * uniforms.exposure, 0.85);
 }

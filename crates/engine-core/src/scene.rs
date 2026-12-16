@@ -48,7 +48,9 @@ pub struct TextureData {
     pub rgba8: Vec<u8>,
 }
 
-/// One lightmap atlas page, linear (not sRGB), tightly packed RGBA8.
+/// One lightmap atlas page, linear (not sRGB), tightly packed RGBA8
+/// holding RGBM-packed luxels (`rgb * a * 6.0` = linear light; see
+/// `docs/SHADER_FIDELITY.md` and `engine-world::lightmap`).
 #[derive(Debug, Clone, Default)]
 pub struct LightmapPage {
     pub width: u32,
@@ -96,6 +98,22 @@ pub struct MeshChunk {
     /// Per-vertex lighting (e.g. directional leaf ambient on props),
     /// parallel to `positions`. Empty = fall back to `tint`/lightmap.
     pub vertex_light: Vec<[f32; 3]>,
+    /// Scene-fog handling for this chunk (P7): normal fog, material
+    /// `$nofog`, or additive-blend black fog.
+    pub fog_mode: FogMode,
+}
+
+/// How a chunk interacts with the scene distance fog (`env_fog_controller`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FogMode {
+    /// Normal: mix toward the fog colour in linear space.
+    #[default]
+    Normal,
+    /// Material `$nofog`: leave the shaded colour untouched.
+    Disabled,
+    /// Additive materials (`$additive` / additive `$rendermode`): fade
+    /// toward black instead of the fog colour so glows dim with distance.
+    Additive,
 }
 
 /// What kind of pass a chunk belongs to.

@@ -1,7 +1,9 @@
 //! wgpu renderer: a flat-shaded pipeline plus (M2) a textured pipeline,
 //! extended in M3 with baked-lightmap modulation, sharing one vertex
-//! layout and one depth buffer. M7 adds fog in the shared camera
-//! uniform (gamma-space, see `apply_fog` in the shaders), a 2D sky
+//! layout and one depth buffer. P1 packs RGBM lightmaps (range 0..6)
+//! from the HDR lighting lump. M7/P7 adds fog in the shared camera
+//! uniform (linear light, squared factor; shared `apply_fog_scene` in
+//! `scene_common.wgsl`), a 2D sky
 //! cube after opaque geometry, then back-to-front translucent chunks.
 //! M7b adds an `env_sun` disc (additive, after the sky), exposure from
 //! `env_tonemap_controller` applied in every fragment shader after
@@ -38,8 +40,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use engine_core::scene::{
-    Camera, FogParams, LightmapPage, MeshChunk, RenderScene, SkyDesc, SunDesc, SurfaceKind,
-    TextureData, TonemapDesc,
+    Camera, FogMode, FogParams, LightmapPage, MeshChunk, RenderScene, SkyDesc, SunDesc,
+    SurfaceKind, TextureData, TonemapDesc,
 };
 use thiserror::Error;
 use wgpu::util::DeviceExt;
@@ -59,70 +61,47 @@ pub enum RenderError {
 }
 
 /// Default multiplier applied to sampled lightmap texels before they
-/// modulate the base texture ("overbright", M3).
+/// modulate the base texture (P1/P2 calibration).
 ///
-/// Source's LDR path multiplies baked lighting by ~2 before the final
-/// gamma encode. In this renderer the final encode is the hardware
-/// linear→sRGB conversion of the `*UnormSrgb` target. The Linear and
-/// GammaLightmap modes clamp the scaled light term to `[0, 1]` per
-/// channel in the fragment shader (see `textured.wgsl`); GammaSpace
-/// (the default) no longer does — it clamps only the final colour, so
-/// bright luxels keep their gradient instead of plateauing at the
-/// albedo (P2 fix). Chunks with no usable
-/// lightmap ignore the scale entirely (their light term is exactly
-/// white), which keeps the M2 unlit/textured look unchanged.
-///
-/// This is a calibration constant, not a claim of bit parity:
-/// `docs/RENDERER.md` §7.4 leaves the LDR lightmap interpretation as the
-/// main tuning lever (its candidate starting point there is a raw
-/// multiplier of 1.0 with gamma decoding). Golden-image tuning can move
-/// it at runtime via `set_lightmap_scale` without recompiling shaders.
-pub const DEFAULT_LIGHTMAP_SCALE: f32 = 1.2;
+/// The P1 HDR lightmap pipeline decodes ColorRGBExp32 luxels unclamped,
+/// RGBM-packs them into linear range 0..6 (`RGBM_SCALE = 6.0`, matching
+/// noclip `Lightmap.ts`), and prefers the HDR lighting lump. The default
+/// diffuse curve is `LightingMode::Linear` with scale 1.0 — noclip's
+/// `A_lin * L_lin * toneScale` with no light-term clamp — so overbright
+/// and bounce luxels keep their gradients instead of plateauing at the
+/// albedo. Chunks with no usable lightmap ignore the scale entirely
+/// (their light term is exactly white). Overrides remain available via
+/// `--lightmap-scale` / `set_lightmap_scale` for A/B tuning.
+pub const DEFAULT_LIGHTMAP_SCALE: f32 = 1.0;
 
 /// Colour-curve mode for lightmapped diffuse shading (`lighting_mode`
-/// uniform; see `textured.wgsl` for the shader-side formulae).
+/// uniform; see `scene_common.wgsl` for the shader-side formulae shared
+/// by the textured and water pipelines).
 ///
-/// Reference point — the believed Source DX9 LDR path: textures were
-/// sampled *without* sRGB decode (`A_g = byte/255`), lightmap luxels
-/// lived in an 8-bit texture as gamma-encoded bytes (`L_g`, the
-/// gamma-space counterpart of the RGBE-decoded linear luxel), and the
-/// fragment shader computed the saturating gamma-space product
-/// `display = A_g * clamp(L_g * overbright, 0, 1)` directly into the
-/// (non-sRGB) framebuffer — no final gamma pass, which is why unlit
-/// surfaces show their authored bytes. Our pipeline differs in plumbing
-/// only: base textures decode sRGB→linear in hardware, pages hold
-/// *linear* luxels, and the target is `*UnormSrgb`, so each mode below
-/// converts factors into/out of that working space.
-///
-/// Measured against the linear M3 pipeline (T = sRGB 128, L = 0.2
-/// linear, scale 2): linear displays at 0.33, the gamma-space modes at
-/// ~0.48–0.49 — the brighter mid-tones HL2 shows. (The naive gamma
-/// emulation `pow(A_g * clamp(L_lin * scale), 2.2)` would instead
-/// display ~0.19: it applies the 2.2 power to the light factor too,
-/// double-gamma darkening exactly the shadows that need lifting. The
-/// lightmap factor must be gamma-encoded, as Source's luxel byte was.)
+/// Reference points:
+/// - **Linear (default, P1)**: noclip's HDR path —
+///   `A_lin * (L_lin * scale)`, exposure after fog, no upper clamp on
+///   light. Lightmap pages carry RGBM-unpacked linear light up to 6.0.
+/// - **GammaSpace**: emulation of the believed Source DX9 LDR path
+///   (`pow(pow(A_lin,1/2.2) * pow(L_lin,1/2.2) * scale, 2.2)`); kept as
+///   an A/B mode. The light term is unclamped (P2 plateau fix).
+/// - **GammaLightmap**: gamma-encode only the lightmap, linear albedo
+///   multiply; least faithful, kept for comparison.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LightingMode {
-    /// Option A (the M3 behaviour): correct linear multiply,
-    /// `A_lin * clamp(L_lin * scale, 0, 1)`. Physically tidy, but reads
-    /// dark against HL2 because Source never linearized for LDR.
-    Linear,
-    /// Option B (corrected): Source DX9 gamma-space emulation,
-    /// `clamp(pow(pow(A_lin, 1/2.2) * pow(L_lin, 1/2.2) * scale, 2.2), 0, 1)`
-    /// written to the sRGB target, whose hardware encode reproduces the
-    /// gamma product on display. P2 fix: the *light* term is no longer
-    /// clamped to `[0, 1]` — only the final colour is. The old
-    /// `clamp(pow(L, 1/2.2) * scale, 0, 1)` saturated at scale 2 for
-    /// every `L ≥ (1/2)^2.2 ≈ 0.217`, mapping all bright luxels to full
-    /// albedo and erasing lightmap gradients there; now L = 0.5 (byte
-    /// 128 page) brightens a mid-grey texel well past its authored
-    /// value and only genuinely white-out ranges reach the final clamp.
+    /// Option A (default, P1): noclip HDR-linear multiply,
+    /// `A_lin * (L_lin * scale)` with no light-term clamp.
     #[default]
+    Linear,
+    /// Option B: Source DX9 gamma-space emulation,
+    /// `pow(pow(A_lin, 1/2.2) * pow(L_lin, 1/2.2) * scale, 2.2)`
+    /// written to the sRGB target, whose hardware encode reproduces the
+    /// gamma product on display. P2: the *light* term is unclamped;
+    /// the sRGB target encode clamps the final colour.
     GammaSpace,
     /// Option C: gamma-encode only the lightmap
-    /// (`pow(L, 1/2.2)` — what pre-encoding pages at upload would store),
-    /// keep the linear base multiply. Brighter than `GammaSpace` in
-    /// dark luxels, less faithful to the DX9 product.
+    /// (`pow(L, 1/2.2)`), keep the linear base multiply. Brighter than
+    /// `GammaSpace` in dark luxels, less faithful to the DX9 product.
     GammaLightmap,
 }
 
@@ -147,10 +126,18 @@ impl LightingMode {
     }
 }
 
-/// Default [`LightingMode`] for both renderers: the Source DX9
-/// gamma-space emulation above. M7 HDR/tonemap calibration can switch
-/// modes at runtime via `set_lighting_mode` without recompiling.
-pub const DEFAULT_LIGHTING_MODE: LightingMode = LightingMode::GammaSpace;
+/// Default [`LightingMode`] for both renderers: noclip's HDR-linear
+/// curve (P1). Other modes remain switchable at runtime via
+/// `set_lighting_mode` without recompiling.
+pub const DEFAULT_LIGHTING_MODE: LightingMode = LightingMode::Linear;
+
+/// RGBM scale of lightmap atlas pages (`packRGBM`, noclip
+/// `Lightmap.ts`): shader unpacks `rgb * a * RGBM_SCALE`.
+pub const LIGHTMAP_RGBM_SCALE: f32 = 6.0;
+/// RGBM-packed 1x1 white texel (`linear 1.0` = `rgb * a * 6`):
+/// `[252, 252, 252, 43]` unpacks to 0.9995. Used for the dummy lookup
+/// page bound when a chunk has no usable lightmap (`lm_enabled = 0`).
+const RGBM_WHITE: [u8; 4] = [252, 252, 252, 43];
 
 /// Upload-cache counters, exposed for tests and diagnostics.
 ///
@@ -217,6 +204,18 @@ struct Vertex {
     alpha_test: f32,
     blend: f32,
     light: [f32; 3],
+    /// P7 fog policy code: 0 normal, 1 `$nofog`, 2 additive-black.
+    fog_mode: f32,
+}
+
+/// Per-chunk fog-policy code baked into `Vertex::fog_mode` (matches
+/// `scene_common.wgsl`: 0 normal, 1 disabled, 2 additive-black).
+fn fog_mode_code(mode: FogMode) -> f32 {
+    match mode {
+        FogMode::Normal => 0.0,
+        FogMode::Disabled => 1.0,
+        FogMode::Additive => 2.0,
+    }
 }
 
 /// `std140`-style uniform block (208 bytes, 16-byte aligned): a
@@ -252,8 +251,9 @@ struct Uniforms {
     lighting_mode: u32,
     fog_start: f32,
     fog_end: f32,
-    /// `fog_color` (rgb, display/gamma values in `[0, 1]`) packed with
-    /// `fog_max_density` in `w`; 0 when fog is absent/disabled.
+    /// `fog_color` (rgb, linear light `pow(display, 2.2)`, in `[0, 1]`)
+    /// packed with `fog_max_density` in `w`; density 0 when fog is
+    /// absent/disabled.
     fog_color_max_density: [f32; 4],
     /// `camera_eye` (xyz, world/Hammer units) packed with `zfar` in `w`.
     camera_eye_zfar: [f32; 4],
@@ -277,8 +277,9 @@ struct Uniforms {
 }
 
 /// Sky/fog colour used for the water fresnel mix when no fog is
-/// enabled (display/gamma values; the opaque fog factor is 0 then, so
-/// this tint never fogs opaque geometry).
+/// enabled (display/gamma values; linearised before upload exactly
+/// like a real fog colour; the opaque fog factor is 0 then, so this
+/// tint never fogs opaque geometry).
 const DEFAULT_WATER_SKY_COLOR: [f32; 3] = [0.45, 0.65, 0.85];
 
 /// Clamp a fog-related scalar into `[0, 1]`; non-finite input becomes 0.
@@ -290,9 +291,16 @@ fn sanitize_unit(value: f32) -> f32 {
     }
 }
 
+/// Display/gamma -> linear for fog colours (noclip `fillGammaColor`,
+/// `pow(c, 2.2)`, uploaded once so shaders mix in linear light).
+fn gamma_to_linear(value: f32) -> f32 {
+    sanitize_unit(value).powf(2.2)
+}
+
 /// Sanitized fog parameters as written to the camera uniform. Fog is
 /// uniform-only data (see [`uniforms_for`]): changing values never
-/// rebuilds cached geometry/textures.
+/// rebuilds cached geometry/textures. `color` is linear light
+/// (`pow(display, 2.2)`, noclip `MaterialBase.ts:352-358`).
 struct FogUniforms {
     color: [f32; 3],
     start: f32,
@@ -304,9 +312,9 @@ fn fog_uniforms(fog: Option<&FogParams>) -> FogUniforms {
     match fog {
         Some(params) if params.enabled => FogUniforms {
             color: [
-                sanitize_unit(params.color[0]),
-                sanitize_unit(params.color[1]),
-                sanitize_unit(params.color[2]),
+                gamma_to_linear(params.color[0]),
+                gamma_to_linear(params.color[1]),
+                gamma_to_linear(params.color[2]),
             ],
             start: if params.start.is_finite() {
                 params.start
@@ -323,7 +331,11 @@ fn fog_uniforms(fog: Option<&FogParams>) -> FogUniforms {
             max_density: sanitize_unit(params.max_density),
         },
         _ => FogUniforms {
-            color: DEFAULT_WATER_SKY_COLOR,
+            color: [
+                gamma_to_linear(DEFAULT_WATER_SKY_COLOR[0]),
+                gamma_to_linear(DEFAULT_WATER_SKY_COLOR[1]),
+                gamma_to_linear(DEFAULT_WATER_SKY_COLOR[2]),
+            ],
             start: 0.0,
             end: 0.0,
             max_density: 0.0,
@@ -483,12 +495,13 @@ fn camera_basis(camera: &Camera) -> (glam::Vec3, glam::Vec3, f32, f32) {
     (forward, right, tan_half_fovy, aspect)
 }
 
-/// CPU mirror of the shader fog factor (`apply_fog` in the WGSL files),
-/// for tests: linear factor scaled by max density, 0 when disabled or
-/// the density is 0, and a step at `end` for degenerate ranges.
+/// CPU mirror of the shader fog factor (`fog_factor_from_distance` in
+/// `scene_common.wgsl`), matching noclip `MaterialBase.ts:202-213`:
+/// `min(saturate(invlerp(start, end, dist)), max_density)` then squared.
+/// 0 when disabled/density 0; step at `end` for degenerate ranges.
 #[cfg(test)]
 fn fog_factor(dist: f32, start: f32, end: f32, max_density: f32) -> f32 {
-    if max_density <= 0.0 {
+    if !max_density.is_finite() || max_density <= 0.0 {
         return 0.0;
     }
     let range = end - start;
@@ -499,7 +512,36 @@ fn fog_factor(dist: f32, start: f32, end: f32, max_density: f32) -> f32 {
     } else {
         0.0
     };
-    factor * max_density
+    let capped = factor.min(max_density.clamp(0.0, 1.0));
+    capped * capped
+}
+
+/// CPU mirror of the shader linear fog mix (`apply_fog_scene`), for
+/// formula probes: `mix(color, fog_linear, fog_factor)` in linear light.
+#[cfg(test)]
+fn apply_fog_linear(
+    color: [f32; 3],
+    fog_linear: [f32; 3],
+    dist: f32,
+    start: f32,
+    end: f32,
+    max_density: f32,
+    fog_mode: FogMode,
+) -> [f32; 3] {
+    if fog_mode == FogMode::Disabled {
+        return color;
+    }
+    let factor = fog_factor(dist, start, end, max_density);
+    let target = if fog_mode == FogMode::Additive {
+        [0.0, 0.0, 0.0]
+    } else {
+        fog_linear
+    };
+    let mut out = [0.0; 3];
+    for c in 0..3 {
+        out[c] = color[c] * (1.0 - factor) + target[c] * factor;
+    }
+    out
 }
 
 /// P18 water constants (CPU mirrors of the literals in `water.wgsl` /
@@ -909,17 +951,40 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
         immediate_size: 0,
     });
 
+    // Shared scene shader helpers (RGBM lightmap unpack/curve + fog) are
+    // prepended so the three pipelines cannot drift on the formulas.
     let flat_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("engine-render:flat"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        source: wgpu::ShaderSource::Wgsl(
+            concat!(
+                include_str!("scene_common.wgsl"),
+                "\n",
+                include_str!("shader.wgsl")
+            )
+            .into(),
+        ),
     });
     let textured_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("engine-render:textured"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("textured.wgsl").into()),
+        source: wgpu::ShaderSource::Wgsl(
+            concat!(
+                include_str!("scene_common.wgsl"),
+                "\n",
+                include_str!("textured.wgsl")
+            )
+            .into(),
+        ),
     });
     let water_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("engine-render:water"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("water.wgsl").into()),
+        source: wgpu::ShaderSource::Wgsl(
+            concat!(
+                include_str!("scene_common.wgsl"),
+                "\n",
+                include_str!("water.wgsl")
+            )
+            .into(),
+        ),
     });
     let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("engine-render:sky"),
@@ -1187,6 +1252,19 @@ fn make_pipeline(
                     + size_of::<f32>()
                     + size_of::<f32>()) as wgpu::BufferAddress,
                 shader_location: 7,
+            },
+            // P7 fog policy (location 8); see `fog_mode_code`.
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32,
+                offset: (size_of::<[f32; 3]>()
+                    + size_of::<[f32; 2]>()
+                    + size_of::<[f32; 3]>()
+                    + size_of::<[f32; 2]>()
+                    + size_of::<f32>()
+                    + size_of::<f32>()
+                    + size_of::<f32>()
+                    + size_of::<[f32; 3]>()) as wgpu::BufferAddress,
+                shader_location: 8,
             },
         ],
     };
@@ -1656,11 +1734,10 @@ fn upload_texture(
     )
 }
 
-/// Upload one lightmap page as `Rgba8Unorm` — linear, deliberately *not*
-/// sRGB: hardware must not gamma-decode baked luxels (the shader applies
-/// the overbright scale in linear space instead; `docs/RENDERER.md`
-/// §5.5/§7.4). Malformed pages upload as `None` and chunks referencing
-/// them take the white lightmap fallback.
+/// Upload one lightmap page as `Rgba8Unorm` — deliberately *not* sRGB:
+/// pages hold RGBM-packed linear luxels (`rgb * a * 6.0`), which the
+/// shader unpacks in `scene_common.wgsl` (P1). Malformed pages upload as
+/// `None` and chunks referencing them take the white lightmap fallback.
 fn upload_lightmap_page(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1923,6 +2000,8 @@ struct ChunkRouting {
     /// FNV-1a digest of the vertex-light bits (see
     /// [`vertex_light_digest`]); changes whenever any entry changes.
     vertex_light_digest: u64,
+    /// P7 per-chunk fog policy code baked into `Vertex::fog_mode`.
+    fog_mode_bits: u32,
 }
 
 fn scene_signature(scene: &RenderScene) -> SceneSignature {
@@ -1959,6 +2038,7 @@ fn scene_signature(scene: &RenderScene) -> SceneSignature {
                     tint_bits: chunk.tint.map(|tint| tint.map(f32::to_bits)),
                     vertex_light_len: chunk.vertex_light.len(),
                     vertex_light_digest: vertex_light_digest(&chunk.vertex_light),
+                    fog_mode_bits: fog_mode_code(chunk.fog_mode).to_bits(),
                 }
             })
             .collect(),
@@ -2211,6 +2291,7 @@ fn build_chunk_buffers(
         0.0
     };
     let alpha_test = alpha_test_value(chunk);
+    let fog_mode = fog_mode_code(chunk.fog_mode);
 
     let vertices: Vec<Vertex> = chunk
         .positions
@@ -2225,6 +2306,7 @@ fn build_chunk_buffers(
             alpha_test,
             blend: blend_value(chunk, index),
             light: baked_light(chunk, index, textured),
+            fog_mode,
         })
         .collect();
     let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -2297,7 +2379,7 @@ impl SceneCache {
             queue,
             1,
             1,
-            &[255, 255, 255, 255],
+            &RGBM_WHITE,
             wgpu::TextureFormat::Rgba8Unorm,
             "engine-render:lightmap-dummy",
         )
@@ -3809,13 +3891,43 @@ mod tests {
         }
     }
 
-    /// 1x1 solid-grey lightmap page (linear bytes; alpha unused).
-    fn solid_lightmap_page(value: u8) -> LightmapPage {
+    /// RGBM pack of a linear RGB colour (mirror of noclip packRGBM /
+    /// `engine-world::lightmap::pack_rgbm`, scale 6.0).
+    fn pack_rgbm(linear: [f32; 3]) -> [u8; 4] {
+        let sat = |v: f32| {
+            if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
+        };
+        let c = [
+            sat(linear[0] / LIGHTMAP_RGBM_SCALE),
+            sat(linear[1] / LIGHTMAP_RGBM_SCALE),
+            sat(linear[2] / LIGHTMAP_RGBM_SCALE),
+        ];
+        let max_c = c[0].max(c[1]).max(c[2]).max(1.0e-6);
+        let alpha = (max_c * 255.0).ceil().clamp(1.0, 255.0) as u8;
+        let mul = f32::from(alpha) / 255.0;
+        let byte = |v: f32| (sat(v / mul) * 255.0) as u8;
+        [byte(c[0]), byte(c[1]), byte(c[2]), alpha]
+    }
+
+    /// 1x1 solid linear-grey lightmap page, RGBM-packed (range 0..6).
+    fn solid_lightmap_page(linear: f32) -> LightmapPage {
+        let [r, g, b, a] = pack_rgbm([linear, linear, linear]);
         LightmapPage {
             width: 1,
             height: 1,
-            rgba8: vec![value, value, value, 255],
+            rgba8: vec![r, g, b, a],
         }
+    }
+
+    /// Unpack an RGBM page texel to linear RGB.
+    fn unpack_rgbm(px: [u8; 4]) -> [f32; 3] {
+        let a = f32::from(px[3]) / 255.0;
+        let s = a * LIGHTMAP_RGBM_SCALE / 255.0;
+        [
+            f32::from(px[0]) * s,
+            f32::from(px[1]) * s,
+            f32::from(px[2]) * s,
+        ]
     }
 
     /// 1x1 solid-colour base texture (any alpha).
@@ -3940,6 +4052,18 @@ mod tests {
         } else {
             ((c + 0.055) / 1.055).powf(2.4)
         }
+    }
+
+    /// Linear intensity -> expected sRGB-display byte (float), matching
+    /// the hardware `Rgba8UnormSrgb` target encode.
+    fn linear_to_srgb_byte(linear: f32) -> f32 {
+        let c = linear.clamp(0.0, 1.0);
+        let s = if c <= 0.0031308 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        s * 255.0
     }
 
     /// Mean linear intensity of the centre pixel's RGB channels.
@@ -4328,7 +4452,7 @@ mod tests {
         let scene = RenderScene {
             chunks: vec![lightmapped_quad(Some(0), true)],
             textures: vec![solid_texture("test-sig", 128)],
-            lightmap_pages: vec![solid_lightmap_page(255)],
+            lightmap_pages: vec![solid_lightmap_page(1.0)],
             ..Default::default()
         };
         let signature = scene_signature(&scene);
@@ -4342,7 +4466,7 @@ mod tests {
         // Lightmap page-count change. Pixel *contents* at equal length
         // are intentionally not part of the identity (see signature doc).
         let mut mutated = scene.clone();
-        mutated.lightmap_pages.push(solid_lightmap_page(0));
+        mutated.lightmap_pages.push(solid_lightmap_page(0.0));
         assert_ne!(signature, scene_signature(&mutated));
 
         // Chunk lightmap routing change.
@@ -4509,7 +4633,7 @@ mod tests {
         let lit = RenderScene {
             chunks: vec![lightmapped_quad(Some(0), true)],
             textures: vec![grey_base()],
-            lightmap_pages: vec![solid_lightmap_page(255)],
+            lightmap_pages: vec![solid_lightmap_page(1.0)],
             ..Default::default()
         };
         let camera = camera_looking_plus_x();
@@ -4561,7 +4685,7 @@ mod tests {
         let grey_lit = RenderScene {
             chunks: vec![lightmapped_quad(Some(0), true)],
             textures: vec![solid_texture("test-lm-grey-base", 255)],
-            lightmap_pages: vec![solid_lightmap_page(128)],
+            lightmap_pages: vec![solid_lightmap_page(0.5)],
             ..Default::default()
         };
         let unlit_image = renderer
@@ -4595,62 +4719,110 @@ mod tests {
         }
     }
 
+    /// GPU (P1/T1–T4): HDR-linear default curve. RGBM pages preserve
+    /// light up to 6.0, the light term is never clamped to [0,1], and
+    /// the output stays monotonic across the old plateau knee. Expected
+    /// bytes follow the noclip formula (`A_lin * L_lin`, exposure 1)
+    /// with the hardware sRGB target encode; SHADER_FIDELITY §5 targets
+    /// use pow(1/2.2) display encode for some probes, so the linear
+    /// formula here is pinned with ±2 LSB and the target is logged.
     #[test]
-    fn default_overbright_scale_doubles_dark_lightmap_and_clamps_white() {
+    fn hdr_linear_curve_matches_noclip_probes_and_is_monotonic() {
         let Some(renderer) = try_renderer() else {
             return;
         };
         assert_eq!(
             renderer.lightmap_scale(),
             DEFAULT_LIGHTMAP_SCALE,
-            "fresh renderer must default to the overbright scale"
+            "fresh renderer must default to scale 1.0"
         );
-        assert_eq!(DEFAULT_LIGHTMAP_SCALE, 1.2);
+        assert_eq!(DEFAULT_LIGHTMAP_SCALE, 1.0);
+        assert_eq!(renderer.lighting_mode(), LightingMode::Linear);
         // Release the GPU guard before the closure below creates fresh
         // renderers; the guard is not reentrant.
         drop(renderer);
 
         let camera = camera_looking_plus_x();
-        // Each case uses a fresh renderer: swapping page *contents* at
-        // equal length/dims is outside the cache signature's identity
-        // contract (see `scene_signature`), so a same-renderer second
-        // render would correctly reuse the first page's upload. The
-        // producer contract is: changed pixels arrive with a changed
-        // length, dims, name or count.
-        let render_with_page = |page_value: u8| -> Option<f32> {
-            let mut fresh_renderer = try_renderer()?;
-            // This test pins the Linear-mode overbright arithmetic; the
-            // default GammaSpace mode has its own numeric test below.
-            fresh_renderer.set_lighting_mode(LightingMode::Linear);
-            fresh_renderer.set_lightmap_scale(2.0);
+        // Fresh renderer per case: same-length page content swaps are
+        // outside the cache signature's identity contract.
+        let render_byte = |base_byte: u8, light: f32| -> Option<u8> {
+            let mut fresh = try_renderer()?;
+            assert_eq!(fresh.lighting_mode(), LightingMode::Linear);
+            assert_eq!(fresh.lightmap_scale(), 1.0);
             let scene = RenderScene {
                 chunks: vec![lightmapped_quad(Some(0), true)],
-                textures: vec![solid_texture("test-lm-overbright-base", 255)],
-                lightmap_pages: vec![solid_lightmap_page(page_value)],
+                textures: vec![solid_texture("test-hdr-curve-base", base_byte)],
+                lightmap_pages: vec![solid_lightmap_page(light)],
                 ..Default::default()
             };
-            let image = fresh_renderer
+            let image = fresh
                 .render_rgba(&scene, &camera, SIZE, SIZE)
-                .expect("render should succeed");
-            Some(centre_linear(&image))
+                .expect("HDR curve render should succeed");
+            Some(center(&image)[0])
         };
 
-        // White page: clamp(1.0 * 2.0) = 1.0, so still fully lit.
-        let Some(white_linear) = render_with_page(255) else {
+        // T1: A=128, L=0.20 -> expected A_lin*L = 0.0432 -> ~59 (target 61 ±2 with pow2.2).
+        let Some(t1) = render_byte(128, 0.20) else {
             return;
         };
+        let t1_expected = linear_to_srgb_byte(srgb_to_linear(128) * 0.20);
         assert!(
-            white_linear > 0.95,
-            "white page at default scale should stay ~1.0 linear, got {white_linear}"
+            (t1 as f32 - t1_expected).abs() <= 2.0,
+            "T1 A128 L0.2: got {t1}, hardware-sRGB formula {t1_expected:.1}, noclip target 61"
         );
-        // Quarter-grey page: clamp((64/255) * 2.0) ~= 0.5 linear.
-        let Some(quarter_linear) = render_with_page(64) else {
+        assert!((57..=63).contains(&t1), "T1 {t1} outside 61±~3");
+
+        // T2: monotonic sweep across the old plateau knee (L=0.217).
+        let mut previous = 0i32;
+        for &light in &[0.20f32, 0.25, 0.50, 1.0, 2.0] {
+            let Some(value) = render_byte(128, light) else {
+                return;
+            };
+            assert!(
+                i32::from(value) > previous,
+                "HDR curve must be strictly increasing: L={light} gave {value}, previous {previous}"
+            );
+            previous = i32::from(value);
+            println!("HDR curve evidence: A128 L={light} -> byte {value}");
+        }
+        let Some(at_half) = render_byte(128, 0.5) else {
             return;
         };
-        let ratio = quarter_linear / white_linear;
         assert!(
-            (0.38..=0.62).contains(&ratio),
-            "quarter-grey page at default scale 2.0 should give ~0.5x the white-page brightness, got ratio {ratio}"
+            at_half < 120,
+            "old plateau pinned A128 L0.5 at ~123/187 depending on curve; got {at_half}"
+        );
+
+        // T3: A=120, L=2.00 (HDR RGBM page) -> target 163 ±3; old
+        // clamp-to-1 decode gave 120.
+        let Some(t3) = render_byte(120, 2.00) else {
+            return;
+        };
+        let t3_expected = linear_to_srgb_byte(srgb_to_linear(120) * 2.0);
+        assert!(
+            (t3 as f32 - t3_expected).abs() <= 3.0,
+            "T3 A120 L2.0: got {t3}, formula {t3_expected:.1}, target 163"
+        );
+        assert!(
+            (160..=167).contains(&t3),
+            "HDR range must survive: got {t3}, want ~163 (clamped decode would be ~120)"
+        );
+
+        // T4: A=200, L=0.01 -> deep-shadow floor. Hardware sRGB encode
+        // gives ~17 (noclip's pow2.2 post-encode gives ~24; accepted
+        // GAMMA divergence). Must not double-gamma to 45/105.
+        let Some(t4) = render_byte(200, 0.01) else {
+            return;
+        };
+        let t4_expected = linear_to_srgb_byte(srgb_to_linear(200) * 0.01);
+        assert!(
+            (t4 as f32 - t4_expected).abs() <= 2.0,
+            "T4 A200 L0.01: got {t4}, hardware-sRGB formula {t4_expected:.1} (noclip pow2.2 target 24)"
+        );
+        assert!(t4 < 28, "shadow floor must not double-gamma: got {t4}");
+        println!(
+            "curve probe evidence: T1={t1} (formula {:.1}), T3={t3} (formula {:.1}), T4={t4} (formula {:.1})",
+            t1_expected, t3_expected, t4_expected
         );
     }
 
@@ -4675,7 +4847,7 @@ mod tests {
             let scene = RenderScene {
                 chunks: vec![chunk],
                 textures: vec![solid_texture("test-lm-fallback-base", 255)],
-                lightmap_pages: vec![solid_lightmap_page(0)],
+                lightmap_pages: vec![solid_lightmap_page(0.0)],
                 ..Default::default()
             };
             let image = renderer
@@ -4697,7 +4869,7 @@ mod tests {
         let scene = RenderScene {
             chunks: vec![lightmapped_quad(Some(0), true)],
             textures: vec![solid_texture("test-cache", 255)],
-            lightmap_pages: vec![solid_lightmap_page(255)],
+            lightmap_pages: vec![solid_lightmap_page(1.0)],
             ..Default::default()
         };
         let camera = camera_looking_plus_x();
@@ -4778,7 +4950,7 @@ mod tests {
         // Mutating the lightmap page count changes the signature and
         // re-uploads the whole scene (1 texture + 2 pages).
         let mut more_pages = scene.clone();
-        more_pages.lightmap_pages.push(solid_lightmap_page(255));
+        more_pages.lightmap_pages.push(solid_lightmap_page(1.0));
         renderer
             .render_rgba(&more_pages, &camera, SIZE, SIZE)
             .expect("extra-page render should succeed");
@@ -4801,7 +4973,7 @@ mod tests {
     }
 
     #[test]
-    fn lighting_mode_codes_roundtrip_and_default_is_gamma_space() {
+    fn lighting_mode_codes_roundtrip_and_default_is_linear() {
         // Pure-CPU: runnable even without a GPU.
         assert_eq!(LightingMode::from_code(0), Some(LightingMode::Linear));
         assert_eq!(LightingMode::from_code(1), Some(LightingMode::GammaSpace));
@@ -4810,31 +4982,50 @@ mod tests {
             Some(LightingMode::GammaLightmap)
         );
         assert_eq!(LightingMode::from_code(3), None);
-        assert_eq!(DEFAULT_LIGHTING_MODE, LightingMode::GammaSpace);
+        assert_eq!(DEFAULT_LIGHTING_MODE, LightingMode::Linear);
         assert_eq!(LightingMode::default(), DEFAULT_LIGHTING_MODE);
     }
 
-    /// Pins the default GammaSpace (Source DX9 gamma-space) curve with
-    /// known inputs. Expected values computed offline from the shader
-    /// formula (sRGB decode/encode are the hardware piecewise curves;
-    /// the 2.2 exponents are the DX9 gamma approximations):
+    /// Pure-CPU: RGBM page encoding roundtrip (scale 6, range ≤6) and
+    /// the dummy white lookup page unpacking to ~1.0 linear.
+    #[test]
+    fn rgbm_white_constant_and_page_helper_roundtrip() {
+        assert_eq!(RGBM_WHITE, pack_rgbm([1.0, 1.0, 1.0]));
+        let white = unpack_rgbm(RGBM_WHITE);
+        assert!(
+            (white[0] - 1.0).abs() < 0.01 && white[0] <= 1.0,
+            "dummy white page must unpack to ~1.0, got {white:?}"
+        );
+        let two = unpack_rgbm(pack_rgbm([2.0, 2.0, 2.0]));
+        assert!(
+            (1.9..=2.1).contains(&two[0]),
+            "RGBM must preserve 2.0 (old 8-bit clamp lost it): {two:?}"
+        );
+        let six = unpack_rgbm(pack_rgbm([6.0, 6.0, 6.0]));
+        assert!((six[0] - 6.0).abs() < 0.05, "range up to 6.0: {six:?}");
+    }
+
+    /// Pins the optional GammaSpace (Source DX9 gamma-space) A/B curve
+    /// with known inputs. Expected values computed offline from the
+    /// shader formula (sRGB decode/encode are the hardware piecewise
+    /// curves; the 2.2 exponents are the DX9 gamma approximations):
     ///
-    /// - T = sRGB 128 (A_lin ≈ 0.2159, A_g ≈ 0.4977), L = 0.502 linear
-    ///   (page byte 128; L_g ≈ 0.731), scale 2.0: P2 values — the
-    ///   light term is no longer clamped (was saturating to 1, byte
-    ///   ≈ 128), so light_g = 0.731 × 2.0 ≈ 1.462, display gamma
-    ///   ≈ 0.498 × 1.462 ≈ 0.728 → linear ≈ 0.494 → byte ≈ 187.
-    ///   Band ±7 for the 2.2-vs-sRGB curve mismatch and filtering.
+    /// - T = sRGB 128 (A_lin ≈ 0.2159, A_g ≈ 0.4977), L = 0.5 linear
+    ///   (RGBM page; L_g ≈ 0.730), scale 2.0: P2 — light_g =
+    ///   0.730 × 2.0 ≈ 1.460, display gamma ≈ 0.498 × 1.460 ≈ 0.727
+    ///   → linear ≈ 0.493 → byte ≈ 187. Band ±7 for the 2.2-vs-sRGB
+    ///   curve mismatch and filtering.
     /// - Unlit (no lightmap) at any mode/scale: byte 128 (full
     ///   brightness, no gamma maths applied).
-    /// - T = 128, L = 0.2 (page byte 51, L_g ≈ 0.4809): scales
-    ///   0.5/1.0/2.0 display at ≈ 24 / 59 / 123 — strictly increasing.
+    /// - T = 128, L = 0.2: scales 0.5/1.0/2.0 display at ≈ 24 / 59 /
+    ///   123 — strictly increasing.
     #[test]
     fn gamma_space_mode_pins_source_curve_and_scale_is_monotonic() {
         let Some(mut renderer) = try_renderer() else {
             return;
         };
-        assert_eq!(renderer.lighting_mode(), LightingMode::GammaSpace);
+        // GammaSpace is now an A/B mode; the default is Linear (P1).
+        renderer.set_lighting_mode(LightingMode::GammaSpace);
         renderer.set_lightmap_scale(2.0);
         let camera = camera_looking_plus_x();
 
@@ -4866,7 +5057,7 @@ mod tests {
         let half_lit = RenderScene {
             chunks: vec![lightmapped_quad(Some(0), true)],
             textures: vec![solid_texture("test-gammaspace-base", 128)],
-            lightmap_pages: vec![solid_lightmap_page(128)],
+            lightmap_pages: vec![solid_lightmap_page(0.5)],
             ..Default::default()
         };
         let image = renderer
@@ -4883,10 +5074,11 @@ mod tests {
         let Some(mut renderer) = try_renderer() else {
             return;
         };
+        renderer.set_lighting_mode(LightingMode::GammaSpace);
         let scene = RenderScene {
             chunks: vec![lightmapped_quad(Some(0), true)],
             textures: vec![solid_texture("test-gammaspace-base", 128)],
-            lightmap_pages: vec![solid_lightmap_page(51)],
+            lightmap_pages: vec![solid_lightmap_page(0.2)],
             ..Default::default()
         };
         let mut previous: i32 = -1;
@@ -5208,15 +5400,16 @@ mod tests {
         let camera = camera_looking_plus_x();
         // Fresh renderer per page: same-length page swaps are outside
         // the cache signature (see `scene_signature`).
-        let render_with_page = |page_value: u8| -> Option<u8> {
+        let render_with_page = |linear: f32| -> Option<u8> {
             let mut fresh = try_renderer()?;
+            fresh.set_lighting_mode(LightingMode::GammaSpace);
             fresh.set_lightmap_scale(2.0);
             assert_eq!(fresh.lighting_mode(), LightingMode::GammaSpace);
             assert_eq!(fresh.lightmap_scale(), 2.0);
             let scene = RenderScene {
                 chunks: vec![lightmapped_quad(Some(0), true)],
                 textures: vec![solid_texture("test-plateau-base", 128)],
-                lightmap_pages: vec![solid_lightmap_page(page_value)],
+                lightmap_pages: vec![solid_lightmap_page(linear)],
                 ..Default::default()
             };
             let image = fresh
@@ -5224,10 +5417,10 @@ mod tests {
                 .expect("plateau render should succeed");
             Some(center(&image)[0])
         };
-        let Some(half) = render_with_page(128) else {
+        let Some(half) = render_with_page(0.5) else {
             return;
         };
-        let Some(full) = render_with_page(255) else {
+        let Some(full) = render_with_page(1.0) else {
             return;
         };
         assert!(
@@ -5519,14 +5712,30 @@ mod tests {
 
     // ---------- M7: fog / sky / translucent / water ----------
 
-    /// Pure-CPU: the fog factor mirror matches the shader formula,
-    /// including the disabled and degenerate-range guards, and the
-    /// uniform sanitizer encodes disabled fog as density 0.
+    /// Pure-CPU: fog factor formula matches noclip `MaterialBase.ts:202`
+    /// (`min(saturate(invlerp), maxDensity)` then squared) including
+    /// disabled/degenerate guards; fog colour is linearised once on the
+    /// CPU; the formula probes reproduce the SHADER_FIDELITY T6 target.
     #[test]
     fn fog_factor_and_uniforms_sanitize_like_the_shader() {
         assert_eq!(fog_factor(5.0, 10.0, 20.0, 1.0), 0.0, "before start");
-        assert_eq!(fog_factor(15.0, 10.0, 20.0, 1.0), 0.5, "midway");
-        assert_eq!(fog_factor(30.0, 10.0, 20.0, 0.8), 0.8, "past end, scaled");
+        assert_eq!(
+            fog_factor(15.0, 10.0, 20.0, 1.0),
+            0.25,
+            "midway 0.5 squared (noclip)"
+        );
+        assert!(
+            (fog_factor(30.0, 10.0, 20.0, 0.8) - 0.64).abs() < 1e-6,
+            "min(1, .8) squared"
+        );
+        assert!(
+            (fog_factor(15.0, 10.0, 20.0, 0.8) - 0.25).abs() < 1e-6,
+            "midway 0.5 is below max_density .8 -> 0.25"
+        );
+        assert!(
+            (fog_factor(30.0, 10.0, 20.0, 0.5) - 0.25).abs() < 1e-6,
+            "cap at .5 before squaring"
+        );
         assert_eq!(fog_factor(30.0, 10.0, 20.0, 0.0), 0.0, "density 0 disables");
         assert_eq!(
             fog_factor(9.0, 10.0, 10.0, 1.0),
@@ -5578,6 +5787,68 @@ mod tests {
         assert_eq!(enabled.fog_start, 10.0);
         assert_eq!(enabled.fog_end, 110.0);
         assert_eq!(enabled.camera_eye_zfar, [0.0, 0.0, 0.0, 1000.0]);
+
+        // Linearised fog colour: display 0.6 -> pow(0.6, 2.2) ≈ 0.3252.
+        let linear_fog = uniforms_for(
+            &camera,
+            1.0,
+            LightingMode::Linear,
+            Some(&fog_params(true, [0.6, 0.6, 0.6], 10.0, 20.0)),
+            None,
+            None,
+            0.0,
+            0.0,
+        );
+        let fog_lin = 0.6f32.powf(2.2);
+        assert!(
+            (linear_fog.fog_color_max_density[0] - fog_lin).abs() < 1e-5,
+            "fog colour must be linearised on CPU: {:?} vs {fog_lin}",
+            linear_fog.fog_color_max_density
+        );
+
+        // Formula probe (SHADER_FIDELITY T6): color_lin 0.04, fog γ 0.6,
+        // t=0.5 -> factor 0.25 -> mix = 0.1113 -> sRGB byte ~94.
+        let mixed = apply_fog_linear(
+            [0.04, 0.04, 0.04],
+            [fog_lin; 3],
+            15.0,
+            10.0,
+            20.0,
+            1.0,
+            FogMode::Normal,
+        );
+        let probe_byte = linear_to_srgb_byte(mixed[0]).round() as u8;
+        assert!(
+            (93..=95).contains(&probe_byte),
+            "T6 formula probe expected byte ~94, got {probe_byte} (linear {:?})",
+            mixed[0]
+        );
+        // Same probe with the old gamma-space mix would be ~106.
+        let no_fog = apply_fog_linear(
+            [0.04; 3],
+            [fog_lin; 3],
+            15.0,
+            10.0,
+            20.0,
+            1.0,
+            FogMode::Disabled,
+        );
+        assert_eq!(no_fog, [0.04; 3], "$nofog is an exact no-op");
+        let additive = apply_fog_linear(
+            [0.04; 3],
+            [fog_lin; 3],
+            15.0,
+            10.0,
+            20.0,
+            1.0,
+            FogMode::Additive,
+        );
+        assert!(
+            (additive[0] - 0.03).abs() < 1e-6,
+            "additive fogs to black: {:?}",
+            additive
+        );
+
         let none = uniforms_for(
             &camera,
             2.0,
@@ -5589,6 +5860,8 @@ mod tests {
             0.0,
         );
         assert_eq!(none.fog_color_max_density[3], 0.0, "no fog -> density 0");
+        // Default water fallback colour is also linearised once.
+        assert!((none.fog_color_max_density[0] - 0.45f32.powf(2.2)).abs() < 1e-5);
     }
 
     /// Pure-CPU: translucent/water flags and sky face indices join the
@@ -5617,6 +5890,21 @@ mod tests {
         let mut water = base.clone();
         water.chunks[0].surface = SurfaceKind::Water;
         assert_ne!(signature, scene_signature(&water), "water surface");
+
+        let mut no_fog = base.clone();
+        no_fog.chunks[0].fog_mode = FogMode::Disabled;
+        assert_ne!(
+            signature,
+            scene_signature(&no_fog),
+            "per-chunk fog mode is baked into vertices (must invalidate)"
+        );
+        let mut additive = base.clone();
+        additive.chunks[0].fog_mode = FogMode::Additive;
+        assert_ne!(
+            scene_signature(&no_fog),
+            scene_signature(&additive),
+            "fog mode code distinguishes disabled vs additive"
+        );
 
         let mut sky = base.clone();
         sky.sky = Some(sky_with_faces([Some(0), None, None, None, None, None]));
@@ -5654,7 +5942,8 @@ mod tests {
         );
         assert_eq!(renderer.geometry_rebuilds(), 1);
 
-        // Fog start 10 / end 110 at distance 100: factor 0.9 toward black.
+        // Fog start 10 / end 110 at distance 100: t=0.9, squared 0.81
+        // toward black -> linear 0.19 -> sRGB byte ~121.
         let image = renderer
             .render_rgba(
                 &flat_scene(Some(fog_params(true, [0.0, 0.0, 0.0], 10.0, 110.0))),
@@ -5664,9 +5953,13 @@ mod tests {
             )
             .expect("fogged render should succeed");
         let fogged = center(&image);
+        let expected = linear_to_srgb_byte(0.19).round() as u8;
         assert!(
-            fogged.iter().take(3).all(|&v| v < 80),
-            "distant flat white should darken toward black fog, got {fogged:?}"
+            fogged
+                .iter()
+                .take(3)
+                .all(|&v| (i32::from(v) - i32::from(expected)).abs() <= 2),
+            "distant flat white should darken toward black fog (~{expected}), got {fogged:?}"
         );
         assert_eq!(
             renderer.geometry_rebuilds(),
@@ -5711,9 +6004,125 @@ mod tests {
             .render_rgba(&textured, &camera, SIZE, SIZE)
             .expect("textured fog render should succeed");
         let px = center(&image);
+        let expected = linear_to_srgb_byte(0.19).round() as u8;
         assert!(
-            px.iter().take(3).all(|&v| v < 80),
-            "distant textured white should darken toward fog, got {px:?}"
+            px.iter()
+                .take(3)
+                .all(|&v| (i32::from(v) - i32::from(expected)).abs() <= 2),
+            "distant textured white should darken toward fog (~{expected}), got {px:?}"
+        );
+    }
+
+    /// GPU (P7/SHADER_FIDELITY T6): squared fog factor + linear mix in
+    /// the shared shader helper; `$nofog` leaves the surface untouched;
+    /// additive mode fogs toward black instead of the fog colour.
+    /// Flat quad colour 0.04 at distance 100, fog γ=0.6, start 50,
+    /// end 150, density 1 -> t=0.5 -> squared 0.25 -> linear
+    /// mix(0.04, pow(0.6,2.2)=0.3252, 0.25)=0.1113 -> sRGB byte ~94.
+    #[test]
+    fn fog_probe_matches_noclip_formula_and_honours_nofog_and_additive() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let scene_with = |fog_mode: FogMode, color: [f32; 3]| RenderScene {
+            chunks: {
+                let mut chunk = quad_at(100.0, 60.0, color, Vec::new(), None);
+                chunk.fog_mode = fog_mode;
+                vec![chunk]
+            },
+            fog: Some(FogParams {
+                enabled: true,
+                color: [0.6, 0.6, 0.6],
+                start: 50.0,
+                end: 150.0,
+                max_density: 1.0,
+            }),
+            ..Default::default()
+        };
+        let fog_lin = 0.6f32.powf(2.2);
+
+        // Normal fog, nofog and additive modes on one renderer: each
+        // fog_mode change must rebuild cached vertices (signature).
+        let normal = renderer
+            .render_rgba(&scene_with(FogMode::Normal, [0.04; 3]), &camera, SIZE, SIZE)
+            .expect("normal fog render");
+        let nofog = renderer
+            .render_rgba(
+                &scene_with(FogMode::Disabled, [0.04; 3]),
+                &camera,
+                SIZE,
+                SIZE,
+            )
+            .expect("nofog render");
+        let additive = renderer
+            .render_rgba(
+                &scene_with(FogMode::Additive, [0.04; 3]),
+                &camera,
+                SIZE,
+                SIZE,
+            )
+            .expect("additive fog render");
+
+        let normal_px = center(&normal)[0];
+        let nofog_px = center(&nofog)[0];
+        let additive_px = center(&additive)[0];
+        println!(
+            "fog probe evidence: normal={normal_px}, nofog={nofog_px}, additive={additive_px}"
+        );
+        let expected_normal = linear_to_srgb_byte(0.04 * 0.75 + fog_lin * 0.25).round() as u8;
+        assert!(
+            (i32::from(normal_px) - i32::from(expected_normal)).abs() <= 1,
+            "T6 normal fog centre byte {normal_px} should match linear squared-factor formula {expected_normal}"
+        );
+        assert!(
+            (92..=96).contains(&normal_px),
+            "T6 fog probe expected ~94 (docs target), got {normal_px}"
+        );
+        let expected_nofog = linear_to_srgb_byte(0.04).round() as u8;
+        assert!(
+            (i32::from(nofog_px) - i32::from(expected_nofog)).abs() <= 1,
+            "$nofog must leave colour untouched: got {nofog_px}, want ~{expected_nofog}"
+        );
+        let expected_additive = linear_to_srgb_byte(0.04 * 0.75).round() as u8;
+        assert!(
+            (i32::from(additive_px) - i32::from(expected_additive)).abs() <= 1,
+            "additive fog must mix toward black: got {additive_px}, want ~{expected_additive}"
+        );
+        assert!(
+            additive_px < nofog_px,
+            "additive mode must darken more than $nofog: additive {additive_px}, nofog {nofog_px}"
+        );
+        assert!(
+            renderer.geometry_rebuilds() >= 3,
+            "fog_mode changes must rebuild cached vertex data"
+        );
+
+        // Textured pipeline also carries the fog_mode vertex attr: a
+        // textured chunk tinted to linear 0.04 with $nofog keeps the
+        // same unfogged byte.
+        let mut tex_chunk = quad_at(100.0, 60.0, [1.0; 3], quad_uvs(), Some(0));
+        tex_chunk.tint = Some([0.04; 3]);
+        tex_chunk.fog_mode = FogMode::Disabled;
+        let textured = RenderScene {
+            chunks: vec![tex_chunk],
+            textures: vec![solid_texture("test-fog-nofog-tex", 255)],
+            fog: Some(FogParams {
+                enabled: true,
+                color: [0.6, 0.6, 0.6],
+                start: 50.0,
+                end: 150.0,
+                max_density: 1.0,
+            }),
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&textured, &camera, SIZE, SIZE)
+            .expect("textured nofog render");
+        let tex_px = center(&image)[0];
+        assert!(
+            (i32::from(tex_px) - i32::from(expected_nofog)).abs() <= 1,
+            "textured $nofog must leave colour untouched: got {tex_px}, want ~{expected_nofog}"
         );
     }
 
