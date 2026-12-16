@@ -1,0 +1,17 @@
+[package]
+name = "engine-entities"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+asset-bsp.workspace = true
+asset-kv.workspace = true
+glam.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+engine-world.workspace = true
+asset-vpk.workspace = true

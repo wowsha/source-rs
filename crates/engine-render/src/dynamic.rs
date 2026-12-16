@@ -1,0 +1,668 @@
+//! Dynamic model pass: movable static meshes (NPCs, runtime-spawned props).
+//!
+//! Kept in its own module (with `dynamic_model.wgsl`) so the static scene
+//! cache in `lib.rs` stays untouched apart from constructing one
+//! [`DynamicModelRenderer`] and calling its prepare / encode helpers. Each
+//! model's geometry is uploaded once (cached by signature); per frame only a
+//! small instance buffer (model matrix + tint per instance) is uploaded and
+//! drawn instanced. A separate opaque render pass loads the depth buffer
+//! after the static world pass, so models are occluded by world geometry
+//! and sort among themselves by depth.
+
+use bytemuck::{Pod, Zeroable};
+use engine_core::scene::TextureData;
+use glam::Mat4;
+use wgpu::util::DeviceExt;
+
+/// One material submesh of a dynamic model.
+#[derive(Debug, Clone)]
+pub struct DynamicModelMesh {
+    pub material: String,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uv: Vec<[f32; 2]>,
+    pub indices: Vec<u32>,
+    /// Upload-ready sRGB base texture; `None` renders a flat white texel
+    /// multiplied by `color`.
+    pub texture: Option<TextureData>,
+    /// Linear RGB mesh colour multiplied with the texture and instance tint.
+    pub color: [f32; 3],
+}
+
+/// One cacheable dynamic model (e.g. a zombie LOD0 mesh set).
+#[derive(Debug, Clone)]
+pub struct DynamicModel {
+    /// Stable cache key (model path or placeholder name).
+    pub key: String,
+    /// Bump when mesh/texture content changes for the same key.
+    pub revision: u64,
+    pub meshes: Vec<DynamicModelMesh>,
+}
+
+/// One instance to draw this frame.
+#[derive(Debug, Clone, Copy)]
+pub struct DynamicModelInstance {
+    /// Index into [`DynamicModelFrame::models`].
+    pub model: u32,
+    pub transform: Mat4,
+    /// Per-instance linear RGB tint (white = unmodified; useful for debug
+    /// highlight / damage flash).
+    pub tint: [f32; 3],
+}
+
+impl Default for DynamicModelInstance {
+    fn default() -> Self {
+        Self {
+            model: 0,
+            transform: Mat4::IDENTITY,
+            tint: [1.0, 1.0, 1.0],
+        }
+    }
+}
+
+/// All dynamic model content for one frame.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DynamicModelFrame<'a> {
+    pub models: &'a [DynamicModel],
+    pub instances: &'a [DynamicModelInstance],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ModelVertex {
+    position: [f32; 3],
+    normal: [f32; 3],
+    uv: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct InstanceGpu {
+    /// Model matrix columns.
+    cols: [[f32; 4]; 4],
+    /// RGB tint, A alpha multiplier.
+    tint: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MaterialUniform {
+    color: [f32; 4],
+}
+
+struct UploadedMesh {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
+    bind_group: wgpu::BindGroup,
+    _uniform: wgpu::Buffer,
+    _texture: super::UploadedTexture,
+}
+
+struct UploadedModel {
+    meshes: Vec<UploadedMesh>,
+}
+
+struct DrawBatch {
+    model: usize,
+    mesh: usize,
+    start: u32,
+    count: u32,
+}
+
+#[derive(Debug, PartialEq)]
+struct MeshSignature {
+    material: String,
+    positions: usize,
+    normals: usize,
+    uv: usize,
+    indices: usize,
+    texture: Option<(String, u32, u32, usize)>,
+    color: [u32; 3],
+}
+
+#[derive(Debug, PartialEq)]
+struct ModelSignature {
+    key: String,
+    revision: u64,
+    meshes: Vec<MeshSignature>,
+}
+
+fn model_signatures(models: &[DynamicModel]) -> Vec<ModelSignature> {
+    models
+        .iter()
+        .map(|model| ModelSignature {
+            key: model.key.clone(),
+            revision: model.revision,
+            meshes: model
+                .meshes
+                .iter()
+                .map(|mesh| MeshSignature {
+                    material: mesh.material.clone(),
+                    positions: mesh.positions.len(),
+                    normals: mesh.normals.len(),
+                    uv: mesh.uv.len(),
+                    indices: mesh.indices.len(),
+                    texture: mesh
+                        .texture
+                        .as_ref()
+                        .map(|t| (t.name.clone(), t.width, t.height, t.rgba8.len())),
+                    color: [
+                        mesh.color[0].to_bits(),
+                        mesh.color[1].to_bits(),
+                        mesh.color[2].to_bits(),
+                    ],
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+pub struct DynamicModelRenderer {
+    material_layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+    signature: Option<Vec<ModelSignature>>,
+    models: Vec<UploadedModel>,
+    instance_buffer: wgpu::Buffer,
+    instance_capacity: usize,
+    instances_gpu: Vec<InstanceGpu>,
+    batches: Vec<DrawBatch>,
+    white_texture: TextureData,
+}
+
+impl DynamicModelRenderer {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+        uniform_layout: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("engine-render:dynamic-material-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("engine-render:dynamic-pipeline-layout"),
+            bind_group_layouts: &[Some(uniform_layout), Some(&material_layout)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("engine-render:dynamic-model"),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("scene_common.wgsl"),
+                    "\n",
+                    include_str!("dynamic_model.wgsl")
+                )
+                .into(),
+            ),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("engine-render:dynamic-model-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<ModelVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x3,
+                                offset: 0,
+                                shader_location: 0,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x3,
+                                offset: 12,
+                                shader_location: 1,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x2,
+                                offset: 24,
+                                shader_location: 2,
+                            },
+                        ],
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<InstanceGpu>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &[
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x4,
+                                offset: 0,
+                                shader_location: 3,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x4,
+                                offset: 16,
+                                shader_location: 4,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x4,
+                                offset: 32,
+                                shader_location: 5,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x4,
+                                offset: 48,
+                                shader_location: 6,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x4,
+                                offset: 64,
+                                shader_location: 7,
+                            },
+                        ],
+                    }),
+                ],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: super::DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("engine-render:dynamic-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            lod_min_clamp: 0.0,
+            lod_max_clamp: 32.0,
+            compare: None,
+            anisotropy_clamp: 1,
+            border_color: None,
+        });
+        let instance_capacity = 64usize;
+        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("engine-render:dynamic-instances"),
+            size: (instance_capacity * size_of::<InstanceGpu>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            material_layout,
+            pipeline,
+            sampler,
+            signature: None,
+            models: Vec::new(),
+            instance_buffer,
+            instance_capacity,
+            instances_gpu: Vec::new(),
+            batches: Vec::new(),
+            white_texture: TextureData {
+                name: "dynamic-white".to_string(),
+                width: 1,
+                height: 1,
+                rgba8: vec![255, 255, 255, 255],
+            },
+        }
+    }
+
+    /// Number of model instances submitted in the last prepared frame.
+    pub fn instance_count(&self) -> usize {
+        self.instances_gpu.len()
+    }
+
+    /// Number of draw batches submitted in the last prepared frame.
+    pub fn batch_count(&self) -> usize {
+        self.batches.len()
+    }
+
+    fn sync_models(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, models: &[DynamicModel]) {
+        let signature = model_signatures(models);
+        if self.signature.as_ref() == Some(&signature) {
+            return;
+        }
+        self.signature = Some(signature);
+        self.models.clear();
+        for model in models {
+            let mut uploaded_meshes = Vec::new();
+            for mesh in &model.meshes {
+                if mesh.positions.is_empty() || mesh.indices.is_empty() {
+                    continue;
+                }
+                let vertex_count = mesh.positions.len();
+                let mut vertices = Vec::with_capacity(vertex_count);
+                for (i, position) in mesh.positions.iter().enumerate() {
+                    let normal = mesh.normals.get(i).copied().unwrap_or([0.0, 0.0, 0.0]);
+                    let uv = mesh.uv.get(i).copied().unwrap_or([0.0, 0.0]);
+                    let position = if position.iter().all(|v| v.is_finite()) {
+                        *position
+                    } else {
+                        [0.0, 0.0, 0.0]
+                    };
+                    let normal = if normal.iter().all(|v| v.is_finite()) {
+                        normal
+                    } else {
+                        [0.0, 0.0, 1.0]
+                    };
+                    let uv = if uv.iter().all(|v| v.is_finite()) {
+                        uv
+                    } else {
+                        [0.0, 0.0]
+                    };
+                    vertices.push(ModelVertex {
+                        position,
+                        normal,
+                        uv,
+                    });
+                }
+                let indices: Vec<u32> = mesh
+                    .indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| (i as usize) < vertex_count)
+                    .collect();
+                if indices.len() < 3 {
+                    continue;
+                }
+                let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("engine-render:dynamic-vertices"),
+                    contents: bytemuck::cast_slice(&vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("engine-render:dynamic-indices"),
+                    contents: bytemuck::cast_slice(&indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                });
+                let texture_data = mesh.texture.as_ref().unwrap_or(&self.white_texture);
+                let texture = match super::upload_rgba8(
+                    device,
+                    queue,
+                    texture_data.width,
+                    texture_data.height,
+                    &texture_data.rgba8,
+                    wgpu::TextureFormat::Rgba8UnormSrgb,
+                    "engine-render:dynamic-texture",
+                ) {
+                    Some(texture) => texture,
+                    None => continue,
+                };
+                let color = [
+                    mesh.color[0].clamp(0.0, 4.0),
+                    mesh.color[1].clamp(0.0, 4.0),
+                    mesh.color[2].clamp(0.0, 4.0),
+                    1.0,
+                ];
+                let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("engine-render:dynamic-material"),
+                    contents: bytemuck::bytes_of(&MaterialUniform { color }),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("engine-render:dynamic-material-bind-group"),
+                    layout: &self.material_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&texture.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: uniform.as_entire_binding(),
+                        },
+                    ],
+                });
+                uploaded_meshes.push(UploadedMesh {
+                    vertex_buffer,
+                    index_buffer,
+                    index_count: indices.len() as u32,
+                    bind_group,
+                    _uniform: uniform,
+                    _texture: texture,
+                });
+            }
+            self.models.push(UploadedModel {
+                meshes: uploaded_meshes,
+            });
+        }
+    }
+
+    /// Upload changed models and build the per-frame instance buffer.
+    /// Must be called before encoding the frame.
+    pub fn prepare_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &DynamicModelFrame<'_>,
+    ) {
+        self.sync_models(device, queue, frame.models);
+        self.instances_gpu.clear();
+        self.batches.clear();
+        if frame.instances.is_empty() || self.models.is_empty() {
+            return;
+        }
+        // Group instances by model, preserving instance order for determinism.
+        let mut order: Vec<Vec<usize>> = vec![Vec::new(); self.models.len()];
+        for (index, instance) in frame.instances.iter().enumerate() {
+            let model_index = instance.model as usize;
+            if model_index >= self.models.len() || self.models[model_index].meshes.is_empty() {
+                continue;
+            }
+            if !instance
+                .transform
+                .to_cols_array()
+                .iter()
+                .all(|v| v.is_finite())
+            {
+                continue;
+            }
+            order[model_index].push(index);
+        }
+        for (model_index, indices) in order.iter().enumerate() {
+            if indices.is_empty() {
+                continue;
+            }
+            let mesh_count = self.models[model_index].meshes.len();
+            for mesh_index in 0..mesh_count {
+                let start = self.instances_gpu.len() as u32;
+                for &instance_index in indices {
+                    let instance = &frame.instances[instance_index];
+                    // `to_cols_array_2d` is [column][row]; WGSL `mat4x4`
+                    // constructs from four column vec4s in the same order.
+                    let matrix_cols = instance.transform.to_cols_array_2d();
+                    let tint = [
+                        instance.tint[0].clamp(0.0, 4.0),
+                        instance.tint[1].clamp(0.0, 4.0),
+                        instance.tint[2].clamp(0.0, 4.0),
+                        1.0,
+                    ];
+                    self.instances_gpu.push(InstanceGpu {
+                        cols: matrix_cols,
+                        tint,
+                    });
+                }
+                let count = self.instances_gpu.len() as u32 - start;
+                if count > 0 {
+                    self.batches.push(DrawBatch {
+                        model: model_index,
+                        mesh: mesh_index,
+                        start,
+                        count,
+                    });
+                }
+            }
+        }
+        if self.instances_gpu.is_empty() {
+            return;
+        }
+        if self.instances_gpu.len() > self.instance_capacity {
+            let capacity = self.instances_gpu.len().next_power_of_two().max(64);
+            self.instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("engine-render:dynamic-instances"),
+                size: (capacity * size_of::<InstanceGpu>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.instance_capacity = capacity;
+        }
+        queue.write_buffer(
+            &self.instance_buffer,
+            0,
+            bytemuck::cast_slice(&self.instances_gpu),
+        );
+    }
+
+    fn draw<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        uniform_bind_group: &'a wgpu::BindGroup,
+    ) {
+        if self.batches.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, uniform_bind_group, &[]);
+        pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+        for batch in &self.batches {
+            let Some(model) = self.models.get(batch.model) else {
+                continue;
+            };
+            let Some(mesh) = model.meshes.get(batch.mesh) else {
+                continue;
+            };
+            pass.set_bind_group(1, &mesh.bind_group, &[]);
+            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(
+                0..mesh.index_count,
+                0,
+                batch.start..batch.start + batch.count,
+            );
+        }
+    }
+}
+
+/// Encode the dynamic model pass (color/depth loaded, depth tested and
+/// written) if the prepared frame has any draws.
+pub(crate) fn encode_dynamic_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    color_view: &wgpu::TextureView,
+    depth_view: &wgpu::TextureView,
+    uniform_bind_group: &wgpu::BindGroup,
+    dynamic: &DynamicModelRenderer,
+) {
+    if dynamic.batches.is_empty() {
+        return;
+    }
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("engine-render:dynamic-models"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: color_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: depth_view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    dynamic.draw(&mut pass, uniform_bind_group);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_signature_tracks_content_changes() {
+        let texture = TextureData {
+            name: "t".to_string(),
+            width: 1,
+            height: 1,
+            rgba8: vec![255, 255, 255, 255],
+        };
+        let model = DynamicModel {
+            key: "m".to_string(),
+            revision: 1,
+            meshes: vec![DynamicModelMesh {
+                material: "mat".to_string(),
+                positions: vec![[0.0; 3]; 3],
+                normals: vec![[0.0, 0.0, 1.0]; 3],
+                uv: vec![[0.0, 0.0]; 3],
+                indices: vec![0, 1, 2],
+                texture: Some(texture),
+                color: [1.0, 1.0, 1.0],
+            }],
+        };
+        let sig1 = model_signatures(std::slice::from_ref(&model));
+        assert_eq!(sig1, model_signatures(std::slice::from_ref(&model)));
+        let mut changed = model.clone();
+        changed.revision = 2;
+        assert_ne!(sig1, model_signatures(&[changed]));
+    }
+}

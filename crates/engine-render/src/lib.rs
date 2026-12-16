@@ -46,9 +46,12 @@ use engine_core::scene::{
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 
+mod dynamic;
 mod material_fx;
 pub mod particles;
 mod sky3d;
+
+pub use dynamic::{DynamicModel, DynamicModelFrame, DynamicModelInstance, DynamicModelMesh};
 
 use material_fx::{
     MaterialFxUniform, UploadedCubemap, chunk_vertex_normal, fx_digest, make_cubemap_sampler,
@@ -670,6 +673,9 @@ pub struct Renderer {
     cache: SceneCache,
     /// Dynamic particle / sprite-card pass state.
     particles: particles::ParticleRenderer,
+    /// Dynamic model pass (NPCs / movable meshes); separate from the static
+    /// scene cache.
+    dynamic: dynamic::DynamicModelRenderer,
     lightmap_scale: f32,
     lighting_mode: LightingMode,
     /// `min(adapter, device)` limit for texture dimensions, so a request is
@@ -3012,6 +3018,7 @@ fn encode_scene(
     pipelines: &BuiltPipelines,
     cache: &SceneCache,
     particles: &particles::ParticleRenderer,
+    dynamic: &dynamic::DynamicModelRenderer,
     color_texture: &wgpu::Texture,
     color_view: &wgpu::TextureView,
     depth_texture: &wgpu::Texture,
@@ -3100,6 +3107,16 @@ fn encode_scene(
             !has_sky_prepass,
         );
     }
+
+    // Dynamic models (NPCs / movable meshes): opaque, depth-tested and
+    // depth-writing against the static world, before water/translucent.
+    dynamic::encode_dynamic_pass(
+        encoder,
+        color_view,
+        depth_view,
+        &uniforms.bind_group,
+        dynamic,
+    );
 
     // Scene-colour/depth copy for water refraction. Skipped when the
     // scene has no water (the common case) so translucent-only and
@@ -3449,6 +3466,7 @@ impl Renderer {
         let lightmap_sampler = make_lightmap_sampler(&device);
         let cache = SceneCache::new(&device, &queue, &sky3d_params_layout);
         let particles = particles::ParticleRenderer::new(&device, COLOR_FORMAT, &uniform_layout);
+        let dynamic = dynamic::DynamicModelRenderer::new(&device, COLOR_FORMAT, &uniform_layout);
 
         Ok(Self {
             instance,
@@ -3461,6 +3479,7 @@ impl Renderer {
             lightmap_sampler,
             cache,
             particles,
+            dynamic,
             lightmap_scale: DEFAULT_LIGHTMAP_SCALE,
             lighting_mode: DEFAULT_LIGHTING_MODE,
             max_texture_dimension_2d,
@@ -3518,6 +3537,15 @@ impl Renderer {
         self.cache.stats.geometry_uploads
     }
 
+    /// Number of dynamic model instances submitted in the last frame.
+    pub fn dynamic_instance_count(&self) -> usize {
+        self.dynamic.instance_count()
+    }
+
+    /// Number of dynamic model draw batches submitted in the last frame.
+    pub fn dynamic_batch_count(&self) -> usize {
+        self.dynamic.batch_count()
+    }
     /// Rebuild the upload cache (textures, pages, bind groups and
     /// per-chunk geometry) iff `scene`'s signature changed.
     fn ensure_scene_cache(&mut self, scene: &RenderScene) {
@@ -3578,6 +3606,27 @@ impl Renderer {
         height: u32,
         particle_frame: &particles::ParticleFrame<'_>,
     ) -> Result<Vec<u8>, RenderError> {
+        self.render_rgba_with_particles_and_models(
+            scene,
+            camera,
+            width,
+            height,
+            particle_frame,
+            &DynamicModelFrame::default(),
+        )
+    }
+
+    /// Render `scene` plus dynamic particles and dynamic models (NPCs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_rgba_with_particles_and_models(
+        &mut self,
+        scene: &RenderScene,
+        camera: &Camera,
+        width: u32,
+        height: u32,
+        particle_frame: &particles::ParticleFrame<'_>,
+        model_frame: &DynamicModelFrame<'_>,
+    ) -> Result<Vec<u8>, RenderError> {
         let (padded_row_bytes, padded_total) = validate_dimensions(
             width,
             height,
@@ -3633,6 +3682,7 @@ impl Renderer {
             let queue = self.queue.clone();
             self.particles
                 .prepare_frame(&device, &queue, particle_frame, camera);
+            self.dynamic.prepare_frame(&device, &queue, model_frame);
         }
 
         // M7b scene copies exist only for water scenes (the headless
@@ -3690,6 +3740,7 @@ impl Renderer {
                 built_pipelines,
                 &self.cache,
                 &self.particles,
+                &self.dynamic,
                 &color_texture,
                 &color_view,
                 &depth_texture,
@@ -3804,6 +3855,8 @@ pub struct WindowRenderer {
     cache: SceneCache,
     /// Dynamic particle / sprite-card pass state.
     particles: particles::ParticleRenderer,
+    /// Dynamic model pass (NPCs / movable meshes).
+    dynamic: dynamic::DynamicModelRenderer,
     lightmap_scale: f32,
     lighting_mode: LightingMode,
     config: wgpu::SurfaceConfiguration,
@@ -3912,6 +3965,7 @@ impl WindowRenderer {
         let lightmap_sampler = make_lightmap_sampler(&device);
         let cache = SceneCache::new(&device, &queue, &sky3d_params_layout);
         let particles = particles::ParticleRenderer::new(&device, format, &uniform_layout);
+        let dynamic = dynamic::DynamicModelRenderer::new(&device, format, &uniform_layout);
         let depth_texture = make_depth_texture(&device, width, height);
 
         Ok(Self {
@@ -3926,6 +3980,7 @@ impl WindowRenderer {
             lightmap_sampler,
             cache,
             particles,
+            dynamic,
             lightmap_scale: DEFAULT_LIGHTMAP_SCALE,
             lighting_mode: DEFAULT_LIGHTING_MODE,
             config,
@@ -4111,7 +4166,12 @@ impl WindowRenderer {
     /// retried once. `Timeout`/`Occluded` (minimised window) skip the
     /// frame and return `Ok(())`.
     pub fn render(&mut self, scene: &RenderScene, camera: &Camera) -> Result<(), RenderError> {
-        self.render_inner(scene, camera, &particles::ParticleFrame::default())
+        self.render_inner(
+            scene,
+            camera,
+            &particles::ParticleFrame::default(),
+            &DynamicModelFrame::default(),
+        )
     }
 
     /// Render `scene` plus dynamic sprite-card/particle instances into the
@@ -4122,7 +4182,18 @@ impl WindowRenderer {
         camera: &Camera,
         particle_frame: &particles::ParticleFrame<'_>,
     ) -> Result<(), RenderError> {
-        self.render_inner(scene, camera, particle_frame)
+        self.render_inner(scene, camera, particle_frame, &DynamicModelFrame::default())
+    }
+
+    /// Render `scene` plus dynamic particles and dynamic models (NPCs).
+    pub fn render_with_particles_and_models(
+        &mut self,
+        scene: &RenderScene,
+        camera: &Camera,
+        particle_frame: &particles::ParticleFrame<'_>,
+        model_frame: &DynamicModelFrame<'_>,
+    ) -> Result<(), RenderError> {
+        self.render_inner(scene, camera, particle_frame, model_frame)
     }
 
     fn render_inner(
@@ -4130,6 +4201,7 @@ impl WindowRenderer {
         scene: &RenderScene,
         camera: &Camera,
         particle_frame: &particles::ParticleFrame<'_>,
+        model_frame: &DynamicModelFrame<'_>,
     ) -> Result<(), RenderError> {
         if self.config.width == 0 || self.config.height == 0 {
             return Err(RenderError::InvalidDimensions(format!(
@@ -4206,6 +4278,7 @@ impl WindowRenderer {
             let queue = self.queue.clone();
             self.particles
                 .prepare_frame(&device, &queue, particle_frame, camera);
+            self.dynamic.prepare_frame(&device, &queue, model_frame);
         }
 
         let has_water = scene
@@ -4249,6 +4322,7 @@ impl WindowRenderer {
                 built_pipelines,
                 &self.cache,
                 &self.particles,
+                &self.dynamic,
                 &frame.texture,
                 &color_view,
                 self.depth_texture
@@ -8731,6 +8805,68 @@ mod tests {
         assert!(
             picked[0] > 200 && picked[2] < 80,
             "max-lum blend should pick the brighter red frame: {picked:?}"
+        );
+    }
+
+    #[test]
+    fn dynamic_model_pass_draws_instanced_mesh_and_hides_when_empty() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let models = vec![DynamicModel {
+            key: "test-red-quad".to_string(),
+            revision: 1,
+            meshes: vec![DynamicModelMesh {
+                material: "test".to_string(),
+                positions: vec![
+                    [0.0, -0.5, -0.5],
+                    [0.0, 0.5, -0.5],
+                    [0.0, 0.5, 0.5],
+                    [0.0, -0.5, 0.5],
+                ],
+                normals: vec![[-1.0, 0.0, 0.0]; 4],
+                uv: vec![[0.0, 0.0]; 4],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                texture: None,
+                color: [1.0, 0.0, 0.0],
+            }],
+        }];
+        let instances = vec![DynamicModelInstance {
+            model: 0,
+            transform: glam::Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+            tint: [1.0, 1.0, 1.0],
+        }];
+        let model_frame = DynamicModelFrame {
+            models: &models,
+            instances: &instances,
+        };
+        let image = renderer
+            .render_rgba_with_particles_and_models(
+                &RenderScene::default(),
+                &camera,
+                SIZE,
+                SIZE,
+                &particles::ParticleFrame::default(),
+                &model_frame,
+            )
+            .expect("dynamic model render");
+        assert_eq!(renderer.dynamic_instance_count(), 1);
+        assert_eq!(renderer.dynamic_batch_count(), 1);
+        let px = center(&image);
+        assert!(
+            px[0] > 120 && px[1] < 70 && px[2] < 70,
+            "expected red dynamic quad at centre, got {px:?}"
+        );
+        // An empty dynamic frame clears the instance buffer.
+        let image = renderer
+            .render_rgba(&RenderScene::default(), &camera, SIZE, SIZE)
+            .expect("plain render");
+        assert_eq!(renderer.dynamic_instance_count(), 0);
+        let px = center(&image);
+        assert!(
+            !(px[0] > 120 && px[1] < 70 && px[2] < 70),
+            "dynamic model must not persist into an empty frame: {px:?}"
         );
     }
 }

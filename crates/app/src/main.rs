@@ -44,6 +44,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
+mod gameplay;
 mod world_fx;
 
 /// Free-fly speed in Hammer units/second (before the 3x Shift multiplier).
@@ -69,6 +70,12 @@ const MAX_SPAWN_NUDGES: u32 = 8;
 const FEET_HULL_STANDING: Hull = Hull {
     mins: Vec3::new(-16.0, -16.0, 0.0),
     maxs: Vec3::new(16.0, 16.0, 72.0),
+};
+
+/// Ducked feet-origin hull matching `engine_player`'s ducked height.
+const FEET_HULL_DUCKED: Hull = Hull {
+    mins: Vec3::new(-16.0, -16.0, 0.0),
+    maxs: Vec3::new(16.0, 16.0, 36.0),
 };
 
 #[derive(Debug, Parser)]
@@ -161,6 +168,11 @@ struct Args {
     /// the always-printed resolution counts line.
     #[arg(long)]
     stats: bool,
+
+    /// Disable the gameplay entity/trigger/mover/NPC runtime (map logic and
+    /// NPC rendering); useful for regression screenshots of the static map.
+    #[arg(long)]
+    no_entities: bool,
 }
 
 fn parse_f32s(s: &str, count: usize, what: &str) -> Result<Vec<f32>, String> {
@@ -2365,14 +2377,13 @@ struct LoadedMap {
     material_stats: MaterialStats,
     prop_stats: PropStats,
     fx: world_fx::WorldFx,
+    /// Gameplay entity/AI runtime (absent with `--no-entities` or on init error).
+    gameplay: Option<gameplay::Gameplay>,
 }
 
-/// Load a map and (unless `no_textures`) wire real materials onto its
-/// chunks from `content` — shared by the windowed and `--screenshot`
-/// paths, so both report and render identically. With no usable content
-/// database the scene stays flat and every material counts as missing
-/// (a warning is printed) rather than failing the load.
-#[allow(clippy::too_many_arguments)]
+/// Load a map with gameplay entities enabled (companion for tests/tools that
+/// use the original 8-argument signature).
+#[allow(dead_code, clippy::too_many_arguments)]
 fn load_map(
     path: &Path,
     content: Option<&Path>,
@@ -2382,6 +2393,36 @@ fn load_map(
     no_particles: bool,
     no_sprites: bool,
     detailed_stats: bool,
+) -> anyhow::Result<LoadedMap> {
+    load_map_with_entities(
+        path,
+        content,
+        no_textures,
+        no_sky,
+        no_fog,
+        no_particles,
+        no_sprites,
+        detailed_stats,
+        false,
+    )
+}
+
+/// Load a map and (unless `no_textures`) wire real materials onto its
+/// chunks from `content` — shared by the windowed and `--screenshot`
+/// paths, so both report and render identically. With no usable content
+/// database the scene stays flat and every material counts as missing
+/// (a warning is printed) rather than failing the load.
+#[allow(clippy::too_many_arguments)]
+fn load_map_with_entities(
+    path: &Path,
+    content: Option<&Path>,
+    no_textures: bool,
+    no_sky: bool,
+    no_fog: bool,
+    no_particles: bool,
+    no_sprites: bool,
+    detailed_stats: bool,
+    no_entities: bool,
 ) -> anyhow::Result<LoadedMap> {
     let load_start = Instant::now();
     let bytes =
@@ -2528,6 +2569,28 @@ fn load_map(
     let fx = world_fx::WorldFx::load(db.as_ref(), &bytes, no_particles, no_sprites, no_textures);
     eprintln!("{}", fx.log_line(no_particles, no_sprites, no_textures));
 
+    // Gameplay slice: entity runtime + map logic + NPCs (absent with
+    // `--no-entities`; init failures degrade gracefully to the static viewer).
+    let gameplay = if no_entities {
+        eprintln!("[gameplay] disabled (--no-entities)");
+        None
+    } else {
+        let map_name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown");
+        match gameplay::Gameplay::new(&bytes, db.as_ref(), map_name) {
+            Ok(gameplay) => Some(gameplay),
+            Err(e) => {
+                eprintln!(
+                    "warning: failed to initialise gameplay entities for {} ({e}); continuing without entities",
+                    path.display()
+                );
+                None
+            }
+        }
+    };
+
     Ok(LoadedMap {
         path: path.to_path_buf(),
         bytes,
@@ -2536,6 +2599,7 @@ fn load_map(
         material_stats,
         prop_stats,
         fx,
+        gameplay,
     })
 }
 
@@ -2606,9 +2670,28 @@ fn run_screenshot(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyh
     loaded.fx.advance_to(args.particle_time);
     let (materials, draws) = loaded.fx.frame(camera.eye);
     let particle_frame = engine_render::particles::ParticleFrame { materials, draws };
-    let rgba = renderer
-        .render_rgba_with_particles(&scene, &camera, args.width, args.height, &particle_frame)
-        .map_err(|e| anyhow::anyhow!("headless render failed: {e}"))?;
+    let model_frame = loaded
+        .gameplay
+        .as_mut()
+        .map(|gameplay| gameplay.dynamic_frame());
+    let rgba = match model_frame.as_ref() {
+        Some(model_frame) => renderer.render_rgba_with_particles_and_models(
+            &scene,
+            &camera,
+            args.width,
+            args.height,
+            &particle_frame,
+            model_frame,
+        ),
+        None => renderer.render_rgba_with_particles(
+            &scene,
+            &camera,
+            args.width,
+            args.height,
+            &particle_frame,
+        ),
+    }
+    .map_err(|e| anyhow::anyhow!("headless render failed: {e}"))?;
     let ppm = ppm_bytes(&rgba, args.width, args.height)
         .map_err(|e| anyhow::anyhow!("screenshot encode failed: {e}"))?;
     std::fs::write(out, &ppm)
@@ -2656,7 +2739,34 @@ struct App {
     last_frame_dt: f32,
     /// Map particle / sprite-card effects (PCF systems + legacy emitters).
     fx: world_fx::WorldFx,
+    /// Gameplay entity/AI runtime (absent with `--no-entities`).
+    gameplay: Option<gameplay::Gameplay>,
     fatal: Option<String>,
+}
+
+/// Player view for gameplay triggers/AI from the walk-mode controller.
+fn gameplay_player_from_controller(player: &PlayerController) -> gameplay::PlayerView {
+    gameplay::PlayerView {
+        position: player.state.position,
+        velocity: player.state.velocity,
+        eye: player.state.eye_position(),
+        hull: if player.state.ducked {
+            FEET_HULL_DUCKED
+        } else {
+            FEET_HULL_STANDING
+        },
+    }
+}
+
+/// Player view for gameplay triggers/AI from the free-fly camera.
+fn gameplay_player_from_fly(fly: &FlyCamera) -> gameplay::PlayerView {
+    let position = fly.eye - Vec3::Z * EYE_HEIGHT;
+    gameplay::PlayerView {
+        position,
+        velocity: Vec3::ZERO,
+        eye: fly.eye,
+        hull: FEET_HULL_STANDING,
+    }
 }
 
 impl App {
@@ -2750,12 +2860,25 @@ impl App {
                     || self.held.contains(&KeyCode::ShiftRight);
                 let speed = FLY_SPEED_UNITS_PER_SEC * if shift { 3.0 } else { 1.0 };
                 self.fly.move_by(forward, right, up, speed, dt);
+                // Gameplay still advances on the fixed 120 Hz step in fly mode
+                // so triggers/NPCs stay deterministic while flying.
+                let steps = self.stepper.consume(dt_secs);
+                for _ in 0..steps {
+                    if let Some(gameplay) = self.gameplay.as_mut() {
+                        let view = gameplay_player_from_fly(&self.fly);
+                        gameplay.step(STEP_DT, view, &self.collision);
+                    }
+                }
             }
             CameraMode::Walk => {
                 let input = walk_input(&self.held);
                 let steps = self.stepper.consume(dt_secs);
                 for _ in 0..steps {
                     self.player.step(&input, STEP_DT, &self.collision);
+                    if let Some(gameplay) = self.gameplay.as_mut() {
+                        let view = gameplay_player_from_controller(&self.player);
+                        gameplay.step(STEP_DT, view, &self.collision);
+                    }
                 }
             }
         }
@@ -2856,6 +2979,16 @@ impl ApplicationHandler for App {
                                         self.player.yaw,
                                         self.player.pitch
                                     );
+                                    if let Some(gameplay) = &self.gameplay {
+                                        eprintln!("{}", gameplay.snapshot_line());
+                                    }
+                                    return;
+                                }
+                                // F4 dumps entity movers / NPCs / recent events.
+                                KeyCode::F4 => {
+                                    if let Some(gameplay) = &self.gameplay {
+                                        eprintln!("{}", gameplay.dump_entities());
+                                    }
                                     return;
                                 }
                                 // F3 toggles walk <-> fly without restarting.
@@ -2897,12 +3030,25 @@ impl ApplicationHandler for App {
                 }
                 self.fx.advance_sim(dt.clamp(0.0, MAX_ACCUMULATED_DT));
                 let camera = self.current_camera();
+                let (materials, draws) = self.fx.frame(camera.eye);
+                let particle_frame = engine_render::particles::ParticleFrame { materials, draws };
+                let model_frame = self
+                    .gameplay
+                    .as_mut()
+                    .map(|gameplay| gameplay.dynamic_frame());
                 let Some(renderer) = &mut self.renderer else {
                     return;
                 };
-                let (materials, draws) = self.fx.frame(camera.eye);
-                let particle_frame = engine_render::particles::ParticleFrame { materials, draws };
-                match renderer.render_with_particles(&self.scene, &camera, &particle_frame) {
+                let result = match model_frame.as_ref() {
+                    Some(model_frame) => renderer.render_with_particles_and_models(
+                        &self.scene,
+                        &camera,
+                        &particle_frame,
+                        model_frame,
+                    ),
+                    None => renderer.render_with_particles(&self.scene, &camera, &particle_frame),
+                };
+                match result {
                     Ok(()) => {}
                     Err(e) => {
                         self.fatal = Some(format!("render failed: {e}"));
@@ -2979,7 +3125,7 @@ fn run_windowed(args: &Args, mut loaded: LoadedMap) -> anyhow::Result<()> {
         }
     };
     eprintln!(
-        "camera mode: {} (F3 toggles walk/fly); controls: WASD move, Space jump/up, Ctrl crouch/down, Shift sprint/fast, Alt walk (walk mode), mouse look, F1 grab, Esc release grab",
+        "camera mode: {} (F3 toggles walk/fly); controls: WASD move, Space jump/up, Ctrl crouch/down, Shift sprint/fast, Alt walk (walk mode), mouse look, F1 grab, Esc release grab, F2 player/gameplay snapshot, F4 entity/NPC dump",
         mode.label()
     );
     let title = format!(
@@ -3009,6 +3155,7 @@ fn run_windowed(args: &Args, mut loaded: LoadedMap) -> anyhow::Result<()> {
         last_frame: Instant::now(),
         last_frame_dt: 0.0,
         fx: loaded.fx,
+        gameplay: loaded.gameplay,
         fatal: None,
     };
 
@@ -3069,7 +3216,7 @@ fn run() -> anyhow::Result<()> {
     }
 
     let map_path = resolve_map(content.as_deref(), &args.map).map_err(|e| anyhow::anyhow!(e))?;
-    let mut loaded = load_map(
+    let mut loaded = load_map_with_entities(
         &map_path,
         content.as_deref(),
         args.no_textures,
@@ -3078,6 +3225,7 @@ fn run() -> anyhow::Result<()> {
         args.no_particles,
         args.no_sprites,
         args.stats,
+        args.no_entities,
     )?;
     let triangles = loaded.scene.triangle_count();
 
