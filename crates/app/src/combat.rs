@@ -40,6 +40,9 @@ pub struct AppCombat {
     secondary_held: bool,
     spawn: Option<CombatSpawn>,
     respawn_pending: bool,
+    /// Events mirrored for the audio director (app `audio` module drains
+    /// them each frame; bounded so standalone tests cannot grow unbounded).
+    sound_events: Vec<CombatEvent>,
 }
 
 impl AppCombat {
@@ -61,7 +64,14 @@ impl AppCombat {
             secondary_held: false,
             spawn: None,
             respawn_pending: false,
+            sound_events: Vec::new(),
         }
+    }
+
+    /// Drain combat events mirrored for the audio director (oldest first).
+    #[allow(dead_code)] // consumed by the app audio module
+    pub fn drain_sound_events(&mut self) -> Vec<CombatEvent> {
+        std::mem::take(&mut self.sound_events)
     }
 
     /// HUD/console snapshot (weapon, clip/reserve, health/armor, spread,
@@ -247,6 +257,10 @@ impl AppCombat {
             if matches!(event, CombatEvent::PlayerRespawned) {
                 self.respawn_pending = true;
             }
+            if self.sound_events.len() >= 128 {
+                self.sound_events.remove(0);
+            }
+            self.sound_events.push(event.clone());
             let description = event.description();
             match event {
                 CombatEvent::Impact { .. } => tracing::debug!("combat: {description}"),

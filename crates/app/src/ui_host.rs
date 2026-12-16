@@ -62,8 +62,10 @@ pub struct Settings {
     pub lighting_mode: u8,
     pub particles: bool,
     pub sprites: bool,
-    /// Stored only until an audio backend exists.
+    /// Master audio gain `0..=1` applied to the mixer output.
     pub volume: f32,
+    /// Master audio mute (`snd_mute`).
+    pub audio_muted: bool,
 }
 
 impl Default for Settings {
@@ -75,6 +77,7 @@ impl Default for Settings {
             particles: true,
             sprites: true,
             volume: 0.8,
+            audio_muted: false,
         }
     }
 }
@@ -127,6 +130,14 @@ pub enum UiAction {
     QuitToMenu,
     /// Switch free-fly (noclip) camera mode on (`true`) or off (`false`).
     SetCameraFly(bool),
+    /// Restart the audio device and stop active voices (`snd_restart`).
+    SndRestart,
+    /// Play a soundscript name or wave path once (`play` / `snd_play`).
+    PlaySound(String),
+    /// Play a voice line / scripted sentence alias (`voice`).
+    PlayVoice(String),
+    /// Play the next shipped G-Man line (`gman`).
+    PlayGman,
 }
 
 // ---------------------------------------------------------------------------
@@ -818,8 +829,11 @@ impl UiHost {
                     self.settings.lighting_mode,
                     lighting_mode_name(self.settings.lighting_mode)
                 ));
-                self.console
-                    .print(format!("volume: {:.2}", self.settings.volume));
+                self.console.print(format!(
+                    "volume: {:.2}  muted: {}",
+                    self.settings.volume,
+                    on_off(self.settings.audio_muted)
+                ));
             }
             "pos" => {
                 let s = &self.status;
@@ -981,19 +995,60 @@ impl UiHost {
                 }
             },
             "volume" => match cmd.args.first() {
-                None => self
-                    .console
-                    .print(format!("volume: {:.2}", self.settings.volume)),
+                None => self.console.print(format!(
+                    "volume: {:.2}  muted: {}",
+                    self.settings.volume,
+                    on_off(self.settings.audio_muted)
+                )),
                 Some(arg) => match arg.parse::<f32>() {
                     Ok(v) if v.is_finite() => {
                         let v = v.clamp(0.0, 1.0);
                         self.settings.volume = v;
-                        self.console
-                            .print(format!("volume: {v:.2} (stored; no audio backend)"));
+                        self.console.print(format!("volume: {v:.2}"));
                     }
                     _ => self.console.print_error("volume: expected 0..1"),
                 },
             },
+            "snd_mute" | "mute" => {
+                let target = match cmd.args.first() {
+                    None => !self.settings.audio_muted,
+                    Some(arg) => match parse_bool(arg) {
+                        Some(v) => v,
+                        None => {
+                            self.console.print_error(format!("usage: {name} [0|1]"));
+                            return;
+                        }
+                    },
+                };
+                self.settings.audio_muted = target;
+                self.console.print(format!("snd_mute: {}", on_off(target)));
+            }
+            "snd_restart" => {
+                self.console.print("snd_restart: restarting audio");
+                self.actions.push(UiAction::SndRestart);
+            }
+            "play" | "snd_play" => {
+                let arg = cmd.raw_args.trim();
+                if arg.is_empty() {
+                    self.console.print_error(format!("usage: {name} <sound>"));
+                } else {
+                    self.console.print(format!("play: {arg}"));
+                    self.actions.push(UiAction::PlaySound(arg.to_string()));
+                }
+            }
+            "voice" | "vo" => {
+                let arg = cmd.raw_args.trim();
+                if arg.is_empty() {
+                    self.console.print_error("usage: voice <name>");
+                } else {
+                    self.console.print(format!("voice: {arg}"));
+                    self.actions.push(UiAction::PlayVoice(arg.to_string()));
+                }
+            }
+            "gman" => {
+                self.console.print("gman: playing next G-Man line");
+                self.actions.push(UiAction::PlayGman);
+            }
             other => self
                 .console
                 .print_error(format!("unknown command: {other} (try 'help')")),

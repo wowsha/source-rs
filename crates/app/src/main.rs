@@ -44,6 +44,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
+mod audio;
 mod combat;
 mod gameplay;
 mod interact;
@@ -225,6 +226,11 @@ struct Args {
     /// unlocked. Implied by --fly / --position / --angles.
     #[arg(long)]
     skip_intro: bool,
+
+    /// Disable audio output and sound event playback (silent null backend;
+    /// safe without an audio device or in headless runs).
+    #[arg(long)]
+    no_audio: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -3421,6 +3427,8 @@ struct App {
     gameplay: Option<gameplay::Gameplay>,
     /// First-person weapon viewmodel controller (lazy model load).
     viewmodel: viewmodel::ViewmodelController,
+    /// Audio director: mixer/device + soundscript event mapping.
+    audio: audio::AudioSystem,
     fatal: Option<String>,
     // ---- UI integration (menu / console / HUD) ----
     ui: ui_host::UiHost,
@@ -3771,6 +3779,8 @@ impl App {
         }
         self.fx.set_particles_enabled(settings.particles);
         self.fx.set_sprites_enabled(settings.sprites);
+        self.audio.set_volume(settings.volume);
+        self.audio.set_muted(settings.audio_muted);
         self.scene.tonemap = match (self.base_tonemap, settings.exposure_override) {
             (base, None) => base,
             (Some(mut tonemap), Some(exposure)) => {
@@ -3876,6 +3886,8 @@ impl App {
         self.mode = mode;
         self.fly = fly;
         self.player = player;
+        self.audio
+            .start_map(self.gameplay.as_ref(), self.player.state.eye_position());
         self.stepper.reset();
         self.held.clear();
         self.last_frame = Instant::now();
@@ -3938,6 +3950,7 @@ impl App {
                     self.last_cull = CullFrameStats::default();
                     self.bump_scene_epoch();
                     self.gameplay = loaded.gameplay;
+                    self.audio.start_map(self.gameplay.as_ref(), camera.eye);
                     self.stepper.reset();
                     self.held.clear();
                     let (cycle_names, cycle_index) = if idx < names.len() {
@@ -4042,6 +4055,29 @@ impl App {
                             self.ui
                                 .log_info(format!("camera mode: {}", self.mode.label()));
                         }
+                    }
+                }
+                ui_host::UiAction::SndRestart => self.audio.restart_device(),
+                ui_host::UiAction::PlaySound(name) => {
+                    if !self.audio.play_sound(&name) {
+                        let message = format!("play: sound '{name}' not found or audio disabled");
+                        eprintln!("[audio] {message}");
+                        self.ui.log_error(message);
+                    }
+                }
+                ui_host::UiAction::PlayVoice(name) => {
+                    if !self.audio.play_voice(&name, None) {
+                        let message = format!("voice: line '{name}' not found or audio disabled");
+                        eprintln!("[audio] {message}");
+                        self.ui.log_error(message);
+                    }
+                }
+                ui_host::UiAction::PlayGman => {
+                    if !self.audio.play_gman_next() {
+                        eprintln!("[audio] gman: playback unavailable");
+                        self.ui.log_error(
+                            "gman: playback unavailable (missing content or --no-audio)",
+                        );
                     }
                 }
             }
@@ -4506,6 +4542,15 @@ impl ApplicationHandler for App {
                     fps: self.fps_smoothed,
                 });
                 self.apply_ui_settings();
+                let audio_dt = dt.clamp(0.0, MAX_ACCUMULATED_DT);
+                let audio_listener = engine_audio::Listener::from_eye(camera.eye, camera.forward);
+                let audio_gameplay = if self.in_main_menu {
+                    None
+                } else {
+                    self.gameplay.as_mut()
+                };
+                self.audio
+                    .update(audio_dt, audio_listener, audio_gameplay, &mut self.combat);
 
                 let cull_stats = if let Some(cull) = &self.cull {
                     let mut stats = CullFrameStats::default();
@@ -4707,6 +4752,11 @@ fn run_windowed(
     ui.god = args.god;
     ui.set_map_list(ui_host::discover_maps(content.as_deref()));
     ui.log_info("source-rs viewer ready - press ` or F10 for console");
+    let mut audio =
+        audio::AudioSystem::new(content.as_deref(), audio::AudioOptions::live(args.no_audio));
+    audio.set_volume(settings.volume);
+    audio.set_muted(settings.audio_muted);
+    ui.log_info(audio.log_line());
 
     let base_tonemap = loaded.scene.tonemap;
     let map_label = loaded
@@ -4784,6 +4834,7 @@ fn run_windowed(
         combat,
         gameplay: loaded.gameplay,
         viewmodel,
+        audio,
         fatal: None,
         ui,
         in_main_menu,
@@ -4820,6 +4871,18 @@ fn run_windowed(
         perf_app_ms_sum: 0.0,
         perf_cpu_start: process_cpu_seconds(),
     };
+    // Initial map (or menu background): register ambient_generic loops,
+    // env_soundscape beds, G-Man watchers and mover baselines before the
+    // first frame.
+    let initial_eye = if app.in_main_menu {
+        app.menu_bg
+            .as_ref()
+            .map(|bg| bg.camera.camera_at(0.0, app.aspect).eye)
+            .unwrap_or_else(|| app.player.state.eye_position())
+    } else {
+        app.player.state.eye_position()
+    };
+    app.audio.start_map(app.gameplay.as_ref(), initial_eye);
 
     let event_loop = EventLoop::new().context("failed to create event loop")?;
     event_loop.set_control_flow(ControlFlow::Wait);

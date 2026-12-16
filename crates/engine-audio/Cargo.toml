@@ -1,0 +1,17 @@
+[package]
+name = "engine-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+asset-kv.workspace = true
+engine-assets.workspace = true
+glam.workspace = true
+thiserror.workspace = true
+cpal = "0.15"
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "wav", "pcm", "adpcm", "ogg", "vorbis"] }
+
+[dev-dependencies]
+asset-vpk.workspace = true
