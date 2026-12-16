@@ -2687,7 +2687,11 @@ fn load_map(
     // flat debug colour); `wire_textures` still forces the flat look in
     // that mode, keeping `--no-textures` behaviour unchanged.
     let db = match content {
-        Some(root) => match AssetDb::open(root) {
+        // Mount base HL2 (`hl2` + `platform`) plus the campaign directory
+        // that owns this map path (e.g. `lostcoast` only for a Lost Coast
+        // map): campaign overrides like Lost Coast's 1024² sunflower
+        // detail/detailsprites atlas must never shadow base HL2 maps' UVs.
+        Some(root) => match AssetDb::open_for_map(root, path) {
             Ok(db) => Some(db),
             Err(e) => {
                 if !no_textures {

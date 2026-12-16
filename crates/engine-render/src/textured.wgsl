@@ -123,6 +123,12 @@ struct VertexInput {
     @location(8) fog_mode: f32,
     @location(9) normal: vec3<f32>,
     @location(10) fx_index: f32,
+    // Detail-sprite billboard descriptor (location 11):
+    // (corner_x, corner_y, half_width, height); all zero on non-sprite
+    // vertices. When half_width/height are positive `position` is the
+    // planted base anchor and the vertex shader expands the quad
+    // camera-facing per frame (see `billboards.rs`).
+    @location(11) sprite: vec4<f32>,
 };
 
 struct VertexOutput {
@@ -143,13 +149,19 @@ struct VertexOutput {
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
     var output: VertexOutput;
-    output.clip_position = uniforms.view_proj * vec4<f32>(input.position, 1.0);
+    // Detail sprites expand camera-facing around their planted base anchor
+    // per frame; every other vertex uses its world position unchanged.
+    var world_pos = input.position;
+    if (input.sprite.z > 0.0 || input.sprite.w > 0.0) {
+        world_pos += billboard_vertical_offset(input.sprite, uniforms.cam_right);
+    }
+    output.clip_position = uniforms.view_proj * vec4<f32>(world_pos, 1.0);
     output.color = input.color;
     output.uv = input.uv;
     output.lm_uv = input.lm_uv;
     output.lm_enabled = input.lm_enabled;
     output.alpha_test = input.alpha_test;
-    output.world_pos = input.position;
+    output.world_pos = world_pos;
     output.blend = input.blend;
     output.light = input.light;
     output.fog_mode = input.fog_mode;

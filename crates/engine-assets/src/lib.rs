@@ -7,9 +7,23 @@
 //! # Mounts and precedence (one place: this module)
 //!
 //! `AssetDb::open(content_root)` takes the HL2 install root (the directory
-//! containing `hl2/`, `platform/`, … — `$env:HL2_DIR`). Mounts are
-//! discovered in this exact ascending-priority order, encoded once in
-//! [`MOUNT_ORDER`]:
+//! containing `hl2/`, `platform/`, … — `$env:HL2_DIR`) and mounts the base
+//! Half-Life 2 game only, in this ascending-priority order ([`BASE_MOUNTS`]):
+//!
+//! ```text
+//! hl2  <  platform
+//! ```
+//!
+//! Campaign directories (`episodic`, `ep2`, `lostcoast`) are *not* mounted
+//! for base HL2 maps: each has its own `gameinfo.txt` and overrides assets
+//! such as `materials/detail/detailsprites.vtf` (Lost Coast ships a
+//! 1024x1024 sunflower/reed atlas where base HL2 ships a 512x512 grass-tuft
+//! atlas, so mounting `lostcoast` globally samples the wrong atlas for
+//! every `d2_coast_*` map's `prpd` UV rects). Use
+//! [`AssetDb::open_for_game`] to mount base + one campaign directory (it
+//! takes priority over base), or [`AssetDb::open_for_map`] to pick the
+//! campaign from a map's `<content>/<game>/maps/...` path. [`MOUNT_ORDER`]
+//! lists every supported directory in ascending priority order:
 //!
 //! ```text
 //! hl2  <  platform  <  episodic  <  ep2  <  lostcoast
@@ -19,7 +33,7 @@
 //! are skipped. Lookup searches mounts in reverse (highest priority
 //! first), so for the same normalized path a later mount's copy wins over
 //! an earlier mount's. In this 20th-anniversary install `episodic/` and
-//! `ep2/` contain only `save/` loose files and mount harmlessly.
+//! `ep2/` contain only `save/` loose files.
 //!
 //! Within one mount the precedence follows the shipped
 //! `hl2/gameinfo.txt` first-hit-wins search order (verified against the
@@ -128,9 +142,15 @@ pub enum AssetError {
     Io(#[from] std::io::Error),
 }
 
-/// Mount directories under the content root, in ascending priority order:
-/// a later entry overrides earlier entries for the same normalized path.
-/// Missing directories are skipped; see the crate docs.
+/// Base Half-Life 2 mount directories under the content root, in
+/// ascending priority order: a later entry overrides earlier entries for
+/// the same normalized path. Campaign directories are never part of the
+/// base set (see the crate docs).
+pub const BASE_MOUNTS: [&str; 2] = ["hl2", "platform"];
+
+/// Every supported content-root game directory in ascending priority
+/// order. [`AssetDb::open`] mounts [`BASE_MOUNTS`] only;
+/// [`AssetDb::open_for_game`] adds one campaign directory on top.
 pub const MOUNT_ORDER: [&str; 5] = ["hl2", "platform", "episodic", "ep2", "lostcoast"];
 
 /// One mounted game directory: loose-file index plus every `*_dir.vpk` in
@@ -255,6 +275,46 @@ fn normalize_path(raw: &str) -> Option<String> {
     } else {
         Some(parts.join("/"))
     }
+}
+
+/// Campaign directory owning `map_path`, for [`AssetDb::open_for_map`]:
+/// checks the path relative to `content_root` first (so
+/// `<root>/lostcoast/maps/x.bsp` yields `lostcoast`), then falls back to the
+/// directory immediately above the last `maps` component. Base `hl2` maps
+/// and unrecognised paths return `"hl2"`.
+fn game_dir_for_map(content_root: &Path, map_path: &Path) -> &'static str {
+    let is_campaign = |segment: &str| -> Option<&'static str> {
+        MOUNT_ORDER
+            .iter()
+            .copied()
+            .find(|dir| *dir != "hl2" && *dir != "platform" && *dir == segment)
+    };
+    let components: Vec<String> = match map_path.strip_prefix(content_root) {
+        Ok(relative) => relative
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(os) => Some(os.to_string_lossy().to_ascii_lowercase()),
+                _ => None,
+            })
+            .collect(),
+        Err(_) => map_path
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(os) => Some(os.to_string_lossy().to_ascii_lowercase()),
+                _ => None,
+            })
+            .collect(),
+    };
+    if let Some(first) = components.first().and_then(|dir| is_campaign(dir)) {
+        return first;
+    }
+    if let Some(pos) = components.iter().rposition(|segment| segment == "maps")
+        && pos > 0
+        && let Some(campaign) = is_campaign(&components[pos - 1])
+    {
+        return campaign;
+    }
+    "hl2"
 }
 
 /// Normalize a material/texture/map name to its canonical asset path:
@@ -396,7 +456,8 @@ fn vtf_to_texture_data(texture_path: &str, image: &VtfImage) -> TextureData {
 /// See the crate docs for the exact mount/VPK ordering rules.
 #[derive(Debug)]
 pub struct AssetDb {
-    /// Ascending mount priority (see [`MOUNT_ORDER`]); lookup reverses.
+    /// Ascending mount priority (base [`BASE_MOUNTS`] plus at most one
+    /// campaign directory, see [`MOUNT_ORDER`]); lookup reverses.
     mounts: Vec<Mount>,
     /// Decoded materials by normalized `materials/<name>.vmt` path.
     material_cache: Mutex<HashMap<String, Option<VmtMaterial>>>,
@@ -407,19 +468,55 @@ pub struct AssetDb {
 }
 
 impl AssetDb {
-    /// `content_root` is e.g. `.../common/Half-Life 2`; the game dir (`hl2`),
-    /// `platform`, `episodic`/`ep2`/`lostcoast` mounts are discovered from
-    /// the layout (see [`MOUNT_ORDER`] and the crate docs).
+    /// Open the base Half-Life 2 game under `content_root` (e.g.
+    /// `.../common/Half-Life 2`): mounts [`BASE_MOUNTS`] (`hl2` <
+    /// `platform`) only, matching base `hl2/gameinfo.txt`. Campaign
+    /// overrides are not visible here; use [`AssetDb::open_for_game`] or
+    /// [`AssetDb::open_for_map`] for campaign content.
     ///
     /// Errors with [`AssetError::NoContent`] when `content_root` is not an
     /// existing directory. A corrupt `*_dir.vpk` in a mount fails the open
     /// with [`AssetError::Vpk`].
     pub fn open(content_root: impl AsRef<Path>) -> Result<Self, AssetError> {
-        let root = content_root.as_ref();
+        Self::open_mounts(content_root.as_ref(), &BASE_MOUNTS)
+    }
+
+    /// Open base HL2 plus one campaign directory (`episodic`, `ep2` or
+    /// `lostcoast`) layered on top with highest priority. An unknown or
+    /// base game name (`hl2`, empty) mounts the base game only. Missing
+    /// directories are skipped.
+    pub fn open_for_game(content_root: impl AsRef<Path>, game: &str) -> Result<Self, AssetError> {
+        let game = normalize_path(game).unwrap_or_default();
+        let mut names: Vec<&str> = BASE_MOUNTS.to_vec();
+        if let Some(&campaign) = MOUNT_ORDER
+            .iter()
+            .find(|&&dir| dir != "hl2" && dir != "platform" && dir == game)
+        {
+            names.push(campaign);
+        }
+        Self::open_mounts(content_root.as_ref(), &names)
+    }
+
+    /// Open base HL2 plus the campaign directory owning `map_path` (a
+    /// path under `<content>/<game>/maps/...`, e.g. `lostcoast/maps/
+    /// d2_lostcoast.bsp`). Paths outside a known campaign directory (base
+    /// `hl2` maps, custom paths) open the base game only. The decision uses
+    /// the map path only; if the content root itself was passed as a game
+    /// directory (no `hl2/`/campaign subdirectories), the single-root
+    /// fallback applies.
+    pub fn open_for_map(
+        content_root: impl AsRef<Path>,
+        map_path: impl AsRef<Path>,
+    ) -> Result<Self, AssetError> {
+        let game = game_dir_for_map(content_root.as_ref(), map_path.as_ref());
+        Self::open_for_game(content_root, game)
+    }
+
+    fn open_mounts(root: &Path, names: &[&str]) -> Result<Self, AssetError> {
         if !root.is_dir() {
             return Err(AssetError::NoContent(root.to_path_buf()));
         }
-        let mut mount_roots: Vec<PathBuf> = MOUNT_ORDER
+        let mut mount_roots: Vec<PathBuf> = names
             .iter()
             .map(|dir| root.join(dir))
             .filter(|path| path.is_dir())
@@ -766,7 +863,8 @@ mod tests {
 
     #[test]
     fn mount_precedence_later_mount_wins() {
-        // hl2 < platform < ep2: the ep2 loose copy must win.
+        // Base open mounts hl2 < platform only; ep2 is a campaign mount
+        // selected explicitly via open_for_game / open_for_map.
         let tmp = TempDir::new("mounts");
         tmp.write("hl2/materials/shared.txt", b"from-hl2");
         tmp.write("platform/materials/shared.txt", b"from-platform");
@@ -774,11 +872,18 @@ mod tests {
         let db = AssetDb::open(&tmp.path).expect("open mounts");
         assert_eq!(
             db.read("materials/shared.txt").expect("read shared"),
-            b"from-ep2"
+            b"from-platform",
+            "base open mounts hl2 + platform, never campaign overrides"
+        );
+        let ep2 = AssetDb::open_for_game(&tmp.path, "ep2").expect("open ep2 mounts");
+        assert_eq!(
+            ep2.read("materials/shared.txt").expect("read shared ep2"),
+            b"from-ep2",
+            "explicit campaign game adds its directory on top"
         );
         // Lookup normalization: case, backslashes, leading slash.
         assert_eq!(
-            db.read("/Materials\\SHARED.TXT").expect("read normalized"),
+            ep2.read("/Materials\\SHARED.TXT").expect("read normalized"),
             b"from-ep2"
         );
 
@@ -791,6 +896,58 @@ mod tests {
             db2.read("materials/shared.txt").expect("read shared2"),
             b"from-platform",
             "later mount (platform) overrides hl2"
+        );
+    }
+
+    #[test]
+    fn campaign_mounts_only_apply_to_their_game_or_map() {
+        let tmp = TempDir::new("campaign-mounts");
+        tmp.write("hl2/materials/shared.txt", b"from-hl2");
+        tmp.write("platform/materials/shared.txt", b"from-platform");
+        tmp.write("lostcoast/materials/shared.txt", b"from-lostcoast");
+        tmp.write("ep2/materials/shared.txt", b"from-ep2");
+
+        // Base HL2 open must not see Lost Coast's overrides (e.g. the
+        // 1024x1024 sunflower detail-sprite atlas).
+        let base = AssetDb::open(&tmp.path).expect("open base");
+        assert_eq!(
+            base.read("materials/shared.txt").expect("read base"),
+            b"from-platform"
+        );
+        let hl2 = AssetDb::open_for_game(&tmp.path, "hl2").expect("open hl2");
+        assert_eq!(
+            hl2.read("materials/shared.txt").expect("read hl2"),
+            b"from-platform"
+        );
+        let lostcoast = AssetDb::open_for_game(&tmp.path, "lostcoast").expect("open lostcoast");
+        assert_eq!(
+            lostcoast.read("materials/shared.txt").expect("read lc"),
+            b"from-lostcoast"
+        );
+
+        let root = tmp.path.clone();
+        let lc_map = root.join("lostcoast/maps/d2_lostcoast.bsp");
+        let lc_db = AssetDb::open_for_map(&root, &lc_map).expect("open lostcoast map");
+        assert_eq!(
+            lc_db.read("materials/shared.txt").expect("read lc map"),
+            b"from-lostcoast"
+        );
+        let coast_map = root.join("hl2/maps/d2_coast_01.bsp");
+        let coast_db = AssetDb::open_for_map(&root, &coast_map).expect("open hl2 map");
+        assert_eq!(
+            coast_db
+                .read("materials/shared.txt")
+                .expect("read coast map"),
+            b"from-platform",
+            "base HL2 map must not inherit Lost Coast's atlas override"
+        );
+        let outside_map = root.join("custom/elsewhere.bsp");
+        let outside_db = AssetDb::open_for_map(&root, &outside_map).expect("open custom map");
+        assert_eq!(
+            outside_db
+                .read("materials/shared.txt")
+                .expect("read custom"),
+            b"from-platform"
         );
     }
 
@@ -1182,6 +1339,144 @@ mod tests {
             "timing: material+texture_data for {timing_count} distinct materials \
              in {elapsed:?} ({resolved} with textures; {:.2} ms/material, debug build)",
             elapsed.as_secs_f64() * 1000.0 / timing_count as f64
+        );
+    }
+
+    /// HL2-gated regression for the "all sunflowers instead of grass" bug:
+    /// base `AssetDb::open` (used for `d2_coast_01`) must resolve the
+    /// 512x512 HL2 `detail/detailsprites` grass atlas, not Lost Coast's
+    /// 1024x1024 sunflower/reed atlas. Every coast `prpd` dict rect must
+    /// sample non-empty alpha content from the base atlas (Lost Coast's
+    /// 1024 atlas leaves several of the same normalized rects almost
+    /// empty), and the explicit Lost Coast mount still exposes its atlas.
+    #[test]
+    fn hl2_detail_sprite_atlas_is_base_game_grass_not_lost_coast_sunflowers() {
+        use std::collections::BTreeMap;
+        let Some(root_os) = std::env::var_os("HL2_DIR") else {
+            return;
+        };
+        let root = Path::new(&root_os);
+        if !root.join("hl2").is_dir() {
+            return;
+        }
+        let db = AssetDb::open(root).expect("open base HL2");
+        let material = db
+            .material("detail/detailsprites")
+            .expect("detailsprites material")
+            .expect("detail/detailsprites.vmt resolves");
+        assert_eq!(material.shader, "UnlitGeneric");
+        assert_eq!(material.base_texture(), Some("detail/detailsprites"));
+        let tex = db
+            .texture_data("detail/detailsprites")
+            .expect("detailsprites texture_data")
+            .expect("detailsprites texture resolves");
+        assert_eq!(
+            (tex.width, tex.height),
+            (512, 512),
+            "base HL2 detail/detailsprites must be the 512x512 grass atlas, got {}x{} \
+             (Lost Coast's 1024x1024 sunflower atlas leaked into the base mount?)",
+            tex.width,
+            tex.height
+        );
+
+        // Decode the coast map's prpd dictionary + placement counts.
+        let map_bytes = db.map_bytes("d2_coast_01").expect("coast map");
+        let bsp = asset_bsp::BspFile::parse(&map_bytes).expect("parse coast");
+        let detail = bsp
+            .detail_props()
+            .expect("detail props parse")
+            .expect("coast has prpd");
+        let mut dict_usage: BTreeMap<usize, usize> = BTreeMap::new();
+        for prop in &detail.props {
+            if prop.detail_type == 1 {
+                *dict_usage.entry(usize::from(prop.dict_index)).or_default() += 1;
+            }
+        }
+        assert!(!dict_usage.is_empty(), "coast sprite placements");
+
+        let mut distinct_rects: BTreeMap<(i64, i64, i64, i64), usize> = BTreeMap::new();
+        for (&index, &placements) in &dict_usage {
+            let sprite = &detail.sprites[index];
+            let [u0, v0, u1, v1] = sprite.texcoord();
+            assert!(
+                sprite.atlas_rect_inside(),
+                "dict sprite {index} rect in [0,1]"
+            );
+            let key = (
+                (u0 * 1e6).round() as i64,
+                (v0 * 1e6).round() as i64,
+                (u1 * 1e6).round() as i64,
+                (v1 * 1e6).round() as i64,
+            );
+            *distinct_rects.entry(key).or_default() += placements;
+        }
+        assert_eq!(distinct_rects.len(), 8, "coast distinct atlas rects");
+
+        let width = tex.width as usize;
+        let height = tex.height as usize;
+        for (&key, &placements) in &distinct_rects {
+            let u0 = key.0 as f32 / 1e6;
+            let v0 = key.1 as f32 / 1e6;
+            let u1 = key.2 as f32 / 1e6;
+            let v1 = key.3 as f32 / 1e6;
+            let x0 = ((u0 * width as f32).floor() as usize).min(width.saturating_sub(1));
+            let x1 = ((u1 * width as f32).ceil() as usize).min(width);
+            let y0 = ((v0 * height as f32).floor() as usize).min(height.saturating_sub(1));
+            let y1 = ((v1 * height as f32).ceil() as usize).min(height);
+            let (mut visible, mut total, mut petals) = (0usize, 0usize, 0usize);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let at = (y * width + x) * 4;
+                    let px = &tex.rgba8[at..at + 4];
+                    total += 1;
+                    if px[3] >= 128 {
+                        visible += 1;
+                        // Bright sunflower-petal yellow (Lost Coast atlas
+                        // has these; base HL2's grass tufts do not).
+                        if px[0] > 170 && px[1] > 150 && px[2] < 90 {
+                            petals += 1;
+                        }
+                    }
+                }
+            }
+            let coverage = visible as f32 / total.max(1) as f32;
+            let petal_fraction = petals as f32 / visible.max(1) as f32;
+            println!(
+                "coast rect ({u0:.4},{v0:.4})-({u1:.4},{v1:.4}) placements={placements} \
+                 px=({x0},{y0})..({x1},{y1}) alpha_coverage={coverage:.3} \
+                 petal_fraction={petal_fraction:.3}"
+            );
+            assert!(
+                visible > 0,
+                "coast rect {key:?} samples an empty atlas region"
+            );
+            assert!(
+                (0.04..=0.5).contains(&coverage),
+                "coast rect {key:?} alpha coverage {coverage:.3} is not grass-tuft \
+                 geometry (wrong atlas? 1024 sunflower sheet?)"
+            );
+            assert!(
+                petal_fraction < 0.05,
+                "coast rect {key:?} is mostly bright sunflower petals ({petal_fraction:.3})"
+            );
+        }
+
+        // Lost Coast content is still reachable when selected explicitly.
+        let lc = AssetDb::open_for_game(root, "lostcoast").expect("open lostcoast");
+        let lc_tex = lc
+            .texture_data("detail/detailsprites")
+            .expect("lc detailsprites texture_data")
+            .expect("lc detailsprites texture resolves");
+        assert_eq!(
+            (lc_tex.width, lc_tex.height),
+            (1024, 1024),
+            "Lost Coast's own 1024x1024 detailsprites atlas"
+        );
+        let base_vbsp = db.read("detail.vbsp").expect("base detail.vbsp");
+        let lc_vbsp = lc.read("detail.vbsp").expect("lostcoast detail.vbsp");
+        assert_ne!(
+            base_vbsp, lc_vbsp,
+            "base and Lost Coast detail.vbsp are distinct files"
         );
     }
 }
