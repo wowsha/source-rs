@@ -671,6 +671,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-story"
+version = "0.1.0"
+dependencies = [
+ "asset-bsp",
+ "engine-core",
+ "engine-entities",
+ "engine-world",
+ "glam",
+]
+
+[[package]]
 name = "engine-ui"
 version = "0.1.0"
 dependencies = [
@@ -2066,6 +2077,7 @@ dependencies = [
  "engine-particles",
  "engine-player",
  "engine-render",
+ "engine-story",
  "engine-ui",
  "engine-world",
  "glam",

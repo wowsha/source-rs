@@ -473,6 +473,15 @@ pub enum EntityEvent {
     },
     /// An input targeting the player pseudo-entity (e.g. `SetHealth`).
     PlayerInput { input: String, param: String },
+    /// An input delivered to an otherwise inert entity (a class owned by an
+    /// external runtime such as `engine-story`: `scripted_sequence`,
+    /// `logic_branch`, `env_fade`, `trigger_teleport`, `func_brush`, ...).
+    EntityInput {
+        entity: EntityId,
+        input: String,
+        param: String,
+        activator: EntityId,
+    },
     /// Output action limit hit in a single tick (runaway output graph guard).
     OutputLimitExceeded { limit: usize },
 }

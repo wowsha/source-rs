@@ -38,46 +38,86 @@ use thiserror::Error;
 /// Manifest path inside the `hl2` mount.
 pub const WEAPON_MANIFEST_PATH: &str = "scripts/weapon_manifest.txt";
 
-/// The four playable weapons, in slot order (1..=4).
+/// The playable HL2 weapon roster, in inventory order.
+///
+/// Slot layout (number keys) mirrors HL2:
+/// 1 = crowbar, 2 = pistol / .357, 3 = SMG1 / AR2, 4 = shotgun / crossbow /
+/// RPG, 5 = frag grenade, 6 = gravity gun.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum WeaponId {
     Crowbar,
     Pistol,
+    Mag357,
     Smg1,
+    Ar2,
     Shotgun,
+    Crossbow,
+    Rpg,
+    FragGrenade,
+    GravityGun,
 }
 
 impl WeaponId {
-    pub const ALL: [WeaponId; 4] = [
+    pub const ALL: [WeaponId; 10] = [
         WeaponId::Crowbar,
         WeaponId::Pistol,
+        WeaponId::Mag357,
         WeaponId::Smg1,
+        WeaponId::Ar2,
         WeaponId::Shotgun,
+        WeaponId::Crossbow,
+        WeaponId::Rpg,
+        WeaponId::FragGrenade,
+        WeaponId::GravityGun,
     ];
-    pub const COUNT: usize = 4;
+    pub const COUNT: usize = 10;
+
+    /// Weapons grouped by 1-based number-key slot (HL2 slot order).
+    pub const SLOTS: [&'static [WeaponId]; 7] = [
+        &[],
+        &[WeaponId::Crowbar],
+        &[WeaponId::Pistol, WeaponId::Mag357],
+        &[WeaponId::Smg1, WeaponId::Ar2],
+        &[WeaponId::Shotgun, WeaponId::Crossbow, WeaponId::Rpg],
+        &[WeaponId::FragGrenade],
+        &[WeaponId::GravityGun],
+    ];
 
     pub fn index(self) -> usize {
         match self {
             WeaponId::Crowbar => 0,
             WeaponId::Pistol => 1,
-            WeaponId::Smg1 => 2,
-            WeaponId::Shotgun => 3,
+            WeaponId::Mag357 => 2,
+            WeaponId::Smg1 => 3,
+            WeaponId::Ar2 => 4,
+            WeaponId::Shotgun => 5,
+            WeaponId::Crossbow => 6,
+            WeaponId::Rpg => 7,
+            WeaponId::FragGrenade => 8,
+            WeaponId::GravityGun => 9,
         }
     }
 
-    /// 1-based number-key slot (`1` = crowbar .. `4` = shotgun).
+    /// 1-based number-key slot (`1` = crowbar .. `6` = gravity gun).
     pub fn slot(self) -> u8 {
-        self.index() as u8 + 1
+        match self {
+            WeaponId::Crowbar => 1,
+            WeaponId::Pistol | WeaponId::Mag357 => 2,
+            WeaponId::Smg1 | WeaponId::Ar2 => 3,
+            WeaponId::Shotgun | WeaponId::Crossbow | WeaponId::Rpg => 4,
+            WeaponId::FragGrenade => 5,
+            WeaponId::GravityGun => 6,
+        }
     }
 
+    /// Weapons belonging to a 1-based slot, in cycling order.
+    pub fn weapons_in_slot(slot: u8) -> &'static [WeaponId] {
+        Self::SLOTS.get(slot as usize).copied().unwrap_or(&[])
+    }
+
+    /// First roster weapon belonging to a 1-based slot.
     pub fn from_slot(slot: u8) -> Option<Self> {
-        match slot {
-            1 => Some(WeaponId::Crowbar),
-            2 => Some(WeaponId::Pistol),
-            3 => Some(WeaponId::Smg1),
-            4 => Some(WeaponId::Shotgun),
-            _ => None,
-        }
+        Self::weapons_in_slot(slot).first().copied()
     }
 
     /// Entity classname / script stem (`weapon_pistol`, ...).
@@ -85,8 +125,14 @@ impl WeaponId {
         match self {
             WeaponId::Crowbar => "weapon_crowbar",
             WeaponId::Pistol => "weapon_pistol",
+            WeaponId::Mag357 => "weapon_357",
             WeaponId::Smg1 => "weapon_smg1",
+            WeaponId::Ar2 => "weapon_ar2",
             WeaponId::Shotgun => "weapon_shotgun",
+            WeaponId::Crossbow => "weapon_crossbow",
+            WeaponId::Rpg => "weapon_rpg",
+            WeaponId::FragGrenade => "weapon_frag",
+            WeaponId::GravityGun => "weapon_physcannon",
         }
     }
 
@@ -95,8 +141,14 @@ impl WeaponId {
         match self {
             WeaponId::Crowbar => "scripts/weapon_crowbar.txt",
             WeaponId::Pistol => "scripts/weapon_pistol.txt",
+            WeaponId::Mag357 => "scripts/weapon_357.txt",
             WeaponId::Smg1 => "scripts/weapon_smg1.txt",
+            WeaponId::Ar2 => "scripts/weapon_ar2.txt",
             WeaponId::Shotgun => "scripts/weapon_shotgun.txt",
+            WeaponId::Crossbow => "scripts/weapon_crossbow.txt",
+            WeaponId::Rpg => "scripts/weapon_rpg.txt",
+            WeaponId::FragGrenade => "scripts/weapon_frag.txt",
+            WeaponId::GravityGun => "scripts/weapon_physcannon.txt",
         }
     }
 
@@ -110,8 +162,14 @@ impl WeaponId {
         match stem {
             "crowbar" => Some(WeaponId::Crowbar),
             "pistol" => Some(WeaponId::Pistol),
+            "357" => Some(WeaponId::Mag357),
             "smg1" => Some(WeaponId::Smg1),
+            "ar2" => Some(WeaponId::Ar2),
             "shotgun" => Some(WeaponId::Shotgun),
+            "crossbow" => Some(WeaponId::Crossbow),
+            "rpg" => Some(WeaponId::Rpg),
+            "frag" | "grenade" => Some(WeaponId::FragGrenade),
+            "physcannon" => Some(WeaponId::GravityGun),
             _ => None,
         }
     }
@@ -121,8 +179,46 @@ impl WeaponId {
         match self {
             WeaponId::Crowbar => "Crowbar",
             WeaponId::Pistol => "Pistol",
+            WeaponId::Mag357 => ".357 Magnum",
             WeaponId::Smg1 => "SMG1",
+            WeaponId::Ar2 => "AR2 Pulse Rifle",
             WeaponId::Shotgun => "Shotgun",
+            WeaponId::Crossbow => "Crossbow",
+            WeaponId::Rpg => "RPG",
+            WeaponId::FragGrenade => "Frag Grenade",
+            WeaponId::GravityGun => "Gravity Gun",
+        }
+    }
+
+    /// Built-in viewmodel path fallback (also present in shipped scripts).
+    pub fn default_viewmodel(self) -> &'static str {
+        match self {
+            WeaponId::Crowbar => "models/weapons/v_crowbar.mdl",
+            WeaponId::Pistol => "models/weapons/v_pistol.mdl",
+            WeaponId::Mag357 => "models/weapons/v_357.mdl",
+            WeaponId::Smg1 => "models/weapons/v_smg1.mdl",
+            WeaponId::Ar2 => "models/weapons/v_irifle.mdl",
+            WeaponId::Shotgun => "models/weapons/v_shotgun.mdl",
+            WeaponId::Crossbow => "models/weapons/v_crossbow.mdl",
+            WeaponId::Rpg => "models/weapons/v_rpg.mdl",
+            WeaponId::FragGrenade => "models/weapons/v_grenade.mdl",
+            WeaponId::GravityGun => "models/weapons/v_physcannon.mdl",
+        }
+    }
+
+    /// Built-in world model path fallback (also present in shipped scripts).
+    pub fn default_worldmodel(self) -> &'static str {
+        match self {
+            WeaponId::Crowbar => "models/weapons/w_crowbar.mdl",
+            WeaponId::Pistol => "models/weapons/w_pistol.mdl",
+            WeaponId::Mag357 => "models/weapons/w_357.mdl",
+            WeaponId::Smg1 => "models/weapons/w_smg1.mdl",
+            WeaponId::Ar2 => "models/weapons/w_irifle.mdl",
+            WeaponId::Shotgun => "models/weapons/w_shotgun.mdl",
+            WeaponId::Crossbow => "models/weapons/w_crossbow.mdl",
+            WeaponId::Rpg => "models/weapons/w_rocket_launcher.mdl",
+            WeaponId::FragGrenade => "models/items/grenadeAmmo.mdl",
+            WeaponId::GravityGun => "models/weapons/w_Physics.mdl",
         }
     }
 }
@@ -134,14 +230,27 @@ pub enum AmmoType {
     Smg1,
     Buckshot,
     Smg1Grenade,
+    Mag357,
+    Ar2,
+    Ar2AltFire,
+    Crossbow,
+    Rpg,
+    Grenade,
 }
 
 impl AmmoType {
-    pub const ALL: [AmmoType; 4] = [
+    pub const COUNT: usize = 10;
+    pub const ALL: [AmmoType; 10] = [
         AmmoType::Pistol,
         AmmoType::Smg1,
         AmmoType::Buckshot,
         AmmoType::Smg1Grenade,
+        AmmoType::Mag357,
+        AmmoType::Ar2,
+        AmmoType::Ar2AltFire,
+        AmmoType::Crossbow,
+        AmmoType::Rpg,
+        AmmoType::Grenade,
     ];
 
     pub fn index(self) -> usize {
@@ -150,6 +259,12 @@ impl AmmoType {
             AmmoType::Smg1 => 1,
             AmmoType::Buckshot => 2,
             AmmoType::Smg1Grenade => 3,
+            AmmoType::Mag357 => 4,
+            AmmoType::Ar2 => 5,
+            AmmoType::Ar2AltFire => 6,
+            AmmoType::Crossbow => 7,
+            AmmoType::Rpg => 8,
+            AmmoType::Grenade => 9,
         }
     }
 
@@ -160,6 +275,12 @@ impl AmmoType {
             AmmoType::Smg1 => "SMG1",
             AmmoType::Buckshot => "Buckshot",
             AmmoType::Smg1Grenade => "SMG1_Grenade",
+            AmmoType::Mag357 => "357",
+            AmmoType::Ar2 => "AR2",
+            AmmoType::Ar2AltFire => "AR2AltFire",
+            AmmoType::Crossbow => "XBowBolt",
+            AmmoType::Rpg => "rpg_round",
+            AmmoType::Grenade => "Grenade",
         }
     }
 
@@ -173,13 +294,51 @@ impl AmmoType {
             .find(|ammo| ammo.script_name().eq_ignore_ascii_case(trimmed))
     }
 
-    /// Reserve cap (`sk_max_*` in `skill.cfg`: 150 / 225 / 30 / 3).
+    /// Reserve cap (`sk_max_*` in `skill.cfg`).
     pub fn max_reserve(self) -> u32 {
         match self {
             AmmoType::Pistol => 150,
             AmmoType::Smg1 => 225,
             AmmoType::Buckshot => 30,
             AmmoType::Smg1Grenade => 3,
+            AmmoType::Mag357 => 12,
+            AmmoType::Ar2 => 60,
+            AmmoType::Ar2AltFire => 3,
+            AmmoType::Crossbow => 10,
+            AmmoType::Rpg => 3,
+            AmmoType::Grenade => 5,
+        }
+    }
+
+    /// Short tag for pickup labels / logs (`ammo_pistol`).
+    pub fn tag(self) -> &'static str {
+        match self {
+            AmmoType::Pistol => "pistol",
+            AmmoType::Smg1 => "smg1",
+            AmmoType::Buckshot => "buckshot",
+            AmmoType::Smg1Grenade => "smg1_grenade",
+            AmmoType::Mag357 => "357",
+            AmmoType::Ar2 => "ar2",
+            AmmoType::Ar2AltFire => "ar2_altfire",
+            AmmoType::Crossbow => "crossbow",
+            AmmoType::Rpg => "rpg",
+            AmmoType::Grenade => "grenade",
+        }
+    }
+
+    /// HUD/notification label (`PISTOL`, `AR2`, ...).
+    pub fn label(self) -> &'static str {
+        match self {
+            AmmoType::Pistol => "PISTOL",
+            AmmoType::Smg1 => "SMG1",
+            AmmoType::Buckshot => "BUCKSHOT",
+            AmmoType::Smg1Grenade => "SMG GRENADE",
+            AmmoType::Mag357 => ".357",
+            AmmoType::Ar2 => "AR2",
+            AmmoType::Ar2AltFire => "AR2 ENERGY BALL",
+            AmmoType::Crossbow => "CROSSBOW BOLT",
+            AmmoType::Rpg => "ROCKET",
+            AmmoType::Grenade => "FRAG GRENADE",
         }
     }
 }
@@ -263,6 +422,37 @@ impl Recoil {
     };
 }
 
+/// Simulated weapon projectile kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProjectileKind {
+    /// Thrown frag grenade (slot 5): heavy, bouncy, long fuse.
+    FragGrenade,
+    /// SMG1 under-barrel grenade: lighter, bouncier, short fuse.
+    SmgGrenade,
+    /// RPG rocket: straight/guided, explodes on contact.
+    Rocket,
+    /// AR2 alt-fire energy orb: fast, explodes on contact.
+    EnergyOrb,
+}
+
+impl ProjectileKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ProjectileKind::FragGrenade => "frag grenade",
+            ProjectileKind::SmgGrenade => "smg grenade",
+            ProjectileKind::Rocket => "rocket",
+            ProjectileKind::EnergyOrb => "energy orb",
+        }
+    }
+
+    pub fn is_grenade(self) -> bool {
+        matches!(
+            self,
+            ProjectileKind::FragGrenade | ProjectileKind::SmgGrenade
+        )
+    }
+}
+
 /// How an attack resolves.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AttackKind {
@@ -277,6 +467,22 @@ pub enum AttackKind {
         blast_radius: f32,
         blast_damage: f32,
     },
+    /// Launched projectile (rocket / AR2 energy orb) that detonates on
+    /// contact or when its lifetime (`fuse`) expires.
+    Projectile {
+        projectile: ProjectileKind,
+        launch_speed: f32,
+        /// Lifetime in seconds (detonates when it reaches zero).
+        fuse: f32,
+        blast_radius: f32,
+        blast_damage: f32,
+        /// Extra damage applied to the directly struck target.
+        direct_damage: f32,
+    },
+    /// Crossbow scope toggle (secondary fire); no ammo, no shot.
+    Zoom,
+    /// Gravity gun: emits a physics pulse hook for the physics runtime.
+    PhysicsGun,
 }
 
 /// One fire mode (primary or secondary) of a weapon.
@@ -339,6 +545,8 @@ pub struct WeaponDef {
     pub anim_prefix: Option<String>,
     /// Script `bucket` (0-based HUD slot). `id.slot()` is the number key.
     pub bucket: u8,
+    /// Script `bucket_position` (position within the bucket).
+    pub bucket_position: i32,
     pub weight: i32,
     /// Script `clip_size`; `-1` means no clip (melee).
     pub clip_size: i32,
@@ -356,6 +564,9 @@ pub struct WeaponDef {
     pub shell_reload_time: f32,
     pub holster_time: f32,
     pub draw_time: f32,
+    /// Sound entries from the shipped script (`single_shot`, `empty`,
+    /// `reload`, `special1`, ...), exposed as hooks for the audio runtime.
+    pub sounds: Vec<(String, String)>,
     pub provenance: ScriptProvenance,
 }
 
@@ -363,6 +574,22 @@ impl WeaponDef {
     /// Maximum rounds in the magazine; 0 for clip-less weapons.
     pub fn max_clip(&self) -> u32 {
         self.clip_size.max(0) as u32
+    }
+
+    /// Sound script entry by key (e.g. `single_shot`, `empty`, `reload`).
+    pub fn sound(&self, key: &str) -> Option<&str> {
+        self.sounds
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Viewmodel path, falling back to the built-in default when the script
+    /// did not provide one.
+    pub fn viewmodel_or_default(&self) -> &str {
+        self.viewmodel
+            .as_deref()
+            .unwrap_or_else(|| self.id.default_viewmodel())
     }
 }
 
@@ -821,10 +1048,23 @@ fn merge_script(def: &mut WeaponDef, script: &ParsedWeaponScript) {
     if let Some(bucket) = script.bucket {
         def.bucket = bucket.clamp(0, 15) as u8;
     }
+    if let Some(position) = script.bucket_position {
+        def.bucket_position = position;
+    }
     if let Some(weight) = script.weight {
         def.weight = weight;
     }
-    if let Some(clip_size) = script.clip_size {
+    if !script.sounds.is_empty() {
+        def.sounds = script.sounds.clone();
+    }
+    // The RPG script declares `clip_size -1` (it draws straight from the
+    // rocket pool) but gameplay models the tube as a 1-round magazine that
+    // auto-reloads, so keep the built-in clip tuning for that weapon.
+    let keep_builtin_clip =
+        matches!(def.id, WeaponId::Rpg | WeaponId::GravityGun) && def.clip_size != 0;
+    if let Some(clip_size) = script.clip_size
+        && !keep_builtin_clip
+    {
         def.clip_size = clip_size;
         let default_clip = script.default_clip.unwrap_or(clip_size);
         def.default_clip = if clip_size < 0 {
@@ -832,7 +1072,9 @@ fn merge_script(def: &mut WeaponDef, script: &ParsedWeaponScript) {
         } else {
             default_clip.clamp(0, clip_size)
         };
-    } else if let Some(default_clip) = script.default_clip {
+    } else if let Some(default_clip) = script.default_clip
+        && !keep_builtin_clip
+    {
         def.default_clip = if def.clip_size < 0 {
             def.clip_size
         } else {
@@ -856,6 +1098,40 @@ fn merge_script(def: &mut WeaponDef, script: &ParsedWeaponScript) {
 }
 
 fn builtin_def(id: WeaponId) -> WeaponDef {
+    let base = |bucket: u8,
+                weight: i32,
+                clip_size: i32,
+                default_clip: i32,
+                primary_ammo: Option<AmmoType>,
+                secondary_ammo: Option<AmmoType>,
+                primary: AttackDef,
+                secondary: Option<AttackDef>,
+                reload_time: f32| WeaponDef {
+        id,
+        classname: id.classname().to_string(),
+        display_name: id.label().to_string(),
+        printname: None,
+        viewmodel: Some(id.default_viewmodel().to_string()),
+        playermodel: Some(id.default_worldmodel().to_string()),
+        anim_prefix: None,
+        bucket,
+        bucket_position: 0,
+        weight,
+        clip_size,
+        default_clip,
+        primary_ammo,
+        secondary_ammo,
+        primary,
+        secondary,
+        reload_time,
+        shell_reload: false,
+        shell_reload_time: 0.0,
+        holster_time: 0.2,
+        draw_time: 0.3,
+        sounds: Vec::new(),
+        provenance: ScriptProvenance::BuiltinDefault,
+    };
+
     match id {
         WeaponId::Crowbar => {
             let swing = AttackDef {
@@ -875,138 +1151,206 @@ fn builtin_def(id: WeaponId) -> WeaponDef {
                 },
             };
             WeaponDef {
-                id,
-                classname: id.classname().to_string(),
-                display_name: id.label().to_string(),
-                printname: None,
-                viewmodel: None,
-                playermodel: None,
-                anim_prefix: None,
-                bucket: 0,
-                weight: 0,
-                clip_size: -1,
-                default_clip: -1,
-                primary_ammo: None,
-                secondary_ammo: None,
-                primary: swing.clone(),
-                secondary: Some(swing),
-                reload_time: 0.0,
-                shell_reload: false,
-                shell_reload_time: 0.0,
-                holster_time: 0.2,
                 draw_time: 0.35,
-                provenance: ScriptProvenance::BuiltinDefault,
+                ..base(0, 0, -1, -1, None, None, swing.clone(), Some(swing), 0.0)
             }
         }
         WeaponId::Pistol => WeaponDef {
-            id,
-            classname: id.classname().to_string(),
-            display_name: id.label().to_string(),
-            printname: None,
-            viewmodel: None,
-            playermodel: None,
-            anim_prefix: None,
-            bucket: 1,
-            weight: 2,
-            clip_size: PISTOL_CLIP_SIZE as i32,
-            default_clip: PISTOL_CLIP_SIZE as i32,
-            primary_ammo: Some(AmmoType::Pistol),
-            secondary_ammo: None,
-            primary: AttackDef {
-                kind: AttackKind::Hitscan { pellets: 1 },
-                fire_interval: PISTOL_FIRE_INTERVAL,
-                damage: PISTOL_DAMAGE,
-                range: PISTOL_RANGE,
-                falloff: Falloff {
-                    full_range: 500.0,
-                    far_range: 1500.0,
-                    min_scale: 0.5,
-                },
-                ammo_per_shot: 1,
-                uses_secondary_ammo: false,
-                automatic: false,
-                accuracy: AccuracyModel {
-                    min_half_deg: 0.5,
-                    max_half_deg: 3.0,
-                    penalty_per_shot: 0.2,
-                    max_penalty: 1.5,
-                    decay_per_sec: 1.0,
-                },
-                recoil: Recoil {
-                    pitch_deg: 1.5,
-                    yaw_deg: 0.5,
-                    recovery_per_sec: 8.0,
-                },
-            },
-            secondary: None,
-            reload_time: PISTOL_RELOAD_TIME,
-            shell_reload: false,
-            shell_reload_time: 0.0,
-            holster_time: 0.2,
             draw_time: 0.3,
-            provenance: ScriptProvenance::BuiltinDefault,
+            ..base(
+                1,
+                2,
+                PISTOL_CLIP_SIZE as i32,
+                PISTOL_CLIP_SIZE as i32,
+                Some(AmmoType::Pistol),
+                None,
+                AttackDef {
+                    kind: AttackKind::Hitscan { pellets: 1 },
+                    fire_interval: PISTOL_FIRE_INTERVAL,
+                    damage: PISTOL_DAMAGE,
+                    range: PISTOL_RANGE,
+                    falloff: Falloff {
+                        full_range: 500.0,
+                        far_range: 1500.0,
+                        min_scale: 0.5,
+                    },
+                    ammo_per_shot: 1,
+                    uses_secondary_ammo: false,
+                    automatic: false,
+                    accuracy: AccuracyModel {
+                        min_half_deg: 0.5,
+                        max_half_deg: 3.0,
+                        penalty_per_shot: 0.2,
+                        max_penalty: 1.5,
+                        decay_per_sec: 1.0,
+                    },
+                    recoil: Recoil {
+                        pitch_deg: 1.5,
+                        yaw_deg: 0.5,
+                        recovery_per_sec: 8.0,
+                    },
+                },
+                None,
+                PISTOL_RELOAD_TIME,
+            )
+        },
+        WeaponId::Mag357 => WeaponDef {
+            bucket_position: 1,
+            draw_time: 0.35,
+            holster_time: 0.2,
+            ..base(
+                1,
+                2,
+                MAG357_CLIP_SIZE as i32,
+                MAG357_CLIP_SIZE as i32,
+                Some(AmmoType::Mag357),
+                None,
+                AttackDef {
+                    kind: AttackKind::Hitscan { pellets: 1 },
+                    fire_interval: MAG357_FIRE_INTERVAL,
+                    damage: MAG357_DAMAGE,
+                    range: MAG357_RANGE,
+                    falloff: Falloff {
+                        full_range: 700.0,
+                        far_range: 2200.0,
+                        min_scale: 0.6,
+                    },
+                    ammo_per_shot: 1,
+                    uses_secondary_ammo: false,
+                    automatic: false,
+                    accuracy: AccuracyModel {
+                        min_half_deg: 0.2,
+                        max_half_deg: 2.5,
+                        penalty_per_shot: 0.5,
+                        max_penalty: 2.0,
+                        decay_per_sec: 1.2,
+                    },
+                    recoil: Recoil {
+                        pitch_deg: 3.5,
+                        yaw_deg: 1.2,
+                        recovery_per_sec: 7.0,
+                    },
+                },
+                None,
+                MAG357_RELOAD_TIME,
+            )
         },
         WeaponId::Smg1 => WeaponDef {
-            id,
-            classname: id.classname().to_string(),
-            display_name: id.label().to_string(),
-            printname: None,
-            viewmodel: None,
-            playermodel: None,
-            anim_prefix: None,
-            bucket: 2,
-            weight: 3,
-            clip_size: SMG1_CLIP_SIZE as i32,
-            default_clip: SMG1_CLIP_SIZE as i32,
-            primary_ammo: Some(AmmoType::Smg1),
-            secondary_ammo: Some(AmmoType::Smg1Grenade),
-            primary: AttackDef {
-                kind: AttackKind::Hitscan { pellets: 1 },
-                fire_interval: SMG1_FIRE_INTERVAL,
-                damage: SMG1_DAMAGE,
-                range: SMG1_RANGE,
-                falloff: Falloff {
-                    full_range: 400.0,
-                    far_range: 1500.0,
-                    min_scale: 0.5,
-                },
-                ammo_per_shot: 1,
-                uses_secondary_ammo: false,
-                automatic: true,
-                accuracy: AccuracyModel::fixed(2.5),
-                recoil: Recoil {
-                    pitch_deg: 0.6,
-                    yaw_deg: 0.4,
-                    recovery_per_sec: 10.0,
-                },
-            },
-            secondary: Some(AttackDef {
-                kind: AttackKind::Grenade {
-                    launch_speed: SMG1_GRENADE_LAUNCH_SPEED,
-                    fuse: SMG1_GRENADE_FUSE,
-                    blast_radius: SMG1_GRENADE_RADIUS,
-                    blast_damage: SMG1_GRENADE_DAMAGE,
-                },
-                fire_interval: SMG1_GRENADE_INTERVAL,
-                damage: SMG1_GRENADE_DAMAGE,
-                range: 0.0,
-                falloff: Falloff::NONE,
-                ammo_per_shot: 1,
-                uses_secondary_ammo: true,
-                automatic: false,
-                accuracy: AccuracyModel::fixed(0.0),
-                recoil: Recoil {
-                    pitch_deg: 1.5,
-                    yaw_deg: 0.0,
-                    recovery_per_sec: 8.0,
-                },
-            }),
-            reload_time: SMG1_RELOAD_TIME,
-            shell_reload: false,
-            shell_reload_time: 0.0,
-            holster_time: 0.25,
             draw_time: 0.35,
-            provenance: ScriptProvenance::BuiltinDefault,
+            holster_time: 0.25,
+            ..base(
+                2,
+                3,
+                SMG1_CLIP_SIZE as i32,
+                SMG1_CLIP_SIZE as i32,
+                Some(AmmoType::Smg1),
+                Some(AmmoType::Smg1Grenade),
+                AttackDef {
+                    kind: AttackKind::Hitscan { pellets: 1 },
+                    fire_interval: SMG1_FIRE_INTERVAL,
+                    damage: SMG1_DAMAGE,
+                    range: SMG1_RANGE,
+                    falloff: Falloff {
+                        full_range: 400.0,
+                        far_range: 1500.0,
+                        min_scale: 0.5,
+                    },
+                    ammo_per_shot: 1,
+                    uses_secondary_ammo: false,
+                    automatic: true,
+                    accuracy: AccuracyModel::fixed(2.5),
+                    recoil: Recoil {
+                        pitch_deg: 0.6,
+                        yaw_deg: 0.4,
+                        recovery_per_sec: 10.0,
+                    },
+                },
+                Some(AttackDef {
+                    kind: AttackKind::Grenade {
+                        launch_speed: SMG1_GRENADE_LAUNCH_SPEED,
+                        fuse: SMG1_GRENADE_FUSE,
+                        blast_radius: SMG1_GRENADE_RADIUS,
+                        blast_damage: SMG1_GRENADE_DAMAGE,
+                    },
+                    fire_interval: SMG1_GRENADE_INTERVAL,
+                    damage: SMG1_GRENADE_DAMAGE,
+                    range: 0.0,
+                    falloff: Falloff::NONE,
+                    ammo_per_shot: 1,
+                    uses_secondary_ammo: true,
+                    automatic: false,
+                    accuracy: AccuracyModel::fixed(0.0),
+                    recoil: Recoil {
+                        pitch_deg: 1.5,
+                        yaw_deg: 0.0,
+                        recovery_per_sec: 8.0,
+                    },
+                }),
+                SMG1_RELOAD_TIME,
+            )
+        },
+        WeaponId::Ar2 => WeaponDef {
+            bucket_position: 1,
+            draw_time: 0.4,
+            holster_time: 0.3,
+            ..base(
+                2,
+                5,
+                AR2_CLIP_SIZE as i32,
+                AR2_CLIP_SIZE as i32,
+                Some(AmmoType::Ar2),
+                Some(AmmoType::Ar2AltFire),
+                AttackDef {
+                    kind: AttackKind::Hitscan { pellets: 1 },
+                    fire_interval: AR2_FIRE_INTERVAL,
+                    damage: AR2_DAMAGE,
+                    range: AR2_RANGE,
+                    falloff: Falloff {
+                        full_range: 600.0,
+                        far_range: 1800.0,
+                        min_scale: 0.6,
+                    },
+                    ammo_per_shot: 1,
+                    uses_secondary_ammo: false,
+                    automatic: true,
+                    accuracy: AccuracyModel {
+                        min_half_deg: 1.0,
+                        max_half_deg: 3.2,
+                        penalty_per_shot: 0.18,
+                        max_penalty: 2.4,
+                        decay_per_sec: 5.0,
+                    },
+                    recoil: Recoil {
+                        pitch_deg: 0.7,
+                        yaw_deg: 0.5,
+                        recovery_per_sec: 10.0,
+                    },
+                },
+                Some(AttackDef {
+                    kind: AttackKind::Projectile {
+                        projectile: ProjectileKind::EnergyOrb,
+                        launch_speed: AR2_ORB_LAUNCH_SPEED,
+                        fuse: AR2_ORB_FUSE,
+                        blast_radius: AR2_ORB_RADIUS,
+                        blast_damage: AR2_ORB_DAMAGE,
+                        direct_damage: 0.0,
+                    },
+                    fire_interval: AR2_ORB_INTERVAL,
+                    damage: AR2_ORB_DAMAGE,
+                    range: 0.0,
+                    falloff: Falloff::NONE,
+                    ammo_per_shot: 1,
+                    uses_secondary_ammo: true,
+                    automatic: false,
+                    accuracy: AccuracyModel::fixed(0.0),
+                    recoil: Recoil {
+                        pitch_deg: 2.0,
+                        yaw_deg: 0.0,
+                        recovery_per_sec: 8.0,
+                    },
+                }),
+                AR2_RELOAD_TIME,
+            )
         },
         WeaponId::Shotgun => {
             let spread = AccuracyModel::fixed(SHOTGUN_SPREAD_HALF_DEG);
@@ -1016,63 +1360,211 @@ fn builtin_def(id: WeaponId) -> WeaponDef {
                 min_scale: 0.25,
             };
             WeaponDef {
-                id,
-                classname: id.classname().to_string(),
-                display_name: id.label().to_string(),
-                printname: None,
-                viewmodel: None,
-                playermodel: None,
-                anim_prefix: None,
-                bucket: 3,
-                weight: 4,
-                clip_size: SHOTGUN_CLIP_SIZE as i32,
-                default_clip: SHOTGUN_CLIP_SIZE as i32,
-                primary_ammo: Some(AmmoType::Buckshot),
-                secondary_ammo: None,
-                primary: AttackDef {
-                    kind: AttackKind::Hitscan {
-                        pellets: SHOTGUN_PELLETS_PRIMARY,
-                    },
-                    fire_interval: SHOTGUN_FIRE_INTERVAL,
-                    damage: SHOTGUN_DAMAGE,
-                    range: SHOTGUN_RANGE,
-                    falloff,
-                    ammo_per_shot: 1,
-                    uses_secondary_ammo: false,
-                    automatic: false,
-                    accuracy: spread,
-                    recoil: Recoil {
-                        pitch_deg: 2.0,
-                        yaw_deg: 1.0,
-                        recovery_per_sec: 7.0,
-                    },
-                },
-                secondary: Some(AttackDef {
-                    kind: AttackKind::Hitscan {
-                        pellets: SHOTGUN_PELLETS_SECONDARY,
-                    },
-                    fire_interval: SHOTGUN_ALT_FIRE_INTERVAL,
-                    damage: SHOTGUN_DAMAGE,
-                    range: SHOTGUN_RANGE,
-                    falloff,
-                    ammo_per_shot: 2,
-                    uses_secondary_ammo: false,
-                    automatic: false,
-                    accuracy: spread,
-                    recoil: Recoil {
-                        pitch_deg: 4.5,
-                        yaw_deg: 1.5,
-                        recovery_per_sec: 7.0,
-                    },
-                }),
+                draw_time: 0.4,
+                holster_time: 0.25,
                 reload_time: SHOTGUN_SHELL_TIME * SHOTGUN_CLIP_SIZE as f32,
                 shell_reload: true,
                 shell_reload_time: SHOTGUN_SHELL_TIME,
-                holster_time: 0.25,
-                draw_time: 0.4,
-                provenance: ScriptProvenance::BuiltinDefault,
+                ..base(
+                    3,
+                    4,
+                    SHOTGUN_CLIP_SIZE as i32,
+                    SHOTGUN_CLIP_SIZE as i32,
+                    Some(AmmoType::Buckshot),
+                    None,
+                    AttackDef {
+                        kind: AttackKind::Hitscan {
+                            pellets: SHOTGUN_PELLETS_PRIMARY,
+                        },
+                        fire_interval: SHOTGUN_FIRE_INTERVAL,
+                        damage: SHOTGUN_DAMAGE,
+                        range: SHOTGUN_RANGE,
+                        falloff,
+                        ammo_per_shot: 1,
+                        uses_secondary_ammo: false,
+                        automatic: false,
+                        accuracy: spread,
+                        recoil: Recoil {
+                            pitch_deg: 2.0,
+                            yaw_deg: 1.0,
+                            recovery_per_sec: 7.0,
+                        },
+                    },
+                    Some(AttackDef {
+                        kind: AttackKind::Hitscan {
+                            pellets: SHOTGUN_PELLETS_SECONDARY,
+                        },
+                        fire_interval: SHOTGUN_ALT_FIRE_INTERVAL,
+                        damage: SHOTGUN_DAMAGE,
+                        range: SHOTGUN_RANGE,
+                        falloff,
+                        ammo_per_shot: 2,
+                        uses_secondary_ammo: false,
+                        automatic: false,
+                        accuracy: spread,
+                        recoil: Recoil {
+                            pitch_deg: 4.5,
+                            yaw_deg: 1.5,
+                            recovery_per_sec: 7.0,
+                        },
+                    }),
+                    SHOTGUN_SHELL_TIME * SHOTGUN_CLIP_SIZE as f32,
+                )
             }
         }
+        WeaponId::Crossbow => WeaponDef {
+            bucket_position: 1,
+            draw_time: 0.45,
+            holster_time: 0.25,
+            ..base(
+                3,
+                6,
+                CROSSBOW_CLIP_SIZE as i32,
+                CROSSBOW_CLIP_SIZE as i32,
+                Some(AmmoType::Crossbow),
+                None,
+                AttackDef {
+                    kind: AttackKind::Hitscan { pellets: 1 },
+                    fire_interval: CROSSBOW_FIRE_INTERVAL,
+                    damage: CROSSBOW_DAMAGE,
+                    range: CROSSBOW_RANGE,
+                    falloff: Falloff::NONE,
+                    ammo_per_shot: 1,
+                    uses_secondary_ammo: false,
+                    automatic: false,
+                    accuracy: AccuracyModel::fixed(CROSSBOW_SPREAD_HALF_DEG),
+                    recoil: Recoil {
+                        pitch_deg: 2.5,
+                        yaw_deg: 0.2,
+                        recovery_per_sec: 7.0,
+                    },
+                },
+                Some(AttackDef {
+                    kind: AttackKind::Zoom,
+                    fire_interval: 0.2,
+                    damage: 0.0,
+                    range: 0.0,
+                    falloff: Falloff::NONE,
+                    ammo_per_shot: 0,
+                    uses_secondary_ammo: false,
+                    automatic: false,
+                    accuracy: AccuracyModel::fixed(0.0),
+                    recoil: Recoil::NONE,
+                }),
+                CROSSBOW_RELOAD_TIME,
+            )
+        },
+        WeaponId::Rpg => WeaponDef {
+            bucket_position: 1,
+            draw_time: 0.45,
+            holster_time: 0.3,
+            ..base(
+                3,
+                0,
+                RPG_CLIP_SIZE as i32,
+                RPG_CLIP_SIZE as i32,
+                Some(AmmoType::Rpg),
+                None,
+                AttackDef {
+                    kind: AttackKind::Projectile {
+                        projectile: ProjectileKind::Rocket,
+                        launch_speed: RPG_LAUNCH_SPEED,
+                        fuse: RPG_FUSE,
+                        blast_radius: RPG_BLAST_RADIUS,
+                        blast_damage: RPG_BLAST_DAMAGE,
+                        direct_damage: RPG_DIRECT_DAMAGE,
+                    },
+                    fire_interval: RPG_FIRE_INTERVAL,
+                    damage: RPG_BLAST_DAMAGE,
+                    range: 0.0,
+                    falloff: Falloff::NONE,
+                    ammo_per_shot: 1,
+                    uses_secondary_ammo: false,
+                    automatic: false,
+                    accuracy: AccuracyModel::fixed(0.0),
+                    recoil: Recoil {
+                        pitch_deg: 3.0,
+                        yaw_deg: 0.0,
+                        recovery_per_sec: 6.0,
+                    },
+                },
+                None,
+                RPG_RELOAD_TIME,
+            )
+        },
+        WeaponId::FragGrenade => WeaponDef {
+            draw_time: 0.3,
+            holster_time: 0.2,
+            ..base(
+                4,
+                1,
+                -1,
+                1,
+                Some(AmmoType::Grenade),
+                None,
+                AttackDef {
+                    kind: AttackKind::Grenade {
+                        launch_speed: FRAG_LAUNCH_SPEED,
+                        fuse: FRAG_FUSE,
+                        blast_radius: FRAG_RADIUS,
+                        blast_damage: FRAG_DAMAGE,
+                    },
+                    fire_interval: FRAG_FIRE_INTERVAL,
+                    damage: FRAG_DAMAGE,
+                    range: 0.0,
+                    falloff: Falloff::NONE,
+                    ammo_per_shot: 1,
+                    uses_secondary_ammo: false,
+                    automatic: false,
+                    accuracy: AccuracyModel::fixed(0.0),
+                    recoil: Recoil {
+                        pitch_deg: 1.5,
+                        yaw_deg: 0.0,
+                        recovery_per_sec: 8.0,
+                    },
+                },
+                None,
+                0.0,
+            )
+        },
+        WeaponId::GravityGun => WeaponDef {
+            bucket_position: 4,
+            draw_time: 0.35,
+            holster_time: 0.25,
+            ..base(
+                4,
+                0,
+                -1,
+                0,
+                None,
+                None,
+                AttackDef {
+                    kind: AttackKind::PhysicsGun,
+                    fire_interval: GRAVITY_GUN_FIRE_INTERVAL,
+                    damage: 0.0,
+                    range: GRAVITY_GUN_RANGE,
+                    falloff: Falloff::NONE,
+                    ammo_per_shot: 0,
+                    uses_secondary_ammo: false,
+                    automatic: true,
+                    accuracy: AccuracyModel::fixed(0.0),
+                    recoil: Recoil::NONE,
+                },
+                Some(AttackDef {
+                    kind: AttackKind::PhysicsGun,
+                    fire_interval: GRAVITY_GUN_FIRE_INTERVAL,
+                    damage: 0.0,
+                    range: GRAVITY_GUN_RANGE,
+                    falloff: Falloff::NONE,
+                    ammo_per_shot: 0,
+                    uses_secondary_ammo: false,
+                    automatic: true,
+                    accuracy: AccuracyModel::fixed(0.0),
+                    recoil: Recoil::NONE,
+                }),
+                0.0,
+            )
+        },
     }
 }
 
@@ -1108,6 +1600,51 @@ pub const SHOTGUN_RANGE: f32 = 1200.0;
 pub const SHOTGUN_FIRE_INTERVAL: f32 = 0.75;
 pub const SHOTGUN_ALT_FIRE_INTERVAL: f32 = 0.9;
 pub const SHOTGUN_SHELL_TIME: f32 = 0.5;
+
+// ---- Extended HL2 roster (skill.cfg spec + gameplay tuning) ---------------
+
+pub const MAG357_CLIP_SIZE: u32 = 6;
+pub const MAG357_DAMAGE: f32 = 40.0;
+pub const MAG357_FIRE_INTERVAL: f32 = 0.5;
+pub const MAG357_RANGE: f32 = 2000.0;
+pub const MAG357_RELOAD_TIME: f32 = 1.8;
+
+pub const AR2_CLIP_SIZE: u32 = 30;
+pub const AR2_DAMAGE: f32 = 8.0;
+pub const AR2_FIRE_INTERVAL: f32 = 0.1;
+pub const AR2_RANGE: f32 = 1800.0;
+pub const AR2_RELOAD_TIME: f32 = 1.8;
+pub const AR2_ORB_LAUNCH_SPEED: f32 = 1500.0;
+pub const AR2_ORB_FUSE: f32 = 4.0;
+pub const AR2_ORB_RADIUS: f32 = 200.0;
+pub const AR2_ORB_DAMAGE: f32 = 100.0;
+pub const AR2_ORB_INTERVAL: f32 = 1.5;
+
+pub const CROSSBOW_CLIP_SIZE: u32 = 1;
+pub const CROSSBOW_DAMAGE: f32 = 100.0;
+pub const CROSSBOW_FIRE_INTERVAL: f32 = 0.35;
+pub const CROSSBOW_RANGE: f32 = 3000.0;
+pub const CROSSBOW_SPREAD_HALF_DEG: f32 = 0.05;
+pub const CROSSBOW_RELOAD_TIME: f32 = 1.5;
+
+pub const RPG_CLIP_SIZE: u32 = 1;
+pub const RPG_LAUNCH_SPEED: f32 = 1200.0;
+pub const RPG_FUSE: f32 = 6.0;
+pub const RPG_BLAST_RADIUS: f32 = 300.0;
+pub const RPG_BLAST_DAMAGE: f32 = 150.0;
+pub const RPG_DIRECT_DAMAGE: f32 = 100.0;
+pub const RPG_FIRE_INTERVAL: f32 = 0.6;
+pub const RPG_RELOAD_TIME: f32 = 1.5;
+pub const RPG_HOMING_TURN_RATE_DEG: f32 = 120.0;
+
+pub const FRAG_LAUNCH_SPEED: f32 = 800.0;
+pub const FRAG_FUSE: f32 = 2.5;
+pub const FRAG_RADIUS: f32 = 250.0;
+pub const FRAG_DAMAGE: f32 = 150.0;
+pub const FRAG_FIRE_INTERVAL: f32 = 1.0;
+
+pub const GRAVITY_GUN_FIRE_INTERVAL: f32 = 0.1;
+pub const GRAVITY_GUN_RANGE: f32 = 400.0;
 
 #[cfg(test)]
 mod tests {
@@ -1182,7 +1719,7 @@ weapon_manifest
         assert_eq!(report.scripts_parsed, 1);
         assert_eq!(report.scripts_failed, 0);
         assert_eq!(report.roster_from_scripts, 1);
-        assert_eq!(report.roster_fallback, 3);
+        assert_eq!(report.roster_fallback, WeaponId::COUNT - 1);
         let pistol = catalog.def(WeaponId::Pistol);
         assert_eq!(pistol.provenance, ScriptProvenance::ShippedScript);
         assert_eq!(pistol.printname.as_deref(), Some("#Test_Pistol"));
@@ -1196,15 +1733,16 @@ weapon_manifest
             ScriptProvenance::BuiltinDefault
         );
         let line = catalog.log_line();
-        assert!(line.contains("roster from scripts 1/4"));
-        assert!(line.contains("builtin fallback 3"));
+        assert!(line.contains(&format!("roster from scripts 1/{}", WeaponId::COUNT)));
+        assert!(line.contains(&format!("builtin fallback {}", WeaponId::COUNT - 1)));
         assert!(line.contains("Pistol[weapon_pistol] clip=18"));
     }
 
     #[test]
     fn builtin_defaults_cover_the_roster() {
         let catalog = WeaponCatalog::builtin();
-        assert_eq!(catalog.report().roster_fallback, 4);
+        assert_eq!(catalog.report().roster_fallback, WeaponId::COUNT);
+        assert_eq!(catalog.defs().len(), WeaponId::COUNT);
         let crowbar = catalog.def(WeaponId::Crowbar);
         assert_eq!(crowbar.clip_size, -1);
         assert_eq!(crowbar.primary.kind, AttackKind::Melee);
@@ -1312,15 +1850,39 @@ weapon_manifest
             WeaponId::from_classname("scripts/weapon_shotgun.txt"),
             Some(WeaponId::Shotgun)
         );
-        assert_eq!(WeaponId::from_classname("weapon_ar2"), None);
+        assert_eq!(WeaponId::from_classname("weapon_ar2"), Some(WeaponId::Ar2));
         assert_eq!(WeaponId::from_slot(1), Some(WeaponId::Crowbar));
+        assert_eq!(WeaponId::from_slot(2), Some(WeaponId::Pistol));
         assert_eq!(WeaponId::from_slot(4), Some(WeaponId::Shotgun));
+        assert_eq!(WeaponId::from_slot(5), Some(WeaponId::FragGrenade));
+        assert_eq!(WeaponId::from_slot(6), Some(WeaponId::GravityGun));
         assert_eq!(WeaponId::from_slot(0), None);
         assert_eq!(WeaponId::Shotgun.slot(), 4);
+        assert_eq!(
+            WeaponId::weapons_in_slot(4),
+            &[WeaponId::Shotgun, WeaponId::Crossbow, WeaponId::Rpg]
+        );
+        assert_eq!(WeaponId::Rpg.slot(), 4);
+        assert_eq!(WeaponId::FragGrenade.slot(), 5);
+        assert_eq!(WeaponId::GravityGun.slot(), 6);
         assert_eq!(AmmoType::from_script_name("None"), None);
         assert_eq!(
             AmmoType::from_script_name("smg1_grenade"),
             Some(AmmoType::Smg1Grenade)
         );
+        assert_eq!(AmmoType::from_script_name("rpg_round"), Some(AmmoType::Rpg));
+        assert_eq!(
+            AmmoType::from_script_name("XBowBolt"),
+            Some(AmmoType::Crossbow)
+        );
+        assert_eq!(
+            AmmoType::from_script_name("grenade"),
+            Some(AmmoType::Grenade)
+        );
+        assert_eq!(
+            AmmoType::from_script_name("AR2AltFire"),
+            Some(AmmoType::Ar2AltFire)
+        );
+        assert_eq!(AmmoType::from_script_name("357"), Some(AmmoType::Mag357));
     }
 }

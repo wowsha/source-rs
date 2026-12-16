@@ -11,7 +11,9 @@ use crate::trace::{
     CombatTargets, DamageEvent, DamageType, SurfaceKind, TargetHit, TargetId, WorldHit, WorldTrace,
 };
 use crate::vitals::{DEFAULT_RESPAWN_DELAY, PlayerDamage, PlayerVitals};
-use crate::weapon::{AmmoType, AttackDef, AttackKind, WeaponCatalog, WeaponDef, WeaponId};
+use crate::weapon::{
+    AmmoType, AttackDef, AttackKind, ProjectileKind, WeaponCatalog, WeaponDef, WeaponId,
+};
 
 /// Largest dt consumed per step (a stall clamps instead of teleporting).
 pub const MAX_CATCHUP_DT: f32 = 0.1;
@@ -21,7 +23,12 @@ pub const DRY_FIRE_DELAY: f32 = 0.2;
 pub const GRENADE_GRAVITY: f32 = 600.0;
 pub const GRENADE_RESTITUTION: f32 = 0.45;
 pub const GRENADE_FRICTION: f32 = 0.65;
+/// Legacy cap re-exported for grenade-only consumers.
 pub const MAX_GRENADES: usize = 8;
+/// Cap on live simulated projectiles (grenades / rockets / energy orbs).
+pub const MAX_PROJECTILES: usize = 16;
+/// Rocket laser-guidance turn rate (radians per second).
+pub const RPG_HOMING_TURN_RATE: f32 = 120.0 * std::f32::consts::PI / 180.0;
 /// Hit marker visible duration after a target hit (seconds).
 pub const HIT_MARKER_TIME: f32 = 0.25;
 /// Hit marker duration for a kill.
@@ -75,16 +82,34 @@ impl FrameInput {
     }
 }
 
-/// A thrown SMG1 grenade in flight.
+/// One simulated projectile in flight (grenade, rocket or energy orb).
+/// Named `Grenade` for backwards compatibility with earlier tests/consumers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Grenade {
+    pub kind: ProjectileKind,
     pub position: Vec3,
     pub velocity: Vec3,
+    /// Fuse (grenades) or remaining lifetime (rockets / orbs) in seconds.
     pub fuse_remaining: f32,
     pub blast_radius: f32,
     pub blast_damage: f32,
+    /// Extra damage applied to the directly struck target (rockets).
+    pub direct_damage: f32,
     pub weapon: WeaponId,
     pub bounces: u32,
+    /// True when the rocket is following the player's laser designator.
+    pub guided: bool,
+    /// Seconds since launch.
+    pub age: f32,
+}
+
+/// A sound hook queued by a weapon action (resolved from the shipped
+/// `scripts/weapon_*.txt` SoundData or absent when scripts are unavailable).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeaponSound {
+    pub weapon: WeaponId,
+    pub key: String,
+    pub name: String,
 }
 
 /// Events emitted by combat. The app drains them with
@@ -164,6 +189,14 @@ pub enum CombatEvent {
         position: Vec3,
         velocity: Vec3,
     },
+    /// Launched rocket / energy orb projectile.
+    ProjectileFired {
+        weapon: WeaponId,
+        kind: ProjectileKind,
+        secondary: bool,
+        position: Vec3,
+        velocity: Vec3,
+    },
     GrenadeBounced {
         position: Vec3,
         normal: Vec3,
@@ -173,6 +206,19 @@ pub enum CombatEvent {
         radius: f32,
         targets_hit: u32,
         total_damage: f32,
+        kind: ProjectileKind,
+    },
+    /// Crossbow scope toggled on/off.
+    ScopeToggled {
+        weapon: WeaponId,
+        scoped: bool,
+    },
+    /// Gravity gun pulse hook for the physics runtime.
+    PhysicsGunPulse {
+        secondary: bool,
+        origin: Vec3,
+        direction: Vec3,
+        range: f32,
     },
     PlayerDamaged {
         amount: f32,
@@ -294,6 +340,24 @@ impl CombatEvent {
                 velocity.y,
                 velocity.z
             ),
+            CombatEvent::ProjectileFired {
+                weapon,
+                kind,
+                secondary,
+                position,
+                velocity,
+            } => format!(
+                "{} {} launched ({}) from ({:.1},{:.1},{:.1}) vel=({:.0},{:.0},{:.0})",
+                weapon.classname(),
+                kind.label(),
+                if *secondary { "alt" } else { "primary" },
+                position.x,
+                position.y,
+                position.z,
+                velocity.x,
+                velocity.y,
+                velocity.z
+            ),
             CombatEvent::GrenadeBounced { position, normal } => format!(
                 "grenade bounced at ({:.1},{:.1},{:.1}) n=({:.2},{:.2},{:.2})",
                 position.x, position.y, position.z, normal.x, normal.y, normal.z
@@ -303,9 +367,37 @@ impl CombatEvent {
                 radius,
                 targets_hit,
                 total_damage,
+                kind,
             } => format!(
-                "grenade exploded at ({:.1},{:.1},{:.1}) r={:.0} targets_hit={} total_damage={:.1}",
-                position.x, position.y, position.z, radius, targets_hit, total_damage
+                "{} exploded at ({:.1},{:.1},{:.1}) r={:.0} targets_hit={} total_damage={:.1}",
+                kind.label(),
+                position.x,
+                position.y,
+                position.z,
+                radius,
+                targets_hit,
+                total_damage
+            ),
+            CombatEvent::ScopeToggled { weapon, scoped } => format!(
+                "{} scope {}",
+                weapon.classname(),
+                if *scoped { "on" } else { "off" }
+            ),
+            CombatEvent::PhysicsGunPulse {
+                secondary,
+                origin,
+                direction,
+                range,
+            } => format!(
+                "gravity gun {} pulse from ({:.1},{:.1},{:.1}) dir=({:.2},{:.2},{:.2}) range={:.0}",
+                if *secondary { "alt" } else { "primary" },
+                origin.x,
+                origin.y,
+                origin.z,
+                direction.x,
+                direction.y,
+                direction.z,
+                range
             ),
             CombatEvent::PlayerDamaged {
                 amount,
@@ -336,7 +428,7 @@ pub struct CombatCarry {
     pub owned: [bool; WeaponId::COUNT],
     pub clips: [i32; WeaponId::COUNT],
     /// Reserve ammo indexed by [`AmmoType::index`].
-    pub ammo: [u32; 4],
+    pub ammo: [u32; AmmoType::COUNT],
     pub active: Option<WeaponId>,
     pub last: Option<WeaponId>,
     pub health: f32,
@@ -391,6 +483,12 @@ pub struct CombatSnapshot {
     pub grenades: usize,
     pub owned: [bool; WeaponId::COUNT],
     pub last_weapon: Option<WeaponId>,
+    /// Crossbow scope currently engaged.
+    pub scoped: bool,
+    /// Last weapon sound script entry emitted (hook for the audio runtime).
+    pub last_sound: Option<String>,
+    /// Active viewmodel path from the weapon definition (if any).
+    pub viewmodel: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -468,12 +566,13 @@ impl SwitchPhase {
 pub struct CombatState {
     catalog: WeaponCatalog,
     slots: [WeaponRuntime; WeaponId::COUNT],
-    ammo: [u32; 4],
+    ammo: [u32; AmmoType::COUNT],
     active: Option<WeaponId>,
     last: Option<WeaponId>,
     switch: SwitchPhase,
     reload: Option<ReloadState>,
     grenades: Vec<Grenade>,
+    scoped: bool,
     rng: CombatRng,
     time: f32,
     vitals: PlayerVitals,
@@ -488,6 +587,8 @@ pub struct CombatState {
     events: VecDeque<CombatEvent>,
     last_event: Option<CombatEvent>,
     last_event_text: String,
+    sound_events: VecDeque<WeaponSound>,
+    last_sound: Option<WeaponSound>,
     shots_fired: u32,
     shots_hit: u32,
     kills: u32,
@@ -505,12 +606,13 @@ impl CombatState {
         Self {
             catalog,
             slots: std::array::from_fn(|_| WeaponRuntime::default()),
-            ammo: [0; 4],
+            ammo: [0; AmmoType::COUNT],
             active: None,
             last: None,
             switch: SwitchPhase::Ready,
             reload: None,
             grenades: Vec::new(),
+            scoped: false,
             rng: CombatRng::new(seed),
             time: 0.0,
             vitals: PlayerVitals::new(),
@@ -524,6 +626,8 @@ impl CombatState {
             events: VecDeque::new(),
             last_event: None,
             last_event_text: String::new(),
+            sound_events: VecDeque::new(),
+            last_sound: None,
             shots_fired: 0,
             shots_hit: 0,
             kills: 0,
@@ -531,7 +635,7 @@ impl CombatState {
         }
     }
 
-    /// State pre-loaded with all four basic weapons, full clips and full
+    /// State pre-loaded with the full HL2 roster, full clips and full
     /// reserve ammo (the sandbox/default loadout).
     pub fn with_loadout(catalog: WeaponCatalog) -> Self {
         let mut state = Self::new(catalog);
@@ -597,6 +701,16 @@ impl CombatState {
         } else {
             -1
         };
+        // Clip-less pool weapons (frag grenade) start with their default
+        // grant of reserve ammo (e.g. one grenade).
+        if def.clip_size < 0
+            && let Some(ammo) = def.primary_ammo
+            && def.default_clip > 0
+        {
+            let idx = ammo.index();
+            let grant = def.default_clip as u32;
+            self.ammo[idx] = self.ammo[idx].max(grant.min(ammo.max_reserve()));
+        }
         if self.active.is_none() {
             self.active = Some(id);
             self.last = None;
@@ -606,7 +720,7 @@ impl CombatState {
         true
     }
 
-    /// Grant all four basic weapons with full clips and maximum reserve
+    /// Grant the entire HL2 roster with full clips and maximum reserve
     /// ammo (sandbox / `give all`).
     pub fn give_all(&mut self) {
         for id in WeaponId::ALL {
@@ -664,9 +778,31 @@ impl CombatState {
 
     // ---- Switching -------------------------------------------------------
 
-    /// Select the weapon in number-key slot 1..=4.
+    /// Select the weapon in number-key slot 1..=6. Pressing the same slot
+    /// key again cycles through the owned weapons sharing that slot (HL2:
+    /// 2 = pistol / .357, 3 = SMG1 / AR2, 4 = shotgun / crossbow / RPG).
     pub fn select_slot(&mut self, slot: u8) -> bool {
-        WeaponId::from_slot(slot).is_some_and(|id| self.select_weapon(id))
+        let owned: Vec<WeaponId> = WeaponId::weapons_in_slot(slot)
+            .iter()
+            .copied()
+            .filter(|id| self.slots[id.index()].owned)
+            .collect();
+        if owned.is_empty() {
+            return false;
+        }
+        let current = match &self.switch {
+            SwitchPhase::Holstering { target, .. } => Some(*target),
+            SwitchPhase::Drawing { .. } | SwitchPhase::Ready => self.active,
+        };
+        let target = match current.and_then(|c| owned.iter().position(|id| *id == c)) {
+            Some(pos) if owned.len() > 1 => owned[(pos + 1) % owned.len()],
+            Some(_) => return false,
+            None => owned[0],
+        };
+        if current == Some(target) {
+            return false;
+        }
+        self.select_weapon(target)
     }
 
     /// Request a switch to an owned weapon. Starts the holster delay; the
@@ -699,6 +835,7 @@ impl CombatState {
                 weapon: reload.weapon,
             });
         }
+        self.scoped = false;
         let holster = self.catalog.def(from).holster_time.max(0.0);
         self.switch = SwitchPhase::Holstering {
             target,
@@ -854,6 +991,7 @@ impl CombatState {
             weapon,
             shell_style: def.shell_reload,
         });
+        self.emit_sound(weapon, "reload");
         true
     }
 
@@ -982,6 +1120,7 @@ impl CombatState {
         self.respawn_timer = None;
         self.reload = None;
         self.switch = SwitchPhase::Ready;
+        self.scoped = false;
         self.view_punch = Vec2::ZERO;
         self.hit_marker = 0.0;
         self.hit_marker_kill = false;
@@ -1044,6 +1183,7 @@ impl CombatState {
         self.switch = SwitchPhase::Ready;
         self.reload = None;
         self.grenades.clear();
+        self.scoped = false;
         self.view_punch = Vec2::ZERO;
         self.hit_marker = 0.0;
         self.hit_marker_kill = false;
@@ -1079,6 +1219,38 @@ impl CombatState {
     /// Drain queued events (oldest first).
     pub fn take_events(&mut self) -> Vec<CombatEvent> {
         self.events.drain(..).collect()
+    }
+
+    /// Drain queued weapon sound hooks (resolved from shipped scripts).
+    pub fn take_sound_events(&mut self) -> Vec<WeaponSound> {
+        self.sound_events.drain(..).collect()
+    }
+
+    /// Last weapon sound hook emitted, if any.
+    pub fn last_sound(&self) -> Option<&WeaponSound> {
+        self.last_sound.as_ref()
+    }
+
+    fn emit_sound(&mut self, weapon: WeaponId, key: &str) {
+        let Some(name) = self
+            .catalog
+            .def(weapon)
+            .sound(key)
+            .map(str::to_string)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let event = WeaponSound {
+            weapon,
+            key: key.to_string(),
+            name,
+        };
+        if self.sound_events.len() >= 64 {
+            self.sound_events.pop_front();
+        }
+        self.last_sound = Some(event.clone());
+        self.sound_events.push_back(event);
     }
 
     pub fn last_event(&self) -> Option<&CombatEvent> {
@@ -1168,6 +1340,9 @@ impl CombatState {
             grenades: self.grenades.len(),
             owned: self.owned(),
             last_weapon: self.last,
+            scoped: self.scoped,
+            last_sound: self.last_sound.as_ref().map(|s| s.name.clone()),
+            viewmodel: active_def.map(|d| d.viewmodel_or_default().to_string()),
         }
     }
 
@@ -1244,8 +1419,8 @@ impl CombatState {
         // Switch timers.
         self.advance_switch(dt);
 
-        // Grenades.
-        self.step_grenades(dt, world, targets);
+        // Projectiles (grenades / rockets / energy orbs).
+        self.step_grenades(dt, input, world, targets);
 
         // Respawn timer.
         let mut respawned_this_step = false;
@@ -1305,7 +1480,7 @@ impl CombatState {
         self.prev_secondary = input.fire_secondary;
     }
 
-    fn step_grenades<W, T>(&mut self, dt: f32, world: &W, targets: &mut T)
+    fn step_grenades<W, T>(&mut self, dt: f32, input: &FrameInput, world: &W, targets: &mut T)
     where
         W: WorldTrace + ?Sized,
         T: CombatTargets + ?Sized,
@@ -1315,24 +1490,53 @@ impl CombatState {
         }
         let mut in_flight = std::mem::take(&mut self.grenades);
         let mut keep = Vec::with_capacity(in_flight.len());
-        let mut explosions: Vec<(Vec3, f32, f32, WeaponId)> = Vec::new();
+        // (position, radius, blast damage, direct damage, direct target, kind, weapon)
+        let mut explosions: Vec<Explosion> = Vec::new();
+        let active_rpg = self.active == Some(WeaponId::Rpg);
+        let forward = sanitize_direction(input.forward);
+        let origin = if input.origin.is_finite() {
+            input.origin
+        } else {
+            Vec3::ZERO
+        };
         for mut grenade in in_flight.drain(..) {
             if !grenade.position.is_finite() || !grenade.velocity.is_finite() {
                 continue;
             }
+            grenade.age += dt;
             grenade.fuse_remaining -= dt;
             if grenade.fuse_remaining <= 0.0 {
-                explosions.push((
-                    grenade.position,
-                    grenade.blast_radius,
-                    grenade.blast_damage,
-                    grenade.weapon,
-                ));
+                explosions.push(Explosion::from_projectile(&grenade, grenade.position, None));
                 continue;
             }
-            grenade.velocity.z -= GRENADE_GRAVITY * dt;
+            match grenade.kind {
+                ProjectileKind::FragGrenade | ProjectileKind::SmgGrenade => {
+                    grenade.velocity.z -= GRENADE_GRAVITY * dt;
+                }
+                ProjectileKind::Rocket => {
+                    // Laser-guided homing: steer toward the point under the
+                    // crosshair while RMB is held with the RPG active.
+                    let steering = active_rpg && input.fire_secondary;
+                    if steering {
+                        let speed = grenade.velocity.length().max(1.0);
+                        let aim_point = origin + forward * 6000.0;
+                        let to_aim = aim_point - grenade.position;
+                        if to_aim.length_squared() > 1.0 {
+                            let desired = to_aim.normalize();
+                            let current = grenade.velocity / speed;
+                            let max_turn = RPG_HOMING_TURN_RATE * dt;
+                            let dir = rotate_toward(current, desired, max_turn);
+                            // Rockets accelerate slightly up to a terminal speed.
+                            let target_speed = (speed + 400.0 * dt).min(1600.0);
+                            grenade.velocity = dir * target_speed;
+                        }
+                    }
+                }
+                ProjectileKind::EnergyOrb => {}
+            }
             let delta = grenade.velocity * dt;
             let step_len = delta.length();
+            let mut exploded = false;
             if step_len > 1e-5 {
                 let dir = delta / step_len;
                 let end = grenade.position + delta;
@@ -1341,52 +1545,141 @@ impl CombatState {
                 if let Some(target_hit) = targets.raycast(grenade.position, dir, world_dist)
                     && target_hit.distance <= world_dist + 1e-3
                 {
-                    explosions.push((
+                    let direct = if grenade.direct_damage > 0.0 {
+                        Some(target_hit.target)
+                    } else {
+                        None
+                    };
+                    explosions.push(Explosion::from_projectile(
+                        &grenade,
                         target_hit.point,
-                        grenade.blast_radius,
-                        grenade.blast_damage,
-                        grenade.weapon,
+                        direct,
                     ));
-                    continue;
-                }
-                if let Some(hit) = world_hit
+                    exploded = true;
+                } else if let Some(hit) = world_hit
                     && hit.distance <= step_len + 1e-4
                 {
-                    grenade.position = hit.point;
-                    let vn = grenade.velocity.dot(hit.normal);
-                    if vn < 0.0 {
-                        let reflected =
-                            grenade.velocity - hit.normal * (vn * (1.0 + GRENADE_RESTITUTION));
-                        let new_vn = reflected.dot(hit.normal);
-                        let tangent = reflected - hit.normal * new_vn;
-                        grenade.velocity = tangent * GRENADE_FRICTION + hit.normal * new_vn;
-                        if grenade.velocity.length() < 20.0 {
-                            grenade.velocity = Vec3::ZERO;
+                    if grenade.kind.is_grenade() {
+                        grenade.position = hit.point;
+                        let vn = grenade.velocity.dot(hit.normal);
+                        if vn < 0.0 {
+                            let reflected =
+                                grenade.velocity - hit.normal * (vn * (1.0 + GRENADE_RESTITUTION));
+                            let new_vn = reflected.dot(hit.normal);
+                            let tangent = reflected - hit.normal * new_vn;
+                            grenade.velocity = tangent * GRENADE_FRICTION + hit.normal * new_vn;
+                            if grenade.velocity.length() < 20.0 {
+                                grenade.velocity = Vec3::ZERO;
+                            }
                         }
+                        grenade.bounces += 1;
+                        let normal = hit.normal;
+                        let position = grenade.position;
+                        self.emit(CombatEvent::GrenadeBounced { position, normal });
+                    } else {
+                        explosions.push(Explosion::from_projectile(&grenade, hit.point, None));
+                        exploded = true;
                     }
-                    grenade.bounces += 1;
-                    let normal = hit.normal;
-                    let position = grenade.position;
-                    self.emit(CombatEvent::GrenadeBounced { position, normal });
                 } else {
                     grenade.position += delta;
                 }
             }
+            if exploded {
+                continue;
+            }
             if grenade.fuse_remaining <= 0.0 {
-                explosions.push((
-                    grenade.position,
-                    grenade.blast_radius,
-                    grenade.blast_damage,
-                    grenade.weapon,
-                ));
+                explosions.push(Explosion::from_projectile(&grenade, grenade.position, None));
             } else {
                 keep.push(grenade);
             }
         }
         self.grenades = keep;
-        for (position, radius, damage, weapon) in explosions {
-            self.explode(position, radius, damage, weapon, targets);
+        for explosion in explosions {
+            self.explode_projectile(explosion, targets);
         }
+    }
+
+    fn explode_projectile<T: CombatTargets + ?Sized>(
+        &mut self,
+        explosion: Explosion,
+        targets: &mut T,
+    ) {
+        if let Some(target) = explosion.direct_target
+            && explosion.direct_damage > 0.0
+        {
+            let Some(center) = targets.target_center(target) else {
+                // Target disappeared mid-flight: still apply blast below.
+                self.explode_kind(
+                    explosion.position,
+                    explosion.radius,
+                    explosion.blast_damage,
+                    explosion.weapon,
+                    explosion.kind,
+                    targets,
+                );
+                return;
+            };
+            let offset = center - explosion.position;
+            let distance = offset.length();
+            let dir = if distance > 1e-4 {
+                offset / distance
+            } else {
+                Vec3::Z
+            };
+            let damage_type = match explosion.kind {
+                ProjectileKind::EnergyOrb => DamageType::Energy,
+                _ => DamageType::Explosive,
+            };
+            let event = DamageEvent {
+                target,
+                attacker_weapon: explosion.weapon,
+                damage_type,
+                damage: explosion.direct_damage,
+                position: explosion.position,
+                direction: dir,
+                normal: Vec3::ZERO,
+                distance,
+                secondary: explosion.kind == ProjectileKind::EnergyOrb,
+                explosive: false,
+            };
+            let result = targets.apply_damage(&event);
+            let dealt = if result.damage_dealt.is_finite() {
+                result.damage_dealt.max(0.0)
+            } else {
+                0.0
+            };
+            self.total_damage_dealt += dealt;
+            if result.killed {
+                self.kills += 1;
+            }
+            self.hit_marker = if result.killed {
+                KILL_MARKER_TIME
+            } else {
+                HIT_MARKER_TIME
+            };
+            self.hit_marker_kill = result.killed;
+            self.emit(CombatEvent::TargetHit {
+                weapon: explosion.weapon,
+                secondary: explosion.kind == ProjectileKind::EnergyOrb,
+                target,
+                damage: explosion.direct_damage,
+                damage_dealt: dealt,
+                killed: result.killed,
+                point: center,
+                normal: Vec3::ZERO,
+                direction: dir,
+                distance,
+                explosive: false,
+            });
+        }
+        self.explode_kind(
+            explosion.position,
+            explosion.radius,
+            explosion.blast_damage,
+            explosion.weapon,
+            explosion.kind,
+            targets,
+        );
     }
 
     fn perform_attack<W, T>(
@@ -1409,12 +1702,32 @@ impl CombatState {
         }) else {
             return;
         };
+        // Crossbow scope toggle: flips the scope without consuming ammo or
+        // counting as a shot.
+        if matches!(attack.kind, AttackKind::Zoom) {
+            self.scoped = !self.scoped;
+            let interval = attack.fire_interval.max(0.0);
+            self.slots[idx].secondary_cd = self.slots[idx].secondary_cd.max(interval);
+            self.emit(CombatEvent::ScopeToggled {
+                weapon: id,
+                scoped: self.scoped,
+            });
+            self.emit_sound(id, "special1");
+            return;
+        }
         let cost = attack.ammo_per_shot;
-        let has_ammo = if attack.uses_secondary_ammo {
+        let physics_gun = matches!(attack.kind, AttackKind::PhysicsGun);
+        let pool_primary =
+            !attack.uses_secondary_ammo && def.clip_size < 0 && def.primary_ammo.is_some();
+        let has_ammo = if physics_gun {
+            true
+        } else if attack.uses_secondary_ammo {
             def.secondary_ammo
                 .is_some_and(|ammo| self.ammo[ammo.index()] >= cost)
         } else if def.clip_size >= 0 {
             self.slots[idx].clip >= cost as i32
+        } else if let Some(ammo) = def.primary_ammo {
+            self.ammo[ammo.index()] >= cost
         } else {
             true
         };
@@ -1434,6 +1747,7 @@ impl CombatState {
             }
             if !reloaded {
                 self.emit(CombatEvent::DryFire { weapon: id });
+                self.emit_sound(id, "empty");
             }
             if secondary {
                 self.slots[idx].secondary_cd = self.slots[idx].secondary_cd.max(DRY_FIRE_DELAY);
@@ -1444,12 +1758,16 @@ impl CombatState {
         }
 
         // Deduct ammo.
-        if attack.uses_secondary_ammo {
+        if physics_gun {
+            // Gravity gun consumes no ammunition.
+        } else if attack.uses_secondary_ammo {
             if let Some(ammo) = def.secondary_ammo {
                 self.ammo[ammo.index()] = self.ammo[ammo.index()].saturating_sub(cost);
             }
         } else if def.clip_size >= 0 {
             self.slots[idx].clip = (self.slots[idx].clip - cost as i32).max(0);
+        } else if pool_primary && let Some(ammo) = def.primary_ammo {
+            self.ammo[ammo.index()] = self.ammo[ammo.index()].saturating_sub(cost);
         }
 
         let forward = sanitize_direction(input.forward);
@@ -1514,6 +1832,18 @@ impl CombatState {
             reserve_after,
             secondary_reserve_after,
         });
+        let sound_key = if secondary {
+            if def.sound("double_shot").is_some() {
+                "double_shot"
+            } else {
+                "special1"
+            }
+        } else if matches!(attack.kind, AttackKind::Grenade { .. }) {
+            "special1"
+        } else {
+            "single_shot"
+        };
+        self.emit_sound(id, sound_key);
 
         match attack.kind {
             AttackKind::Melee => {
@@ -1528,10 +1858,11 @@ impl CombatState {
                 }
             }
             AttackKind::Hitscan { pellets } => {
-                let damage_type = if pellets > 1 {
-                    DamageType::Buckshot
-                } else {
-                    DamageType::Bullet
+                let damage_type = match id {
+                    WeaponId::Crossbow => DamageType::Bolt,
+                    WeaponId::Ar2 => DamageType::Energy,
+                    _ if pellets > 1 => DamageType::Buckshot,
+                    _ => DamageType::Bullet,
                 };
                 let spec = ShotSpec {
                     weapon: id,
@@ -1557,17 +1888,23 @@ impl CombatState {
             } => {
                 let velocity = forward * launch_speed;
                 let position = origin + forward * 12.0;
-                if self.grenades.len() >= MAX_GRENADES {
-                    self.grenades.remove(0);
-                }
-                self.grenades.push(Grenade {
+                let kind = if id == WeaponId::FragGrenade {
+                    ProjectileKind::FragGrenade
+                } else {
+                    ProjectileKind::SmgGrenade
+                };
+                self.push_projectile(Grenade {
+                    kind,
                     position,
                     velocity,
                     fuse_remaining: fuse,
                     blast_radius,
                     blast_damage,
+                    direct_damage: 0.0,
                     weapon: id,
                     bounces: 0,
+                    guided: false,
+                    age: 0.0,
                 });
                 self.emit(CombatEvent::GrenadeThrown {
                     weapon: id,
@@ -1575,7 +1912,69 @@ impl CombatState {
                     velocity,
                 });
             }
+            AttackKind::Projectile {
+                projectile,
+                launch_speed,
+                fuse,
+                blast_radius,
+                blast_damage,
+                direct_damage,
+            } => {
+                let velocity = forward * launch_speed;
+                let position = origin + forward * 16.0;
+                let guided = projectile == ProjectileKind::Rocket && input.fire_secondary;
+                self.push_projectile(Grenade {
+                    kind: projectile,
+                    position,
+                    velocity,
+                    fuse_remaining: fuse,
+                    blast_radius,
+                    blast_damage,
+                    direct_damage,
+                    weapon: id,
+                    bounces: 0,
+                    guided,
+                    age: 0.0,
+                });
+                self.emit(CombatEvent::ProjectileFired {
+                    weapon: id,
+                    kind: projectile,
+                    secondary,
+                    position,
+                    velocity,
+                });
+            }
+            AttackKind::PhysicsGun => {
+                self.emit(CombatEvent::PhysicsGunPulse {
+                    secondary,
+                    origin,
+                    direction: forward,
+                    range: attack.range,
+                });
+            }
+            AttackKind::Zoom => {}
         }
+
+        // Single-round tube weapons (crossbow, RPG) automatically start
+        // their reload cycle after firing.
+        if !physics_gun
+            && !secondary
+            && def.clip_size > 0
+            && def.clip_size <= 1
+            && def.reload_time > 0.0
+            && self.slots[idx].clip <= 0
+            && self.reload.is_none()
+            && def.primary_ammo.is_some_and(|a| self.ammo[a.index()] > 0)
+        {
+            self.begin_reload(idx, &def);
+        }
+    }
+
+    fn push_projectile(&mut self, projectile: Grenade) {
+        if self.grenades.len() >= MAX_PROJECTILES {
+            self.grenades.remove(0);
+        }
+        self.grenades.push(projectile);
     }
 
     /// Resolve one melee or hitscan ray against targets + world.
@@ -1670,16 +2069,21 @@ impl CombatState {
         }
     }
 
-    fn explode<T>(
+    fn explode_kind<T>(
         &mut self,
         center: Vec3,
         radius: f32,
         base_damage: f32,
         weapon: WeaponId,
+        kind: ProjectileKind,
         targets: &mut T,
     ) where
         T: CombatTargets + ?Sized,
     {
+        let damage_type = match kind {
+            ProjectileKind::EnergyOrb => DamageType::Energy,
+            _ => DamageType::Explosive,
+        };
         let mut ids = targets.targets_in_radius(center, radius);
         ids.sort();
         ids.dedup();
@@ -1704,13 +2108,13 @@ impl CombatState {
             let event = DamageEvent {
                 target,
                 attacker_weapon: weapon,
-                damage_type: DamageType::Explosive,
+                damage_type,
                 damage,
                 position: center_pos,
                 direction: dir,
                 normal: Vec3::ZERO,
                 distance,
-                secondary: true,
+                secondary: kind != ProjectileKind::Rocket,
                 explosive: true,
             };
             let result = targets.apply_damage(&event);
@@ -1750,8 +2154,63 @@ impl CombatState {
             radius,
             targets_hit,
             total_damage,
+            kind,
         });
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Explosion {
+    position: Vec3,
+    radius: f32,
+    blast_damage: f32,
+    direct_damage: f32,
+    direct_target: Option<TargetId>,
+    kind: ProjectileKind,
+    weapon: WeaponId,
+}
+
+impl Explosion {
+    fn from_projectile(
+        projectile: &Grenade,
+        position: Vec3,
+        direct_target: Option<TargetId>,
+    ) -> Self {
+        Self {
+            position,
+            radius: projectile.blast_radius,
+            blast_damage: projectile.blast_damage,
+            direct_damage: projectile.direct_damage,
+            direct_target,
+            kind: projectile.kind,
+            weapon: projectile.weapon,
+        }
+    }
+}
+
+fn rotate_toward(from: Vec3, to: Vec3, max_angle: f32) -> Vec3 {
+    let a = from.normalize_or_zero();
+    let b = to.normalize_or_zero();
+    if a.length_squared() < 0.5 {
+        return if b.length_squared() < 0.5 { Vec3::X } else { b };
+    }
+    if b.length_squared() < 0.5 {
+        return a;
+    }
+    let dot = a.dot(b).clamp(-1.0, 1.0);
+    let angle = dot.acos();
+    if angle <= max_angle || max_angle <= 0.0 {
+        return b;
+    }
+    let cross = a.cross(b);
+    let axis = if cross.length_squared() < 1e-8 {
+        // Opposite directions: pick any axis perpendicular to `a`.
+        let alt = if a.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        a.cross(alt).normalize()
+    } else {
+        cross.normalize()
+    };
+    glam::Quat::from_axis_angle(axis, max_angle) * a
 }
 
 #[derive(Debug, Clone, Copy)]

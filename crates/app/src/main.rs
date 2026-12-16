@@ -47,6 +47,7 @@ use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 mod combat;
 mod gameplay;
 mod interact;
+mod story;
 mod ui_host;
 mod world_fx;
 
@@ -3478,14 +3479,23 @@ impl App {
     }
 
     fn current_camera(&self) -> Camera {
-        match self.mode {
+        let mut camera = match self.mode {
             CameraMode::Fly => {
                 let mut fly = self.fly;
                 fly.aspect = self.aspect;
                 fly.to_camera()
             }
             CameraMode::Walk => player_camera(&self.player, self.fov_y_deg, self.aspect),
+        };
+        // point_viewcontrol camera override + env_shake offset.
+        if let Some(over) = self.story_camera_override() {
+            camera = over;
         }
+        let shake = self.story_shake_offset();
+        if shake.length_squared() > 0.0 {
+            camera.eye += shake;
+        }
+        camera
     }
 
     /// Advance the active mode by one render frame's measured `dt`.
@@ -3497,9 +3507,21 @@ impl App {
     /// render then shows the latest stepped state.
     fn update_movement(&mut self, dt_secs: f32) {
         self.last_frame_dt = dt_secs;
-        let use_held = self.mode == CameraMode::Walk && self.held.contains(&KeyCode::KeyE);
+        let story_locked = self.story_locked();
+        if story_locked {
+            self.combat.clear_inputs();
+        }
+        let use_held =
+            !story_locked && self.mode == CameraMode::Walk && self.held.contains(&KeyCode::KeyE);
         if let Some(gameplay) = self.gameplay.as_mut() {
             gameplay.set_use_held(use_held);
+            let look = match self.mode {
+                CameraMode::Fly => self.fly.to_camera().forward,
+                CameraMode::Walk => {
+                    player_camera(&self.player, self.fov_y_deg, self.aspect).forward
+                }
+            };
+            gameplay.set_player_look_forward(look);
         }
         match self.mode {
             CameraMode::Fly => {
@@ -3507,31 +3529,35 @@ impl App {
                 let mut forward = 0.0;
                 let mut right = 0.0;
                 let mut up = 0.0;
-                if self.held.contains(&KeyCode::KeyW) {
-                    forward += 1.0;
-                }
-                if self.held.contains(&KeyCode::KeyS) {
-                    forward -= 1.0;
-                }
-                if self.held.contains(&KeyCode::KeyD) {
-                    right += 1.0;
-                }
-                if self.held.contains(&KeyCode::KeyA) {
-                    right -= 1.0;
-                }
-                // `yaw_right_2d` points to screen-right, so D/A map directly.
-                if self.held.contains(&KeyCode::Space) {
-                    up += 1.0;
-                }
-                if self.held.contains(&KeyCode::ControlLeft)
-                    || self.held.contains(&KeyCode::ControlRight)
-                {
-                    up -= 1.0;
+                if !story_locked {
+                    if self.held.contains(&KeyCode::KeyW) {
+                        forward += 1.0;
+                    }
+                    if self.held.contains(&KeyCode::KeyS) {
+                        forward -= 1.0;
+                    }
+                    if self.held.contains(&KeyCode::KeyD) {
+                        right += 1.0;
+                    }
+                    if self.held.contains(&KeyCode::KeyA) {
+                        right -= 1.0;
+                    }
+                    // `yaw_right_2d` points to screen-right, so D/A map directly.
+                    if self.held.contains(&KeyCode::Space) {
+                        up += 1.0;
+                    }
+                    if self.held.contains(&KeyCode::ControlLeft)
+                        || self.held.contains(&KeyCode::ControlRight)
+                    {
+                        up -= 1.0;
+                    }
                 }
                 let shift = self.held.contains(&KeyCode::ShiftLeft)
                     || self.held.contains(&KeyCode::ShiftRight);
                 let speed = FLY_SPEED_UNITS_PER_SEC * if shift { 3.0 } else { 1.0 };
-                self.fly.move_by(forward, right, up, speed, dt);
+                if !story_locked {
+                    self.fly.move_by(forward, right, up, speed, dt);
+                }
                 // Gameplay still advances on the fixed 120 Hz step in fly mode
                 // so triggers/NPCs stay deterministic while flying.
                 let steps = self.stepper.consume(dt_secs);
@@ -3543,10 +3569,16 @@ impl App {
                 }
             }
             CameraMode::Walk => {
-                let input = walk_input(&self.held);
+                let input = if story_locked {
+                    MoveInput::default()
+                } else {
+                    walk_input(&self.held)
+                };
                 let steps = self.stepper.consume(dt_secs);
                 for _ in 0..steps {
-                    self.player.step(&input, STEP_DT, &self.collision);
+                    if !story_locked {
+                        self.player.step(&input, STEP_DT, &self.collision);
+                    }
                     let push = {
                         if let Some(gameplay) = self.gameplay.as_mut() {
                             let view = gameplay_player_from_controller(&self.player);
@@ -3616,6 +3648,40 @@ impl App {
                 rate: 1.0,
             }),
         };
+        // env_tonemap_controller runtime hook: blend auto exposure limits /
+        // percent target / rate into the scene tonemap when the map drives it.
+        if let Some(gameplay) = self.gameplay.as_ref() {
+            let tm = *gameplay.story().tonemap();
+            if tm.auto_exposure_min.is_some()
+                || tm.auto_exposure_max.is_some()
+                || tm.percent_target.is_some()
+                || tm.tonemap_rate.is_some()
+            {
+                let mut desc = self.scene.tonemap.unwrap_or(TonemapDesc {
+                    exposure: 1.0,
+                    percent_target: 0.5,
+                    min_log_lum: -8.0,
+                    max_log_lum: -1.0,
+                    rate: 1.0,
+                });
+                if let Some(min) = tm.auto_exposure_min {
+                    desc.min_log_lum = min.max(1e-4).log2();
+                }
+                if let Some(max) = tm.auto_exposure_max {
+                    desc.max_log_lum = max.max(1e-4).log2();
+                }
+                if desc.min_log_lum > desc.max_log_lum {
+                    std::mem::swap(&mut desc.min_log_lum, &mut desc.max_log_lum);
+                }
+                if let Some(p) = tm.percent_target {
+                    desc.percent_target = p.clamp(0.0, 1.0);
+                }
+                if let Some(rate) = tm.tonemap_rate {
+                    desc.rate = rate.max(0.0);
+                }
+                self.scene.tonemap = Some(desc);
+            }
+        }
     }
 
     /// Bump the renderer scene-cache epoch so a newly installed scene
@@ -4081,6 +4147,7 @@ impl ApplicationHandler for App {
                                     tracing::info!("{}", self.combat.log_line());
                                     if let Some(gameplay) = &self.gameplay {
                                         eprintln!("{}", gameplay.snapshot_line());
+                                        eprintln!("{}", gameplay.story().log_line());
                                     }
                                     return;
                                 }
@@ -4099,8 +4166,12 @@ impl ApplicationHandler for App {
                                 _ => {}
                             }
                             // Combat controls only while playing in walk
-                            // mode with the pointer grabbed (not menus).
-                            if self.mode == CameraMode::Walk && self.cursor_grabbed {
+                            // mode with the pointer grabbed (not menus) and
+                            // not locked by a scripted sequence/viewcontrol.
+                            if self.mode == CameraMode::Walk
+                                && self.cursor_grabbed
+                                && !self.story_locked()
+                            {
                                 match code {
                                     KeyCode::KeyR => {
                                         self.combat.request_reload();
@@ -4109,12 +4180,16 @@ impl ApplicationHandler for App {
                                     KeyCode::Digit1
                                     | KeyCode::Digit2
                                     | KeyCode::Digit3
-                                    | KeyCode::Digit4 => {
+                                    | KeyCode::Digit4
+                                    | KeyCode::Digit5
+                                    | KeyCode::Digit6 => {
                                         let slot = match code {
                                             KeyCode::Digit1 => 1,
                                             KeyCode::Digit2 => 2,
                                             KeyCode::Digit3 => 3,
-                                            _ => 4,
+                                            KeyCode::Digit4 => 4,
+                                            KeyCode::Digit5 => 5,
+                                            _ => 6,
                                         };
                                         self.combat.select_slot(slot);
                                         return;
@@ -4179,7 +4254,10 @@ impl ApplicationHandler for App {
                         }
                         if !self.cursor_grabbed {
                             self.set_grab(true);
-                        } else if !self.ui.blocks_gameplay() && !self.in_main_menu {
+                        } else if !self.ui.blocks_gameplay()
+                            && !self.in_main_menu
+                            && !self.story_locked()
+                        {
                             self.combat.set_primary_held(true);
                         }
                     }
@@ -4187,7 +4265,11 @@ impl ApplicationHandler for App {
                 },
                 MouseButton::Right => {
                     if state == ElementState::Pressed {
-                        if self.cursor_grabbed && !self.ui.blocks_gameplay() && !self.in_main_menu {
+                        if self.cursor_grabbed
+                            && !self.ui.blocks_gameplay()
+                            && !self.in_main_menu
+                            && !self.story_locked()
+                        {
                             self.combat.set_secondary_held(true);
                         }
                     } else {
@@ -4279,6 +4361,9 @@ impl ApplicationHandler for App {
                         }
                     }
                     self.process_interact_events(dt);
+                    self.process_story_events(dt);
+                    self.sync_story_hud();
+                    self.sync_projectile_visuals();
                     self.fx.advance_sim(dt.clamp(0.0, MAX_ACCUMULATED_DT));
                     self.ui.hud.tick(dt);
                     camera = self.current_camera();
@@ -4340,6 +4425,7 @@ impl ApplicationHandler for App {
                 if let Some(alpha) = self.transition_alpha() {
                     interact::draw_transition_fade(&mut ui_draw, w, h, alpha);
                 }
+                self.draw_story_overlays(&mut ui_draw, w, h);
                 let Some(renderer) = &mut self.renderer else {
                     return;
                 };
@@ -4405,7 +4491,11 @@ impl ApplicationHandler for App {
         _device_id: winit::event::DeviceId,
         event: DeviceEvent,
     ) {
-        if self.cursor_grabbed && !self.ui.blocks_gameplay() && !self.in_main_menu {
+        if self.cursor_grabbed
+            && !self.ui.blocks_gameplay()
+            && !self.in_main_menu
+            && !self.story_locked()
+        {
             if let DeviceEvent::MouseMotion { delta } = event {
                 match self.mode {
                     CameraMode::Fly => self.fly.apply_mouse(delta.0, delta.1),

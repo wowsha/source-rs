@@ -121,6 +121,10 @@ pub enum DamageType {
     Buckshot,
     Club,
     Explosive,
+    /// Crossbow bolt (piercing hitscan).
+    Bolt,
+    /// AR2 energy orb / pulse splash.
+    Energy,
     Generic,
 }
 
@@ -131,6 +135,8 @@ impl DamageType {
             DamageType::Buckshot => "buckshot",
             DamageType::Club => "club",
             DamageType::Explosive => "explosive",
+            DamageType::Bolt => "bolt",
+            DamageType::Energy => "energy",
             DamageType::Generic => "generic",
         }
     }
