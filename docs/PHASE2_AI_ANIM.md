@@ -7,7 +7,7 @@
 Planning only — no code. Companion docs: `ROADMAP_PHASE2.md`, `PLAYER.md`, `CRATE_MAP.md`, `RISKS.md`.
 References (read-only spec only, never copied): `ref/source-sdk-2013` (Valve Source SDK 2013 SP game code),
 `ref/noclip` (MIT, cross-check only). Shipped-data checks below were run against the local install at
-`D:\SteamLibrary\steamapps\common\Half-Life 2` on 2026-12-13.
+the local Half-Life 2 install (`$HL2_DIR`) on 2026-12-13.
 
 Confidence tags: `[SDK]` = read in SDK 2013 source; `[LOCAL]` = verified in the shipped install;
 `[VERIFY]` = plausible but not yet measured — a spike (§6) must settle it before coding depends on it.
@@ -202,7 +202,7 @@ V1: `SpeechSink` trait with no-op impl; NPCs may still *emit* concepts (debug lo
 
 ### 2.1 Evidence from the shipped install `[LOCAL]` (checked 2026-12-13)
 
-Local HL2 at `D:\SteamLibrary\steamapps\common\Half-Life 2` (today's reference machine):
+Local HL2 at `$HL2_DIR` (reference install):
 
 | Check | Method | Result |
 |---|---|---|
@@ -493,7 +493,7 @@ analytically; S-A3 is the coding confirmation).
 |---|---|---|
 | Squads & strategy slots (§1.7) | Own subsystem (slots, shared memory, leader, sound arbitration); combine works solo at reduced fidelity | Multi-combine tactics demanded post-sandbox |
 | Speech / response rules / scenes (§1.7) | Content-authored rule sets + audio lip-sync (P7) entanglement | P7 audio milestone |
-| Hint nodes, tactical services (cover/flank/squad goals) | Path-goal families (`PATH_COVER`/`PATH_FLANK` `[SDK]` ai_schedule.h) + hint graph data; Source combine leans on them but LOS-goal approximation suffices v1 | Combine "feels dumb" in playtest |
+| Hint nodes, tactical services (cover/flank/squad goals) | Path-goal families (`PATH_COVER`/`PATH_FLANK` `[SDK]` ai_schedule.h) + hint graph data; Source combine leans on them but LOS-goal approximation suffices v1 | Combine behavior approximation |
 | Dynamic links / graph rebuild / edit mode | Runtime graph mutation + hammer-id tables `[SDK]`; shipped maps don't need it | Doors physically blocking NPC routes in tests |
 | `.nav` / CNavMesh / BSP nav generation | No shipped HL2 data (§2.1); wrong model for HL2 NPCs | TF2-map target (separate milestone) |
 | IK chains (foot/aim/hand) | Solvers + locks + autoplay interactions; strider is the only showcase class and it's deferred | Strider/gunship enter scope |

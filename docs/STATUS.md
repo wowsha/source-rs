@@ -80,18 +80,10 @@ Envmap reflections (P11/P12), 3D skybox world geometry (P21), particles/sprites 
 | W9 (landed 2026-12-16) | **Audio:** `engine-audio` (cpal + symphonia; WAV/MP3/OGG decode, deterministic mixer, soundscript + soundscape parse); app audio director maps combat/impact/NPC/doors/ambient/pickup/G-Man events to HL2 sounds; console `volume`/`snd_mute`/`snd_restart`/`play`/`voice`/`gman`, `--no-audio` | new audio crate + engine-assets + app |
 | W10 (later) | **Post-processing + materials wave (after current gameplay agents):** auto-exposure, bloom, colour-correction LUT; detail textures, bump/normal/ssbump, self-illum, refract; texture pipeline (mips/HDR), sprite/decal completeness | engine-render, engine-assets, engine-world, app |
 
-## 7. User playtest feedback — follow-ups (2026-12-16 evening)
-
-1. **Stuck in `d1_canals_01`:** player got stuck in multiple places on the first canals map (brush/collision/prop geometry or dynamic prop colliders). Investigate spawn/tunnel/warehouse paths, add unstuck/regression probes for the reported areas.
-2. **Helicopter/chopper sound too loud:** `chopper_flyby_*`/ambient sound events in canals are far too prominent. Rebalance vehicle/NPC loop/event volume + distance attenuation (audio follow-up).
-3. **Viewmodel sway/bob/inertia:** HL2 weapon viewmodels move with physics-like sway/lag/bob when turning/moving; our viewmodel is rigid with fixed projection/once-played sequences. Add camera-motion-driven bob/sway/lag/landing/recoil blend layers (animation/viewmodel follow-up).
-4. **Physics barricades/barrels pop upward when shot + broken wood models:** shots launched wooden barricades/barrels upward rather than reacting naturally; when barricades break, HL2 swaps to shipped broken-wood/broken-crate model files (e.g. models/props_c17 / props_junk broken variants) instead of the whole prop flying away/vanishing. Fix impulse distribution (avoid vertical pop), use real broken model assets + debris/cleanup, preserve working collision until break.
-5. Agent note: the three late agents (`wave-story-weapons`, `wave-physics-npc`, `wave-campaign-props`) errored once on provider authentication and were retried from their worktrees; partial work remains to be merged as they finish.
-
 ## 5. How to verify on return
 
 ```powershell
-$env:HL2_DIR="D:\SteamLibrary\steamapps\common\Half-Life 2"
+$env:HL2_DIR="<path to Half-Life 2>"
 cargo run -p source-rs -- --map d2_coast_01
 cargo run -p source-rs -- --map d1_trainstation_01
 cargo x golden run --poses poses --goldens goldens   # goldens local only

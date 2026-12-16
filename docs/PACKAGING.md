@@ -19,7 +19,7 @@ user-facing summary of them.
 
   ```sh
   # Windows (PowerShell)
-  $env:HL2_DIR = "C:\Program Files (x86)\Steam\steamapps\common\Half-Life 2"
+  $env:HL2_DIR = "<path to Half-Life 2>"
   .\target\release\source-rs.exe --content $env:HL2_DIR --map maps/d1_trainstation_01.bsp
 
   # Linux / macOS
