@@ -44,6 +44,8 @@ use engine_core::scene::{
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 
+mod sky3d;
+
 #[derive(Debug, Error)]
 pub enum RenderError {
     #[error("no suitable GPU adapter")]
@@ -692,6 +694,8 @@ struct BuiltPipelines {
     sun_pipeline: wgpu::RenderPipeline,
     /// Unit sky-cube corners (36 non-indexed vertices, `[-1, 1]^3`).
     sky_vertex_buffer: wgpu::Buffer,
+    /// 3D skybox pass (P21): pipelines + sky param layout.
+    sky3d: sky3d::Sky3dPipelines,
 }
 
 /// Pipelines keyed by target format, built at most once per format.
@@ -1003,6 +1007,12 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
         contents: bytemuck::cast_slice(&sky_cube_vertices()),
         usage: wgpu::BufferUsages::VERTEX,
     });
+    let sky3d = sky3d::build_pipelines(
+        device,
+        color_format,
+        &bind_group_layout,
+        &texture_bind_group_layout,
+    );
 
     BuiltPipelines {
         bind_group_layout,
@@ -1018,6 +1028,7 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
         sky_pipeline,
         sun_pipeline,
         sky_vertex_buffer,
+        sky3d,
     }
 }
 
@@ -1878,6 +1889,8 @@ struct SceneSignature {
     /// rt/lf/bk/ft/up/dn texture indices when a sky is present with at
     /// least one face set; `None` when there is no sky (or no face).
     sky_faces: Option<[Option<u32>; 6]>,
+    /// Routing/shape identity of the 3D-sky chunks (P21).
+    sky_chunks: Vec<ChunkRouting>,
 }
 
 /// `(name, width, height, pixel length)` for one base texture.
@@ -1925,6 +1938,29 @@ struct ChunkRouting {
     vertex_light_digest: u64,
 }
 
+/// Per-chunk cache identity (routing + geometry shape + baked scalars).
+fn chunk_routing(chunk: &MeshChunk) -> ChunkRouting {
+    let [red, green, blue] = chunk.color;
+    ChunkRouting {
+        texture: chunk.texture,
+        texture2: chunk.texture2,
+        lightmap_page: chunk.lightmap_page,
+        uv_len: chunk.uv.len(),
+        lm_uv_len: chunk.lm_uv.len(),
+        vertex_count: chunk.positions.len(),
+        index_count: chunk.indices.len(),
+        alpha_test_bits: chunk.alpha_test.map(|_| alpha_test_value(chunk).to_bits()),
+        color_bits: [red.to_bits(), green.to_bits(), blue.to_bits()],
+        translucent: chunk.translucent,
+        water: chunk.surface == SurfaceKind::Water,
+        blend_len: chunk.blend.len(),
+        blend_digest: blend_digest(&chunk.blend),
+        tint_bits: chunk.tint.map(|tint| tint.map(f32::to_bits)),
+        vertex_light_len: chunk.vertex_light.len(),
+        vertex_light_digest: vertex_light_digest(&chunk.vertex_light),
+    }
+}
+
 fn scene_signature(scene: &RenderScene) -> SceneSignature {
     SceneSignature {
         textures: scene
@@ -1937,32 +1973,13 @@ fn scene_signature(scene: &RenderScene) -> SceneSignature {
             .iter()
             .map(|page| (page.width, page.height, page.rgba8.len()))
             .collect(),
-        chunks: scene
-            .chunks
-            .iter()
-            .map(|chunk| {
-                let [red, green, blue] = chunk.color;
-                ChunkRouting {
-                    texture: chunk.texture,
-                    texture2: chunk.texture2,
-                    lightmap_page: chunk.lightmap_page,
-                    uv_len: chunk.uv.len(),
-                    lm_uv_len: chunk.lm_uv.len(),
-                    vertex_count: chunk.positions.len(),
-                    index_count: chunk.indices.len(),
-                    alpha_test_bits: chunk.alpha_test.map(|_| alpha_test_value(chunk).to_bits()),
-                    color_bits: [red.to_bits(), green.to_bits(), blue.to_bits()],
-                    translucent: chunk.translucent,
-                    water: chunk.surface == SurfaceKind::Water,
-                    blend_len: chunk.blend.len(),
-                    blend_digest: blend_digest(&chunk.blend),
-                    tint_bits: chunk.tint.map(|tint| tint.map(f32::to_bits)),
-                    vertex_light_len: chunk.vertex_light.len(),
-                    vertex_light_digest: vertex_light_digest(&chunk.vertex_light),
-                }
-            })
-            .collect(),
+        chunks: scene.chunks.iter().map(chunk_routing).collect(),
         sky_faces: sky_faces_signature(scene.sky.as_ref()),
+        sky_chunks: scene
+            .sky
+            .as_ref()
+            .map(|sky| sky.chunks.iter().map(chunk_routing).collect())
+            .unwrap_or_default(),
     }
 }
 
@@ -2273,6 +2290,14 @@ struct SceneCache {
     dummy_sky: UploadedTexture,
     /// Per-chunk GPU geometry, parallel to the cached scene's chunks.
     geometry: Vec<Option<ChunkBuffers>>,
+    /// Per-chunk GPU geometry for the 3D skybox chunks, parallel to
+    /// `scene.sky.chunks` (P21).
+    sky_geometry: Vec<Option<ChunkBuffers>>,
+    /// Dummy group-1 texture bind group used by flat 3D-sky chunks
+    /// (their shader still declares the shared texture layout).
+    dummy_texture_bind_group: Option<wgpu::BindGroup>,
+    /// 3D-sky per-frame camera/fog uniform (buffer + group-2 group).
+    sky3d_uniforms: sky3d::Sky3dUniformCache,
     dummy_lightmap: UploadedTexture,
     stats: CacheStats,
 }
@@ -2289,7 +2314,11 @@ impl SceneCache {
 }
 
 impl SceneCache {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        sky3d_params_layout: &wgpu::BindGroupLayout,
+    ) -> Self {
         // 1x1 opaque white page, bound wherever a chunk has no usable
         // lightmap. Not counted in `stats.uploads` (not scene data).
         let dummy_lightmap = upload_rgba8(
@@ -2314,6 +2343,7 @@ impl SceneCache {
             "engine-render:sky-dummy",
         )
         .expect("1x1 dummy sky must upload");
+        let sky3d_uniforms = sky3d::Sky3dUniformCache::new(device, sky3d_params_layout);
         Self {
             signature: None,
             textures: Vec::new(),
@@ -2323,9 +2353,24 @@ impl SceneCache {
             dummy_sky_bind_group: None,
             dummy_sky,
             geometry: Vec::new(),
+            sky_geometry: Vec::new(),
+            dummy_texture_bind_group: None,
+            sky3d_uniforms,
             dummy_lightmap,
             stats: CacheStats::default(),
         }
+    }
+
+    /// Refresh the 3D-sky camera/fog uniform for this frame. Uniform-
+    /// only: never rebuilds cached geometry/textures.
+    fn update_sky3d_params(&self, queue: &wgpu::Queue, camera: &Camera, scene: &RenderScene) {
+        self.sky3d_uniforms
+            .update(queue, sky3d::Sky3dParams::for_frame(camera, scene));
+    }
+
+    /// Whether any 3D-sky chunk produced drawable GPU geometry.
+    fn has_sky3d(&self) -> bool {
+        self.sky_geometry.iter().any(Option::is_some)
     }
 
     /// Upload `scene`'s textures/pages, build their bind groups and
@@ -2372,9 +2417,13 @@ impl SceneCache {
         self.lightmap_pages = pages;
 
         // One bind group per (texture, page, texture2) triple the
-        // chunks use.
+        // chunks use (main world and 3D sky chunks share the pool).
         self.texture_bind_groups.clear();
-        for chunk in &scene.chunks {
+        let all_chunks = scene
+            .chunks
+            .iter()
+            .chain(scene.sky.iter().flat_map(|sky| sky.chunks.iter()));
+        for chunk in all_chunks {
             let texture_index = chunk
                 .texture
                 .and_then(|index| usize::try_from(index).ok())
@@ -2456,6 +2505,17 @@ impl SceneCache {
                     entries: &entries,
                 }));
         }
+        if self.dummy_texture_bind_group.is_none() {
+            self.dummy_texture_bind_group = Some(make_texture_bind_group(
+                device,
+                texture_bind_group_layout,
+                sampler,
+                lightmap_sampler,
+                &self.dummy_sky.view,
+                &self.dummy_lightmap.view,
+                &self.dummy_sky.view,
+            ));
+        }
 
         // Per-chunk GPU geometry, built once per rebuild (after the
         // texture/page uploads it depends on for textured/colour and
@@ -2477,6 +2537,27 @@ impl SceneCache {
             geometry.push(buffers);
         }
         self.geometry = geometry;
+        // 3D-sky chunk geometry (parallel to `scene.sky.chunks`).
+        let sky_chunks: &[MeshChunk] = scene
+            .sky
+            .as_ref()
+            .map(|sky| sky.chunks.as_slice())
+            .unwrap_or(&[]);
+        let mut sky_geometry = Vec::with_capacity(sky_chunks.len());
+        for chunk in sky_chunks {
+            let buffers = build_chunk_buffers(
+                device,
+                chunk,
+                &self.textures,
+                &self.lightmap_pages,
+                &self.texture_bind_groups,
+            );
+            if buffers.is_some() {
+                self.stats.geometry_uploads += 2;
+            }
+            sky_geometry.push(buffers);
+        }
+        self.sky_geometry = sky_geometry;
     }
 }
 
@@ -2559,10 +2640,15 @@ fn encode_scene(
         .chunks
         .iter()
         .any(|chunk| chunk.translucent && chunk.surface != SurfaceKind::Water);
-
-    {
+    // P21 sky prepass: when a 2D sky cube or 3D skybox geometry is
+    // present, draw the sky backdrop first (2D cube, opaque 3D sky,
+    // sun disc, translucent 3D sky), then clear depth and draw the
+    // main world over it — matching Source's skybox-view-then-world
+    // ordering, with the main world always winning occlusion.
+    let has_sky_prepass = cache.sky_bind_group.is_some() || cache.has_sky3d();
+    if has_sky_prepass {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("engine-render:main"),
+            label: Some("engine-render:sky"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: color_view,
                 depth_slice: None,
@@ -2584,7 +2670,49 @@ fn encode_scene(
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        draw_opaque_sky_sun(&mut pass, scene, uniforms, pipelines, cache);
+        draw_sky_cube(&mut pass, uniforms, pipelines, cache);
+        sky3d::draw_opaque(&mut pass, scene, uniforms, pipelines, cache);
+        draw_sun(&mut pass, scene, uniforms, pipelines);
+        sky3d::draw_translucent(&mut pass, scene, camera, uniforms, pipelines, cache);
+    }
+
+    {
+        let color_load = if has_sky_prepass {
+            wgpu::LoadOp::Load
+        } else {
+            wgpu::LoadOp::Clear(CLEAR_COLOR)
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("engine-render:main"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: color_load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        draw_opaque_sky_sun(
+            &mut pass,
+            scene,
+            uniforms,
+            pipelines,
+            cache,
+            !has_sky_prepass,
+        );
     }
 
     // Scene-colour/depth copy for water refraction. Skipped when the
@@ -2679,12 +2807,14 @@ fn encode_scene(
 /// (`LessEqual` at the far plane, never fogged), then the sun disc
 /// (additive, far-plane depth only, never fogged) when the scene's
 /// sanitized sun is enabled.
+#[allow(clippy::too_many_arguments)]
 fn draw_opaque_sky_sun(
     pass: &mut wgpu::RenderPass<'_>,
     scene: &RenderScene,
     uniforms: &UniformCache,
     pipelines: &BuiltPipelines,
     cache: &SceneCache,
+    draw_sky_and_sun: bool,
 ) {
     for (chunk, buffers) in scene.chunks.iter().zip(cache.geometry.iter()) {
         if buffers.is_none() {
@@ -2706,6 +2836,20 @@ fn draw_opaque_sky_sun(
         );
     }
 
+    if draw_sky_and_sun {
+        draw_sky_cube(pass, uniforms, pipelines, cache);
+        draw_sun(pass, scene, uniforms, pipelines);
+    }
+}
+
+/// Draw the camera-centred 2D sky cube (`LessEqual` far-plane depth,
+/// no depth write) using the shared camera uniform.
+fn draw_sky_cube(
+    pass: &mut wgpu::RenderPass<'_>,
+    uniforms: &UniformCache,
+    pipelines: &BuiltPipelines,
+    cache: &SceneCache,
+) {
     if let Some(sky_bind_group) = &cache.sky_bind_group {
         pass.set_bind_group(0, &uniforms.bind_group, &[]);
         pass.set_pipeline(&pipelines.sky_pipeline);
@@ -2713,11 +2857,18 @@ fn draw_opaque_sky_sun(
         pass.set_vertex_buffer(0, pipelines.sky_vertex_buffer.slice(..));
         pass.draw(0..36, 0..1);
     }
+}
 
+/// Draw the additive `env_sun` disc (bufferless fullscreen triangle,
+/// clip z = w so the `LessEqual` test passes only over sky/clear or
+/// where no opaque depth was written).
+fn draw_sun(
+    pass: &mut wgpu::RenderPass<'_>,
+    scene: &RenderScene,
+    uniforms: &UniformCache,
+    pipelines: &BuiltPipelines,
+) {
     if sun_uniforms(scene.sun.as_ref()).enabled > 0.5 {
-        // Bufferless fullscreen triangle; the vertex shader derives
-        // positions from `vertex_index` at clip z = w (depth exactly
-        // 1.0), so the `LessEqual` test passes only over sky/clear.
         pass.set_bind_group(0, &uniforms.bind_group, &[]);
         pass.set_pipeline(&pipelines.sun_pipeline);
         pass.draw(0..3, 0..1);
@@ -2895,14 +3046,13 @@ impl Renderer {
         // Pipelines built once for the headless target format and
         // cached for the renderer's lifetime (never per frame).
         let mut pipelines = PipelineCache::default();
-        let uniform_layout = pipelines
-            .get_or_build(&device, COLOR_FORMAT)
-            .bind_group_layout
-            .clone();
+        let built = pipelines.get_or_build(&device, COLOR_FORMAT);
+        let uniform_layout = built.bind_group_layout.clone();
+        let sky3d_params_layout = built.sky3d.params_layout.clone();
         let uniforms = UniformCache::new(&device, &uniform_layout);
         let sampler = make_sampler(&device);
         let lightmap_sampler = make_lightmap_sampler(&device);
-        let cache = SceneCache::new(&device, &queue);
+        let cache = SceneCache::new(&device, &queue, &sky3d_params_layout);
 
         Ok(Self {
             instance,
@@ -3061,6 +3211,7 @@ impl Renderer {
             self.started.elapsed().as_secs_f32(),
             sky_enabled,
         );
+        self.cache.update_sky3d_params(&self.queue, camera, scene);
 
         // M7b scene copies exist only for water scenes (the headless
         // colour/depth targets are already recreated per call, so the
@@ -3328,14 +3479,13 @@ impl WindowRenderer {
         // Pipelines built once for the surface format (which may
         // differ from the headless format) and cached thereafter.
         let mut pipelines = PipelineCache::default();
-        let uniform_layout = pipelines
-            .get_or_build(&device, format)
-            .bind_group_layout
-            .clone();
+        let built = pipelines.get_or_build(&device, format);
+        let uniform_layout = built.bind_group_layout.clone();
+        let sky3d_params_layout = built.sky3d.params_layout.clone();
         let uniforms = UniformCache::new(&device, &uniform_layout);
         let sampler = make_sampler(&device);
         let lightmap_sampler = make_lightmap_sampler(&device);
-        let cache = SceneCache::new(&device, &queue);
+        let cache = SceneCache::new(&device, &queue, &sky3d_params_layout);
         let depth_texture = make_depth_texture(&device, width, height);
 
         Ok(Self {
@@ -3602,6 +3752,7 @@ impl WindowRenderer {
             self.started.elapsed().as_secs_f32(),
             sky_enabled,
         );
+        self.cache.update_sky3d_params(&self.queue, camera, scene);
 
         let has_water = scene
             .chunks
@@ -6909,5 +7060,124 @@ mod tests {
             px[0] > 225 && px[0] > px[1] + 120,
             "near water must refract the pre-water copy (bright red), got {px:?}"
         );
+    }
+
+    /// GPU (P21): 3D skybox chunks are drawn from the scaled sky camera
+    /// (sky eye = main eye * SkyDesc.scale, translation cancels the
+    /// sky_camera origin at chunk-build time), and main-world geometry
+    /// drawn afterwards always occludes them regardless of depth.
+    #[test]
+    fn sky3d_chunks_render_with_scaled_camera_and_world_occludes() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        // Main camera eye (160, 320, 480) with scale 1/16 -> sky eye
+        // (10, 20, 30). The sky quad sits on x = 20 around y=20,z=30,
+        // dead ahead in the +X view.
+        let mut sky_camera = camera_looking_plus_x();
+        sky_camera.eye = Vec3::new(160.0, 320.0, 480.0);
+        let mut sky_quad = quad_at(20.0, 5.0, [1.0, 0.0, 0.0], Vec::new(), None);
+        for p in &mut sky_quad.positions {
+            p[1] += 20.0;
+            p[2] += 30.0;
+        }
+        let sky = SkyDesc {
+            material_base: "test-sky".to_string(),
+            faces: [None; 6],
+            scale: 1.0 / 16.0,
+            camera: [0.0; 3],
+            chunks: vec![sky_quad.clone()],
+        };
+        let scene = RenderScene {
+            sky: Some(sky),
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&scene, &sky_camera, SIZE, SIZE)
+            .expect("sky3d render succeeds");
+        let px = center(&image);
+        assert!(
+            px[0] > 180 && px[0] > px[1].saturating_add(100),
+            "3D sky quad must render red at centre with scaled sky eye, got {px:?}"
+        );
+
+        // Main-world geometry at 1x drawn over it (after the sky
+        // prepass depth clear) must win even if farther than the sky
+        // quad in main-world units. With main eye zero the sky eye is
+        // zero too, so use a centred sky quad.
+        let world = quad_at(1000.0, 400.0, [0.0, 1.0, 0.0], Vec::new(), None);
+        let mut cam = camera_looking_plus_x();
+        cam.zfar = 2000.0;
+        let sky_center = quad_at(20.0, 5.0, [1.0, 0.0, 0.0], Vec::new(), None);
+        let scene = RenderScene {
+            chunks: vec![world],
+            sky: Some(SkyDesc {
+                material_base: "test-sky".to_string(),
+                faces: [None; 6],
+                scale: 1.0 / 16.0,
+                camera: [0.0; 3],
+                chunks: vec![sky_center],
+            }),
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&scene, &cam, SIZE, SIZE)
+            .expect("world-over-sky render succeeds");
+        let px = center(&image);
+        assert!(
+            px[1] > 180 && px[1] > px[0].saturating_add(100),
+            "main world must occlude the 3D sky prepass, got {px:?}"
+        );
+    }
+
+    /// CPU (P21): the sky uniform scales the main eye by
+    /// `SkyDesc.scale` while keeping rotation/projection, scales the
+    /// map fog start/end into skybox space, and the scene signature
+    /// tracks changes to sky chunks.
+    #[test]
+    fn sky3d_params_scale_eye_and_fog_and_signature_tracks_chunks() {
+        let camera = Camera {
+            eye: Vec3::new(160.0, 320.0, 480.0),
+            forward: Vec3::new(1.0, 0.0, 0.0),
+            up: Vec3::Z,
+            fov_y_deg: 90.0,
+            aspect: 16.0 / 9.0,
+            znear: 1.0,
+            zfar: 30000.0,
+        };
+        let sky = SkyDesc {
+            material_base: "test".to_string(),
+            faces: [None; 6],
+            scale: 1.0 / 16.0,
+            camera: [100.0, 200.0, 300.0],
+            chunks: vec![quad_at(20.0, 5.0, [1.0, 0.0, 0.0], Vec::new(), None)],
+        };
+        let scene = RenderScene {
+            fog: Some(fog_params(true, [1.0, 0.5, 0.25], 1600.0, 16000.0)),
+            sky: Some(sky.clone()),
+            ..Default::default()
+        };
+        let params = sky3d::Sky3dParams::for_frame(&camera, &scene);
+        assert_eq!(params.sky_camera_eye, [10.0, 20.0, 30.0]);
+        assert!((params.fog_start - 100.0).abs() < 1e-4);
+        assert!((params.fog_end - 1000.0).abs() < 1e-4);
+        // Compare against a direct sky camera at the scaled eye.
+        let sky_camera = Camera {
+            eye: Vec3::new(10.0, 20.0, 30.0),
+            ..camera
+        };
+        for (a, b) in params
+            .sky_view_proj
+            .iter()
+            .zip(sky_camera.view_proj().to_cols_array().iter())
+        {
+            assert!((a - b).abs() < 1e-4, "sky view_proj mismatch");
+        }
+        // Sky geometry is part of the cache signature.
+        let base = scene_signature(&scene);
+        let mut changed = scene.clone();
+        changed.sky.as_mut().unwrap().chunks[0].positions[0][0] += 1.0;
+        changed.sky.as_mut().unwrap().chunks[0].indices.push(0);
+        assert_ne!(base, scene_signature(&changed), "sky chunk geometry");
     }
 }

@@ -140,14 +140,22 @@
 //!   (with any `_hdr` suffix stripped) as `material_base`, a
 //!   `sky_camera` origin/scale when present, and `faces = [None; 6]`
 //!   for the asset layer to resolve; a missing `skyname` with no
-//!   `sky_camera` leaves `sky = None`. **3D sky geometry is not
-//!   extracted** (`SkyDesc.chunks` stays empty): the cheap leaf
-//!   signals do not identify the sealed sky region — `LEAF_FLAGS_SKY`
-//!   marks leaves whose PVS merely *contains* sky (most outdoor
-//!   leaves; 6899 faces in `d1_canals_01`), and the `sky_camera`
-//!   leaf's own PVS cluster covers one leaf, not the skybox volume —
-//!   so a correct extraction needs a sealed-component partition of
-//!   the leaf graph, deferred. Skybox-shell faces
+//!   `sky_camera` leaves `sky = None`. **3D sky geometry** (P21):
+//!   the `sky_camera` entity's origin is queried through the BSP node
+//!   tree to find its leaf and `dleaf.area` (Source's areaportal
+//!   area partition, the exact selector the SDK commits to
+//!   `m_skybox3d.area` in `SkyCamera.cpp` and renders through area
+//!   bits in `CSkyboxView::DrawInternal`). Every model-0 face
+//!   referenced by a leaf in that area (via `LEAFFACES`) is emitted
+//!   into `SkyDesc.chunks` instead of the main scene, with positions
+//!   translated by `-sky_camera.origin` (skybox space); UVs and
+//!   lightmap UVs are computed from the original BSP polygon before
+//!   the translation, and sky faces share the scene lightmap atlas
+//!   and material contract. This replaces the cheap leaf signals
+//!   (`LEAF_FLAGS_SKY` marks most outdoor leaves whose PVS contains
+//!   sky; the sky_camera leaf's own PVS covers one leaf). Maps whose
+//!   `sky_camera` falls in area 0 (no areaportal partition) extract
+//!   no 3D sky rather than misclassifying the playable world. Skybox-shell faces
 //!   (`SURF_SKY`/`tools/toolsskybox`) and tool-material faces
 //!   (`TOOLS/*` editor materials, see [`is_tool_material`]) are
 //!   skipped in the face loop (model 0 and brush models alike)
@@ -323,6 +331,14 @@ pub struct WorldStats {
     /// Parsed `dworldlight_t` records (M7b; counted only — prop
     /// lighting consumption is later work, see module docs).
     pub world_lights: usize,
+    /// Model-0 faces routed to the 3D skybox region (sky_camera leaf
+    /// area) rather than the main scene.
+    pub sky_faces: usize,
+    /// Triangles emitted into `SkyDesc.chunks` (excluded from
+    /// `triangles`, which stays the main scene total).
+    pub sky_triangles: usize,
+    /// Chunks emitted into `SkyDesc.chunks`.
+    pub sky_chunks: usize,
 }
 
 /// Deterministic flat colour for a material name, each channel in
@@ -990,19 +1006,116 @@ fn entity_is(entity: &EntityEntry, classname: &str) -> bool {
         .is_some_and(|c| c.trim().eq_ignore_ascii_case(classname))
 }
 
-/// 2D sky descriptor from worldspawn `skyname` plus the first
-/// `sky_camera` (M7 task 1): `material_base` is the skyname with
-/// any `_hdr` suffix stripped (`sky_day01_01_hdr` ->
+/// First `sky_camera` entity's origin and inverse scale, plus the
+/// raw entity scale (default 16). `scale` is `1 / entity_scale`, the
+/// engine-core `SkyDesc.scale` convention.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SkyCamera {
+    origin: [f32; 3],
+    scale: f32,
+}
+
+fn first_sky_camera(entities: &[EntityEntry]) -> Option<SkyCamera> {
+    let entity = entities.iter().find(|e| entity_is(e, "sky_camera"))?;
+    let origin = finite_or_zero(entity.origin().unwrap_or([0.0, 0.0, 0.0]));
+    let entity_scale = entity_f32(entity, "scale")
+        .filter(|s| *s > 0.0)
+        .unwrap_or(16.0);
+    Some(SkyCamera {
+        origin,
+        scale: 1.0 / entity_scale,
+    })
+}
+
+/// Leaf containing `point` via the BSP node tree (same traversal as
+/// noclip `BSPFile.queryPoint`: `dot(plane.normal, p) - plane.dist >= 0`
+/// takes `children[0]`). Returns `None` on malformed/cyclic trees.
+fn leaf_index_at(bsp: &BspFile, headnode: i32, point: [f32; 3]) -> Option<usize> {
+    let nodes = bsp.nodes().ok()?;
+    let planes = bsp.planes().ok()?;
+    let mut node_index = headnode;
+    let mut steps = 0usize;
+    while node_index >= 0 {
+        steps += 1;
+        if steps > nodes.len().saturating_add(1) {
+            return None; // cycle defence on malformed trees
+        }
+        let node = nodes.get(usize::try_from(node_index).ok()?)?;
+        let plane = planes.get(usize::try_from(node.planenum).ok()?)?;
+        let dot =
+            plane.normal[0] * point[0] + plane.normal[1] * point[1] + plane.normal[2] * point[2]
+                - plane.dist;
+        node_index = if dot >= 0.0 {
+            node.children[0]
+        } else {
+            node.children[1]
+        };
+    }
+    let leaf_index = node_index.checked_neg()? - 1;
+    usize::try_from(leaf_index).ok()
+}
+
+/// Skybox face set: model-0 faces referenced by leaves whose
+/// `dleaf.area` equals the `sky_camera`'s leaf area. Empty when the
+/// camera leaf is invalid, solid (area < 0), or in main area 0.
+fn sky_face_indices(bsp: &BspFile, models: &[DModel], camera_origin: [f32; 3]) -> HashSet<usize> {
+    let mut faces = HashSet::new();
+    let Some(headnode) = models
+        .first()
+        .map(|m| m.headnode)
+        .filter(|&h| h >= 0)
+        .or(Some(0))
+    else {
+        return faces;
+    };
+    let Some(leaf_index) = leaf_index_at(bsp, headnode, camera_origin) else {
+        return faces;
+    };
+    let Ok(leaves) = bsp.leaves() else {
+        return faces;
+    };
+    let Some(leaf) = leaves.get(leaf_index) else {
+        return faces;
+    };
+    let area = leaf.area();
+    if area <= 0 {
+        return faces;
+    }
+    let Ok(leaf_faces) = bsp.leaf_faces() else {
+        return faces;
+    };
+    for leaf in &leaves {
+        if leaf.area() != area {
+            continue;
+        }
+        let first = usize::from(leaf.first_leafface);
+        let count = usize::from(leaf.num_leaffaces);
+        let Some(end) = first.checked_add(count) else {
+            continue;
+        };
+        let Some(slice) = leaf_faces.get(first..end) else {
+            continue;
+        };
+        for &face in slice {
+            faces.insert(usize::from(face));
+        }
+    }
+    faces
+}
+
+/// 2D/3D sky descriptor from worldspawn `skyname` plus the first
+/// `sky_camera` (M7 task 1, 3D geometry P21): `material_base` is the
+/// skyname with any `_hdr` suffix stripped (`sky_day01_01_hdr` ->
 /// `sky_day01_01`; face textures
 /// `skybox/<base>{rt,lf,bk,ft,up,dn}` are the asset layer's to
 /// resolve, hence `faces = [None; 6]`). `scale` is
 /// `1 / sky_camera.scale` (shipped value 16, so 1/16; a missing or
 /// bad key also defaults to 1/16) and `camera` its origin (world
 /// origin when no `sky_camera`). Returns `None` only when neither
-/// a usable `skyname` nor a `sky_camera` exists. `chunks` stays
-/// empty — 3D skybox extraction is not implemented (module docs
-/// explain why the cheap leaf signals cannot identify it).
-fn sky_desc(entities: &[EntityEntry]) -> Option<SkyDesc> {
+/// a usable `skyname` nor a `sky_camera` exists. `chunks` carries
+/// the skybox-space geometry extracted from the sky_camera leaf area
+/// (positions offset by `-camera`).
+fn sky_desc(entities: &[EntityEntry], chunks: Vec<MeshChunk>) -> Option<SkyDesc> {
     let mut material_base: Option<String> = None;
     for entity in entities {
         if !entity_is(entity, "worldspawn") {
@@ -1017,31 +1130,17 @@ fn sky_desc(entities: &[EntityEntry]) -> Option<SkyDesc> {
         }
         break;
     }
-    let mut camera = [0.0f32; 3];
-    let mut scale = 1.0f32 / 16.0;
-    let mut has_sky_camera = false;
-    for entity in entities {
-        if !entity_is(entity, "sky_camera") {
-            continue;
-        }
-        has_sky_camera = true;
-        camera = finite_or_zero(entity.origin().unwrap_or([0.0, 0.0, 0.0]));
-        if let Some(s) = entity_f32(entity, "scale") {
-            if s > 0.0 {
-                scale = 1.0 / s;
-            }
-        }
-        break;
-    }
-    if material_base.is_none() && !has_sky_camera {
+    let sky_camera = first_sky_camera(entities);
+    if material_base.is_none() && sky_camera.is_none() {
         return None;
     }
+    let (camera, scale) = sky_camera.map_or(([0.0; 3], 1.0 / 16.0), |c| (c.origin, c.scale));
     Some(SkyDesc {
         material_base: material_base.unwrap_or_default(),
         faces: [None; 6],
         scale,
         camera,
-        chunks: Vec::new(),
+        chunks,
     })
 }
 
@@ -1770,6 +1869,7 @@ fn emit_overlays(
     surfedges: &[i32],
     resolved_texinfos: &[ResolvedTexInfo],
     face_transforms: &std::collections::HashMap<usize, Mat4>,
+    sky_faces: &HashSet<usize>,
     stats: &mut WorldStats,
 ) -> Vec<MeshChunk> {
     let mut chunks: Vec<MeshChunk> = Vec::new();
@@ -1815,7 +1915,9 @@ fn emit_overlays(
                 || fallback_material_name(i32::from(face.texinfo)),
                 |r| r.material.clone(),
             );
-            if face_never_drawn(&face_material, face_resolved.map_or(0, |r| r.flags)) {
+            if face_never_drawn(&face_material, face_resolved.map_or(0, |r| r.flags))
+                || sky_faces.contains(&face_index)
+            {
                 stats.overlay_faces_skipped += 1;
                 continue;
             }
@@ -2020,6 +2122,12 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
     // chunks, whose `blend` stays empty.
     let mut chunks: BTreeMap<(String, Option<u32>, ChunkSurface, bool), MeshChunk> =
         BTreeMap::new();
+    // 3D skybox chunks live in the same key space but a separate map:
+    // their positions are translated into skybox space (-sky_camera
+    // origin) before emission, so they can never merge with main-world
+    // chunks even if they share a material/lightmap page.
+    let mut sky_chunks: BTreeMap<(String, Option<u32>, ChunkSurface, bool), MeshChunk> =
+        BTreeMap::new();
     // Packed lightmap rect per emitted face, for detail-sprite
     // tint sampling at their placement points (below).
     let mut face_rects: std::collections::HashMap<usize, lightmap::PackedRect> =
@@ -2034,6 +2142,10 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
     // entity lump loses only the brush transforms (identity
     // placements are not invented), never model 0.
     let entities = bsp.entities().unwrap_or_default();
+    let sky_camera = first_sky_camera(&entities);
+    let sky_face_set: HashSet<usize> = sky_camera
+        .map(|camera| sky_face_indices(&bsp, models, camera.origin))
+        .unwrap_or_default();
     let (placements, skipped) = brush_placements(&entities, models, faces);
     stats.brush_skipped = skipped;
     // (face index, spawn transform, is-brush-model face,
@@ -2235,7 +2347,13 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
 
         let surface = face_surface_kind(resolved, &material, is_water_brush);
         let has_blend = disp_grid.is_some();
-        let chunk = chunks
+        let is_sky_face = !is_brush && sky_face_set.contains(&face_index);
+        let side_chunks = if is_sky_face {
+            &mut sky_chunks
+        } else {
+            &mut chunks
+        };
+        let chunk = side_chunks
             .entry((material.clone(), lightmap_page, surface.into(), has_blend))
             .or_insert_with(|| MeshChunk {
                 positions: Vec::new(),
@@ -2266,18 +2384,29 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
         // computed from the local polygon on purpose — texinfo axes
         // are stored in that same local space (module docs).
         // Displacement grids are model-local too (corners + local
-        // disp offsets), so the same transform applies.
+        // disp offsets), so the same transform applies. 3D-skybox
+        // faces are model-0 world geometry (transform is None) and
+        // are translated by -sky_camera origin into skybox space.
         let emit_positions: &[[f32; 3]] = match &disp_grid {
             Some(grid) => &grid.positions,
             None => &polygon,
         };
-        match transform {
-            None => chunk.positions.extend_from_slice(emit_positions),
-            Some(mat) => chunk.positions.extend(
+        if is_sky_face {
+            let origin = sky_camera.map_or([0.0; 3], |camera| camera.origin);
+            chunk.positions.extend(
                 emit_positions
                     .iter()
-                    .map(|p| mat.transform_point3(Vec3::from_array(*p)).to_array()),
-            ),
+                    .map(|p| [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]]),
+            );
+        } else {
+            match transform {
+                None => chunk.positions.extend_from_slice(emit_positions),
+                Some(mat) => chunk.positions.extend(
+                    emit_positions
+                        .iter()
+                        .map(|p| mat.transform_point3(Vec3::from_array(*p)).to_array()),
+                ),
+            }
         }
         chunk.uv.extend(uvs);
         chunk.lm_uv.extend(lm_uvs);
@@ -2323,17 +2452,22 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
             }
         };
         debug_assert_eq!(chunk.uv.len(), chunk.positions.len());
-        stats.triangles += emitted_tris;
-        if surface == SurfaceKind::Water {
-            stats.water_faces += 1;
-            stats.water_triangles += emitted_tris;
+        if is_sky_face {
+            stats.sky_faces += 1;
+            stats.sky_triangles += emitted_tris;
+        } else {
+            stats.triangles += emitted_tris;
+            if surface == SurfaceKind::Water {
+                stats.water_faces += 1;
+                stats.water_triangles += emitted_tris;
+            }
+            if is_brush {
+                stats.brush_triangles += emitted_tris;
+            }
         }
         if disp_grid.is_some() {
             stats.displacement_faces += 1;
             stats.displacement_triangles += emitted_tris;
-        }
-        if is_brush {
-            stats.brush_triangles += emitted_tris;
         }
     }
 
@@ -2392,6 +2526,7 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
         surf_edges,
         &resolved_texinfos,
         &face_transforms,
+        &sky_face_set,
         &mut stats,
     );
     chunk_vec.extend(overlay_chunks);
@@ -2417,7 +2552,24 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
     // World lights are parsed now (prop-lighting input) and counted;
     // consuming them needs a RenderScene field (module docs).
     stats.world_lights = bsp.world_lights()?.len();
-    // M7/M7b env state (module docs): fog selection, 2D sky
+    let mut sky_chunk_vec: Vec<MeshChunk> = sky_chunks.into_values().collect();
+    sky_chunk_vec.sort_by(|a, b| {
+        a.material
+            .cmp(&b.material)
+            .then_with(|| a.lightmap_page.cmp(&b.lightmap_page))
+            .then_with(|| ChunkSurface::from(a.surface).cmp(&ChunkSurface::from(b.surface)))
+            .then_with(|| a.translucent.cmp(&b.translucent))
+    });
+    for chunk in &sky_chunk_vec {
+        debug_assert_eq!(chunk.uv.len(), chunk.positions.len());
+        debug_assert!(
+            (chunk.lightmap_page.is_some() && chunk.lm_uv.len() == chunk.positions.len())
+                || (chunk.lightmap_page.is_none() && chunk.lm_uv.is_empty()),
+            "sky chunk lm_uv/page invariant violated"
+        );
+    }
+    stats.sky_chunks = sky_chunk_vec.len();
+    // M7/M7b env state (module docs): fog selection, 2D/3D sky
     // descriptor, sun billboard, tonemap controller, plus
     // presence-only notes (color correction, light environments).
     let _ = note_color_correction(&entities);
@@ -2426,7 +2578,7 @@ pub fn build_scene_with_stats(data: &[u8]) -> Result<(RenderScene, WorldStats), 
         chunks: chunk_vec,
         lightmap_pages: pages,
         fog: env_fog(&entities),
-        sky: sky_desc(&entities),
+        sky: sky_desc(&entities, sky_chunk_vec),
         sun: env_sun(&entities),
         tonemap: env_tonemap(&entities),
         ..Default::default()
@@ -2775,7 +2927,10 @@ mod tests {
                 overlay_tris: 0,
                 tool_faces_skipped: 0,
                 overlay_faces_skipped: 0,
-                world_lights: 0
+                world_lights: 0,
+                sky_faces: 0,
+                sky_triangles: 0,
+                sky_chunks: 0
             }
         );
         assert_eq!(scene.chunks.len(), 1);
@@ -3014,7 +3169,10 @@ mod tests {
                 overlay_tris: 0,
                 tool_faces_skipped: 0,
                 overlay_faces_skipped: 0,
-                world_lights: 0
+                world_lights: 0,
+                sky_faces: 0,
+                sky_triangles: 0,
+                sky_chunks: 0
             }
         );
         assert_eq!(scene.chunks.len(), 1);
@@ -5888,9 +6046,103 @@ mod tests {
             sky.camera
         );
         assert!(
-            sky.chunks.is_empty(),
-            "3D sky extraction deferred (documented in module docs)"
+            !sky.chunks.is_empty(),
+            "canals sky_camera area extracts 3D skybox chunks"
         );
+        assert!(
+            stats.sky_triangles > 0 && stats.sky_chunks == sky.chunks.len(),
+            "sky stats agree with desc: {stats:?}"
+        );
+        for chunk in &sky.chunks {
+            assert_eq!(chunk.uv.len(), chunk.positions.len());
+            assert!(
+                chunk.material.as_deref() != Some("tools/toolsskybox"),
+                "skybox shell never drawn even in 3D sky"
+            );
+        }
+    }
+
+    /// P21 HL2: 3D skybox extraction from the `sky_camera` leaf area.
+    /// Coast (`d2_coast_01`, area 2) and Citadel (`d3_citadel_01`,
+    /// area 3) both have sealed skybox areas whose non-shell faces
+    /// land in `SkyDesc.chunks` with positions offset by `-camera`,
+    /// zero faces left behind at 1x in the main scene, and shared
+    /// lightmap/material contract invariants.
+    #[test]
+    fn hl2_coast_citadel_3d_skybox_extraction() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        for (name, expected_camera, min_sky_tris) in [
+            ("d2_coast_01.bsp", [6784.0f32, -9664.0, -3072.0], 200usize),
+            ("d3_citadel_01.bsp", [-4002.0, -5048.0, -2048.0], 100usize),
+        ] {
+            let path = maps.join(name);
+            if !path.exists() {
+                eprintln!("skipping: {} not found", path.display());
+                continue;
+            }
+            let bytes = std::fs::read(&path).expect("read map");
+            let (scene, stats) = build_scene_with_stats(&bytes).expect("map builds");
+            let sky = scene.sky.as_ref().expect("sky desc present");
+            assert_eq!(sky.camera, expected_camera, "{name}: sky_camera origin");
+            assert!((sky.scale - 1.0 / 16.0).abs() < 1e-7, "{name}: scale");
+            assert!(!sky.chunks.is_empty(), "{name}: sky chunks extracted");
+            assert_eq!(stats.sky_chunks, sky.chunks.len(), "{name}: stats chunks");
+            assert!(stats.sky_faces > 0, "{name}: sky faces");
+            assert!(
+                stats.sky_triangles >= min_sky_tris,
+                "{name}: sky triangles {}",
+                stats.sky_triangles
+            );
+            assert_eq!(scene.triangle_count(), stats.triangles, "{name}");
+            let sky_tris: usize = sky.chunks.iter().map(|chunk| chunk.indices.len() / 3).sum();
+            assert_eq!(sky_tris, stats.sky_triangles, "{name}");
+            let mut max_abs = 0.0f32;
+            for chunk in &sky.chunks {
+                assert_eq!(chunk.uv.len(), chunk.positions.len(), "{name}");
+                assert!(
+                    chunk
+                        .material
+                        .as_deref()
+                        .is_some_and(|m| m != "tools/toolsskybox" && !is_tool_material(m)),
+                    "{name}: sky shell/tool material leaked: {:?}",
+                    chunk.material
+                );
+                for pos in &chunk.positions {
+                    assert!(pos.iter().all(|c| c.is_finite()), "{name}: finite sky pos");
+                    max_abs = max_abs
+                        .max(pos[0].abs())
+                        .max(pos[1].abs())
+                        .max(pos[2].abs());
+                }
+                if let Some(page) = chunk.lightmap_page {
+                    assert!((page as usize) < scene.lightmap_pages.len());
+                    assert_eq!(chunk.lm_uv.len(), chunk.positions.len());
+                } else {
+                    assert!(chunk.lm_uv.is_empty());
+                }
+            }
+            // Skybox-space coordinates are offsets around the
+            // sky_camera origin, not world coordinates: coast stays
+            // within ~2.7k; citadel's gigantic tower skybox reaches
+            // ~7.8k but is still well inside the ~20k world span.
+            assert!(
+                max_abs < 12000.0,
+                "{name}: sky coords not offset? {max_abs}"
+            );
+            eprintln!(
+                "{name}: sky_faces={} sky_tris={} sky_chunks={} sky_materials={:?} max_abs={max_abs}",
+                stats.sky_faces,
+                stats.sky_triangles,
+                stats.sky_chunks,
+                sky.chunks
+                    .iter()
+                    .filter_map(|c| c.material.as_deref())
+                    .collect::<std::collections::BTreeSet<_>>()
+            );
+        }
     }
 
     /// M7b HL2: coast `env_sun` (angles "0 235 0" + pitch "-25",

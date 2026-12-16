@@ -956,12 +956,24 @@ fn wire_textures_with<F>(scene: &mut RenderScene, mut resolve: F) -> MaterialSta
 where
     F: FnMut(&str) -> MaterialResolution,
 {
+    let sky_chunk_count = scene.sky.as_ref().map_or(0, |sky| sky.chunks.len());
     let mut stats = MaterialStats {
-        total_chunks: scene.chunks.len(),
+        total_chunks: scene.chunks.len() + sky_chunk_count,
         ..MaterialStats::default()
     };
     scene.textures.clear();
-    for chunk in &mut scene.chunks {
+    let RenderScene {
+        chunks,
+        sky,
+        textures,
+        ..
+    } = scene;
+    for chunk in chunks.iter_mut().chain(
+        sky.as_mut()
+            .map(|sky| sky.chunks.iter_mut())
+            .into_iter()
+            .flatten(),
+    ) {
         chunk.texture = None;
         chunk.texture2 = None;
         // `alpha_test`/`translucent` deliberately not cleared: world-set
@@ -975,7 +987,12 @@ where
     let mut index_by_texture_name: HashMap<String, u32> = HashMap::new();
     let mut synthetic_seen: HashSet<String> = HashSet::new();
 
-    for chunk in &mut scene.chunks {
+    for chunk in chunks.iter_mut().chain(
+        sky.as_mut()
+            .map(|sky| sky.chunks.iter_mut())
+            .into_iter()
+            .flatten(),
+    ) {
         let Some(material) = chunk.material.clone() else {
             continue;
         };
@@ -1021,10 +1038,10 @@ where
                     match index_by_texture_name.get(&texture_key) {
                         Some(&existing) => existing,
                         None => {
-                            let new_index = u32::try_from(scene.textures.len())
-                                .expect("texture count fits u32");
+                            let new_index =
+                                u32::try_from(textures.len()).expect("texture count fits u32");
                             index_by_texture_name.insert(texture_key, new_index);
-                            scene.textures.push(tex);
+                            textures.push(tex);
                             new_index
                         }
                     }
@@ -1048,10 +1065,10 @@ where
                     match index_by_texture_name.get(&texture_key) {
                         Some(&existing) => existing,
                         None => {
-                            let new_index = u32::try_from(scene.textures.len())
-                                .expect("texture count fits u32");
+                            let new_index =
+                                u32::try_from(textures.len()).expect("texture count fits u32");
                             index_by_texture_name.insert(texture_key, new_index);
-                            scene.textures.push(tex);
+                            textures.push(tex);
                             new_index
                         }
                     }
@@ -1099,11 +1116,17 @@ where
         }
     }
 
-    stats.translucent_flagged_chunks = scene.chunks.iter().filter(|c| c.translucent).count();
-    stats.blend_chunks = scene.chunks.iter().filter(|c| !c.blend.is_empty()).count();
-    stats.blend_vertices = scene.chunks.iter().map(|c| c.blend.len()).sum();
-    stats.textures = scene.textures.len();
-    stats.texture_bytes = scene.textures.iter().map(|tex| tex.rgba8.len()).sum();
+    let all_chunks = chunks.iter().chain(
+        sky.as_ref()
+            .map(|sky| sky.chunks.iter())
+            .into_iter()
+            .flatten(),
+    );
+    stats.translucent_flagged_chunks = all_chunks.clone().filter(|c| c.translucent).count();
+    stats.blend_chunks = all_chunks.clone().filter(|c| !c.blend.is_empty()).count();
+    stats.blend_vertices = all_chunks.map(|c| c.blend.len()).sum();
+    stats.textures = textures.len();
+    stats.texture_bytes = textures.iter().map(|tex| tex.rgba8.len()).sum();
     stats
 }
 
@@ -1176,17 +1199,34 @@ fn wire_textures(
 ) -> MaterialStats {
     if no_textures {
         scene.textures.clear();
-        for chunk in &mut scene.chunks {
+        // Split borrows: clear texture links on main world and 3D sky
+        // chunks alike (3D sky chunks still render flat debug colours).
+        let RenderScene { chunks, sky, .. } = scene;
+        for chunk in chunks.iter_mut().chain(
+            sky.as_mut()
+                .map(|sky| sky.chunks.iter_mut())
+                .into_iter()
+                .flatten(),
+        ) {
             chunk.texture = None;
             chunk.texture2 = None;
             chunk.alpha_test = None;
         }
         // Blend weights are producer data, not texture wiring: the
         // counts still describe the scene even in the flat look.
-        let blend_chunks = scene.chunks.iter().filter(|c| !c.blend.is_empty()).count();
-        let blend_vertices = scene.chunks.iter().map(|c| c.blend.len()).sum();
+        let all_chunks = scene.chunks.iter().chain(
+            scene
+                .sky
+                .as_ref()
+                .map(|sky| sky.chunks.iter())
+                .into_iter()
+                .flatten(),
+        );
+        let blend_chunks = all_chunks.clone().filter(|c| !c.blend.is_empty()).count();
+        let blend_vertices = all_chunks.clone().map(|c| c.blend.len()).sum();
+        let total_chunks = all_chunks.count();
         return MaterialStats {
-            total_chunks: scene.chunks.len(),
+            total_chunks,
             blend_chunks,
             blend_vertices,
             no_textures: true,
