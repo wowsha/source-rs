@@ -17,6 +17,7 @@ engine-particles.workspace = true
 engine-render.workspace = true
 engine-player.workspace = true
 engine-combat.workspace = true
+engine-audio.workspace = true
 engine-ui.workspace = true
 engine-entities.workspace = true
 engine-ai.workspace = true

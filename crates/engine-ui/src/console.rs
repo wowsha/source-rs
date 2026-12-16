@@ -139,8 +139,25 @@ impl CommandRegistry {
             (
                 "volume",
                 "volume <0..1>",
-                "set master volume (stored; no audio backend yet)",
+                "set master audio output gain (0..1)",
             ),
+            ("snd_mute", "snd_mute [0|1]", "query or toggle audio mute"),
+            (
+                "snd_restart",
+                "snd_restart",
+                "restart the audio device and flush active voices",
+            ),
+            (
+                "play",
+                "play <soundscript|wave>",
+                "play a sound once through the audio system",
+            ),
+            (
+                "voice",
+                "voice <name>",
+                "play a voice line (e.g. GMan_Exit01, GMan_02)",
+            ),
+            ("gman", "gman", "play the next shipped G-Man voice line"),
         ] {
             registry.register(name, usage, description);
         }
@@ -742,7 +759,12 @@ mod tests {
         assert_eq!(registry.complete("exp"), vec!["exposure".to_string()]);
         assert_eq!(
             registry.complete("s"),
-            vec!["sprites".to_string(), "status".to_string()]
+            vec![
+                "snd_mute".to_string(),
+                "snd_restart".to_string(),
+                "sprites".to_string(),
+                "status".to_string()
+            ]
         );
         assert!(registry.complete("zzz").is_empty());
         let help = registry.help_lines();
@@ -866,19 +888,27 @@ mod tests {
         }
         console.handle_key(ConsoleKey::Tab);
         assert_eq!(console.input(), "exposure 1.5");
-        // Ambiguous prefix: common prefix "sp" is already typed.
+        // Ambiguous prefix: common prefix "s" is already typed; cycle
+        // through every matching builtin in sorted order.
         let mut c2 = Console::default();
         c2.open();
         for ch in "s".chars() {
             c2.handle_key(ConsoleKey::Char(ch));
         }
         c2.handle_key(ConsoleKey::Tab);
+        assert_eq!(c2.input(), "snd_mute");
+        assert!(
+            c2.log_lines()
+                .any(|l| l.text == "matches: snd_mute snd_restart sprites status")
+        );
+        c2.handle_key(ConsoleKey::Tab);
+        assert_eq!(c2.input(), "snd_restart");
+        c2.handle_key(ConsoleKey::Tab);
         assert_eq!(c2.input(), "sprites");
-        assert!(c2.log_lines().any(|l| l.text == "matches: sprites status"));
         c2.handle_key(ConsoleKey::Tab);
         assert_eq!(c2.input(), "status");
         c2.handle_key(ConsoleKey::Tab);
-        assert_eq!(c2.input(), "sprites");
+        assert_eq!(c2.input(), "snd_mute");
         // Common-prefix extension: "light" -> matches lighting_mode only? add
         // a synthetic registry with a shared prefix.
         let mut registry = CommandRegistry::new();

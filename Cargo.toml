@@ -18,6 +18,7 @@ members = [
     "crates/engine-assets",
     "crates/engine-player",
     "crates/engine-combat",
+    "crates/engine-audio",
     "crates/engine-ui",
     "crates/app",
     "xtask",
@@ -46,6 +47,7 @@ engine-particles = { path = "crates/engine-particles" }
 engine-assets = { path = "crates/engine-assets" }
 engine-player = { path = "crates/engine-player" }
 engine-combat = { path = "crates/engine-combat" }
+engine-audio = { path = "crates/engine-audio" }
 engine-ui = { path = "crates/engine-ui" }
 engine-render = { path = "crates/engine-render" }
 
