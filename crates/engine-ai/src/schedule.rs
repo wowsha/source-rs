@@ -17,6 +17,7 @@ pub enum ScheduleId {
     MeleeAttack1,
     ShootEnemy,
     Investigate,
+    FollowPlayer,
 }
 
 impl ScheduleId {
@@ -29,6 +30,7 @@ impl ScheduleId {
             Self::MeleeAttack1 => "SCHED_MELEE_ATTACK1",
             Self::ShootEnemy => "SCHED_RANGE_ATTACK1",
             Self::Investigate => "SCHED_INVESTIGATE",
+            Self::FollowPlayer => "SCHED_FOLLOW",
         }
     }
 }
@@ -51,6 +53,7 @@ pub enum TaskId {
     AnnounceAttack,
     MeleeAttack1,
     ShootEnemy,
+    FollowPlayer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -162,6 +165,14 @@ const TASKS_SHOOT: &[TaskDef] = &[
     t(TaskId::Wait, TaskParam::Float(0.3)),
 ];
 
+const TASKS_FOLLOW: &[TaskDef] = &[
+    t(
+        TaskId::SetFailSchedule,
+        TaskParam::Schedule(ScheduleId::FollowPlayer),
+    ),
+    t(TaskId::FollowPlayer, TaskParam::None),
+];
+
 const TASKS_INVESTIGATE: &[TaskDef] = &[
     t(TaskId::StopMoving, TaskParam::None),
     t(TaskId::SetActivity, TaskParam::Activity(NpcActivity::Walk)),
@@ -228,6 +239,19 @@ static SCHED_INVESTIGATE: ScheduleDef = ScheduleDef {
     interrupts: mask(&[COND_NEW_ENEMY, COND_HEAVY_DAMAGE, COND_LIGHT_DAMAGE]),
 };
 
+static SCHED_FOLLOW: ScheduleDef = ScheduleDef {
+    id: ScheduleId::FollowPlayer,
+    name: "SCHED_FOLLOW",
+    tasks: TASKS_FOLLOW,
+    interrupts: mask(&[
+        COND_NEW_ENEMY,
+        COND_LIGHT_DAMAGE,
+        COND_HEAVY_DAMAGE,
+        COND_ENEMY_DEAD,
+        COND_LOST_ENEMY,
+    ]),
+};
+
 pub fn schedule_def(id: ScheduleId) -> &'static ScheduleDef {
     match id {
         ScheduleId::IdleStand => &SCHED_IDLE,
@@ -237,6 +261,7 @@ pub fn schedule_def(id: ScheduleId) -> &'static ScheduleDef {
         ScheduleId::MeleeAttack1 => &SCHED_MELEE,
         ScheduleId::ShootEnemy => &SCHED_SHOOT,
         ScheduleId::Investigate => &SCHED_INVESTIGATE,
+        ScheduleId::FollowPlayer => &SCHED_FOLLOW,
     }
 }
 
