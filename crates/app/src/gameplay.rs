@@ -1243,6 +1243,40 @@ impl Gameplay {
         self.physics.as_mut()
     }
 
+    /// Step the vehicle runtime with dynamic props/NPCs as obstacles and
+    /// route vehicle impacts through this gameplay's existing physics,
+    /// interact and NPC state. Kept in `gameplay` so the physics / NPC /
+    /// interact borrows stay disjoint.
+    pub fn step_vehicles_fixed(
+        &mut self,
+        vehicles: &mut crate::vehicle::VehicleRuntime,
+        dt: f32,
+        active_input: engine_vehicle::VehicleInput,
+        collision: &CollisionWorld,
+        player: &mut engine_player::PlayerController,
+    ) -> Vec<engine_vehicle::VehicleEvent> {
+        let Gameplay {
+            physics,
+            npc_world,
+            interact,
+            ..
+        } = self;
+        let mut fallback_interact = engine_interact::InteractWorld::default();
+        let interact_world = match interact.as_mut() {
+            Some(runtime) => runtime.world_mut(),
+            None => &mut fallback_interact,
+        };
+        vehicles.step_fixed_with_physics(
+            dt,
+            active_input,
+            collision,
+            player,
+            physics.as_mut(),
+            npc_world,
+            interact_world,
+        )
+    }
+
     /// View forward used by the gravity-gun hold controller (set by the app
     /// every frame; headless callers should set it before stepping).
     pub fn set_view_forward(&mut self, forward: Vec3) {
@@ -1691,56 +1725,13 @@ impl Gameplay {
                     damage,
                     source,
                 } => {
-                    // Ragdolls + props get radial physics impulses from the
-                    // full physics world.
-                    if let Some(physics) = self.physics.as_mut() {
-                        physics.apply_explosion(position, radius, physics::EXPLOSION_STRENGTH);
-                    }
-                    // NPCs in the blast radius take radial damage too.
-                    let victims: Vec<(EntityId, Vec3)> = self
-                        .npc_world
-                        .npcs()
-                        .iter()
-                        .filter(|npc| npc.alive)
-                        .filter_map(|npc| {
-                            let center = npc.position + Vec3::Z * 36.0;
-                            let dist = (center - position).length();
-                            (dist < radius).then_some((npc.id, center - position))
-                        })
-                        .collect();
-                    for (victim, delta) in victims {
-                        let dist = delta.length();
-                        let falloff = (1.0 - dist / radius).clamp(0.0, 1.0);
-                        let amount = damage * falloff.max(0.25);
-                        let dir = delta.normalize_or_zero();
-                        let info = DamageInfo {
-                            amount,
-                            attacker: Some(engine_ai::PLAYER_ID),
-                            attacker_position: Some(position),
-                            damage_type: 0,
-                            direction: dir,
-                        };
-                        let _ = self.npc_world.damage_npc(victim, &info);
-                    }
-                    let center = player.position + Vec3::Z * 36.0;
-                    let distance = (center - position).length();
-                    if distance < radius {
-                        let falloff = (1.0 - distance / radius).clamp(0.0, 1.0);
-                        let amount = damage * falloff.max(0.25);
-                        self.apply_player_damage(amount);
-                        eprintln!(
-                            "[gameplay] explosion at ({:.1},{:.1},{:.1}) hits player for {:.1} (source #{}) -> health {:.1}",
-                            position.x,
-                            position.y,
-                            position.z,
-                            amount,
-                            source.0,
-                            self.player_health
-                        );
-                        self.push_event(GameplayEvent::Interact {
-                            text: format!("explosion hit for {amount:.0}"),
-                        });
-                    }
+                    self.apply_radial_explosion(
+                        position,
+                        radius,
+                        damage,
+                        player.position,
+                        source.0,
+                    );
                 }
                 other @ (InteractEvent::PickupRequest { .. }
                 | InteractEvent::StationPulse { .. }
@@ -1754,6 +1745,84 @@ impl Gameplay {
                     self.app_interact_events.push(other);
                 }
             }
+        }
+    }
+
+    /// Apply a vehicle destruction blast through the same radial physics /
+    /// NPC / player damage path as interactable explosions.
+    pub fn apply_vehicle_explosion(
+        &mut self,
+        position: Vec3,
+        radius: f32,
+        damage: f32,
+        player_position: Vec3,
+    ) {
+        self.apply_radial_explosion(position, radius, damage, player_position, 0);
+        self.push_event(GameplayEvent::Interact {
+            text: "vehicle exploded".to_string(),
+        });
+    }
+
+    fn apply_radial_explosion(
+        &mut self,
+        position: Vec3,
+        radius: f32,
+        damage: f32,
+        player_position: Vec3,
+        source: u32,
+    ) {
+        if !position.is_finite()
+            || !radius.is_finite()
+            || radius <= 0.0
+            || !damage.is_finite()
+            || damage <= 0.0
+        {
+            return;
+        }
+        // Ragdolls + props get radial physics impulses from the full physics
+        // world.
+        if let Some(physics) = self.physics.as_mut() {
+            physics.apply_explosion(position, radius, physics::EXPLOSION_STRENGTH);
+        }
+        // NPCs in the blast radius take radial damage too.
+        let victims: Vec<(EntityId, Vec3)> = self
+            .npc_world
+            .npcs()
+            .iter()
+            .filter(|npc| npc.alive)
+            .filter_map(|npc| {
+                let center = npc.position + Vec3::Z * 36.0;
+                let dist = (center - position).length();
+                (dist < radius).then_some((npc.id, center - position))
+            })
+            .collect();
+        for (victim, delta) in victims {
+            let dist = delta.length();
+            let falloff = (1.0 - dist / radius).clamp(0.0, 1.0);
+            let amount = damage * falloff.max(0.25);
+            let dir = delta.normalize_or_zero();
+            let info = DamageInfo {
+                amount,
+                attacker: Some(engine_ai::PLAYER_ID),
+                attacker_position: Some(position),
+                damage_type: 0,
+                direction: dir,
+            };
+            let _ = self.npc_world.damage_npc(victim, &info);
+        }
+        let center = player_position + Vec3::Z * 36.0;
+        let distance = (center - position).length();
+        if distance < radius {
+            let falloff = (1.0 - distance / radius).clamp(0.0, 1.0);
+            let amount = damage * falloff.max(0.25);
+            self.apply_player_damage(amount);
+            eprintln!(
+                "[gameplay] explosion at ({:.1},{:.1},{:.1}) hits player for {:.1} (source #{}) -> health {:.1}",
+                position.x, position.y, position.z, amount, source, self.player_health
+            );
+            self.push_event(GameplayEvent::Interact {
+                text: format!("explosion hit for {amount:.0}"),
+            });
         }
     }
 

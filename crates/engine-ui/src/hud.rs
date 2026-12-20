@@ -51,6 +51,14 @@ pub struct HudState {
     /// Persistent contextual prompt (e.g. vehicle enter/exit) shown above
     /// the toast line.
     pub prompt: Option<String>,
+    /// Vehicle health fraction (`0..=1`) drawn as a bottom-centre meter while
+    /// driving; `None` on foot / when no vehicle HUD is active.
+    pub vehicle_health: Option<f32>,
+    /// Vehicle boost fraction (`0..=1`) drawn above the health meter when the
+    /// vehicle has a boost meter; `None` otherwise.
+    pub vehicle_boost: Option<f32>,
+    /// Vehicle caption shown with the meters (e.g. `JEEP`).
+    pub vehicle_label: String,
     pub toast: Option<HudToast>,
     pub show_fps: bool,
     pub fps: f32,
@@ -74,9 +82,41 @@ impl HudState {
             objective: None,
             subtitle: None,
             prompt: None,
+            vehicle_health: None,
+            vehicle_boost: None,
+            vehicle_label: String::new(),
             toast: None,
             show_fps: false,
             fps: 0.0,
+        }
+    }
+
+    /// Set (or clear, when `label` is `None`/empty) the vehicle meter state.
+    /// Fractions are clamped to `0..=1`; non-finite values become `0`.
+    pub fn set_vehicle_meters(
+        &mut self,
+        label: Option<&str>,
+        health: Option<f32>,
+        boost: Option<f32>,
+    ) {
+        let clean = |value: f32| {
+            if value.is_finite() {
+                value.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        match label {
+            Some(label) if !label.is_empty() => {
+                self.vehicle_label = label.to_string();
+                self.vehicle_health = health.map(clean);
+                self.vehicle_boost = boost.map(clean);
+            }
+            _ => {
+                self.vehicle_label.clear();
+                self.vehicle_health = None;
+                self.vehicle_boost = None;
+            }
         }
     }
 
@@ -199,6 +239,70 @@ pub fn draw_hud(hud: &HudState, draw: &mut DrawList, width: u32, height: u32) {
             shadow_off,
             shadow,
         );
+    }
+
+    // Vehicle health/boost meters above the bottom-centre while driving.
+    if hud.vehicle_health.is_some() || hud.vehicle_boost.is_some() {
+        let bar_w = 210.0 * s;
+        let bar_h = 10.0 * s;
+        let row_h = text_h + 2.0 * s + bar_h;
+        let row_gap = 6.0 * s;
+        let x = (w - bar_w) * 0.5;
+        let label = if hud.vehicle_label.is_empty() {
+            "VEHICLE"
+        } else {
+            hud.vehicle_label.as_str()
+        };
+        let mut y = h - margin - row_h;
+        if let Some(health) = hud.vehicle_health {
+            let fraction = if health.is_finite() {
+                health.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let caption = format!("{label} HEALTH {:.0}%", fraction * 100.0);
+            draw.text_centered_shadowed(
+                w * 0.5,
+                y,
+                scale,
+                &caption,
+                theme::TEXT_DIM,
+                shadow_off,
+                shadow,
+            );
+            let bar = Rect::new(x, y + text_h + 2.0 * s, bar_w, bar_h);
+            draw.rect(bar, theme::PANEL_SOFT);
+            draw.rect(
+                Rect::new(bar.x, bar.y, bar.w * fraction, bar.h),
+                theme::HEALTH,
+            );
+            draw.rect_outline(bar, s.max(1.0), theme::TEXT_FAINT);
+            y -= row_h + row_gap;
+        }
+        if let Some(boost) = hud.vehicle_boost {
+            let fraction = if boost.is_finite() {
+                boost.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let caption = format!("{label} BOOST {:.0}%", fraction * 100.0);
+            draw.text_centered_shadowed(
+                w * 0.5,
+                y,
+                scale,
+                &caption,
+                theme::TEXT_DIM,
+                shadow_off,
+                shadow,
+            );
+            let bar = Rect::new(x, y + text_h + 2.0 * s, bar_w, bar_h);
+            draw.rect(bar, theme::PANEL_SOFT);
+            draw.rect(
+                Rect::new(bar.x, bar.y, bar.w * fraction, bar.h),
+                theme::ACCENT,
+            );
+            draw.rect_outline(bar, s.max(1.0), theme::ACCENT_DIM);
+        }
     }
 
     // Objective / story message at the top-left over a soft panel.
@@ -349,6 +453,17 @@ mod tests {
         // Already-prefixed messages are not double-prefixed.
         hud.notify("+ health");
         assert_eq!(hud.toast.as_ref().unwrap().text, "+ health");
+        // Vehicle meter state clamps fractions and clears cleanly.
+        hud.set_vehicle_meters(Some("JEEP"), Some(1.4), Some(-0.2));
+        assert_eq!(hud.vehicle_label, "JEEP");
+        assert_eq!(hud.vehicle_health, Some(1.0));
+        assert_eq!(hud.vehicle_boost, Some(0.0));
+        hud.set_vehicle_meters(Some("JEEP"), Some(f32::NAN), None);
+        assert_eq!(hud.vehicle_health, Some(0.0));
+        assert_eq!(hud.vehicle_boost, None);
+        hud.set_vehicle_meters(None, None, None);
+        assert!(hud.vehicle_health.is_none() && hud.vehicle_boost.is_none());
+        assert!(hud.vehicle_label.is_empty());
     }
 
     #[test]
@@ -375,6 +490,19 @@ mod tests {
             hud2.objective = Some("Objective text".to_string());
             draw_hud(&hud2, &mut only_panel, w, h);
             assert!(only_panel.vertex_count() >= 6);
+            // Vehicle health/boost meters add drawing without panicking.
+            let mut base = DrawList::new();
+            let mut plain = HudState::new();
+            plain.crosshair = false;
+            draw_hud(&plain, &mut base, w, h);
+            let mut with_vehicle = DrawList::new();
+            let mut meters = plain.clone();
+            meters.set_vehicle_meters(Some("JEEP"), Some(0.75), Some(0.5));
+            draw_hud(&meters, &mut with_vehicle, w, h);
+            assert!(
+                with_vehicle.vertex_count() > base.vertex_count(),
+                "vehicle meters should add HUD geometry"
+            );
         }
     }
 }
