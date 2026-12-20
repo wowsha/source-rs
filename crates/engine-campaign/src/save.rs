@@ -4,6 +4,8 @@
 
 use std::path::Path;
 
+use crate::chapter::Campaign;
+
 /// Serializable campaign progress.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CampaignProgress {
@@ -139,6 +141,47 @@ impl CampaignProgress {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read campaign save {}: {e}", path.display()))?;
         Self::from_json(&text)
+    }
+
+    /// Reconcile a loaded save with `campaign`'s canonical table: normalize
+    /// the map name (case / `.bsp`), derive chapter id/index from the map,
+    /// drop non-campaign entries from `visited`, ensure the current map is
+    /// the last visited entry, and mark the credits map complete.
+    ///
+    /// Returns `None` when `self.map` is not part of `campaign`.
+    pub fn normalized(&self, campaign: &Campaign) -> Option<Self> {
+        let map = campaign.canonical_map_name(&self.map)?.to_string();
+        let chapter = campaign.chapter_for_map(&map)?;
+        let chapter_index = campaign.chapter_index_for_map(&map).unwrap_or(0);
+        let mut visited = Vec::with_capacity(self.visited.len() + 1);
+        for entry in &self.visited {
+            if let Some(canonical) = campaign.canonical_map_name(entry) {
+                visited.push(canonical.to_string());
+            }
+        }
+        if visited
+            .last()
+            .is_none_or(|last| !last.eq_ignore_ascii_case(&map))
+        {
+            visited.push(map.clone());
+        }
+        Some(Self {
+            chapter_id: chapter.id.clone(),
+            chapter_index,
+            map: map.clone(),
+            completed: self.completed || campaign.is_credits(&map),
+            visited,
+        })
+    }
+
+    /// Normalize in place; returns false when the save map is not in the
+    /// campaign (leave the original value untouched in that case).
+    pub fn normalize(&mut self, campaign: &Campaign) -> bool {
+        let Some(normalized) = self.normalized(campaign) else {
+            return false;
+        };
+        *self = normalized;
+        true
     }
 }
 
@@ -393,6 +436,64 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(CampaignProgress::from_json(&odd.to_json()).unwrap(), odd);
+    }
+
+    #[test]
+    fn progress_normalizes_against_campaign_table() {
+        let campaign = crate::chapter::fallback_campaign();
+        let stale = CampaignProgress {
+            chapter_id: "1".into(),
+            chapter_index: 0,
+            map: "D1_TRAINSTATION_05.BSP".into(),
+            completed: false,
+            visited: vec![
+                "d1_trainstation_01".into(),
+                "not_a_map".into(),
+                "D1_TRAINSTATION_05.bsp".into(),
+            ],
+        };
+        let normalized = stale.normalized(&campaign).expect("normalized save");
+        assert_eq!(normalized.map, "d1_trainstation_05");
+        assert_eq!(normalized.chapter_id, "2");
+        assert_eq!(normalized.chapter_index, 1);
+        assert_eq!(
+            normalized.visited,
+            vec!["d1_trainstation_01", "d1_trainstation_05"]
+        );
+        assert!(!normalized.completed);
+
+        // Missing current map in visited is appended as the latest map.
+        let mut missing_visited = CampaignProgress {
+            map: "d1_town_02".into(),
+            visited: vec!["d1_trainstation_01".into()],
+            ..Default::default()
+        };
+        assert!(missing_visited.normalize(&campaign));
+        assert_eq!(
+            missing_visited.visited,
+            vec!["d1_trainstation_01", "d1_town_02"]
+        );
+        assert_eq!(missing_visited.chapter_id, "6");
+
+        // Credits saves are always complete.
+        let credits = CampaignProgress {
+            map: "CREDITS.bsp".into(),
+            completed: false,
+            ..Default::default()
+        };
+        let credits = credits.normalized(&campaign).expect("credits");
+        assert!(credits.completed);
+        assert_eq!(credits.chapter_id, "14");
+
+        // Off-campaign maps reject normalization and leave the value alone.
+        let mut off = CampaignProgress {
+            map: "background01".into(),
+            chapter_id: "4".into(),
+            ..Default::default()
+        };
+        let before = off.clone();
+        assert!(!off.normalize(&campaign));
+        assert_eq!(off, before);
     }
 
     #[test]

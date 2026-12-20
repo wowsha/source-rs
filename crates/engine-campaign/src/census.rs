@@ -14,6 +14,8 @@ use engine_entities::{EntitySystem, is_registered_class};
 pub enum ClassHandling {
     /// Runtime state machine in `engine-entities` (`REGISTERED_CLASSES`).
     RegisteredRuntime,
+    /// Story/map-logic state machine in `engine-story` (`STORY_CLASSES`).
+    StoryRuntime,
     /// NPC AI class spawned by `engine-ai`.
     NpcAi,
     /// Interactable physics prop / breakable / pickup / station.
@@ -39,6 +41,7 @@ impl ClassHandling {
     pub fn label(self) -> &'static str {
         match self {
             ClassHandling::RegisteredRuntime => "registered",
+            ClassHandling::StoryRuntime => "story",
             ClassHandling::NpcAi => "npc",
             ClassHandling::Interact => "interact",
             ClassHandling::PropDynamic => "prop_dynamic",
@@ -81,6 +84,16 @@ const NPC_AI_CLASSES: &[&str] = &[
     "npc_headcrab_poison",
     "npc_antlion",
     "npc_antlion_worker",
+    "npc_metropolice",
+    "npc_citizen",
+    "npc_vortigaunt",
+    "npc_vortigaunt_slave",
+    "npc_turret_floor",
+    "npc_manhack",
+    "npc_fastzombie",
+    "npc_poisonzombie",
+    "npc_zombie_torso",
+    "npc_rollermine",
 ];
 
 const PROP_DYNAMIC_CLASSES: &[&str] = &[
@@ -101,24 +114,42 @@ const INTERACT_CLASSES: &[&str] = &[
     "item_battery",
     "item_suit",
     "item_ammo_pistol",
+    "item_ammo_pistol_large",
+    "item_box_srounds",
     "item_ammo_smg1",
+    "item_ammo_smg1_large",
+    "item_box_mrounds",
     "item_ammo_shotgun",
     "item_box_buckshot",
     "item_ammo_smg1_grenade",
     "item_ammo_ar2",
+    "item_ammo_ar2_large",
     "item_ammo_ar2_altfire",
+    "item_ar2_grenade",
     "item_ammo_crossbow",
     "item_ammo_357",
+    "item_ammo_357_large",
+    "item_box_lrounds",
+    "item_rpg_round",
+    "item_ammo_rocket",
+    "item_ammo_grenade",
     "item_dynamic_resupply",
     "weapon_crowbar",
     "weapon_pistol",
+    "weapon_357",
     "weapon_smg1",
+    "weapon_ar2",
     "weapon_shotgun",
+    "weapon_crossbow",
+    "weapon_rpg",
+    "weapon_frag",
+    "weapon_physcannon",
     "item_healthcharger",
     "item_suitcharger",
     "item_ammo_crate",
     "func_healthcharger",
     "func_recharge",
+    "item_recharge",
 ];
 
 const WORLD_BAKED_CLASSES: &[&str] = &[
@@ -140,6 +171,7 @@ const WORLD_BAKED_CLASSES: &[&str] = &[
     "env_cubemap",
     "info_overlay",
     "info_overlay_accessor",
+    "trigger_transition",
 ];
 
 const FX_CLASSES: &[&str] = &[
@@ -212,8 +244,14 @@ const INERT_MARKER_CLASSES: &[&str] = &[
 const SUPPORTED_WEAPON_CLASSES: &[&str] = &[
     "weapon_crowbar",
     "weapon_pistol",
+    "weapon_357",
     "weapon_smg1",
+    "weapon_ar2",
     "weapon_shotgun",
+    "weapon_crossbow",
+    "weapon_rpg",
+    "weapon_frag",
+    "weapon_physcannon",
 ];
 
 const STATION_AND_PICKUP_CLASSES: &[&str] = &[
@@ -222,24 +260,42 @@ const STATION_AND_PICKUP_CLASSES: &[&str] = &[
     "item_battery",
     "item_suit",
     "item_ammo_pistol",
+    "item_ammo_pistol_large",
+    "item_box_srounds",
     "item_ammo_smg1",
+    "item_ammo_smg1_large",
+    "item_box_mrounds",
     "item_ammo_shotgun",
     "item_box_buckshot",
     "item_ammo_smg1_grenade",
     "item_ammo_ar2",
+    "item_ammo_ar2_large",
     "item_ammo_ar2_altfire",
+    "item_ar2_grenade",
     "item_ammo_crossbow",
     "item_ammo_357",
+    "item_ammo_357_large",
+    "item_box_lrounds",
+    "item_rpg_round",
+    "item_ammo_rocket",
+    "item_ammo_grenade",
     "item_dynamic_resupply",
     "weapon_crowbar",
     "weapon_pistol",
+    "weapon_357",
     "weapon_smg1",
+    "weapon_ar2",
     "weapon_shotgun",
+    "weapon_crossbow",
+    "weapon_rpg",
+    "weapon_frag",
+    "weapon_physcannon",
     "item_healthcharger",
     "item_suitcharger",
     "item_ammo_crate",
     "func_healthcharger",
     "func_recharge",
+    "item_recharge",
 ];
 
 /// Classify one entity classname. Comparison is case-insensitive.
@@ -247,6 +303,9 @@ pub fn classify_class(classname: &str) -> ClassHandling {
     let lower = classname.trim().to_ascii_lowercase();
     if is_registered_class(&lower) {
         return ClassHandling::RegisteredRuntime;
+    }
+    if engine_story::is_story_class(&lower) {
+        return ClassHandling::StoryRuntime;
     }
     if NPC_AI_CLASSES.contains(&lower.as_str()) {
         return ClassHandling::NpcAi;
@@ -280,6 +339,7 @@ pub fn classify_class(classname: &str) -> ClassHandling {
 pub fn handled_classes() -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
     out.extend(engine_entities::REGISTERED_CLASSES.iter().copied());
+    out.extend(engine_story::STORY_CLASSES.iter().copied());
     out.extend(NPC_AI_CLASSES.iter().copied());
     out.extend(PROP_DYNAMIC_CLASSES.iter().copied());
     out.extend(INTERACT_CLASSES.iter().copied());
@@ -302,6 +362,8 @@ pub struct EntityCensus {
     pub class_handling: BTreeMap<String, ClassHandling>,
     /// Classes implemented by `engine-entities` runtime.
     pub registered_runtime: BTreeMap<String, usize>,
+    /// Classes implemented by `engine-story` runtime.
+    pub story_runtime: BTreeMap<String, usize>,
     /// Entities whose class is handled by some system.
     pub handled_entities: usize,
     /// Unhandled non-NPC classes with counts.
@@ -356,6 +418,9 @@ impl EntityCensus {
         }
         if handling == ClassHandling::RegisteredRuntime {
             *self.registered_runtime.entry(class.clone()).or_insert(0) += 1;
+        }
+        if handling == ClassHandling::StoryRuntime {
+            *self.story_runtime.entry(class.clone()).or_insert(0) += 1;
         }
         if class.starts_with("npc_") {
             *self.npc_classes.entry(class.clone()).or_insert(0) += 1;
@@ -412,10 +477,19 @@ mod tests {
             classify_class("TRIGGER_CHANGELEVEL"),
             ClassHandling::RegisteredRuntime
         );
+        assert_eq!(classify_class("logic_branch"), ClassHandling::StoryRuntime);
+        assert_eq!(classify_class("env_fade"), ClassHandling::StoryRuntime);
+        assert_eq!(classify_class("env_credits"), ClassHandling::StoryRuntime);
+        assert_eq!(classify_class("game_end"), ClassHandling::StoryRuntime);
         assert_eq!(classify_class("npc_zombie"), ClassHandling::NpcAi);
         assert_eq!(classify_class("npc_headcrab_black"), ClassHandling::NpcAi);
+        assert_eq!(classify_class("npc_metropolice"), ClassHandling::NpcAi);
+        assert_eq!(classify_class("npc_rollermine"), ClassHandling::NpcAi);
         assert_eq!(classify_class("npc_strider"), ClassHandling::UnsupportedNpc);
         assert_eq!(classify_class("prop_physics"), ClassHandling::Interact);
+        assert_eq!(classify_class("weapon_ar2"), ClassHandling::Interact);
+        assert_eq!(classify_class("weapon_physcannon"), ClassHandling::Interact);
+        assert_eq!(classify_class("item_box_lrounds"), ClassHandling::Interact);
         assert_eq!(classify_class("prop_dynamic"), ClassHandling::PropDynamic);
         assert_eq!(
             classify_class("prop_dynamic_override"),
@@ -429,13 +503,17 @@ mod tests {
             classify_class("func_tracktrain"),
             ClassHandling::Unsupported
         );
-        assert_eq!(classify_class("weapon_ar2"), ClassHandling::Unsupported);
+        assert_eq!(
+            classify_class("weapon_citizensuitcase"),
+            ClassHandling::Unsupported
+        );
         assert_eq!(
             canonical_class_alias("prop_dynamic_override"),
             "prop_dynamic"
         );
         assert_eq!(canonical_class_alias("infodecal"), "infodecal");
         assert!(handled_classes().contains(&"prop_dynamic"));
+        assert!(handled_classes().contains(&"env_credits"));
     }
 
     #[test]
@@ -451,24 +529,34 @@ mod tests {
             { "classname" "npc_zombie" }
             { "classname" "npc_strider" }
             { "classname" "weapon_ar2" }
+            { "classname" "weapon_citizensuitcase" }
             { "classname" "weapon_pistol" }
             { "classname" "func_tracktrain" }
             { "classname" "env_credits" }
+            { "classname" "logic_branch" }
             "#,
         )
         .expect("entities");
         let census = census_entities(&system);
-        assert_eq!(census.total_entities, 12);
+        assert_eq!(census.total_entities, 14);
         assert_eq!(census.registered_runtime.get("logic_relay"), Some(&1));
-        assert_eq!(census.handled_entities, 9);
+        assert_eq!(census.story_runtime.get("env_credits"), Some(&1));
+        assert_eq!(census.story_runtime.get("logic_branch"), Some(&1));
+        assert_eq!(census.handled_entities, 11);
         assert_eq!(census.unsupported_entities, 3);
         assert_eq!(census.unsupported.get("func_tracktrain"), Some(&1));
-        assert_eq!(census.unsupported.get("weapon_ar2"), Some(&1));
+        assert_eq!(census.unsupported.get("weapon_citizensuitcase"), Some(&1));
         assert_eq!(census.unsupported_npcs.get("npc_strider"), Some(&1));
         assert_eq!(census.supported_npcs, 1);
         assert_eq!(census.weapons.get("weapon_ar2"), Some(&1));
-        assert_eq!(census.unsupported_weapons.get("weapon_ar2"), Some(&1));
+        assert_eq!(census.weapons.get("weapon_citizensuitcase"), Some(&1));
+        assert_eq!(
+            census.unsupported_weapons.get("weapon_citizensuitcase"),
+            Some(&1)
+        );
+        assert!(!census.unsupported_weapons.contains_key("weapon_ar2"));
         assert_eq!(census.pickups.get("weapon_pistol"), Some(&1));
+        assert_eq!(census.pickups.get("weapon_ar2"), Some(&1));
         assert_eq!(census.changelevels, 1);
         assert_eq!(census.env_credits, 1);
         assert_eq!(census.prop_dynamic, 1);

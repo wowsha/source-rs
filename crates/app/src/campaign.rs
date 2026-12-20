@@ -240,10 +240,7 @@ impl CampaignState {
 
     pub fn load_progress(&self) -> Option<CampaignProgress> {
         let progress = CampaignProgress::load_from_path(&self.save_path).ok()?;
-        if !self.campaign.is_campaign_map(&progress.map) {
-            return None;
-        }
-        Some(progress)
+        progress.normalized(&self.campaign)
     }
 
     pub fn has_save(&self) -> bool {
@@ -293,17 +290,17 @@ impl CampaignState {
 
     /// Build the title card for a map/chapter.
     pub fn make_card(campaign: &Campaign, map_label: &str, chapter_index: usize) -> ChapterCard {
-        let lower = map_label.to_ascii_lowercase();
-        if campaign.is_credits(&lower) {
+        let map_name = campaign.canonical_map_name(map_label).unwrap_or(map_label);
+        if campaign.is_credits(map_name) {
             return ChapterCard::new("THE END", "CREDITS", "HALF-LIFE 2");
         }
         match campaign.chapter_by_ordinal(chapter_index + 1) {
             Some(chapter) => ChapterCard::new(
                 format!("CHAPTER {}", chapter.id.to_ascii_uppercase()),
                 chapter.title.clone(),
-                map_label.to_string(),
+                map_name.to_string(),
             ),
-            None => ChapterCard::new("HALF-LIFE 2", map_label.to_string(), String::new()),
+            None => ChapterCard::new("HALF-LIFE 2", map_name.to_string(), String::new()),
         }
     }
 
@@ -311,6 +308,11 @@ impl CampaignState {
     /// starts a new session (new game/continue/chapter select); otherwise an
     /// already-active campaign tracks change-level transitions.
     pub fn on_map_installed(&mut self, map_label: &str, flow: &MapFlow) {
+        let canonical_map = self
+            .campaign
+            .canonical_map_name(map_label)
+            .map(str::to_string);
+        let map_label = canonical_map.as_deref().unwrap_or(map_label);
         let pending = self.pending.take();
         let mut starting_session = false;
         let mut show_card = false;
@@ -387,8 +389,18 @@ impl CampaignState {
 /// True when an entity output event represents HL2's ending credits trigger
 /// (`env_credits.OnCreditsDone`).
 pub fn credits_done_event(caller_name: &str, output: &str) -> bool {
-    output.eq_ignore_ascii_case("OnCreditsDone")
+    output.trim().eq_ignore_ascii_case("OnCreditsDone")
         && caller_name.to_ascii_lowercase().contains("env_credits")
+}
+
+/// Target map to load when `env_credits.OnCreditsDone` fires in
+/// `current_map`. The credits map itself returns `None` so its own rollout
+/// completion returns to the menu instead of reloading credits.
+pub fn credits_rollout_target<'a>(campaign: &'a Campaign, current_map: &str) -> Option<&'a str> {
+    if current_map.trim().is_empty() || campaign.is_credits(current_map) {
+        return None;
+    }
+    campaign.credits_map()
 }
 
 /// Scan a gameplay event log for the ending credits trigger.
@@ -529,12 +541,22 @@ impl crate::App {
         let fired = self.gameplay.as_ref().is_some_and(credits_done_in_gameplay);
         if fired {
             self.campaign.credits_triggered = true;
-            if let Some(credits) = self.campaign.campaign.credits_map() {
+            if let Some(credits) =
+                credits_rollout_target(&self.campaign.campaign, &self.campaign.current_map)
+            {
                 let target = credits.to_string();
                 eprintln!("[campaign] env_credits OnCreditsDone -> {}", target);
                 self.ui
                     .log_info(format!("campaign complete: loading {target}"));
                 self.begin_changelevel(&target, "");
+            } else if !self
+                .campaign
+                .campaign
+                .is_credits(&self.campaign.current_map)
+            {
+                // Mods/campaigns without a credits map still complete.
+                self.campaign.completed = true;
+                let _ = self.campaign.save_progress();
             }
         }
     }
@@ -612,6 +634,36 @@ mod tests {
         assert!(entries.last().unwrap().contains("CREDITS"));
         let saved = menu_entries_for(&campaign, Some("CH 4 WATER HAZARD (d1_canals_06)"));
         assert_eq!(saved[1], "CONTINUE  CH 4 WATER HAZARD (d1_canals_06)");
+    }
+
+    #[test]
+    fn chapter_9a_card_and_progress_persist_chapter_id() {
+        let save = temp_save_path("9a");
+        let mut state = CampaignState::new(None, Some(&save));
+        state.pending = Some(PendingCampaignStart {
+            chapter_hint: Some(9),
+            show_card: true,
+            visited_seed: None,
+        });
+        state.on_map_installed("d2_prison_06", &MapFlow::default());
+        assert!(state.active);
+        assert_eq!(state.chapter_index, 9);
+        assert_eq!(state.current_map, "d2_prison_06");
+        let card = state.card.as_ref().expect("chapter 9a card");
+        assert_eq!(card.heading, "CHAPTER 9A");
+        assert_eq!(card.title, "ENTANGLEMENT");
+        assert_eq!(card.subtitle, "d2_prison_06");
+        let progress = state.load_progress().expect("saved progress");
+        assert_eq!(progress.chapter_id, "9a");
+        assert_eq!(progress.chapter_index, 9);
+        assert_eq!(progress.map, "d2_prison_06");
+        // Moving to the next map in chapter 9a keeps the chapter identity.
+        state.card = None;
+        state.on_map_installed("d2_prison_07", &MapFlow::default());
+        assert_eq!(state.chapter_index, 9);
+        assert_eq!(state.progress().chapter_id, "9a");
+        assert!(state.card.is_none());
+        let _ = std::fs::remove_dir_all(save.parent().unwrap());
     }
 
     #[test]
@@ -755,11 +807,59 @@ mod tests {
     }
 
     #[test]
+    fn saved_progress_is_normalized_on_load_and_map_labels() {
+        let save = temp_save_path("normalize");
+        std::fs::create_dir_all(save.parent().unwrap()).expect("save dir");
+        std::fs::write(
+            &save,
+            r#"{"version":1,"chapter_id":"1","chapter_index":0,"map":"D1_TRAINSTATION_05.BSP","completed":false,"visited":["d1_trainstation_01","bogus_map"]}"#,
+        )
+        .expect("write save");
+        let state = CampaignState::new(None, Some(&save));
+        let progress = state.load_progress().expect("normalized save");
+        assert_eq!(progress.map, "d1_trainstation_05");
+        assert_eq!(progress.chapter_id, "2");
+        assert_eq!(progress.chapter_index, 1);
+        assert_eq!(
+            progress.visited,
+            vec!["d1_trainstation_01", "d1_trainstation_05"]
+        );
+        assert!(state.save_summary().unwrap().contains("CH 2"));
+
+        // Map labels with case/suffix are canonicalized into card/state/save.
+        let mut state = CampaignState::new(None, Some(&save));
+        state.pending = Some(PendingCampaignStart {
+            chapter_hint: None,
+            show_card: true,
+            visited_seed: None,
+        });
+        state.on_map_installed("D1_TRAINSTATION_05.BSP", &MapFlow::default());
+        assert_eq!(state.current_map, "d1_trainstation_05");
+        assert_eq!(state.chapter_index, 1);
+        let card = state.card.as_ref().expect("card");
+        assert_eq!(card.subtitle, "d1_trainstation_05");
+        assert_eq!(card.heading, "CHAPTER 2");
+        let _ = std::fs::remove_dir_all(save.parent().unwrap());
+    }
+
+    #[test]
     fn credits_done_event_matching() {
         assert!(credits_done_event("credits[env_credits]", "OnCreditsDone"));
         assert!(credits_done_event("env_credits", "oncreditsdone"));
+        assert!(credits_done_event(
+            "credits[env_credits]",
+            " OnCreditsDone "
+        ));
         assert!(!credits_done_event("credits[env_credits]", "OnTrigger"));
         assert!(!credits_done_event("relay[logic_relay]", "OnCreditsDone"));
+        let campaign = fallback_campaign();
+        assert_eq!(
+            credits_rollout_target(&campaign, "d3_breen_01"),
+            Some("credits")
+        );
+        assert_eq!(credits_rollout_target(&campaign, "credits"), None);
+        assert_eq!(credits_rollout_target(&campaign, "CREDITS.BSP"), None);
+        assert_eq!(credits_rollout_target(&campaign, ""), None);
         // Keep GameplayEvent import used in this module for the scan helper.
         let _ = GameplayEvent::ChangeLevel {
             map: "credits".into(),

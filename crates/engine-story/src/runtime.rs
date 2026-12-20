@@ -14,6 +14,8 @@
 //!   `logic_measure_movement`, `logic_proximity`, `math_remap`,
 //!   `logic_playmovie`, `point_template`, `env_entity_maker`,
 //!   `point_clientcommand`, `point_servercommand`, `game_end`
+//! * campaign: `env_credits` (`RollCredits`/`RollOutroCredits` roll timer
+//!   -> `OnCreditsDone`)
 //! * triggers: `trigger_look`, `trigger_gravity`, `trigger_physics_trap`,
 //!   `trigger_remove`, `trigger_teleport`, `trigger_auto`
 //! * brush state: `func_brush` (enable/disable/toggle events)
@@ -68,6 +70,7 @@ pub const STORY_CLASSES: &[&str] = &[
     "point_clientcommand",
     "point_servercommand",
     "game_end",
+    "env_credits",
     "trigger_look",
     "trigger_gravity",
     "trigger_physics_trap",
@@ -76,6 +79,11 @@ pub const STORY_CLASSES: &[&str] = &[
     "trigger_auto",
     "func_brush",
 ];
+
+/// Deterministic duration of an `env_credits` roll before `OnCreditsDone`
+/// fires (seconds). The shipped maps start the roll from a relay; the app
+/// transitions to the credits map on the output.
+pub const ENV_CREDITS_ROLL_SECS: f32 = 5.0;
 
 /// Whether `classname` is handled by [`StoryRuntime`].
 pub fn is_story_class(classname: &str) -> bool {
@@ -592,6 +600,15 @@ struct EntityMakerState {
     killed: bool,
 }
 
+#[derive(Debug, Clone)]
+struct EnvCreditsState {
+    rolling: bool,
+    elapsed: f32,
+    duration: f32,
+    fired: bool,
+    killed: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StoryTriggerKind {
     Look,
@@ -672,6 +689,7 @@ enum StoryState {
     ClientCommand,
     ServerCommand,
     GameEnd,
+    EnvCredits(EnvCreditsState),
     Trigger(StoryTriggerState),
     FuncBrush(FuncBrushState),
 }
@@ -2170,6 +2188,25 @@ impl StoryRuntime {
                     self.fire_output(entity, "OnEndGame", None, activator);
                 }
             }
+            StoryState::EnvCredits(credits) => match lower.as_str() {
+                "rollcredits" | "rolloutrocredits" => {
+                    if !credits.killed && !credits.rolling && !credits.fired {
+                        credits.rolling = true;
+                        credits.elapsed = 0.0;
+                        credits.duration = ENV_CREDITS_ROLL_SECS;
+                    }
+                }
+                "showlogo" | "hidelogo" => {}
+                "cancelcredits" | "cancel" => {
+                    credits.rolling = false;
+                    credits.elapsed = 0.0;
+                }
+                "kill" => {
+                    credits.killed = true;
+                    credits.rolling = false;
+                }
+                _ => {}
+            },
             StoryState::Trigger(trigger) => {
                 self.handle_trigger_input(entity, trigger, &lower, param_trim, activator, entities);
             }
@@ -2657,6 +2694,16 @@ impl StoryRuntime {
             StoryState::EnvShake(shake) => {
                 if shake.active {
                     shake.active = false;
+                }
+            }
+            StoryState::EnvCredits(credits) => {
+                if credits.rolling && !credits.killed && !credits.fired {
+                    credits.elapsed += dt;
+                    if credits.elapsed + 1e-6 >= credits.duration {
+                        credits.rolling = false;
+                        credits.fired = true;
+                        self.fire_output(entity, "OnCreditsDone", None, entity);
+                    }
                 }
             }
             StoryState::Trigger(trigger) => {
@@ -3350,6 +3397,13 @@ fn build_state(entity: &Entity) -> Option<StoryState> {
         "point_clientcommand" => StoryState::ClientCommand,
         "point_servercommand" => StoryState::ServerCommand,
         "game_end" => StoryState::GameEnd,
+        "env_credits" => StoryState::EnvCredits(EnvCreditsState {
+            rolling: false,
+            elapsed: 0.0,
+            duration: ENV_CREDITS_ROLL_SECS,
+            fired: false,
+            killed: false,
+        }),
         "func_brush" => {
             let solidity = entity.key_i64("Solidity").unwrap_or(0) as i32;
             StoryState::FuncBrush(FuncBrushState {
@@ -3443,6 +3497,7 @@ fn state_class_name(state: &StoryState) -> &'static str {
         StoryState::ClientCommand => "point_clientcommand",
         StoryState::ServerCommand => "point_servercommand",
         StoryState::GameEnd => "game_end",
+        StoryState::EnvCredits(_) => "env_credits",
         StoryState::Trigger(trigger) => match trigger.kind {
             StoryTriggerKind::Look => "trigger_look",
             StoryTriggerKind::Gravity => "trigger_gravity",

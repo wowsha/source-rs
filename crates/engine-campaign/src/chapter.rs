@@ -4,6 +4,17 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// Strip surrounding whitespace and a trailing `.bsp` suffix
+/// (case-insensitive) from a map name.
+pub fn strip_bsp_suffix(name: &str) -> &str {
+    let trimmed = name.trim();
+    if trimmed.len() >= 4 && trimmed.as_bytes()[trimmed.len() - 4..].eq_ignore_ascii_case(b".bsp") {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    }
+}
+
 /// Chapter ids in story order (HL2's `chapter9a` sits between 9 and 10).
 pub const CHAPTER_IDS: [&str; 15] = [
     "1", "2", "3", "4", "5", "6", "7", "8", "9", "9a", "10", "11", "12", "13", "14",
@@ -19,7 +30,7 @@ pub const FALLBACK_TITLES: [(&str, &str); 15] = [
     ("6", "\"WE DON'T GO TO RAVENHOLM...\""),
     ("7", "HIGHWAY 17"),
     ("8", "SANDTRAPS"),
-    ("9", "NOVA PROSPECT"),
+    ("9", "NOVA PROSPEKT"),
     ("9a", "ENTANGLEMENT"),
     ("10", "ANTICITIZEN ONE"),
     ("11", "\"FOLLOW FREEMAN!\""),
@@ -209,16 +220,29 @@ impl Campaign {
             .map(String::as_str)
     }
 
-    pub fn map_index(&self, map: &str) -> Option<usize> {
-        let want = map.trim().trim_end_matches(".bsp");
+    /// Resolve `map` (case-insensitive, optional `.bsp`) to the canonical
+    /// campaign map name stored in [`Self::map_order`].
+    pub fn canonical_map_name(&self, map: &str) -> Option<&str> {
+        let want = strip_bsp_suffix(map);
+        if want.is_empty() {
+            return None;
+        }
         self.map_order
             .iter()
-            .position(|m| m.eq_ignore_ascii_case(want))
+            .find(|m| m.eq_ignore_ascii_case(want))
+            .map(String::as_str)
+    }
+
+    pub fn map_index(&self, map: &str) -> Option<usize> {
+        let canonical = self.canonical_map_name(map)?;
+        self.map_order
+            .iter()
+            .position(|m| m.eq_ignore_ascii_case(canonical))
     }
 
     /// The chapter containing `map`, if any.
     pub fn chapter_index_for_map(&self, map: &str) -> Option<usize> {
-        let want = map.trim().trim_end_matches(".bsp");
+        let want = self.canonical_map_name(map)?;
         self.chapters
             .iter()
             .position(|c| c.maps.iter().any(|m| m.eq_ignore_ascii_case(want)))
@@ -272,7 +296,7 @@ impl Campaign {
 
     pub fn is_credits(&self, map: &str) -> bool {
         self.credits_map()
-            .is_some_and(|c| c.eq_ignore_ascii_case(map.trim().trim_end_matches(".bsp")))
+            .is_some_and(|c| c.eq_ignore_ascii_case(strip_bsp_suffix(map)))
     }
 
     pub fn is_campaign_map(&self, map: &str) -> bool {
@@ -362,16 +386,14 @@ pub fn parse_chapter_titles(text: &str) -> BTreeMap<String, String> {
 /// Parse a `cfg/chapter<id>.cfg` file: the first `map <name>` line.
 pub fn parse_chapter_cfg(text: &str) -> Option<String> {
     for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("//") {
+        let tokens = line_tokens(line);
+        let Some(cmd) = tokens.first() else {
             continue;
-        }
-        let mut parts = trimmed.split_whitespace();
-        let cmd = parts.next()?;
+        };
         if cmd.eq_ignore_ascii_case("map") {
-            let map = parts.next()?.trim();
+            let map = tokens.get(1).map(|m| strip_bsp_suffix(m)).unwrap_or("");
             if !map.is_empty() {
-                return Some(map.trim_end_matches(".bsp").to_string());
+                return Some(map.to_string());
             }
         }
     }
@@ -444,9 +466,21 @@ fn build_campaign(
     for id in &ids {
         let start = starts
             .get(id)
-            .filter(|m| map_order.iter().any(|c| c.eq_ignore_ascii_case(m)))
-            .cloned()
-            .or_else(|| fallback_starts.get(id).cloned())
+            .map(|m| strip_bsp_suffix(m))
+            .and_then(|m| {
+                map_order
+                    .iter()
+                    .find(|c| c.eq_ignore_ascii_case(m))
+                    .cloned()
+            })
+            .or_else(|| {
+                fallback_starts.get(id).and_then(|m| {
+                    map_order
+                        .iter()
+                        .find(|c| c.eq_ignore_ascii_case(m))
+                        .cloned()
+                })
+            })
             .unwrap_or_default();
         if !start.is_empty() {
             resolved_starts.push((id.clone(), start));
@@ -502,11 +536,12 @@ pub fn load_campaign(root: &Path) -> Campaign {
         .ok()
         .map(|t| parse_chapter_titles(&t))
         .unwrap_or_default();
-    if titles.is_empty() {
-        titles = std::fs::read_to_string(hl2.join("resource").join("gameui_english.txt"))
-            .ok()
-            .map(|t| parse_chapter_titles(&t))
-            .unwrap_or_default();
+    let ui_titles = std::fs::read_to_string(hl2.join("resource").join("gameui_english.txt"))
+        .ok()
+        .map(|t| parse_chapter_titles(&t))
+        .unwrap_or_default();
+    for (id, title) in ui_titles {
+        titles.entry(id).or_insert(title);
     }
     let mut starts = BTreeMap::new();
     for id in CHAPTER_IDS {
@@ -573,7 +608,9 @@ pub fn discover_shipped_maps(root: &Path) -> Vec<MapEntry> {
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if file_name.len() <= 4 || !file_name[file_name.len() - 4..].eq_ignore_ascii_case(".bsp") {
+        if file_name.len() <= 4
+            || !file_name.as_bytes()[file_name.len() - 4..].eq_ignore_ascii_case(b".bsp")
+        {
             continue;
         }
         let name = file_name[..file_name.len() - 4].to_string();
@@ -618,10 +655,7 @@ pub fn resolve_campaign_map(root: &Path, name: &str) -> Result<PathBuf, String> 
     if as_given.is_file() {
         return Ok(as_given.to_path_buf());
     }
-    let stem = name
-        .strip_suffix(".bsp")
-        .or_else(|| name.strip_suffix(".BSP"))
-        .unwrap_or(name);
+    let stem = strip_bsp_suffix(name);
     if stem.is_empty() {
         return Err(format!("map `{name}` is empty"));
     }
@@ -733,6 +767,34 @@ mod tests {
     }
 
     #[test]
+    fn story_chapter_table_matches_campaign_table() {
+        let campaign = fallback_campaign();
+        let normalize_title = |title: &str| title.trim_matches('"').to_ascii_lowercase();
+        for map in canonical_map_order() {
+            let expected = campaign.chapter_for_map(map).expect("campaign chapter");
+            let actual = engine_story::chapter_for_map(map);
+            if campaign.is_credits(map) {
+                assert!(actual.is_none(), "credits is handled separately");
+                continue;
+            }
+            let actual = actual.unwrap_or_else(|| panic!("story chapter missing for {map}"));
+            assert_eq!(actual.id, expected.id, "chapter id for {map}");
+            assert_eq!(
+                normalize_title(actual.title),
+                normalize_title(&expected.title),
+                "chapter title for {map}"
+            );
+        }
+        for chapter in &campaign.chapters {
+            let story = engine_story::chapter_by_id(&chapter.id)
+                .unwrap_or_else(|| panic!("story chapter {} missing", chapter.id));
+            let story_maps: Vec<&str> = story.maps.to_vec();
+            let campaign_maps: Vec<&str> = chapter.maps.iter().map(String::as_str).collect();
+            assert_eq!(story_maps, campaign_maps, "maps for chapter {}", chapter.id);
+        }
+    }
+
+    #[test]
     fn non_canonical_start_map_falls_back() {
         let mut titles = fallback_titles();
         titles.insert("3".to_string(), "CUSTOM".to_string());
@@ -753,7 +815,17 @@ mod tests {
         let Some(root) = testkit::require_hl2_dir() else {
             return;
         };
+        assert_eq!(strip_bsp_suffix(" D1_Test.BSP "), "D1_Test");
+        assert_eq!(strip_bsp_suffix("map"), "map");
+        assert_eq!(
+            parse_chapter_cfg("map \"d1_trainstation_01.BSP\"\n").as_deref(),
+            Some("d1_trainstation_01")
+        );
         let campaign = load_campaign(&root);
+        assert_eq!(
+            campaign.canonical_map_name("D1_TRAINSTATION_01.bsp"),
+            Some("d1_trainstation_01")
+        );
         assert_eq!(campaign.chapters.len(), 15);
         assert_eq!(campaign.chapters[0].title, "POINT INSERTION");
         assert_eq!(campaign.chapters[1].title, "\"A RED LETTER DAY\"");

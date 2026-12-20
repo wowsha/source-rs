@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 asset-bsp.workspace = true
 engine-entities.workspace = true
+engine-story.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

@@ -792,6 +792,7 @@ dependencies = [
  "asset-bsp",
  "asset-vpk",
  "engine-entities",
+ "engine-story",
  "testkit",
  "thiserror 2.0.21",
 ]
