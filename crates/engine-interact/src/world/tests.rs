@@ -910,3 +910,153 @@ fn wooden_breakable_brush_shatters_into_wood_gib_models() {
             .all(|d| d.model_path().is_some_and(|m| m.contains("wood_gib01")))
     );
 }
+
+#[test]
+fn breakable_brushes_track_models_material_debris_and_persist_after_steps() {
+    let mut entities = EntitySystem::from_entity_lump_text(
+        r#"
+        {
+            "classname" "func_breakable"
+            "targetname" "metal_brush"
+            "model" "*1"
+            "health" "5"
+            "material" "2"
+        }
+        {
+            "classname" "func_breakable"
+            "targetname" "concrete_brush"
+            "model" "*2"
+            "health" "5"
+            "material" "4"
+        }
+        {
+            "classname" "func_breakable_surf"
+            "targetname" "glass_brush"
+            "model" "*3"
+            "health" "5"
+            "material" "0"
+        }
+        "#,
+    )
+    .expect("entities");
+    let ids: Vec<EntityId> = entities.entities().iter().map(|entity| entity.id).collect();
+    for id in ids {
+        let entity = entities.entity_mut(id).expect("entity");
+        entity.model_bounds = Some((Vec3::new(-10.0, -50.0, 0.0), Vec3::new(10.0, 50.0, 100.0)));
+        entity.base_transform = glam::Mat4::IDENTITY;
+        entity.transform = glam::Mat4::IDENTITY;
+    }
+    let required = required_models(&entities);
+    assert!(required.contains(&DEBRIS_MODEL.to_string()));
+    for path in brush_debris_models(2) {
+        assert!(required.contains(&path.to_string()), "missing {path}");
+    }
+    for path in brush_debris_models(4) {
+        assert!(required.contains(&path.to_string()), "missing {path}");
+    }
+    assert!(brush_debris_models(2).contains(&"models/props_debris/metal_panelchunk01a.mdl"));
+    assert!(brush_debris_models(4).contains(&"models/props_debris/concrete_chunk01a.mdl"));
+
+    let bounds = lookup_for(&[]);
+    let mut interact = InteractWorld::new(&entities, &bounds);
+    assert_eq!(interact.breakables.len(), 3);
+    assert_eq!(
+        interact
+            .breakables
+            .iter()
+            .map(|brush| brush.model_index)
+            .collect::<Vec<_>>(),
+        vec![Some(1), Some(2), Some(3)]
+    );
+    let event_for = |target: TargetId| DamageEvent {
+        target,
+        attacker_weapon: WeaponId::Crowbar,
+        damage_type: DamageType::Club,
+        damage: 50.0,
+        position: Vec3::ZERO,
+        direction: Vec3::X,
+        normal: Vec3::NEG_X,
+        distance: 1.0,
+        secondary: false,
+        explosive: false,
+    };
+    for (index, material) in [2u8, 4, 0].into_iter().enumerate() {
+        let res = interact.apply_target_damage(&event_for(interact_target_id(
+            TargetCategory::BreakableBrush,
+            index,
+        )));
+        assert!(res.killed, "brush {index} breaks");
+        assert!(interact.breakables[index].broken);
+        assert_eq!(interact.breakables[index].material, material);
+    }
+    assert_eq!(interact.broken_brush_model_indices(), vec![1, 2, 3]);
+    assert_eq!(interact.broken_brush_models().len(), 3);
+    assert_eq!(interact.take_pending_brush_breaks(), vec![1, 2, 3]);
+    assert!(
+        interact.take_pending_brush_breaks().is_empty(),
+        "pending break queue drains once"
+    );
+
+    // Material-specific debris: metal and concrete use shipped chunk models,
+    // glass falls back to placeholder cubes without a model path.
+    let metal_debris: Vec<_> = interact
+        .debris
+        .iter()
+        .filter(|d| {
+            d.model_path()
+                .is_some_and(|m| m.contains("metal_panelchunk"))
+        })
+        .collect();
+    let concrete_debris: Vec<_> = interact
+        .debris
+        .iter()
+        .filter(|d| d.model_path().is_some_and(|m| m.contains("concrete_chunk")))
+        .collect();
+    let placeholders: Vec<_> = interact
+        .debris
+        .iter()
+        .filter(|d| d.model_path().is_none())
+        .collect();
+    assert_eq!(metal_debris.len(), 4);
+    assert_eq!(concrete_debris.len(), 4);
+    assert_eq!(placeholders.len(), 7);
+    assert!(metal_debris.iter().all(|d| d.material == 2));
+    assert!(concrete_debris.iter().all(|d| d.material == 4));
+    assert!(placeholders.iter().all(|d| d.material == 0));
+    assert!(
+        metal_debris
+            .iter()
+            .all(|d| brush_debris_models(2).contains(&d.model_path().unwrap())),
+        "metal debris uses the mapped shipped pool"
+    );
+    assert!(
+        concrete_debris
+            .iter()
+            .all(|d| brush_debris_models(4).contains(&d.model_path().unwrap())),
+        "concrete debris uses the mapped shipped pool"
+    );
+    assert_eq!(interact.debris.len(), 15);
+
+    // Broken state, model set and debris persist across simulation steps;
+    // re-damaging a broken brush is a no-op and never re-queues collision
+    // removal or duplicates events.
+    interact.drain_events();
+    let world = CollisionWorld::empty();
+    let mut vitals = Vitals::default();
+    for _ in 0..5 {
+        interact.step(0.1, None, &world, false, &mut vitals);
+    }
+    assert_eq!(interact.broken_brush_model_indices(), vec![1, 2, 3]);
+    assert!(interact.take_pending_brush_breaks().is_empty());
+    assert!(interact.breakables.iter().all(|brush| brush.broken));
+    assert_eq!(interact.debris.len(), 15);
+    let again = interact.apply_target_damage(&event_for(interact_target_id(
+        TargetCategory::BreakableBrush,
+        0,
+    )));
+    assert_eq!(again.damage_dealt, 0.0);
+    assert!(!again.killed);
+    assert!(interact.drain_events().is_empty());
+    assert!(interact.take_pending_brush_breaks().is_empty());
+    assert_eq!(interact.debris.len(), 15);
+}

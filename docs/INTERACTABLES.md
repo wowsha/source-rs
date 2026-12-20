@@ -50,7 +50,7 @@ only received small integration hooks.
 | --- | --- |
 | `prop_physics`, `prop_physics_multiplayer` | Dynamic MDL (real LOD0 mesh from content, placeholder box without content), OBB-ish physics (gravity, swept world collision, ground friction, bounce, angular damping, sleep), player push + player block correction, weapon/crowbar/grenade impulse, `G` push. If `health > 0`: breakable (health, debris, `OnDamaged`/`OnBreak` outputs). `ItemClass` or wooden-crate models drop loot. `physdamagescale` ignored. |
 | `item_item_crate` | Breakable loot box using `models/items/item_item_crate.mdl` (or `model` key), `ItemClass` + `ItemCount` loot (`item_dynamic_resupply` expands deterministically to health/ammo alternates). Fires `OnBreak` and `OnCacheInteraction`. |
-| `func_breakable`, `func_breakable_surf` | Logical breakable OBB from the brush model bounds/transform with `health`/`material`; targetable by bullets/crowbar/explosions, fires `OnDamaged`/`OnBreak`. **Limitation:** baked static brush visual/collision is not removed (no chunk hiding in the static scene cache). |
+| `func_breakable`, `func_breakable_surf` | Breakable OBB from the brush model bounds/transform with `health`/`material`; targetable by bullets/crowbar/explosions, fires `OnDamaged`/`OnBreak`. When broken, the owning brush model `*N` has its static collision disabled runtime-side (all `CollisionWorld` sweeps/debug hits/terrain/exports and Rapier static colliders) and its dedicated static scene chunks masked out of the render frame (no GPU scene rebuild, textures/lightmaps preserved). Debris uses shipped wood/metal/concrete gibs where mapped and placeholder chunks otherwise. |
 | `item_healthkit` | +25 health (cap 100), auto pickup. |
 | `item_healthvial` | +10 health, auto pickup. |
 | `item_battery` | +15 suit armor (cap 100), auto pickup. |
@@ -119,10 +119,15 @@ and prop models share the dynamic-model palette (`DynamicModelFrame`).
   with a conservative AABB.
 - Map props spawn asleep at their authored transform (performance on maps
   with 150-180 props); they wake on player contact, weapon damage or `G`.
-- Break debris uses a shared unit-cube placeholder scaled/rotated per chunk
-  (real crate chunk MDLs exist but seven meshes per crate are not streamed).
-- Brush `func_breakable` breaking is logical (targets/HP/outputs/log) only;
-  the baked visual/collision brush remains in the static scene cache.
+- Break debris uses real shipped broken/chunk MDLs for mapped wood, metal
+  and concrete breakables; unmapped materials fall back to the shared
+  unit-cube placeholder scaled/rotated per chunk.
+- Broken brush models (`func_breakable`/`func_breakable_surf`) are disabled
+  per model index in `CollisionWorld` (sweeps, debug hits, terrain height,
+  physics export all skip them; Rapier static brush colliders are removed)
+  and their tagged static scene chunks are hidden through the per-frame
+  visibility mask while preserving textures/lightmaps. Non-broken brushes and
+  world chunks keep their normal static chunking.
 - Breakable `prop_physics` loot defaults to deterministic
   `item_dynamic_resupply` alternates for wooden crates with a `health` key;
   `item_item_crate` uses its authored `ItemClass`/`ItemCount`.
@@ -141,7 +146,8 @@ and prop models share the dynamic-model palette (`DynamicModelFrame`).
   - `InteractWorld::{new, step, drain_events, resolve_pickup, spawn_pickup,
     wake_all_props, apply_impulse, push_prop_in_front, raycast_target,
     apply_target_damage, target_center, targets_in_radius, summary,
-    dump_lines}`; `PlayerContact`, `Vitals`, `InteractEvent`,
+    dump_lines, broken_brush_models, broken_brush_model_indices,
+    take_pending_brush_breaks}`; `PlayerContact`, `Vitals`, `InteractEvent`,
     `InteractSummary`.
   - `apply_pickup(PickupKind, &mut CombatState) -> Option<PickupOutcome>`,
     `LootSpec`, `StationKind`, `ammo_crate_profile`.
@@ -166,8 +172,8 @@ and prop models share the dynamic-model palette (`DynamicModelFrame`).
 - README controls: add `E` (hold: chargers/ammo crates) and `G` (push prop);
   note pickups are automatic on touch/proximity; F4 includes interactables.
 - FEATURE_GAP / ROADMAP: move physics props, pickups/health/battery/ammo,
-  suit/health chargers, breakable crates/barricades (logical brush break)
-  and `trigger_changelevel` transitions to implemented; remaining gaps:
-  prop-prop physics, brush visual/collision removal, weapon pickups beyond
+  suit/health chargers, breakable crates/barricades (runtime brush
+  collision/visual removal) and `trigger_changelevel` transitions to
+  implemented; remaining gaps: prop-prop physics, weapon pickups beyond
   the four catalog weapons, ammo pools beyond four, station output logic,
   audio.

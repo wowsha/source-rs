@@ -43,7 +43,10 @@
 //! Known limitations (documented, not silent): brush entities
 //! are frozen at spawn pose, and `allsolid` is per-brush (a
 //! segment solid across a union of brushes with no single
-//! all-solid brush reports `allsolid = false`).
+//! all-solid brush reports `allsolid = false`). Runtime-disabled
+//! brush models ([`CollisionWorld::disable_brush_model`], used for
+//! destroyed breakable brushes) are skipped by every query and
+//! [`CollisionWorld::physics_export`] without rebuilding grids.
 //!
 //! Displacement terrain (M7): the tessellated displacement
 //! surface — the exact grid `geometry` renders (`2^power + 1`,
@@ -89,6 +92,8 @@ pub mod physics_export;
 pub use physics_export::{PhysicsBrushExport, PhysicsCollisionExport, PhysicsObbExport};
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use asset_bsp::{BspFile, DFace, EntityEntry};
 use engine_core::collision::{CollisionQuery, Hull, Trace};
@@ -234,6 +239,10 @@ struct CollisionTri {
     mins: Vec3,
     maxs: Vec3,
     source: CollisionSource,
+    /// Owning brush model for terrain triangles (`0` = worldspawn,
+    /// `> 0` = brush entity model `*N`); [`TERRAIN_MODEL_INDEX`] for
+    /// prop-sourced triangles (never disabled by model).
+    model_index: u32,
 }
 
 /// One oriented bounding box collider (a static prop instance):
@@ -432,6 +441,61 @@ impl TriangleGrid {
     }
 }
 
+/// Runtime-disabled brush-model flags (one atomic per BSP brush model).
+/// Cloning deep-copies the current flags so a cloned collision world keeps
+/// independent runtime edits (the original is unaffected by later disables).
+#[derive(Debug, Default)]
+struct DisabledModelSet {
+    flags: Arc<Vec<AtomicBool>>,
+}
+
+impl Clone for DisabledModelSet {
+    fn clone(&self) -> Self {
+        let flags = self
+            .flags
+            .iter()
+            .map(|flag| AtomicBool::new(flag.load(Ordering::Acquire)))
+            .collect();
+        Self {
+            flags: Arc::new(flags),
+        }
+    }
+}
+
+impl DisabledModelSet {
+    fn with_models(model_count: usize) -> Self {
+        let mut flags = Vec::with_capacity(model_count);
+        flags.resize_with(model_count, || AtomicBool::new(false));
+        Self {
+            flags: Arc::new(flags),
+        }
+    }
+
+    fn set(&self, model_index: u32, disabled: bool) -> bool {
+        if model_index == 0 {
+            return false;
+        }
+        let Ok(index) = usize::try_from(model_index) else {
+            return false;
+        };
+        let Some(flag) = self.flags.get(index) else {
+            return false;
+        };
+        let previous = flag.swap(disabled, Ordering::Release);
+        previous != disabled
+    }
+
+    fn is_disabled(&self, model_index: u32) -> bool {
+        if model_index == 0 {
+            return false;
+        }
+        usize::try_from(model_index)
+            .ok()
+            .and_then(|index| self.flags.get(index))
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+}
+
 /// Player-solid collision world built from BSP brushes.
 #[derive(Debug, Clone, Default)]
 pub struct CollisionWorld {
@@ -452,6 +516,10 @@ pub struct CollisionWorld {
     hulls: Vec<ConvexHullCollider>,
     /// Spatial grid over `hulls` by world AABB; `None` until `finalize`.
     hull_grid: Option<TriangleGrid>,
+    /// Runtime-disabled brush models (broken `func_breakable`/`func_breakable_surf`
+    /// entity brushes). Queries skip these models' brushes and terrain
+    /// triangles; no rebuild or re-finalize is needed.
+    disabled_models: DisabledModelSet,
     stats: CollisionStats,
 }
 
@@ -932,6 +1000,7 @@ fn terrain_fully_below(
     candidates: &[u32],
     offsets: &[Vec3; 9],
     reference: Vec3,
+    disabled: &DisabledModelSet,
 ) -> bool {
     'samples: for offset in offsets {
         let sample = reference + *offset;
@@ -939,7 +1008,7 @@ fn terrain_fully_below(
             let Some(tri) = tris.get(index as usize) else {
                 continue;
             };
-            if tri.source != CollisionSource::Terrain {
+            if tri.source != CollisionSource::Terrain || disabled.is_disabled(tri.model_index) {
                 continue;
             }
             // XY containment only: the surface a sample is below
@@ -1018,9 +1087,9 @@ fn build_terrain_triangles(
         return Ok((tris, skipped));
     }
 
-    // (face range, spawn transform) jobs, model 0 first — the
-    // same emission set as geometry's rendered displacements.
-    let mut jobs: Vec<(usize, usize, Option<Mat4>)> = Vec::new();
+    // (face range, spawn transform, owning brush model) jobs, model 0
+    // first — the same emission set as geometry's rendered displacements.
+    let mut jobs: Vec<(usize, usize, Option<Mat4>, u32)> = Vec::new();
     let model_range = |model: &asset_bsp::DModel| -> Option<(usize, usize)> {
         let first = usize::try_from(model.firstface).ok()?;
         let count = usize::try_from(model.numfaces).ok()?;
@@ -1028,7 +1097,7 @@ fn build_terrain_triangles(
         (end <= faces.len()).then_some((first, end))
     };
     if let Some((first, end)) = model_range(&models[0]) {
-        jobs.push((first, end, None));
+        jobs.push((first, end, None, 0));
     }
     let (placements, _) =
         crate::geometry::brush_placements(entities, models, faces, &HashSet::new());
@@ -1040,11 +1109,16 @@ fn build_terrain_triangles(
             continue;
         };
         if let Some((first, end)) = model_range(model) {
-            jobs.push((first, end, Some(placement.transform)));
+            jobs.push((
+                first,
+                end,
+                Some(placement.transform),
+                placement.model_index as u32,
+            ));
         }
     }
 
-    for (first, end, transform) in jobs {
+    for (first, end, transform, model_index) in jobs {
         for (face_index, face) in faces.iter().enumerate().skip(first).take(end - first) {
             if face.dispinfo < 0 {
                 continue;
@@ -1120,6 +1194,7 @@ fn build_terrain_triangles(
                     mins,
                     maxs,
                     source: CollisionSource::Terrain,
+                    model_index,
                 });
             }
         }
@@ -1138,6 +1213,29 @@ impl CollisionWorld {
             && self.triangles.is_empty()
             && self.obbs.is_empty()
             && self.hulls.is_empty()
+    }
+
+    /// Runtime-disable every collision brush and terrain triangle owned by
+    /// BSP brush model `model_index` (`model "*N"` from a brush entity, e.g.
+    /// a destroyed `func_breakable`/`func_breakable_surf`). Model 0
+    /// (worldspawn) is never disabled. Returns `true` when the model's
+    /// disabled flag changed from enabled to disabled. Queries (`sweep`,
+    /// `debug_hits`, `terrain_height_at`), `physics_export` and rasterization
+    /// read the flag immediately; no world rebuild or grid re-finalize is
+    /// required and no per-query allocation is added.
+    pub fn disable_brush_model(&self, model_index: u32) -> bool {
+        self.disabled_models.set(model_index, true)
+    }
+
+    /// Re-enable (or disable) a brush model; returns `true` when the flag
+    /// changed. Mostly useful for tests/undo; model 0 is a no-op.
+    pub fn set_brush_model_disabled(&self, model_index: u32, disabled: bool) -> bool {
+        self.disabled_models.set(model_index, disabled)
+    }
+
+    /// Whether brush model `model_index` is currently runtime-disabled.
+    pub fn is_brush_model_disabled(&self, model_index: u32) -> bool {
+        self.disabled_models.is_disabled(model_index)
     }
 
     /// Number of solid brushes kept for tracing.
@@ -1237,6 +1335,10 @@ impl CollisionWorld {
                 mins,
                 maxs,
                 source,
+                model_index: match source {
+                    CollisionSource::Terrain => 0,
+                    CollisionSource::Prop(_) | CollisionSource::Brush => TERRAIN_MODEL_INDEX,
+                },
             };
             let index = self.triangles.len() as u32;
             self.triangles.push(tri);
@@ -1493,6 +1595,9 @@ impl CollisionWorld {
             let Some(tri) = self.triangles.get(index as usize) else {
                 continue;
             };
+            if self.disabled_models.is_disabled(tri.model_index) {
+                continue;
+            }
             if x < tri.mins.x || x > tri.maxs.x || y < tri.mins.y || y > tri.maxs.y {
                 continue;
             }
@@ -1572,6 +1677,9 @@ impl CollisionWorld {
         let point_hull = hull_mins == Vec3::ZERO && hull_maxs == Vec3::ZERO;
         let mut hits = Vec::new();
         for brush in &self.brushes {
+            if self.disabled_models.is_disabled(brush.model_index) {
+                continue;
+            }
             if brush.maxs.x < swept_mins.x
                 || brush.mins.x > swept_maxs.x
                 || brush.maxs.y < swept_mins.y
@@ -1612,12 +1720,20 @@ impl CollisionWorld {
             let offsets = footprint_offsets(hull_mins, hull_maxs);
             let delta = end - start;
             let candidates = self.triangle_candidates(swept_mins, swept_maxs);
-            let terrain_start_solid =
-                terrain_fully_below(&self.triangles, &candidates, &offsets, start);
+            let terrain_start_solid = terrain_fully_below(
+                &self.triangles,
+                &candidates,
+                &offsets,
+                start,
+                &self.disabled_models,
+            );
             for &u32_index in &candidates {
                 let Some(tri) = self.triangles.get(u32_index as usize) else {
                     continue;
                 };
+                if self.disabled_models.is_disabled(tri.model_index) {
+                    continue;
+                }
                 // Broadphase: swept-hull AABB, plus (for the
                 // startsolid attribution below) triangles whose
                 // XY extent covers the start footprint — the
@@ -1774,6 +1890,7 @@ impl CollisionWorld {
                 obb_grid: None,
                 hulls: Vec::new(),
                 hull_grid: None,
+                disabled_models: DisabledModelSet::default(),
                 stats,
             });
         }
@@ -1964,6 +2081,7 @@ impl CollisionWorld {
             obb_grid: None,
             hulls: Vec::new(),
             hull_grid: None,
+            disabled_models: DisabledModelSet::with_models(models.len()),
             stats,
         };
         // Build the spatial grid once, here, so BSP worlds are
@@ -2004,6 +2122,12 @@ impl CollisionWorld {
             planes: brushes.iter().map(|b| b.planes.len()).sum(),
             ..CollisionStats::default()
         };
+        let model_count = brushes
+            .iter()
+            .map(|brush| brush.model_index as usize + 1)
+            .max()
+            .unwrap_or(0)
+            .max(1);
         Self {
             brushes,
             triangles: Vec::new(),
@@ -2012,6 +2136,7 @@ impl CollisionWorld {
             obb_grid: None,
             hulls: Vec::new(),
             hull_grid: None,
+            disabled_models: DisabledModelSet::with_models(model_count),
             stats,
         }
     }
@@ -2045,6 +2170,9 @@ impl CollisionQuery for CollisionWorld {
         let mut allsolid = false;
 
         for brush in &self.brushes {
+            if self.disabled_models.is_disabled(brush.model_index) {
+                continue;
+            }
             // AABB broadphase against the swept hull.
             if brush.maxs.x < swept_mins.x
                 || brush.mins.x > swept_maxs.x
@@ -2086,9 +2214,21 @@ impl CollisionQuery for CollisionWorld {
             let offsets = footprint_offsets(hull_mins, hull_maxs);
             let delta = end - start;
             let candidates = self.triangle_candidates(swept_mins, swept_maxs);
-            if terrain_fully_below(&self.triangles, &candidates, &offsets, start) {
+            if terrain_fully_below(
+                &self.triangles,
+                &candidates,
+                &offsets,
+                start,
+                &self.disabled_models,
+            ) {
                 startsolid = true;
-                allsolid |= terrain_fully_below(&self.triangles, &candidates, &offsets, end);
+                allsolid |= terrain_fully_below(
+                    &self.triangles,
+                    &candidates,
+                    &offsets,
+                    end,
+                    &self.disabled_models,
+                );
                 best_fraction = 0.0;
                 best_normal = Vec3::ZERO;
             } else if !startsolid {
@@ -2096,6 +2236,9 @@ impl CollisionQuery for CollisionWorld {
                     let Some(tri) = self.triangles.get(index as usize) else {
                         continue;
                     };
+                    if self.disabled_models.is_disabled(tri.model_index) {
+                        continue;
+                    }
                     if !aabb_overlap(tri.mins, tri.maxs, swept_mins, swept_maxs) {
                         continue;
                     }
@@ -2495,6 +2638,103 @@ mod tests {
         assert_eq!(trace.end, Vec3::new(100.0, 0.0, -100.0));
     }
 
+    #[test]
+    fn disabling_brush_model_filters_queries_and_export_and_clones_are_independent() {
+        let v = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let mut world = CollisionWorld::from_test_brushes(vec![
+            axis_box(v(-64.0, -64.0, -16.0), v(64.0, 64.0, 0.0), 0, 0), // floor
+            axis_box(v(-8.0, -64.0, 0.0), v(8.0, 64.0, 128.0), 1, 1),   // breakable wall
+        ]);
+        world.finalize();
+        let start = v(-60.0, 0.0, 0.0);
+        let end = v(60.0, 0.0, 0.0);
+        let blocked = world.sweep(feet_hull(), start, end);
+        assert!(
+            blocked.fraction < 1.0,
+            "wall must block before disable: {blocked:?}"
+        );
+        assert!(
+            world
+                .debug_hits(feet_hull(), start, end)
+                .iter()
+                .any(|hit| hit.model_index == 1 && hit.source == CollisionSource::Brush)
+        );
+        let export_before = world.physics_export();
+        assert!(
+            export_before
+                .brushes
+                .iter()
+                .any(|brush| brush.model_index == 1)
+        );
+        let clone_before_disable = world.clone();
+
+        // Model 0 (worldspawn) can never be disabled; model 1 is idempotent.
+        assert!(!world.disable_brush_model(0));
+        assert!(world.disable_brush_model(1));
+        assert!(world.is_brush_model_disabled(1));
+        assert!(!world.disable_brush_model(1), "second disable is a no-op");
+
+        let clear = world.sweep(feet_hull(), start, end);
+        assert_eq!(
+            clear.fraction, 1.0,
+            "disabled wall must not block: {clear:?}"
+        );
+        assert!(!clear.startsolid && !clear.allsolid);
+        assert!(
+            world
+                .debug_hits(feet_hull(), start, end)
+                .iter()
+                .all(|hit| hit.model_index != 1),
+            "disabled wall must not appear in debug hits"
+        );
+        let export_after = world.physics_export();
+        assert!(
+            export_after
+                .brushes
+                .iter()
+                .all(|brush| brush.model_index != 1),
+            "disabled brush model must be omitted from physics export"
+        );
+        assert_eq!(export_after.brushes.len(), export_before.brushes.len() - 1);
+
+        // Clones snapshot the disable state: the pre-disable clone still
+        // blocks, and a clone of the disabled world stays passable.
+        assert!(clone_before_disable.sweep(feet_hull(), start, end).fraction < 1.0);
+        let clone_after_disable = world.clone();
+        assert_eq!(
+            clone_after_disable.sweep(feet_hull(), start, end).fraction,
+            1.0
+        );
+        // Re-enabling restores collision on the original without touching
+        // the disabled clone.
+        assert!(world.set_brush_model_disabled(1, false));
+        assert!(world.sweep(feet_hull(), start, end).fraction < 1.0);
+        assert_eq!(
+            clone_after_disable.sweep(feet_hull(), start, end).fraction,
+            1.0
+        );
+    }
+
+    #[test]
+    fn disabling_brush_model_filters_terrain_triangles_too() {
+        let mut world = CollisionWorld::from_test_brushes(vec![axis_box(
+            Vec3::new(-1.0, -1.0, -1.0),
+            Vec3::new(1.0, 1.0, 1.0),
+            1,
+            0,
+        )]);
+        let ramp = gentle_ramp();
+        world.triangles = vec![CollisionTri {
+            model_index: 1,
+            ..ramp
+        }];
+        world.finalize();
+        assert!(world.terrain_height_at(-32.0, -32.0).is_some());
+        assert!(world.disable_brush_model(1));
+        assert_eq!(world.terrain_height_at(-32.0, -32.0), None);
+        assert!(world.physics_export().triangles.is_empty());
+    }
+
     // ---------- displacement terrain (synthetic) ----------
 
     fn terrain_tri(a: Vec3, b: Vec3, c: Vec3) -> CollisionTri {
@@ -2505,6 +2745,7 @@ mod tests {
             mins: a.min(b).min(c),
             maxs: a.max(b).max(c),
             source: CollisionSource::Terrain,
+            model_index: 0,
         }
     }
 

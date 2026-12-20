@@ -13,7 +13,7 @@
 | Phase 1 viewer (M0-M7) | done, committed, CI green on Win/Linux/macOS |
 | M7b fidelity | W1 lighting, sun/tonemap, overlays, collision, **W2** HDR lightmaps/fog, **W3** envmaps/phong, **W3b** 3D skybox, **W4** particles/sprites done |
 | UI / shell | main menu over live `background01..07` maps, map select, options, pause, HUD, developer console, M8 frame pacing/vsync/focus pause |
-| Interactables | physics props, auto-collect pickups, hold-E stations, loot crates, breakables with shipped chunk debris, `trigger_changelevel` transitions with landmark landing |
+| Interactables | physics props, auto-collect pickups, hold-E stations, loot crates, breakables with shipped chunk debris, runtime breakable-brush collision disabling + static chunk hiding, `trigger_changelevel` transitions with landmark landing |
 | Physics / NPCs | `engine-physics` (Rapier 3D, Hammer units): static brush/terrain/prop collision, `.phy` hull world, dynamic props, ragdolls, gravity gun (slot 6); 13-class `engine-ai` roster with allies, turrets, flying manhacks and `NpcAnimator` |
 | Vehicles | `engine-vehicle`: deterministic jeep/airboat simulation (land/slope/water, boost, health, seats); `app/vehicle.rs` spawns map entities, loads shipped buggy/airboat MDLs, enter/exit + chase camera + HUD/F2/F4 + soundscript events, content probes on `d2_coast_01` and `d1_canals_07` (`docs/VEHICLES.md`) |
 | Animation / audio | `engine-anim` MDL studio tables + GPU skinning, animated weapon viewmodels with spring sway/bob/inertia, `engine-audio` (cpal/symphonia, 3D mixer, soundscripts/soundscapes, ambient_generic volume/flags) |
@@ -91,11 +91,14 @@ brake/handbrake, `Shift` jeep boost, mouse orbits the chase camera. Flags:
    chunks, `prop_dynamic`/detail-prop models, `infodecal` decals and
    DecalModulate are landed; dynamic top-4 world lights (P6), specialty
    shaders (P15) and minor prop-detail edge cases remain.
-6. **Physics / NPC scope**: brush `func_breakable` debris still uses
-   placeholder cubes and its collision is not removed; ragdolls render as
-   proxy parts rather than skinned MDLs; jeep/airboat vehicles, squads/cover,
-   NPC-vs-NPC faction combat, A* follower pathing and simplified boss NPC
-   classes (helicopter/gunship/strider/dropship) are landed
+6. **Physics / NPC scope**: broken brush `func_breakable` models now stop
+   colliding (runtime disabled per brush model + Rapier static collider
+   removal) and hide their tagged static scene chunks; mapped wood/metal/
+   concrete brushes use shipped debris gibs (glass/unmapped materials still
+   use placeholder cubes). Ragdolls render as proxy parts rather than skinned
+   MDLs; jeep/airboat vehicles, squads/cover, NPC-vs-NPC faction combat, A*
+   follower pathing and simplified boss NPC classes
+   (helicopter/gunship/strider/dropship) are landed
    (`docs/VEHICLES.md`). Remaining: large scripted boss/set-piece parity
    (spawnflags/leg IK/deployment scripting/passengers), vehicle-vs-prop/NPC
    collision, APC/crane classes, wheel animation and map-template airboat

@@ -27,11 +27,12 @@ pub use collision::{
 };
 pub use dynamic::{dynamic_brush_model_indices, dynamic_brush_model_indices_from_bytes};
 pub use geometry::{
-    WorldStats, build_brush_model_meshes, build_scene, build_scene_with_culling,
-    build_scene_with_culling_excluding, build_scene_with_stats,
+    BreakableChunkOwners, WorldStats, build_brush_model_meshes, build_scene,
+    build_scene_with_culling, build_scene_with_culling_excluding,
+    build_scene_with_culling_excluding_with_breakable_chunks, build_scene_with_stats,
     build_scene_with_stats_and_style_intensities,
     build_scene_with_stats_and_style_intensities_excluding, build_scene_with_stats_excluding,
-    build_scene_with_style_intensities,
+    build_scene_with_stats_excluding_with_breakable_chunks, build_scene_with_style_intensities,
 };
 pub use lightmap::{
     LIGHTMAP_PADDING, LIGHTMAP_PAGE_SIZE, MAX_LIGHTSTYLES, RGBM_SCALE, StyleIntensities,

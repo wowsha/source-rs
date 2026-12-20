@@ -727,6 +727,52 @@ fn collision_world_export_builds_static_colliders() {
 }
 
 #[test]
+fn static_brush_model_colliders_can_be_removed_and_export_filters_disabled_models() {
+    let Some(root) = std::env::var_os("HL2_DIR").map(std::path::PathBuf::from) else {
+        eprintln!("HL2_DIR unset: skipping static brush model removal test");
+        return;
+    };
+    let path = root.join("hl2").join("maps").join("d1_trainstation_01.bsp");
+    let Ok(bytes) = std::fs::read(path) else {
+        eprintln!("HL2_DIR missing d1_trainstation_01: skipping brush model removal test");
+        return;
+    };
+    let collision = engine_world::CollisionWorld::from_bytes(&bytes).expect("collision");
+    let export = collision.physics_export();
+    // Pick a non-world brush model with at least one exported collider.
+    let mut counts: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
+    for brush in &export.brushes {
+        *counts.entry(brush.model_index).or_default() += 1;
+    }
+    let (&model_index, &expected) = counts
+        .iter()
+        .find(|(model, count)| **model != 0 && **count > 0)
+        .expect("shipped map has solid non-world brush models");
+    let (mut world, report) = PhysicsWorld::from_collision_world(&collision);
+    assert!(report.brushes >= expected);
+    let colliders_before = world.collider_count();
+    assert_eq!(world.remove_static_brush_model(model_index), expected);
+    assert_eq!(world.collider_count(), colliders_before - expected);
+    assert_eq!(
+        world.remove_static_brush_model(model_index),
+        0,
+        "second removal is a no-op"
+    );
+    // Disabling the model in the collision world removes it from subsequent
+    // static exports / physics builds as well.
+    assert!(collision.disable_brush_model(model_index));
+    let filtered = collision.physics_export();
+    assert!(
+        filtered
+            .brushes
+            .iter()
+            .all(|brush| brush.model_index != model_index)
+    );
+    let (_, filtered_report) = PhysicsWorld::from_collision_world(&collision);
+    assert_eq!(filtered_report.brushes, report.brushes - expected);
+}
+
+#[test]
 fn sleeping_authored_props_stay_asleep() {
     let mut world = world_with_floor();
     let mut handles = Vec::new();

@@ -39,12 +39,14 @@ pub struct PhysicsObbExport {
 }
 
 impl super::CollisionWorld {
-    /// Export every static collider (solid brushes, static-prop OBBs and
-    /// collision triangles) as owned world-space math.
+    /// Export every active static collider (solid brushes, static-prop OBBs
+    /// and collision triangles) as owned world-space math. Brush models
+    /// runtime-disabled via [`Self::disable_brush_model`] are omitted.
     pub fn physics_export(&self) -> PhysicsCollisionExport {
         let brushes = self
             .brushes
             .iter()
+            .filter(|brush| !self.disabled_models.is_disabled(brush.model_index))
             .map(|brush| PhysicsBrushExport {
                 planes: brush
                     .planes
@@ -66,7 +68,12 @@ impl super::CollisionWorld {
                 rotation: obb.rotation,
             })
             .collect();
-        let triangles = self.triangles.iter().map(|tri| tri.verts).collect();
+        let triangles = self
+            .triangles
+            .iter()
+            .filter(|tri| !self.disabled_models.is_disabled(tri.model_index))
+            .map(|tri| tri.verts)
+            .collect();
         PhysicsCollisionExport {
             brushes,
             obbs,
