@@ -94,14 +94,18 @@
 //! # HDR -> RGBA8 conversion (`texture_data`)
 //!
 //! `texture_data()` resolves material -> `$basetexture` ->
-//! `materials/<tex>.vtf`, decodes mip 0 and converts to RGBA8:
+//! `materials/<tex>.vtf`, decodes the mip chain and returns [`TextureData`]:
 //!
-//! - `Rgba8` mips are used as-is.
-//! - `Rgba32F` mips (e.g. `RGBA16161616F` half floats decoded by
-//!   `asset-vtf`): each channel is clamped to `[0.0, 1.0]` (NaN -> 0,
-//!   +inf -> 1) and scaled by 255 with rounding (`round(v * 255) as u8`).
-//!   This is a plain clamp — no tonemapping and no gamma conversion yet;
-//!   HDR textures will look clipped until the renderer's tonemapper lands.
+//! - Legacy `width`/`height`/`rgba8` fields hold mip 0 as RGBA8: `Rgba8`
+//!   mips are used as-is; `Rgba32F` mips (e.g. `RGBA16161616F` half floats)
+//!   are clamped to `[0.0, 1.0]` and scaled by 255 for compatibility.
+//! - `TextureData::mips` holds linear `f32` texels preserved unclamped for
+//!   HDR textures, so the renderer uploads exact HDR values and trilinear mip
+//!   filtering. LDR `texture_data()` stays lean (renderer generates mips);
+//!   `texture_data_with_mips_from_vtf()` materializes explicit decoded LDR
+//!   mip chains.
+//! - `animated_sprite_atlas()` flattens multi-frame VTF frames into a
+//!   horizontal atlas with per-frame UV rects for sprite playback.
 
 #![forbid(unsafe_code)]
 
@@ -112,18 +116,23 @@ use std::sync::{Mutex, MutexGuard};
 
 use asset_vmt::VmtMaterial;
 use asset_vtf::{MipData, VtfImage};
-use engine_core::scene::TextureData;
+use engine_core::scene::{TextureData, TextureLevel};
 use thiserror::Error;
 
 mod cubemap;
 mod material_fx;
+mod sprite;
 mod water;
 
 pub use cubemap::{PakEntry, PakFile};
 pub use material_fx::{
-    EnvmapSettings, PhongSettings, envmap_settings, is_half_lambert, is_vertex_lit,
-    parse_vmt_floats, phong_settings,
+    AnimatedTexture, AnimatedTextureProxy, BumpSettings, DetailSettings, EnvmapSettings,
+    PhongSettings, ProxySettings, RefractSettings, SelfIllumSettings, animated_texture_settings,
+    bump_settings, detail_settings, envmap_settings, is_half_lambert, is_tree_sway, is_unlit,
+    is_unlit_two_texture, is_vertex_lit, parse_vmt_floats, phong_settings, proxy_settings,
+    refract_settings, self_illum_settings, unlit_texture2,
 };
+pub use sprite::{SpriteFrame, SpriteSheet, parse_spr};
 pub use water::{WaterSettings, water_settings};
 
 #[derive(Debug, Error)]
@@ -431,15 +440,39 @@ fn linear_rgba32f_to_rgba8(values: &[f32]) -> Vec<u8> {
         .collect()
 }
 
-/// Mip 0 of a decoded VTF as a [`TextureData`] named `texture_path`.
-fn vtf_to_texture_data(texture_path: &str, image: &VtfImage) -> TextureData {
+/// Decode a [`TextureData`] from a decoded VTF image with explicit mip
+/// chains in [`TextureData::mips`]: LDR level 0 payload is left empty to
+/// avoid duplicating `rgba8`, deeper LDR mips carry their decoded bytes,
+/// and HDR textures preserve every linear f32 mip level (including level
+/// 0). Legacy fields stay mip-0 RGBA8 clamped for compatibility.
+pub fn texture_data_with_mips_from_vtf(texture_path: &str, image: &VtfImage) -> TextureData {
     let name = texture_path.to_string();
+    let mips: Vec<TextureLevel> = image
+        .mips
+        .iter()
+        .enumerate()
+        .map(|(level, mip)| match &mip.data {
+            MipData::Rgba8(bytes) => TextureLevel::rgba8(
+                mip.width,
+                mip.height,
+                if level == 0 {
+                    Vec::new()
+                } else {
+                    bytes.clone()
+                },
+            ),
+            MipData::Rgba32F(values) => {
+                TextureLevel::rgba32f(mip.width, mip.height, values.clone())
+            }
+        })
+        .collect();
     let Some(mip) = image.mips.first() else {
         return TextureData {
             name,
             width: image.width,
             height: image.height,
             rgba8: Vec::new(),
+            mips: Vec::new(),
         };
     };
     let rgba8 = match &mip.data {
@@ -451,7 +484,78 @@ fn vtf_to_texture_data(texture_path: &str, image: &VtfImage) -> TextureData {
         width: mip.width,
         height: mip.height,
         rgba8,
+        mips,
     }
+}
+
+/// Decode a [`TextureData`] from a decoded VTF image for upload.
+///
+/// LDR textures stay lean (`mips` empty, legacy mip-0 RGBA8) so the
+/// renderer generates the mip chain on upload without duplicating every
+/// decoded mip in memory. HDR textures carry their linear f32 mip chain in
+/// [`TextureData::mips`] so values above 1.0 survive the upload; use
+/// [`texture_data_with_mips_from_vtf`] to materialize explicit LDR mips too.
+pub fn texture_data_from_vtf(texture_path: &str, image: &VtfImage) -> TextureData {
+    let hdr = image
+        .mips
+        .first()
+        .is_some_and(|mip| matches!(mip.data, MipData::Rgba32F(_)));
+    if hdr {
+        return texture_data_with_mips_from_vtf(texture_path, image);
+    }
+    let name = texture_path.to_string();
+    let Some(mip) = image.mips.first() else {
+        return TextureData {
+            name,
+            width: image.width,
+            height: image.height,
+            rgba8: Vec::new(),
+            mips: Vec::new(),
+        };
+    };
+    let rgba8 = match &mip.data {
+        MipData::Rgba8(bytes) => bytes.clone(),
+        MipData::Rgba32F(values) => linear_rgba32f_to_rgba8(values),
+    };
+    TextureData {
+        name,
+        width: mip.width,
+        height: mip.height,
+        rgba8,
+        mips: Vec::new(),
+    }
+}
+
+/// Mip 0 of a decoded VTF as a [`TextureData`] named `texture_path`.
+fn vtf_to_texture_data(texture_path: &str, image: &VtfImage) -> TextureData {
+    texture_data_from_vtf(texture_path, image)
+}
+
+/// Build an animated horizontal atlas [`TextureData`] from a multi-frame
+/// VTF (all decoded frames in `image.frame_mips`), plus the per-frame UV
+/// transforms `[scale_u, scale_v, bias_u, bias_v]` for sprite playback.
+/// `None` when the VTF has no multi-frame mips.
+pub fn animated_sprite_atlas(
+    texture_path: &str,
+    image: &VtfImage,
+) -> Option<(TextureData, Vec<[f32; 4]>)> {
+    if image.frame_mips.len() <= 1 {
+        return None;
+    }
+    let mut frames = Vec::with_capacity(image.frame_mips.len());
+    for chain in &image.frame_mips {
+        let mip = chain.first()?;
+        let rgba8 = match &mip.data {
+            MipData::Rgba8(bytes) => bytes.clone(),
+            MipData::Rgba32F(values) => linear_rgba32f_to_rgba8(values),
+        };
+        frames.push(SpriteFrame {
+            width: mip.width,
+            height: mip.height,
+            rgba8,
+        });
+    }
+    sprite::build_frame_atlas(texture_path, &frames)
 }
 
 /// Mounted content: loose files + VPK packs in Source precedence order.
@@ -465,6 +569,9 @@ pub struct AssetDb {
     material_cache: Mutex<HashMap<String, Option<VmtMaterial>>>,
     /// Decoded textures by normalized `materials/<name>.vtf` path.
     texture_cache: Mutex<HashMap<String, Option<VtfImage>>>,
+    /// Decoded textures with every animation frame materialized, keyed
+    /// like `texture_cache` (populated on demand by `texture_all_frames`).
+    animated_texture_cache: Mutex<HashMap<String, Option<VtfImage>>>,
     /// Converted textures by normalized `materials/<name>.vtf` path.
     texture_data_cache: Mutex<HashMap<String, Option<TextureData>>>,
 }
@@ -535,6 +642,7 @@ impl AssetDb {
             mounts,
             material_cache: Mutex::new(HashMap::new()),
             texture_cache: Mutex::new(HashMap::new()),
+            animated_texture_cache: Mutex::new(HashMap::new()),
             texture_data_cache: Mutex::new(HashMap::new()),
         })
     }
@@ -623,6 +731,24 @@ impl AssetDb {
             Some(bytes) => Some(asset_vtf::decode(&bytes)?),
         };
         lock(&self.texture_cache).insert(normalized, decoded.clone());
+        Ok(decoded)
+    }
+
+    /// Decode `materials/<path>.vtf` with every animation frame
+    /// materialized in [`VtfImage::frame_mips`] (for sprite playback).
+    /// Frame-0-only callers should keep using [`Self::texture`].
+    pub fn texture_all_frames(&self, path: &str) -> Result<Option<VtfImage>, AssetError> {
+        let Some(normalized) = texture_asset_path(path) else {
+            return Ok(None);
+        };
+        if let Some(cached) = lock(&self.animated_texture_cache).get(&normalized) {
+            return Ok(cached.clone());
+        }
+        let decoded = match self.read_optional(&normalized)? {
+            None => None,
+            Some(bytes) => Some(asset_vtf::decode_all_frames(&bytes)?),
+        };
+        lock(&self.animated_texture_cache).insert(normalized, decoded.clone());
         Ok(decoded)
     }
 
@@ -1127,8 +1253,54 @@ mod tests {
             .texture_data("hdr/mat")
             .expect("texture_data lookup")
             .expect("texture_data resolves");
-        // Clamp to [0,1], round(v*255): 2.0->255, 0.5->128, -0.5->0, 1.0->255.
+        // Legacy RGBA8 path clamps to [0,1], round(v*255):
+        // 2.0->255, 0.5->128, -0.5->0, 1.0->255.
         assert_eq!(data.rgba8, vec![255, 128, 0, 255]);
+        // HDR preservation: mips carry the unclamped linear f32 texels.
+        assert_eq!(data.mips.len(), 1);
+        assert_eq!(
+            data.mips[0].data,
+            engine_core::scene::TextureLevelData::Rgba32F(vec![2.0, 0.5, -0.5, 1.0])
+        );
+        assert_eq!((data.mips[0].width, data.mips[0].height), (1, 1));
+    }
+
+    #[test]
+    fn multi_frame_vtf_builds_animated_sprite_atlas() {
+        let tmp = TempDir::new("vtf-anim");
+        let mut bytes = build_vtf(1, 1, 3, &[10, 20, 30, 40, 50, 60]);
+        // Frame count = 2 (u16 at offset 24).
+        bytes[24..26].copy_from_slice(&2u16.to_le_bytes());
+        tmp.write("hl2/materials/test/anim.vtf", &bytes);
+        tmp.write(
+            "hl2/materials/test/anim.vmt",
+            b"\"Sprite\" { \"$basetexture\" \"test/anim\" }\n",
+        );
+        tmp.write(
+            "hl2/materials/test/still.vtf",
+            &build_bgr888_vtf(1, 1, &[1, 2, 3]),
+        );
+        let db = AssetDb::open(&tmp.path).expect("open anim");
+        let image = db
+            .texture_all_frames("test/anim")
+            .expect("texture")
+            .expect("image");
+        assert_eq!(image.frame_count, 2);
+        assert_eq!(image.frame_mips.len(), 2);
+        // Plain texture() queries stay frame-0 only.
+        let lean = db.texture("test/anim").unwrap().unwrap();
+        assert!(lean.frame_mips.is_empty());
+        let (atlas, rects) =
+            animated_sprite_atlas("materials/test/anim.vtf", &image).expect("animated atlas");
+        assert_eq!((atlas.width, atlas.height), (2, 1));
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0], [0.5, 1.0, 0.0, 0.0]);
+        assert_eq!(rects[1], [0.5, 1.0, 0.5, 0.0]);
+        assert_eq!(atlas.rgba8, vec![30, 20, 10, 255, 60, 50, 40, 255]);
+        assert!(atlas.mips.len() >= 2);
+        // Single-frame textures produce no animation atlas.
+        let still = db.texture("test/still").unwrap().unwrap();
+        assert!(animated_sprite_atlas("materials/test/still.vtf", &still).is_none());
     }
 
     #[test]
@@ -1480,5 +1652,197 @@ mod tests {
             base_vbsp, lc_vbsp,
             "base and Lost Coast detail.vbsp are distinct files"
         );
+    }
+
+    #[test]
+    fn hl2_real_texture_carries_decoded_mip_chain() {
+        let Some(db) = hl2_db() else { return };
+        let image = db
+            .texture("brick/brickfloor001a")
+            .expect("texture")
+            .expect("brickfloor001a image");
+        let data = texture_data_with_mips_from_vtf("materials/brick/brickfloor001a.vtf", &image);
+        assert!(
+            data.mips.len() >= 2,
+            "decoded VTF should carry a mip chain, got {} level(s)",
+            data.mips.len()
+        );
+        // Lean upload path keeps LDR mips empty (renderer generates mips).
+        let lean = db
+            .texture_data("brick/brickfloor001a")
+            .expect("texture_data")
+            .expect("brickfloor001a texture");
+        assert!(lean.mips.is_empty());
+        let first = &data.mips[0];
+        assert_eq!((first.width, first.height), (data.width, data.height));
+        let last = data.mips.last().expect("last mip");
+        assert_eq!((last.width, last.height), (1, 1));
+        for pair in data.mips.windows(2) {
+            assert!(
+                pair[1].width <= pair[0].width && pair[1].height <= pair[0].height,
+                "mip chain must shrink monotonically"
+            );
+        }
+        println!(
+            "real VTF mips for brick/brickfloor001a: {} levels, {}x{} -> {}x{}",
+            data.mips.len(),
+            data.width,
+            data.height,
+            last.width,
+            last.height
+        );
+    }
+
+    /// HL2-gated census: shipped VMTs exercise the W10 material families
+    /// (detail, bump/ssbump, self-illum, refract, specialty unlit/modulate).
+    #[test]
+    fn hl2_vmt_material_feature_census() {
+        use std::path::Path;
+        let Some(hl2_dir) = std::env::var_os("HL2_DIR") else {
+            return;
+        };
+        let vpk_path = Path::new(&hl2_dir).join("hl2").join("hl2_misc_dir.vpk");
+        if !vpk_path.exists() {
+            return;
+        }
+        let archive = asset_vpk::VpkArchive::open(&vpk_path).expect("open hl2_misc");
+        let mut paths: Vec<&str> = archive
+            .entries()
+            .filter(|e| e.path.ends_with(".vmt"))
+            .map(|e| e.path.as_str())
+            .collect();
+        paths.sort_unstable();
+        let mut parsed = 0usize;
+        let mut detail = 0usize;
+        let mut bump = 0usize;
+        let mut ssbump = 0usize;
+        let mut self_illum = 0usize;
+        let mut refract = 0usize;
+        let mut unlit_two = 0usize;
+        let mut solid_energy = 0usize;
+        let mut modulate = 0usize;
+        let mut tree_sway = 0usize;
+        // Deterministic stride sample across the sorted catalog (bounded
+        // test runtime; covers every alphabetical material family).
+        let sample_count = 700usize.min(paths.len());
+        let step = (paths.len() / sample_count.max(1)).max(1);
+        for path in paths.iter().step_by(step).take(sample_count) {
+            let Ok(bytes) = archive.read_path(path) else {
+                continue;
+            };
+            let Ok(material) = VmtMaterial::parse(&String::from_utf8_lossy(&bytes)) else {
+                continue;
+            };
+            parsed += 1;
+            if detail_settings(&material).is_some() {
+                detail += 1;
+            }
+            if bump_settings(&material).is_some() {
+                bump += 1;
+            }
+            let ssbump_flag = material
+                .params
+                .get_bool("$ssbump")
+                .unwrap_or_else(|| material.params.get_f32("$ssbump").is_some_and(|v| v != 0.0));
+            if ssbump_flag {
+                ssbump += 1;
+            }
+            if self_illum_settings(&material).is_some() {
+                self_illum += 1;
+            }
+            if refract_settings(&material).is_some() {
+                refract += 1;
+            }
+            if is_unlit_two_texture(&material) {
+                unlit_two += 1;
+            }
+            if material.shader_kind() == asset_vmt::ShaderKind::SolidEnergy {
+                solid_energy += 1;
+            }
+            if material.shader_kind() == asset_vmt::ShaderKind::Modulate {
+                modulate += 1;
+            }
+            if is_tree_sway(&material) {
+                tree_sway += 1;
+            }
+        }
+        println!(
+            "HL2 VMT census ({parsed} parsed): detail={detail} bump={bump} ssbump={ssbump} \
+             selfillum={self_illum} refract={refract} unlit_two={unlit_two} \
+             solid_energy={solid_energy} modulate={modulate} treesway={tree_sway}"
+        );
+        assert!(parsed > 100, "expected a substantial shipped VMT set");
+        assert!(detail > 0, "shipped HL2 has $detail materials");
+        assert!(bump > 0, "shipped HL2 has $bumpmap/$normalmap materials");
+        assert!(self_illum > 0, "shipped HL2 has $selfillum materials");
+    }
+
+    /// HL2-gated: `.spr` files in the shipped VPKs decode into frames and
+    /// an atlas texture.
+    #[test]
+    fn hl2_spr_files_parse_into_frames() {
+        let Some(hl2_dir) = std::env::var_os("HL2_DIR") else {
+            return;
+        };
+        let root = Path::new(&hl2_dir);
+        let mut archives = Vec::new();
+        for game in ["hl2", "platform"] {
+            let Ok(entries) = std::fs::read_dir(root.join(game)) else {
+                continue;
+            };
+            let mut vpk_paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().ends_with("_dir.vpk"))
+                })
+                .collect();
+            vpk_paths.sort();
+            for path in vpk_paths {
+                if let Ok(archive) = asset_vpk::VpkArchive::open(&path) {
+                    archives.push(archive);
+                }
+            }
+        }
+        let mut found: Vec<(&asset_vpk::VpkArchive, &str)> = Vec::new();
+        for archive in &archives {
+            for entry in archive.entries() {
+                if entry.path.ends_with(".spr") {
+                    found.push((archive, entry.path.as_str()));
+                }
+            }
+        }
+        if found.is_empty() {
+            println!("no .spr entries in hl2/platform VPKs; skipping");
+            return;
+        }
+        let mut ok = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        for (archive, path) in &found {
+            let bytes = archive.read_path(path).expect("read spr");
+            match parse_spr(&bytes) {
+                Some(sheet) => {
+                    assert!(sheet.frame_count() >= 1);
+                    let (atlas, rects) = sheet
+                        .to_atlas_texture(path)
+                        .unwrap_or_else(|| panic!("atlas for {path}"));
+                    assert_eq!(rects.len(), sheet.frame_count());
+                    assert_eq!(
+                        atlas.rgba8.len(),
+                        atlas.width as usize * atlas.height as usize * 4
+                    );
+                    ok += 1;
+                }
+                None => failed.push((*path).to_string()),
+            }
+        }
+        println!(
+            "HL2 .spr parse: {ok}/{} ok; failures: {:?}",
+            found.len(),
+            failed.iter().take(5).collect::<Vec<_>>()
+        );
+        assert!(ok > 0, "at least one shipped .spr should decode");
     }
 }

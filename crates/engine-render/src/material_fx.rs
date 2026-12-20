@@ -128,9 +128,159 @@ impl MaterialFxUniform {
     }
 }
 
+/// Extended per-chunk material parameters (detail, bump, self-illum,
+/// refract, unlit/two-texture/tree-sway flags), laid out like the WGSL
+/// `MaterialExt` struct (ten `vec4<f32>`, 160 bytes).
+///
+/// Kept separate from [`MaterialFxUniform`] so the envmap/phong uniform
+/// layout and its storage binding stay unchanged.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct MaterialExtUniform {
+    /// detail: xy scale, z blend factor, w blend mode
+    pub detail: [f32; 4],
+    /// detail tint rgb, w blend enabled
+    pub detail_tint: [f32; 4],
+    /// detail offset xy, z detail texture valid, w 0
+    pub detail_offset: [f32; 4],
+    /// self-illum tint rgb, w enabled
+    pub self_illum: [f32; 4],
+    /// self-illum fresnel flag, min, max, exp
+    pub self_illum_params: [f32; 4],
+    /// mask alpha, base alpha mask, has mask texture, 0
+    pub self_illum_flags: [f32; 4],
+    /// bump enabled, scale, ssbump, diffuse bump
+    pub bump: [f32; 4],
+    /// refract enabled, amount, blur, local refract
+    pub refract: [f32; 4],
+    /// refract tint rgb, w has tint texture
+    pub refract_tint: [f32; 4],
+    /// unlit, unlit two texture, tree sway, 0
+    pub flags: [f32; 4],
+}
+
+impl MaterialExtUniform {
+    pub(crate) fn disabled() -> Self {
+        Self {
+            detail: [1.0, 1.0, 1.0, 0.0],
+            detail_tint: [1.0, 1.0, 1.0, 0.0],
+            detail_offset: [0.0, 0.0, 0.0, 0.0],
+            self_illum: [1.0, 1.0, 1.0, 0.0],
+            self_illum_params: [0.0, 0.0, 1.0, 1.0],
+            self_illum_flags: [0.0, 0.0, 0.0, 0.0],
+            bump: [0.0, 1.0, 0.0, 1.0],
+            refract: [0.0, 0.2, 1.0, 0.0],
+            refract_tint: [1.0, 1.0, 1.0, 0.0],
+            flags: [0.0, 0.0, 0.0, 0.0],
+        }
+    }
+
+    /// Package a chunk's detail/bump/self-illum/refract/unlit stages.
+    /// Validity booleans disable stages whose texture failed to upload.
+    pub(crate) fn from_chunk(
+        chunk: &MeshChunk,
+        detail_valid: bool,
+        bump_valid: bool,
+        self_mask_valid: bool,
+        refract_normal_valid: bool,
+        refract_tint_valid: bool,
+    ) -> Self {
+        let mut ext = Self::disabled();
+        if let Some(detail) = chunk.detail {
+            let scale = detail.scale.map(|v| finite_or(v, 1.0));
+            ext.detail = [
+                scale[0],
+                scale[1],
+                finite_or(detail.blend_factor, 1.0).clamp(0.0, 1.0),
+                f32::from(detail.blend_mode & 0x0f),
+            ];
+            let tint = detail.tint.map(|v| finite_or(v, 1.0));
+            ext.detail_tint = [
+                tint[0],
+                tint[1],
+                tint[2],
+                if detail_valid { 1.0 } else { 0.0 },
+            ];
+            let offset = detail.offset.map(|v| finite_or(v, 0.0));
+            ext.detail_offset = [
+                offset[0],
+                offset[1],
+                if detail_valid { 1.0 } else { 0.0 },
+                0.0,
+            ];
+        }
+        if let Some(bump) = chunk.bump {
+            ext.bump = [
+                if bump_valid { 1.0 } else { 0.0 },
+                finite_or(bump.scale, 1.0).max(0.0),
+                if bump.ssbump { 1.0 } else { 0.0 },
+                if bump.diffuse_bump { 1.0 } else { 0.0 },
+            ];
+        }
+        if let Some(self_illum) = chunk.self_illum {
+            let color = self_illum.color.map(|v| finite_or(v, 1.0));
+            let params = self_illum.fresnel_minmaxexp;
+            let defaults = [0.0, 1.0, 1.0];
+            ext.self_illum = [
+                color[0],
+                color[1],
+                color[2],
+                if self_illum.mask_texture.is_some() && !self_mask_valid {
+                    0.0
+                } else {
+                    1.0
+                },
+            ];
+            ext.self_illum_params = [
+                if self_illum.fresnel { 1.0 } else { 0.0 },
+                finite_or(params[0], defaults[0]),
+                finite_or(params[1], defaults[1]),
+                finite_or(params[2], defaults[2]).max(0.01),
+            ];
+            ext.self_illum_flags = [
+                if self_illum.mask_alpha { 1.0 } else { 0.0 },
+                if self_illum.base_alpha_mask { 1.0 } else { 0.0 },
+                if self_illum.mask_texture.is_some() && self_mask_valid {
+                    1.0
+                } else {
+                    0.0
+                },
+                0.0,
+            ];
+        }
+        if let Some(refract) = chunk.refract {
+            let tint = refract.tint.map(|v| finite_or(v, 1.0));
+            let normal_ok = refract.normal_map.is_none_or(|_| refract_normal_valid);
+            ext.refract = [
+                if normal_ok { 1.0 } else { 0.0 },
+                finite_or(refract.amount, 0.2),
+                finite_or(refract.blur, 1.0).clamp(0.0, 2.0),
+                if refract.local_refract { 1.0 } else { 0.0 },
+            ];
+            ext.refract_tint = [
+                tint[0],
+                tint[1],
+                tint[2],
+                if refract.tint_texture.is_some() && refract_tint_valid {
+                    1.0
+                } else {
+                    0.0
+                },
+            ];
+        }
+        ext.flags = [
+            if chunk.unlit { 1.0 } else { 0.0 },
+            if chunk.unlit_two_texture { 1.0 } else { 0.0 },
+            if chunk.tree_sway { 1.0 } else { 0.0 },
+            0.0,
+        ];
+        ext
+    }
+}
+
 /// FNV-1a digest of one material-fx entry's bytes, used by the scene
 /// signature so parameter changes invalidate cached geometry/buffers.
-pub(crate) fn fx_digest(fx: &MaterialFxUniform) -> u64 {
+pub(crate) fn fx_digest<T: bytemuck::Pod>(fx: &T) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &byte in bytemuck::bytes_of(fx) {
         hash ^= u64::from(byte);
@@ -377,13 +527,81 @@ mod tests {
     #[test]
     fn uniform_layout_matches_wgsl() {
         assert_eq!(std::mem::size_of::<MaterialFxUniform>(), 112);
+        assert_eq!(std::mem::size_of::<MaterialExtUniform>(), 160);
         let fx = MaterialFxUniform::disabled();
         assert_eq!(fx.envmap_tint_enabled[3], 0.0);
         assert_eq!(fx.flags[1], 0.0);
+        let ext = MaterialExtUniform::disabled();
+        assert_eq!(ext.detail_tint[3], 0.0);
+        assert_eq!(ext.flags[0], 0.0);
         let default = MeshChunk::default();
         let built = MaterialFxUniform::from_chunk(&default, true);
         assert_eq!(built.envmap_tint_enabled[3], 0.0);
         assert_eq!(built.flags[1], 0.0);
+        let built_ext = MaterialExtUniform::from_chunk(&default, true, true, true, true, true);
+        assert_eq!(built_ext, MaterialExtUniform::disabled());
+    }
+
+    #[test]
+    fn ext_uniform_packs_detail_bump_selfillum_refract_and_flags() {
+        use engine_core::scene::{BumpParams, DetailParams, RefractParams, SelfIllumParams};
+        let chunk = MeshChunk {
+            detail: Some(DetailParams {
+                texture: 1,
+                scale: [4.0, 8.0],
+                offset: [0.25, 0.5],
+                blend_factor: 0.75,
+                blend_mode: 8,
+                tint: [0.5, 0.6, 0.7],
+            }),
+            bump: Some(BumpParams {
+                texture: 2,
+                scale: 2.0,
+                ssbump: true,
+                diffuse_bump: false,
+            }),
+            self_illum: Some(SelfIllumParams {
+                mask_texture: Some(3),
+                mask_alpha: true,
+                base_alpha_mask: true,
+                color: [1.0, 0.5, 0.25],
+                fresnel: true,
+                fresnel_minmaxexp: [0.1, 0.9, 2.0],
+            }),
+            refract: Some(RefractParams {
+                amount: 1.5,
+                tint: [0.2, 0.4, 0.6],
+                blur: 2.0,
+                tint_texture: Some(4),
+                normal_map: Some(2),
+                local_refract: true,
+            }),
+            unlit: true,
+            unlit_two_texture: true,
+            tree_sway: true,
+            ..Default::default()
+        };
+        let ext = MaterialExtUniform::from_chunk(&chunk, true, true, true, true, true);
+        assert_eq!(ext.detail, [4.0, 8.0, 0.75, 8.0]);
+        assert_eq!(ext.detail_tint, [0.5, 0.6, 0.7, 1.0]);
+        assert_eq!(ext.detail_offset, [0.25, 0.5, 1.0, 0.0]);
+        assert_eq!(ext.bump, [1.0, 2.0, 1.0, 0.0]);
+        assert_eq!(ext.self_illum, [1.0, 0.5, 0.25, 1.0]);
+        assert_eq!(ext.self_illum_params, [1.0, 0.1, 0.9, 2.0]);
+        assert_eq!(ext.self_illum_flags, [1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(ext.refract, [1.0, 1.5, 2.0, 1.0]);
+        assert_eq!(ext.refract_tint, [0.2, 0.4, 0.6, 1.0]);
+        assert_eq!(ext.flags, [1.0, 1.0, 1.0, 0.0]);
+        assert_ne!(fx_digest(&ext), fx_digest(&MaterialExtUniform::disabled()));
+
+        // Invalid source textures disable the corresponding stages.
+        let ext = MaterialExtUniform::from_chunk(&chunk, false, false, false, false, false);
+        assert_eq!(ext.detail_tint[3], 0.0);
+        assert_eq!(ext.detail_offset[2], 0.0);
+        assert_eq!(ext.bump[0], 0.0);
+        assert_eq!(ext.self_illum_flags[2], 0.0);
+        assert_eq!(ext.refract[0], 0.0);
+        assert_eq!(ext.refract_tint[3], 0.0);
     }
 
     #[test]

@@ -127,6 +127,7 @@ fn fallback_texture(name: &str) -> TextureData {
         width: 1,
         height: 1,
         rgba8: vec![180, 180, 190, 255],
+        mips: Vec::new(),
     }
 }
 

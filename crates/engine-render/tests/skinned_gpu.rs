@@ -23,6 +23,7 @@ fn white_texture() -> TextureData {
         width: 2,
         height: 2,
         rgba8: vec![255u8; 2 * 2 * 4],
+        mips: Vec::new(),
     }
 }
 
@@ -284,6 +285,7 @@ fn skinned_deformation_occlusion_and_viewmodel_depth_clear() {
         width: 1,
         height: 1,
         rgba8: vec![255, 255, 255, 0],
+        mips: Vec::new(),
     };
     let cutout = quad_mesh(SkinnedMaterial {
         name: "cutout".to_string(),

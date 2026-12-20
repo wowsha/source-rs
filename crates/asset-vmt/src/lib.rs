@@ -121,10 +121,17 @@ pub enum ShaderKind {
     Water,
     Sky,
     DecalModulate,
+    /// Multiplicative `Modulate` shader (world decals/posters).
+    Modulate,
     Sprite,
     Refract,
-    /// Any other shader (`SubRect`, `UnlitTwoTexture`, an unresolved
-    /// `Patch`, …), preserved exactly as written.
+    /// `UnlitTwoTexture`: unlit base * second texture.
+    UnlitTwoTexture,
+    /// Citadel energy shader (`SolidEnergy`); approximated as unlit +
+    /// self-illumination.
+    SolidEnergy,
+    /// Any other shader (`SubRect`, an unresolved `Patch`, …), preserved
+    /// exactly as written.
     Other(String),
 }
 
@@ -248,10 +255,16 @@ impl VmtMaterial {
             ShaderKind::Sky
         } else if shader.eq_ignore_ascii_case("DecalModulate") {
             ShaderKind::DecalModulate
+        } else if shader.eq_ignore_ascii_case("Modulate") {
+            ShaderKind::Modulate
         } else if shader.eq_ignore_ascii_case("Sprite") {
             ShaderKind::Sprite
         } else if shader.eq_ignore_ascii_case("Refract") {
             ShaderKind::Refract
+        } else if shader.eq_ignore_ascii_case("UnlitTwoTexture") {
+            ShaderKind::UnlitTwoTexture
+        } else if shader.eq_ignore_ascii_case("SolidEnergy") {
+            ShaderKind::SolidEnergy
         } else {
             ShaderKind::Other(self.shader.clone())
         }
@@ -365,7 +378,10 @@ impl VmtMaterial {
     pub fn is_translucent(&self) -> bool {
         self.param_bool("$translucent")
             || self.param_bool("$additive")
-            || matches!(self.shader_kind(), ShaderKind::Water | ShaderKind::Refract)
+            || matches!(
+                self.shader_kind(),
+                ShaderKind::Water | ShaderKind::Refract | ShaderKind::Modulate
+            )
     }
 
     /// `$mostlyopaque`: keep in the opaque pass despite texture alpha.
@@ -1090,8 +1106,11 @@ mod tests {
             ("sky", ShaderKind::Sky),
             ("Sky", ShaderKind::Sky),
             ("DecalModulate", ShaderKind::DecalModulate),
+            ("Modulate", ShaderKind::Modulate),
             ("Sprite", ShaderKind::Sprite),
             ("Refract", ShaderKind::Refract),
+            ("UnlitTwoTexture", ShaderKind::UnlitTwoTexture),
+            ("SolidEnergy", ShaderKind::SolidEnergy),
             (
                 "LightmappedReflective",
                 ShaderKind::Other("LightmappedReflective".to_string()),

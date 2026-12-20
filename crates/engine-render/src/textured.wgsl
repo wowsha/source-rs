@@ -1,12 +1,14 @@
 // M2/M3 textured pipeline, with M3-calibration lightmap colour modes and
-// the W3 material stages (envmap reflections, phong specular, wrapped /
-// normal-lit sun diffuse for vertex-lit props). Original shader written
-// for this project (no Valve HLSL); the material formulas are
-// reimplemented from the noclip/SDK reference described in
-// `material_fx.rs` and `docs/SHADER_FIDELITY.md`.
+// the W3/W10 material stages (envmap reflections, phong specular, wrapped /
+// normal-lit sun diffuse for vertex-lit props, detail textures, bump /
+// ssbump normals, self-illumination, unlit/two-texture and tree sway).
+// Original shader written for this project (no Valve HLSL); the material
+// formulas are reimplemented from the noclip/SDK reference described in
+// `material_fx.rs`, `docs/RENDERER.md` and `docs/SHADER_FIDELITY.md`.
 //
-// Colour plumbing (all modes): the base texture is uploaded as
-// `Rgba8UnormSrgb` (hardware sRGB -> linear on sample), lightmap pages
+// Colour plumbing (all modes): LDR base textures are uploaded as
+// `Rgba8UnormSrgb` (hardware sRGB -> linear on sample), HDR textures as
+// linear `Rgba16Float` (values above 1.0 preserved), lightmap pages
 // as `Rgba8Unorm` holding RGBM-packed luxels (unpacked in
 // `scene_common.wgsl` as `rgb * a * 6.0`, range 0..6), and the render
 // target is `*UnormSrgb` (hardware linear -> sRGB on write).
@@ -18,28 +20,26 @@
 // only the sRGB target's encode clamps. See `LightingMode` in `lib.rs`.
 // Chunks with no usable lightmap (`lm_enabled = 0`) keep `out = A_lin`.
 //
-// W3 material stages (all additive to the final linear colour, before
+// W10 material stages (all additive to the final linear colour, before
 // fog/exposure, mirroring noclip `Material_Generic.ts`):
-// - Envmap: reflections sample a cube texture with
-//   `R = reflect(-toEye, N)`, scaled by `$envmaptint`, an optional mask
-//   texture (`$envmapmask` rgb or bumpmap alpha), `$basealphaenvmapmask`
-//   (`1 - base.a`), optional diffuse light scale, contrast (`mix(c,c*c)`),
-//   saturation (`mix(luma,c)`) and `mix(fresnel, 1, $fresnelreflection)`.
-// - Phong: `pow(saturate(R┬ĚL), exponent) * saturate(N┬ĚL) * sun * fresnel`
-//   with `$phongfresnelranges`, `$phongtint`/`$phongboost`,
-//   `$phongalbedotint` (exponent-texture green mask) and base-alpha /
-//   inverted specular masks.
-// - Vertex-lit sun: chunks with `vertex_lit` (props) add
-//   `base_albedo * sun_color * visibility(N┬ĚL)` where normal-Lambert is
-//   `max(N┬ĚL,0)` and `$halflambert` (or phong) uses
-//   `(N┬ĚL*0.5+0.5)^2`. Lightmapped world chunks already include the sun
-//   in their baked lightmap and skip this stage.
+// - Detail textures: `$detailscale` / offset UV, blend modes 0..=12
+//   (modulate2x, additive, detail-over-base, fade, base-over-detail,
+//   post-light additive/threshold, mod2x-select, multiply, mask, ...).
+// - Bump / ssbump: tangent-space normal map perturbed through a
+//   derivative cotangent frame; drives vertex-lit sun diffuse, envmap
+//   reflection direction, phong specular and a diffuse lightmap
+//   modulation term when `$nodiffusebumplighting` is unset.
+// - Self-illumination: `$selfillummask` (RGB or alpha), base-alpha mask,
+//   `$selfillumtint` and optional `$selfillumfresnel` mixed over diffuse.
+// - Unlit (`UnlitGeneric` / `UnlitTwoTexture` / `SolidEnergy`) skips
+//   lighting; unlit two-texture multiplies the second texture.
+// - Vertex `$treesway` gentle wind displacement driven by `water_time`.
 //
 // Vertices carry a world-space normal (location 9; zero = derive the
 // face normal from screen-space derivatives, world BSP surfaces) and a
-// material-fx index (location 10) into the per-scene storage buffer.
-// Mask/exponent textures are uploaded through the shared scene texture
-// pool as sRGB; raw authored mask values are recovered with a
+// material-fx index (location 10) into the per-scene storage buffers.
+// Mask/exponent/normal textures are uploaded through the shared scene
+// texture pool as sRGB; raw authored mask values are recovered with a
 // `pow(..., 1/2.2)` (the alpha channel is untouched by sRGB).
 //
 // Terrain blend (M7b): `blend` is a per-vertex weight (location 6)
@@ -87,7 +87,8 @@ struct Uniforms {
 @group(1) @binding(1) var base_sampler: sampler;
 @group(1) @binding(2) var lightmap_texture: texture_2d<f32>;
 @group(1) @binding(3) var lightmap_sampler: sampler;
-// Blend-target second texture (WorldVertexTransition `$basetexture2`).
+// Blend-target second texture (WorldVertexTransition `$basetexture2` /
+// UnlitTwoTexture `$texture2`).
 @group(1) @binding(4) var base_texture2: texture_2d<f32>;
 // Environment cubemap, envmap mask and phong exponent textures (dummy
 // white views bound when the chunk has none; fx flags gate them).
@@ -109,6 +110,28 @@ struct MaterialFx {
 };
 
 @group(1) @binding(9) var<storage, read> material_fx: array<MaterialFx>;
+
+// Material-fidelity textures (dummy white views bound where absent).
+@group(1) @binding(12) var detail_texture: texture_2d<f32>;
+@group(1) @binding(14) var bump_texture: texture_2d<f32>;
+@group(1) @binding(15) var self_illum_texture: texture_2d<f32>;
+
+// Extended material parameters (matches `MaterialExtUniform` in
+// `material_fx.rs`, ten vec4<f32>).
+struct MaterialExt {
+    detail: vec4<f32>,
+    detail_tint: vec4<f32>,
+    detail_offset: vec4<f32>,
+    self_illum: vec4<f32>,
+    self_illum_params: vec4<f32>,
+    self_illum_flags: vec4<f32>,
+    bump: vec4<f32>,
+    refract: vec4<f32>,
+    refract_tint: vec4<f32>,
+    flags: vec4<f32>,
+};
+
+@group(1) @binding(17) var<storage, read> material_ext: array<MaterialExt>;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -154,6 +177,17 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     var world_pos = input.position;
     if (input.sprite.z > 0.0 || input.sprite.w > 0.0) {
         world_pos += billboard_vertical_offset(input.sprite, uniforms.cam_right);
+    }
+    let ext_count = arrayLength(&material_ext);
+    let ext_slot = min(u32(max(input.fx_index, 0.0) + 0.5), ext_count - 1u);
+    let ext = material_ext[ext_slot];
+    if (ext.flags.z > 0.5) {
+        // $treesway: gentle wind sway (bounded, deterministic in time).
+        let t = uniforms.water_time;
+        let phase = world_pos.x * 0.021 + world_pos.y * 0.027 + world_pos.z * 0.013;
+        let amp = 2.0;
+        world_pos.x += sin(t * 1.3 + phase) * amp;
+        world_pos.y += cos(t * 1.1 + phase * 1.37) * amp;
     }
     output.clip_position = uniforms.view_proj * vec4<f32>(world_pos, 1.0);
     output.color = input.color;
@@ -222,6 +256,134 @@ fn raw_rgb(color: vec3<f32>) -> vec3<f32> {
     return pow(max(color, vec3<f32>(0.0)), vec3<f32>(0.45454545));
 }
 
+// Derivative-based cotangent frame: world-normal -> tangent basis for
+// tangent-space normal maps without extra vertex attributes. Degenerate
+// UVs fall back to an arbitrary perpendicular basis.
+fn cotangent_frame(normal: vec3<f32>, world_pos: vec3<f32>, uv: vec2<f32>) -> mat3x3<f32> {
+    let dp1 = dpdx(world_pos);
+    let dp2 = dpdy(world_pos);
+    let du1 = dpdx(uv);
+    let du2 = dpdy(uv);
+    let det = du1.x * du2.y - du2.x * du1.y;
+    var t = vec3<f32>(0.0);
+    var b = vec3<f32>(0.0);
+    if (abs(det) > 1e-8) {
+        t = (dp1 * du2.y - dp2 * du1.y) / det;
+        b = (dp2 * du1.x - dp1 * du2.x) / det;
+    } else {
+        var helper = vec3<f32>(0.0, 0.0, 1.0);
+        if (abs(normal.z) > 0.99) {
+            helper = vec3<f32>(1.0, 0.0, 0.0);
+        }
+        t = cross(helper, normal);
+        b = cross(normal, t);
+    }
+    t = t - normal * dot(normal, t);
+    let tlen = length(t);
+    if (tlen > 1e-6) {
+        t = t / tlen;
+    } else {
+        t = normalize(cross(normal, vec3<f32>(0.0, 1.0, 0.0)) + vec3<f32>(1e-4, 0.0, 0.0));
+    }
+    // Orient the bitangent toward the derivative-derived b when possible.
+    if (dot(b, cross(normal, t)) < 0.0) {
+        b = -cross(normal, t);
+    } else {
+        b = cross(normal, t);
+    }
+    let blen = length(b);
+    if (blen > 1e-6) {
+        b = b / blen;
+    }
+    return mat3x3<f32>(t, b, normal);
+}
+
+// Detail blend (docs/RENDERER.md §A.4). Returns blended rgb, alpha and a
+// post-lighting additive component for modes 5/6.
+struct DetailResult {
+    rgb: vec3<f32>,
+    alpha: f32,
+    post_add: vec3<f32>,
+};
+
+fn blend_detail(
+    base_rgb: vec3<f32>,
+    base_alpha: f32,
+    sample: vec4<f32>,
+    tint: vec3<f32>,
+    factor: f32,
+    mode: u32,
+) -> DetailResult {
+    let d_raw = raw_rgb(sample.rgb) * tint;
+    // Mode 1 samples the detail texture as sRGB; the others treat texels
+    // as authored (raw).
+    let d_srgb = sample.rgb * tint;
+    var out: DetailResult;
+    out.rgb = base_rgb;
+    out.alpha = base_alpha;
+    out.post_add = vec3<f32>(0.0);
+    let f = clamp(factor, 0.0, 1.0);
+    // Branch package: WGSL has no fallthrough; each case assigns once.
+    switch mode {
+        case 0u: {
+            // MulDetail2: B * mix(1, 2*D, f)
+            out.rgb = base_rgb * mix(vec3<f32>(1.0), 2.0 * d_raw, vec3<f32>(f));
+        }
+        case 1u: {
+            // RgbAdditive: B + D*f (detail sampled sRGB)
+            out.rgb = base_rgb + d_srgb * f;
+        }
+        case 2u: {
+            // DetailOverBase: mix(B, D, f*D.a)
+            out.rgb = mix(base_rgb, d_raw, vec3<f32>(clamp(f * sample.a, 0.0, 1.0)));
+        }
+        case 3u: {
+            // Fade: mix(B, D, f)
+            out.rgb = mix(base_rgb, d_raw, vec3<f32>(f));
+        }
+        case 4u: {
+            // BaseOverDetail: mix(B, D, f*(1-B.a)), alpha = D.a
+            out.rgb = mix(base_rgb, d_raw, vec3<f32>(clamp(f * (1.0 - base_alpha), 0.0, 1.0)));
+            out.alpha = sample.a;
+        }
+        case 5u: {
+            // RgbAdditiveSelfIllum (post-light)
+            out.post_add = d_raw * f;
+        }
+        case 6u: {
+            // ThresholdFade (post-light remapped add)
+            let k = f;
+            if (k <= 0.5) {
+                out.post_add = max(d_raw - vec3<f32>((1.0 - 2.0 * k) * 2.0), vec3<f32>(0.0)) * k;
+            } else {
+                out.post_add = max(d_raw - vec3<f32>((k - 0.5) * 2.0), vec3<f32>(0.0)) * k;
+            }
+        }
+        case 7u: {
+            // Mod2xSelectTwoPatterns: B * mix(1, 2*mix(D.r, D.a, B.a), f)
+            let sel = mix(d_raw.r, sample.a, base_alpha);
+            out.rgb = base_rgb * mix(vec3<f32>(1.0), vec3<f32>(2.0 * sel), vec3<f32>(f));
+        }
+        case 8u: {
+            // Multiply: mix(B, B*D, f)
+            out.rgb = mix(base_rgb, base_rgb * d_raw, vec3<f32>(f));
+        }
+        case 9u: {
+            // MaskByDetailAlpha: saturate(saturate(2B)*D.a + (1-D.a)) * D.rgb
+            let mask = clamp(clamp(base_rgb * 2.0, vec3<f32>(0.0), vec3<f32>(1.0)) * sample.a + (1.0 - sample.a), vec3<f32>(0.0), vec3<f32>(1.0));
+            out.rgb = mask * d_raw;
+        }
+        case 12u: {
+            // AlphaMaskBaseTexture: saturate(2B) * D.rgb
+            out.rgb = clamp(base_rgb * 2.0, vec3<f32>(0.0), vec3<f32>(1.0)) * d_raw;
+        }
+        default: {
+            out.rgb = mix(base_rgb, base_rgb * d_raw, vec3<f32>(f));
+        }
+    }
+    return out;
+}
+
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let base_texel = textureSample(base_texture, base_sampler, input.uv);
@@ -243,6 +405,27 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let fx_count = arrayLength(&material_fx);
     let fx_slot = min(u32(max(input.fx_index, 0.0) + 0.5), fx_count - 1u);
     let fx = material_fx[fx_slot];
+    let ext_count = arrayLength(&material_ext);
+    let ext_slot = min(u32(max(input.fx_index, 0.0) + 0.5), ext_count - 1u);
+    let ext = material_ext[ext_slot];
+
+    // Detail texture (P9): sampled before shading so lighting multiplies
+    // it; post-light modes add `post_detail` below.
+    var post_detail = vec3<f32>(0.0);
+    if (ext.detail_offset.z > 0.5) {
+        let detail_uv = input.uv * ext.detail.xy + ext.detail_offset.xy;
+        let detail_sample = textureSample(detail_texture, base_sampler, detail_uv);
+        let mixed = blend_detail(
+            texel.rgb,
+            texel.a,
+            detail_sample,
+            ext.detail_tint.rgb,
+            ext.detail.z,
+            u32(ext.detail.w + 0.5),
+        );
+        texel = vec4<f32>(mixed.rgb, mixed.alpha);
+        post_detail = mixed.post_add;
+    }
 
     // Surface normal: authored vertex normal when present (props), else
     // the geometric face normal derived before any non-uniform branch.
@@ -252,48 +435,99 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         normal = normalize(input.normal);
     }
 
-    let raw_albedo = texel.rgb * input.color;
-    let albedo = raw_albedo * max(input.light, vec3<f32>(0.0));
-    var out_linear = albedo;
-    var diffuse_lighting = max(input.light, vec3<f32>(0.0));
-    if input.lm_enabled > 0.5 {
-        let lm_sample = textureSample(lightmap_texture, lightmap_sampler, input.lm_uv);
-        let light_linear = lightmap_unpack(lm_sample);
-        out_linear = lightmap_apply_curve(
-            albedo,
-            light_linear,
-            uniforms.lightmap_scale,
-            uniforms.lighting_mode,
-        );
-        diffuse_lighting = lightmap_apply_curve(
-            vec3<f32>(1.0),
-            light_linear,
-            uniforms.lightmap_scale,
-            uniforms.lighting_mode,
-        );
-    } else if fx.phong_params.w > 0.5 && uniforms.sun_enabled > 0.5 {
-        // Vertex-lit prop: direct sun diffuse with normal┬Ěsun (or the
-        // wrapped half-Lambert curve when $halflambert / phong is on).
-        let sun_dir = normalize(uniforms.sun_direction);
-        let ndl = dot(normal, sun_dir);
-        var visibility = max(ndl, 0.0);
-        if (fx.phong_fresnel.w > 0.5 || fx.flags.y > 0.5) {
-            visibility = half_lambert_visibility(ndl);
+    // Bump / ssbump normal mapping (P10).
+    var shading_normal = normal;
+    if (ext.bump.x > 0.5) {
+        let bump_sample = textureSample(bump_texture, base_sampler, input.uv);
+        let raw = raw_rgb(bump_sample.rgb);
+        var tn = raw * 2.0 - vec3<f32>(1.0);
+        if (ext.bump.z < 0.5) {
+            tn = vec3<f32>(tn.x * ext.bump.y, tn.y * ext.bump.y, tn.z);
         }
-        let sun_light = uniforms.sun_color * visibility;
-        out_linear += raw_albedo * sun_light;
-        diffuse_lighting += sun_light;
+        let tn_len = length(tn);
+        if (tn_len > 1e-5) {
+            tn = tn / tn_len;
+            let frame = cotangent_frame(normal, input.world_pos, input.uv);
+            let perturbed = frame[0] * tn.x + frame[1] * tn.y + frame[2] * tn.z;
+            let perturbed_len = length(perturbed);
+            if (perturbed_len > 1e-5) {
+                shading_normal = perturbed / perturbed_len;
+            }
+        }
     }
 
+    let raw_albedo = texel.rgb * input.color;
+    let unlit = ext.flags.x > 0.5;
+    let unlit_two_texture = ext.flags.y > 0.5;
+    var out_linear = vec3<f32>(0.0);
+    var diffuse_lighting = max(input.light, vec3<f32>(0.0));
+    if (unlit) {
+        // UnlitGeneric / UnlitTwoTexture / SolidEnergy: no lightmap or
+        // sun shading, but the per-vertex tint/light modulation still
+        // applies (sprites and unlit props rely on it).
+        out_linear = raw_albedo * max(input.light, vec3<f32>(0.0));
+        if (unlit_two_texture) {
+            let second = textureSample(base_texture2, base_sampler, input.uv);
+            out_linear *= second.rgb;
+        }
+    } else {
+        let albedo = raw_albedo * max(input.light, vec3<f32>(0.0));
+        out_linear = albedo;
+        if input.lm_enabled > 0.5 {
+            let lm_sample = textureSample(lightmap_texture, lightmap_sampler, input.lm_uv);
+            var light_linear = lightmap_unpack(lm_sample);
+            if (
+                ext.bump.x > 0.5
+                && ext.bump.w > 0.5
+                && uniforms.sun_enabled > 0.5
+            ) {
+                // Bumped diffuse response against the sun direction
+                // (4-slice lightmap basis not present; modulate the
+                // baked light by the perturbed-vs-geometric deviation).
+                let sun_dir = normalize(uniforms.sun_direction);
+                let delta = dot(shading_normal - normal, sun_dir);
+                let factor = clamp(1.0 + 0.5 * delta, 0.25, 1.5);
+                light_linear *= factor;
+            }
+            out_linear = lightmap_apply_curve(
+                albedo,
+                light_linear,
+                uniforms.lightmap_scale,
+                uniforms.lighting_mode,
+            );
+            diffuse_lighting = lightmap_apply_curve(
+                vec3<f32>(1.0),
+                light_linear,
+                uniforms.lightmap_scale,
+                uniforms.lighting_mode,
+            );
+        } else if fx.phong_params.w > 0.5 && uniforms.sun_enabled > 0.5 {
+            // Vertex-lit prop: direct sun diffuse with normal·sun (or the
+            // wrapped half-Lambert curve when $halflambert / phong is on),
+            // using the bump-perturbed normal when present.
+            let sun_dir = normalize(uniforms.sun_direction);
+            let ndl = dot(shading_normal, sun_dir);
+            var visibility = max(ndl, 0.0);
+            if (fx.phong_fresnel.w > 0.5 || fx.flags.y > 0.5) {
+                visibility = half_lambert_visibility(ndl);
+            }
+            let sun_light = uniforms.sun_color * visibility;
+            out_linear += raw_albedo * sun_light;
+            diffuse_lighting += sun_light;
+        }
+    }
+    out_linear += post_detail;
+
     let to_eye = normalize(uniforms.camera_eye - input.world_pos);
-    let ndv = dot(normal, to_eye);
+    let ndv = dot(shading_normal, to_eye);
     var fresnel = fresnel_term2(ndv);
     if (fx.flags.y > 0.5) {
         fresnel = fresnel_ranges(ndv, fx.phong_fresnel.xyz);
     }
 
-    // Envmap reflection (noclip Material_Generic.ts:849-876).
-    if (fx.envmap_tint_enabled.w > 0.5) {
+    // Envmap reflection (noclip Material_Generic.ts:849-876). Uses the
+    // bump-perturbed normal.
+    if (!unlit && fx.envmap_tint_enabled.w > 0.5) {
         var env_factor = fx.envmap_tint_enabled.rgb;
         let mask_sample = textureSampleLevel(envmap_mask_texture, base_sampler, input.uv, 0.0);
         if (fx.extra.x > 0.5) {
@@ -304,7 +538,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         if (fx.flags.x > 0.5) {
             env_factor *= 1.0 - base_texel.a;
         }
-        let refl = reflection_dir(normal, to_eye);
+        let refl = reflection_dir(shading_normal, to_eye);
         var env_color =
             textureSampleLevel(envmap_cube, cube_sampler, refl, 0.0).rgb * env_factor;
         let env_light = clamp(diffuse_lighting, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -317,7 +551,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     // Phong specular (noclip WorldLightCalcSpecular / Material_Generic).
-    if (fx.flags.y > 0.5) {
+    if (!unlit && fx.flags.y > 0.5) {
         var exponent = fx.phong_params.x;
         var exp_texel = vec4<f32>(0.0, 0.0, 0.0, 1.0);
         if fx.extra.y > 0.5 {
@@ -328,8 +562,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         var specular = vec3<f32>(0.0);
         if uniforms.sun_enabled > 0.5 {
             let light_dir = normalize(uniforms.sun_direction);
-            let refl = reflection_dir(normal, to_eye);
-            let nol = clamp(dot(normal, light_dir), 0.0, 1.0);
+            let refl = reflection_dir(shading_normal, to_eye);
+            let nol = clamp(dot(shading_normal, light_dir), 0.0, 1.0);
             let rol = clamp(dot(refl, light_dir), 0.0, 1.0);
             specular = vec3<f32>(pow(rol, max(exponent, 1e-3)))
                 * nol
@@ -351,6 +585,33 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
             spec_tint *= fx.phong_tint_boost.rgb;
         }
         out_linear += specular * spec_tint * spec_mask;
+    }
+
+    // Self-illumination (P14): mixed over diffuse, not added.
+    if (ext.self_illum.w > 0.5) {
+        var mask = 1.0;
+        if (ext.self_illum_flags.z > 0.5) {
+            let mask_sample = textureSampleLevel(self_illum_texture, base_sampler, input.uv, 0.0);
+            if (ext.self_illum_flags.x > 0.5) {
+                mask = mask_sample.a;
+            } else {
+                mask = dot(raw_rgb(mask_sample.rgb), vec3<f32>(0.299, 0.587, 0.114));
+            }
+        }
+        if (ext.self_illum_flags.y > 0.5) {
+            mask *= base_texel.a;
+        }
+        var fresnel_mul = 1.0;
+        if (ext.self_illum_params.x > 0.5) {
+            let c = clamp(ndv, 0.0, 1.0);
+            fresnel_mul = mix(
+                ext.self_illum_params.y,
+                ext.self_illum_params.z,
+                pow(c, max(ext.self_illum_params.w, 1e-3)),
+            );
+        }
+        let emissive = raw_albedo * ext.self_illum.rgb * fresnel_mul;
+        out_linear = mix(out_linear, emissive, vec3<f32>(clamp(mask, 0.0, 1.0)));
     }
 
     // M7b tonemap exposure: applied after fog, before the target's
