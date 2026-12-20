@@ -2105,32 +2105,66 @@ impl Gameplay {
                 kind,
                 damage,
                 target,
+                origin,
+                target_pos,
                 hit,
-                ..
             } => {
-                if !hit || target != engine_ai::PLAYER_ID {
+                if !hit {
                     return;
                 }
-                if self.player_health > 0.0 {
-                    self.apply_player_damage(damage);
-                }
-                let name = self.npc_display_name(id);
                 let kind_label = match kind {
                     AttackKind::Melee => "melee",
                     AttackKind::Hitscan => "hitscan",
                     AttackKind::Energy => "energy",
                 };
-                eprintln!(
-                    "[gameplay] npc {} {} hits player for {} -> health {:.1}",
-                    name, kind_label, damage, self.player_health
-                );
-                self.push_event(GameplayEvent::NpcAttack {
-                    npc: id,
-                    name,
-                    kind,
-                    damage,
-                    health_after: self.player_health,
-                });
+                if target == engine_ai::PLAYER_ID {
+                    if self.player_health > 0.0 {
+                        self.apply_player_damage(damage);
+                    }
+                    let name = self.npc_display_name(id);
+                    eprintln!(
+                        "[gameplay] npc {} {} hits player for {} -> health {:.1}",
+                        name, kind_label, damage, self.player_health
+                    );
+                    self.push_event(GameplayEvent::NpcAttack {
+                        npc: id,
+                        name,
+                        kind,
+                        damage,
+                        health_after: self.player_health,
+                    });
+                } else {
+                    // NPC-vs-NPC attack: route through the normal damage API
+                    // so Damaged/Died/OnDeath/Explosion events drive the
+                    // existing app drops, ragdolls and explosion handling.
+                    let direction = (target_pos - origin).normalize_or_zero();
+                    let info = DamageInfo {
+                        amount: damage,
+                        attacker: Some(id),
+                        attacker_position: Some(origin),
+                        damage_type: 0,
+                        direction,
+                    };
+                    let Some(result) = self.npc_world.damage_npc(target, &info) else {
+                        return;
+                    };
+                    if result.applied <= 0.0 {
+                        return;
+                    }
+                    let name = self.npc_display_name(id);
+                    let target_name = self.npc_display_name(target);
+                    eprintln!(
+                        "[gameplay] npc {} {} hits npc {} for {:.1} -> health {:.1}",
+                        name, kind_label, target_name, result.applied, result.remaining
+                    );
+                    self.push_event(GameplayEvent::NpcAttack {
+                        npc: id,
+                        name,
+                        kind,
+                        damage: result.applied,
+                        health_after: result.remaining,
+                    });
+                }
             }
             NpcEvent::Damaged {
                 id,
@@ -2588,7 +2622,7 @@ impl Gameplay {
         }
         for npc in self.npc_world.npcs() {
             out.push_str(&format!(
-                "[gameplay] npc {}[{}] pos=({:.1},{:.1},{:.1}) yaw={:.1} state={} hp={:.1} alive={} enemy={:?} conds={}\n",
+                "[gameplay] npc {}[{}] pos=({:.1},{:.1},{:.1}) yaw={:.1} state={} hp={:.1} alive={} enemy={:?} conds={} squad={:?}/slot={}/leader={} tactical={} goal={:?}\n",
                 if npc.targetname.is_empty() {
                     format!("{}#{}", npc.class.label(), npc.id.0)
                 } else {
@@ -2604,6 +2638,11 @@ impl Gameplay {
                 npc.alive,
                 npc.memory.enemy,
                 npc.conditions.iter().map(engine_ai::conditions::condition_name).collect::<Vec<_>>().join("|"),
+                npc.squad_id,
+                npc.squad_slot,
+                npc.squad_leader,
+                npc.tactical_kind.label(),
+                npc.tactical_goal,
             ));
         }
         if let Some(physics) = &self.physics {
@@ -2842,6 +2881,10 @@ fn class_color(class: NpcClass) -> [f32; 3] {
         NpcClass::PoisonZombie => [0.36, 0.42, 0.22],
         NpcClass::ZombieTorso => [0.44, 0.30, 0.22],
         NpcClass::Rollermine => [0.46, 0.48, 0.52],
+        NpcClass::Helicopter => [0.22, 0.26, 0.32],
+        NpcClass::Gunship => [0.26, 0.30, 0.38],
+        NpcClass::Strider => [0.30, 0.28, 0.24],
+        NpcClass::Dropship => [0.24, 0.27, 0.34],
     }
 }
 
@@ -4097,6 +4140,259 @@ mod tests {
             awake, 0,
             "authored props should stay asleep without disturbance"
         );
+    }
+
+    #[test]
+    fn synthetic_npc_vs_npc_attack_routes_damage_death_drop_ragdoll_and_explosion() {
+        let Some((_path, bytes)) = load_map_bytes("d1_trainstation_01") else {
+            eprintln!("HL2_DIR unset: skipping synthetic NPC-vs-NPC app bridge test");
+            return;
+        };
+        let mut gameplay = Gameplay::new_with_options(
+            &bytes,
+            None,
+            "d1_trainstation_01",
+            GameplayOptions { skip_intro: true },
+        )
+        .expect("gameplay");
+        gameplay.init_physics(&CollisionWorld::empty());
+        let far = Vec3::new(9000.0, 9000.0, 9000.0);
+        let combine_id = EntityId(900_001);
+        let citizen_id = EntityId(900_002);
+        let manhack_id = EntityId(900_003);
+        let zombie_id = EntityId(900_004);
+        let metro_id = EntityId(900_005);
+        let combine2_id = EntityId(900_006);
+        gameplay
+            .npc_world_mut()
+            .spawn_npc(combine_id, NpcClass::Combine, far, 0.0, None, "");
+        gameplay
+            .npc_world_mut()
+            .spawn_npc(citizen_id, NpcClass::Citizen, far, 0.0, None, "");
+        gameplay
+            .npc_world_mut()
+            .spawn_npc(manhack_id, NpcClass::Manhack, far, 0.0, None, "");
+        gameplay
+            .npc_world_mut()
+            .spawn_npc(zombie_id, NpcClass::Zombie, far, 0.0, None, "");
+        gameplay
+            .npc_world_mut()
+            .spawn_npc(metro_id, NpcClass::Metropolice, far, 0.0, None, "");
+        gameplay
+            .npc_world_mut()
+            .spawn_npc(combine2_id, NpcClass::Combine, far, 0.0, None, "");
+        let pickups_before = gameplay.snapshot().interact_pickups_alive;
+        let ragdolls_before = gameplay.snapshot().ragdolls;
+
+        // Lethal Combine hitscan routed into the app: death + ragdoll.
+        gameplay.handle_npc_event(NpcEvent::Attack {
+            id: combine_id,
+            kind: AttackKind::Hitscan,
+            damage: 500.0,
+            target: citizen_id,
+            origin: far + Vec3::Z * 64.0,
+            target_pos: far,
+            hit: true,
+        });
+        gameplay.pump_events(&CollisionWorld::empty());
+        assert!(!gameplay.npc_world().npc(citizen_id).expect("citizen").alive);
+        assert!(gameplay.event_log().iter().any(|e| matches!(
+            e,
+            GameplayEvent::NpcDied { npc, killer: Some(k), .. }
+                if *npc == citizen_id && *k == combine_id
+        )));
+        assert!(gameplay.event_log().iter().any(|e| matches!(
+            e,
+            GameplayEvent::NpcDamaged { npc, .. } if *npc == citizen_id
+        )));
+        assert!(
+            gameplay.snapshot().ragdolls > ragdolls_before,
+            "NPC kill should spawn a physics ragdoll"
+        );
+
+        // Lethal Zombie melee on a metropolice: weapon drop + death event.
+        gameplay.handle_npc_event(NpcEvent::Attack {
+            id: zombie_id,
+            kind: AttackKind::Melee,
+            damage: 500.0,
+            target: metro_id,
+            origin: far + Vec3::Z * 60.0,
+            target_pos: far,
+            hit: true,
+        });
+        gameplay.pump_events(&CollisionWorld::empty());
+        assert!(!gameplay.npc_world().npc(metro_id).expect("metro").alive);
+        assert!(
+            gameplay.snapshot().interact_pickups_alive > pickups_before,
+            "killed metropolice should drop its pistol pickup"
+        );
+
+        // Lethal Zombie melee on a manhack: Explosion event routed to app.
+        gameplay.handle_npc_event(NpcEvent::Attack {
+            id: zombie_id,
+            kind: AttackKind::Melee,
+            damage: 100.0,
+            target: manhack_id,
+            origin: far + Vec3::Z * 60.0,
+            target_pos: far,
+            hit: true,
+        });
+        gameplay.pump_events(&CollisionWorld::empty());
+        assert!(!gameplay.npc_world().npc(manhack_id).expect("manhack").alive);
+        assert!(gameplay.event_log().iter().any(|e| matches!(
+            e,
+            GameplayEvent::NpcDied { npc, killer: Some(k), .. }
+                if *npc == manhack_id && *k == zombie_id
+        )));
+        assert!(gameplay.event_log().iter().any(|e| matches!(
+            e,
+            GameplayEvent::Interact { text } if text.contains("exploded")
+        )));
+
+        // Friendly-fire attack between same-team NPCs is ignored.
+        let friendly_health = gameplay
+            .npc_world()
+            .npc(combine2_id)
+            .expect("combine2")
+            .health;
+        gameplay.handle_npc_event(NpcEvent::Attack {
+            id: combine_id,
+            kind: AttackKind::Hitscan,
+            damage: 25.0,
+            target: combine2_id,
+            origin: far + Vec3::Z * 64.0,
+            target_pos: far,
+            hit: true,
+        });
+        gameplay.pump_events(&CollisionWorld::empty());
+        assert_eq!(
+            gameplay
+                .npc_world()
+                .npc(combine2_id)
+                .expect("combine2")
+                .health,
+            friendly_health
+        );
+    }
+
+    #[test]
+    fn real_map_boss_entities_spawn_with_real_models_and_damage() {
+        let Some(db) = open_db() else {
+            eprintln!("HL2_DIR unset: skipping real map boss entity test");
+            return;
+        };
+        let cases: [(&str, NpcClass, &str); 4] = [
+            (
+                "background02",
+                NpcClass::Helicopter,
+                "models/combine_helicopter.mdl",
+            ),
+            ("d2_prison_01", NpcClass::Gunship, "models/gunship.mdl"),
+            (
+                "d3_c17_12b",
+                NpcClass::Strider,
+                "models/combine_strider.mdl",
+            ),
+            (
+                "d3_c17_02_camera",
+                NpcClass::Dropship,
+                "models/combine_dropship.mdl",
+            ),
+        ];
+        for (map, class, expected_model) in cases {
+            let Some((_path, bytes)) = load_map_bytes(map) else {
+                eprintln!("HL2_DIR map missing: skipping {map} boss test");
+                continue;
+            };
+            let mut gameplay = Gameplay::new_with_options(
+                &bytes,
+                Some(&db),
+                map,
+                GameplayOptions { skip_intro: true },
+            )
+            .unwrap_or_else(|e| panic!("{map}: gameplay: {e}"));
+            let boss = gameplay
+                .npc_world()
+                .npcs()
+                .iter()
+                .find(|npc| npc.class == class)
+                .cloned()
+                .unwrap_or_else(|| panic!("{map}: expected a spawned {class:?} entity"));
+            let expected_key = format!("mdl:{}", normalize_model_key(expected_model));
+            let model = gameplay
+                .model_assets
+                .iter()
+                .find(|model| model.key == expected_key)
+                .unwrap_or_else(|| panic!("{map}: missing real MDL asset {expected_key}"));
+            assert!(
+                !model.meshes.is_empty(),
+                "{map}: boss model {expected_key} should have meshes"
+            );
+            let npc_index = gameplay
+                .npc_world()
+                .npcs()
+                .iter()
+                .position(|npc| npc.id == boss.id)
+                .expect("boss index");
+            let boss_model = gameplay
+                .npc_model_indices
+                .get(npc_index)
+                .copied()
+                .map(|index| &gameplay.model_assets[index as usize])
+                .expect("boss model index");
+            assert_eq!(
+                boss_model.key, expected_key,
+                "{map}: boss should render its real shipped MDL"
+            );
+            let frame = gameplay.dynamic_frame();
+            assert!(
+                frame.instances.len() > npc_index,
+                "{map}: dynamic frame should include boss instance"
+            );
+            assert!(
+                !frame.models[frame.instances[npc_index].model as usize]
+                    .meshes
+                    .is_empty(),
+                "{map}: boss render instance should reference a nonempty model"
+            );
+
+            // Targetable/damageable and emits the normal death events.
+            let health_before = boss.health;
+            let result = gameplay
+                .npc_world_mut()
+                .damage_npc(
+                    boss.id,
+                    &DamageInfo::from_player(10.0, boss.position + Vec3::X * 100.0),
+                )
+                .expect("boss damage");
+            assert!(result.applied > 0.0, "{map}: boss should take damage");
+            assert!(
+                gameplay
+                    .npc_world()
+                    .npc(boss.id)
+                    .is_some_and(|npc| npc.health < health_before)
+            );
+            let kill = gameplay
+                .npc_world_mut()
+                .damage_npc(
+                    boss.id,
+                    &DamageInfo::from_player(100_000.0, boss.position + Vec3::X * 100.0),
+                )
+                .expect("boss kill");
+            assert!(kill.killed, "{map}: boss should be killable");
+            gameplay.pump_events(&CollisionWorld::empty());
+            assert!(
+                gameplay
+                    .npc_world()
+                    .npc(boss.id)
+                    .is_some_and(|npc| !npc.alive),
+                "{map}: boss should be dead"
+            );
+            assert!(gameplay.event_log().iter().any(|e| matches!(
+                e,
+                GameplayEvent::NpcDied { npc, .. } if *npc == boss.id
+            )));
+        }
     }
 
     #[test]

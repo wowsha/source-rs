@@ -18,6 +18,7 @@ pub enum ScheduleId {
     ShootEnemy,
     Investigate,
     FollowPlayer,
+    CombatReposition,
 }
 
 impl ScheduleId {
@@ -31,6 +32,7 @@ impl ScheduleId {
             Self::ShootEnemy => "SCHED_RANGE_ATTACK1",
             Self::Investigate => "SCHED_INVESTIGATE",
             Self::FollowPlayer => "SCHED_FOLLOW",
+            Self::CombatReposition => "SCHED_COMBAT_REPOSITION",
         }
     }
 }
@@ -54,6 +56,7 @@ pub enum TaskId {
     MeleeAttack1,
     ShootEnemy,
     FollowPlayer,
+    GetPathToTactical,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -180,6 +183,13 @@ const TASKS_INVESTIGATE: &[TaskDef] = &[
     t(TaskId::WalkPath, TaskParam::None),
 ];
 
+const TASKS_REPOSITION: &[TaskDef] = &[
+    t(TaskId::SetActivity, TaskParam::Activity(NpcActivity::Run)),
+    t(TaskId::GetPathToTactical, TaskParam::None),
+    t(TaskId::RunPath, TaskParam::None),
+    t(TaskId::FaceEnemy, TaskParam::None),
+];
+
 static SCHED_IDLE: ScheduleDef = ScheduleDef {
     id: ScheduleId::IdleStand,
     name: "SCHED_IDLE_STAND",
@@ -203,7 +213,12 @@ static SCHED_CHASE: ScheduleDef = ScheduleDef {
     id: ScheduleId::ChaseEnemy,
     name: "SCHED_CHASE_ENEMY",
     tasks: TASKS_CHASE,
-    interrupts: mask(&[COND_ENEMY_DEAD, COND_CAN_MELEE_ATTACK1, COND_CAN_SHOOT]),
+    interrupts: mask(&[
+        COND_ENEMY_DEAD,
+        COND_CAN_MELEE_ATTACK1,
+        COND_CAN_SHOOT,
+        COND_TACTICAL_MOVE,
+    ]),
 };
 
 static SCHED_HOLD_FACE: ScheduleDef = ScheduleDef {
@@ -215,6 +230,7 @@ static SCHED_HOLD_FACE: ScheduleDef = ScheduleDef {
         COND_CAN_MELEE_ATTACK1,
         COND_CAN_SHOOT,
         COND_LOST_ENEMY,
+        COND_TACTICAL_MOVE,
     ]),
 };
 
@@ -229,7 +245,7 @@ static SCHED_SHOOT: ScheduleDef = ScheduleDef {
     id: ScheduleId::ShootEnemy,
     name: "SCHED_RANGE_ATTACK1",
     tasks: TASKS_SHOOT,
-    interrupts: mask(&[COND_ENEMY_DEAD]),
+    interrupts: mask(&[COND_ENEMY_DEAD, COND_TACTICAL_MOVE]),
 };
 
 static SCHED_INVESTIGATE: ScheduleDef = ScheduleDef {
@@ -252,6 +268,18 @@ static SCHED_FOLLOW: ScheduleDef = ScheduleDef {
     ]),
 };
 
+static SCHED_REPOSITION: ScheduleDef = ScheduleDef {
+    id: ScheduleId::CombatReposition,
+    name: "SCHED_COMBAT_REPOSITION",
+    tasks: TASKS_REPOSITION,
+    interrupts: mask(&[
+        COND_ENEMY_DEAD,
+        COND_NEW_ENEMY,
+        COND_LIGHT_DAMAGE,
+        COND_HEAVY_DAMAGE,
+    ]),
+};
+
 pub fn schedule_def(id: ScheduleId) -> &'static ScheduleDef {
     match id {
         ScheduleId::IdleStand => &SCHED_IDLE,
@@ -262,6 +290,7 @@ pub fn schedule_def(id: ScheduleId) -> &'static ScheduleDef {
         ScheduleId::ShootEnemy => &SCHED_SHOOT,
         ScheduleId::Investigate => &SCHED_INVESTIGATE,
         ScheduleId::FollowPlayer => &SCHED_FOLLOW,
+        ScheduleId::CombatReposition => &SCHED_REPOSITION,
     }
 }
 

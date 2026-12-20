@@ -18,8 +18,9 @@ pub const COND_HEAVY_DAMAGE: usize = 10;
 pub const COND_IDLE_INTERRUPT: usize = 11;
 pub const COND_TASK_FAILED: usize = 12;
 pub const COND_HEARD_NOISE: usize = 13;
+pub const COND_TACTICAL_MOVE: usize = 14;
 
-pub const COND_COUNT: usize = 14;
+pub const COND_COUNT: usize = 15;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct CondBits([u64; 4]);
@@ -93,6 +94,7 @@ pub fn condition_name(id: usize) -> &'static str {
         COND_IDLE_INTERRUPT => "COND_IDLE_INTERRUPT",
         COND_TASK_FAILED => "COND_TASK_FAILED",
         COND_HEARD_NOISE => "COND_HEARD_NOISE",
+        COND_TACTICAL_MOVE => "COND_TACTICAL_MOVE",
         _ => "COND_UNKNOWN",
     }
 }

@@ -1269,6 +1269,13 @@ impl AudioSystem {
                     (NpcClass::TurretFloor, _) => "Weapon_SMG1.NPC_Single",
                     (NpcClass::Manhack | NpcClass::Rollermine, _) => "NPC_Manhack.Charge",
                     (NpcClass::Citizen, _) => "NPC_Citizen.Alert",
+                    (
+                        NpcClass::Helicopter
+                        | NpcClass::Gunship
+                        | NpcClass::Strider
+                        | NpcClass::Dropship,
+                        _,
+                    ) => "NPC_Combine.WeaponBash",
                 };
                 self.play_world_sound(name, Some(info.position), "gameplay.npc_attack", 1.0);
             }
@@ -1330,6 +1337,10 @@ impl AudioSystem {
                     NpcClass::Vortigaunt => "NPC_Vortigaunt.Alert",
                     NpcClass::Manhack => "NPC_Manhack.Charge",
                     NpcClass::Rollermine => "NPC_RollerMine.Hurt",
+                    NpcClass::Helicopter
+                    | NpcClass::Gunship
+                    | NpcClass::Strider
+                    | NpcClass::Dropship => "NPC_MetroPolice.Alert",
                 };
                 self.play_world_sound(name, Some(info.position), "gameplay.npc_voice", 1.0);
             }
@@ -1662,6 +1673,9 @@ fn npc_pain_sound(class: NpcClass) -> &'static str {
         NpcClass::Vortigaunt => "NPC_Vortigaunt.Pain",
         NpcClass::Manhack => "NPC_Manhack.Pain",
         NpcClass::Rollermine => "NPC_RollerMine.Pain",
+        NpcClass::Helicopter | NpcClass::Gunship | NpcClass::Strider | NpcClass::Dropship => {
+            "NPC_MetroPolice.Pain"
+        }
     }
 }
 
@@ -1678,6 +1692,9 @@ fn npc_die_sound(class: NpcClass) -> &'static str {
         NpcClass::Vortigaunt => "NPC_Vortigaunt.Die",
         NpcClass::Manhack => "NPC_Manhack.Die",
         NpcClass::Rollermine => "NPC_RollerMine.Die",
+        NpcClass::Helicopter | NpcClass::Gunship | NpcClass::Strider | NpcClass::Dropship => {
+            "NPC_MetroPolice.Die"
+        }
     }
 }
 
@@ -1696,6 +1713,9 @@ fn npc_alert_sound(class: NpcClass) -> &'static str {
         NpcClass::Vortigaunt => "NPC_Vortigaunt.Alert",
         NpcClass::Manhack => "NPC_Manhack.Charge",
         NpcClass::Rollermine => "NPC_RollerMine.Hurt",
+        NpcClass::Helicopter | NpcClass::Gunship | NpcClass::Strider | NpcClass::Dropship => {
+            "NPC_MetroPolice.Alert"
+        }
     }
 }
 
