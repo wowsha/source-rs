@@ -54,7 +54,8 @@
 //! positions `mins + frac/255·(maxs−mins)`, normalised), with a
 //! 1-sample fast path.
 
-use asset_bsp::BspFile;
+use asset_bsp::{BspFile, DWORLD_LIGHT_FLAG_IN_AMBIENT_CUBE, DWorldLight};
+use engine_core::scene::{DynamicLight, DynamicLights, RenderScene};
 
 /// `LEAF_AMBIENT_INDEX_HDR` (`dleafambientindex_t` × leaves, 4 B each).
 const LUMP_LEAF_AMBIENT_INDEX_HDR: usize = 51;
@@ -373,6 +374,258 @@ pub fn prop_tint(bsp: &BspFile, lighting_origin: [f32; 3]) -> [f32; 3] {
             v
         }
     })
+}
+
+/// Apply VRAD/HL2 world-light fixups (noclip `BSPFile.ts:1273-1309`):
+/// all-zero distance attenuation on point/spot lights becomes pure
+/// quadratic, point exponent 0 becomes 1, and radius 0 derives a cutoff
+/// from the attenuation triple and intensity magnitude.
+fn fixed_world_light(mut light: DWorldLight, min_light_value: f32) -> DWorldLight {
+    let type_point = light.light_type == asset_bsp::DWORLD_LIGHT_POINT;
+    let type_spot = light.light_type == asset_bsp::DWORLD_LIGHT_SPOTLIGHT;
+    if light.quadratic_attn == 0.0
+        && light.linear_attn == 0.0
+        && light.constant_attn == 0.0
+        && (type_point || type_spot)
+    {
+        light.quadratic_attn = 1.0;
+    }
+    if light.exponent == 0.0 && type_point {
+        light.exponent = 1.0;
+    }
+    if light.radius == 0.0 {
+        if light.quadratic_attn == 0.0 && light.linear_attn == 0.0 {
+            light.radius = 2000.0;
+        } else if light.quadratic_attn == 0.0 {
+            let scalar = (light.intensity[0].powi(2)
+                + light.intensity[1].powi(2)
+                + light.intensity[2].powi(2))
+            .sqrt();
+            light.radius = (scalar / min_light_value - light.constant_attn) / light.linear_attn;
+        } else {
+            let scalar = (light.intensity[0].powi(2)
+                + light.intensity[1].powi(2)
+                + light.intensity[2].powi(2))
+            .sqrt();
+            let a = light.quadratic_attn;
+            let b = light.linear_attn;
+            let c = light.constant_attn - scalar / min_light_value;
+            let rad = b * b - 4.0 * a * c;
+            light.radius = if rad > 0.0 {
+                (-b + rad.sqrt()) / (2.0 * a)
+            } else {
+                2000.0
+            };
+        }
+        if !light.radius.is_finite() || light.radius <= 0.0 {
+            light.radius = 2000.0;
+        }
+    }
+    light
+}
+
+/// Distance falloff matching noclip `worldLightDistanceFalloff`.
+fn world_light_distance_falloff(light: &DWorldLight, delta: [f32; 3]) -> f32 {
+    let sqdist = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
+    if !sqdist.is_finite() {
+        return 0.0;
+    }
+    if light.radius > 0.0 && sqdist > light.radius * light.radius {
+        return 0.0;
+    }
+    match light.light_type {
+        asset_bsp::DWORLD_LIGHT_POINT | asset_bsp::DWORLD_LIGHT_SPOTLIGHT => {
+            let dist = sqdist.sqrt();
+            let denom =
+                light.constant_attn + dist * light.linear_attn + sqdist * light.quadratic_attn;
+            if denom.is_finite() && denom > 1.0e-12 {
+                1.0 / denom
+            } else {
+                0.0
+            }
+        }
+        asset_bsp::DWORLD_LIGHT_SURFACE => 1.0 / sqdist.max(1.0),
+        asset_bsp::DWORLD_LIGHT_SKY => 0.1,
+        asset_bsp::DWORLD_LIGHT_SKY_AMBIENT => 0.0,
+        asset_bsp::DWORLD_LIGHT_QUAKE => (light.linear_attn - sqdist.sqrt()).max(0.0),
+        _ => 0.0,
+    }
+}
+
+fn normalized_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    if v.iter().any(|c| !c.is_finite()) {
+        return fallback;
+    }
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len > 1.0e-8 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        fallback
+    }
+}
+
+/// Convert a selected `DWorldLight` to the shader-facing [`DynamicLight`]
+/// layout (noclip `fillWorldLight`).
+fn world_light_to_dynamic(light: &DWorldLight) -> DynamicLight {
+    let color = light
+        .intensity
+        .map(|c| if c.is_finite() { c.max(0.0) } else { 0.0 });
+    let normal = normalized_or(light.normal, [0.0, 0.0, 1.0]);
+    let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+    match light.light_type {
+        asset_bsp::DWORLD_LIGHT_POINT => DynamicLight {
+            position: light.origin,
+            color,
+            direction: [0.0; 3],
+            attenuation: [
+                finite(light.constant_attn, 0.0),
+                finite(light.linear_attn, 0.0),
+                finite(light.quadratic_attn, 1.0),
+            ],
+            kind: 1.0,
+            exponent: finite(light.exponent, 1.0),
+            stopdot: 1.0,
+            stopdot2: 0.0,
+        },
+        asset_bsp::DWORLD_LIGHT_SPOTLIGHT => DynamicLight {
+            position: light.origin,
+            color,
+            direction: normal,
+            attenuation: [
+                finite(light.constant_attn, 0.0),
+                finite(light.linear_attn, 0.0),
+                finite(light.quadratic_attn, 1.0),
+            ],
+            kind: 2.0,
+            exponent: finite(light.exponent, 1.0).max(0.01),
+            stopdot: finite(light.stopdot, 1.0),
+            stopdot2: finite(light.stopdot2, 0.0),
+        },
+        asset_bsp::DWORLD_LIGHT_SURFACE => DynamicLight {
+            position: light.origin,
+            color,
+            direction: normal,
+            attenuation: [0.0, 0.0, 1.0],
+            kind: 1.0,
+            exponent: 1.0,
+            stopdot: 1.0,
+            stopdot2: 0.0,
+        },
+        asset_bsp::DWORLD_LIGHT_SKY => DynamicLight {
+            position: [0.0; 3],
+            color,
+            direction: normal,
+            attenuation: [1.0, 0.0, 0.0],
+            kind: 3.0,
+            exponent: 1.0,
+            stopdot: 1.0,
+            stopdot2: 0.0,
+        },
+        asset_bsp::DWORLD_LIGHT_QUAKE => DynamicLight {
+            position: light.origin,
+            color,
+            direction: [0.0; 3],
+            attenuation: [0.0, finite(light.linear_attn, 1.0).max(1.0e-3), 0.0],
+            kind: 1.0,
+            exponent: 1.0,
+            stopdot: 1.0,
+            stopdot2: 0.0,
+        },
+        _ => DynamicLight::default(),
+    }
+}
+
+/// Select the top-4 dynamic world lights for one lighting origin, ordered
+/// by distance falloff × NTSC luminance intensity (noclip
+/// `LightCache.cacheWorldLights`). Lights flagged `InAmbientCube` are
+/// skipped when the leaf has baked ambient samples (they are already in
+/// the prop's ambient cube); lights outside radius / zero intensity are
+/// ignored, and non-positive/sky-ambient types never enter.
+pub(crate) fn select_dynamic_world_lights(
+    lights: &[DWorldLight],
+    pos: [f32; 3],
+    has_ambient_leaf_lighting: bool,
+    min_light_value: f32,
+) -> DynamicLights {
+    let mut chosen: Vec<(f32, DynamicLight)> = Vec::with_capacity(4);
+    for raw in lights {
+        let light = fixed_world_light(*raw, min_light_value);
+        if has_ambient_leaf_lighting && (light.flags & DWORLD_LIGHT_FLAG_IN_AMBIENT_CUBE) != 0 {
+            continue;
+        }
+        let delta = [
+            light.origin[0] - pos[0],
+            light.origin[1] - pos[1],
+            light.origin[2] - pos[2],
+        ];
+        let ratio = world_light_distance_falloff(&light, delta);
+        if !ratio.is_finite() || ratio <= 0.0 {
+            continue;
+        }
+        let luma =
+            0.299 * light.intensity[0] + 0.587 * light.intensity[1] + 0.114 * light.intensity[2];
+        let intensity = ratio * luma;
+        if !intensity.is_finite() || intensity <= 0.0 {
+            continue;
+        }
+        let dynamic = world_light_to_dynamic(&light);
+        if dynamic.kind <= 0.5 {
+            continue;
+        }
+        // Sorted insertion (descending), keeping at most 4.
+        let insert_at = chosen
+            .iter()
+            .position(|(existing, _)| intensity > *existing)
+            .unwrap_or(chosen.len());
+        if insert_at < 4 {
+            chosen.insert(insert_at, (intensity, dynamic));
+            if chosen.len() > 4 {
+                chosen.truncate(4);
+            }
+        }
+    }
+    let mut out = DynamicLights::default();
+    for (slot, (_, light)) in chosen.into_iter().enumerate() {
+        out.lights[slot] = light;
+    }
+    out
+}
+
+/// Populate `MeshChunk::dynamic_lights` for every prop/entity chunk with
+/// a lighting origin (`lighting_origin`), using the map's world-lights
+/// lump (HDR preferred). World/lightmapped chunks and environment
+/// geometry stay `None`. Returns the number of chunks given lights.
+pub fn apply_dynamic_world_lights(bsp: &BspFile, scene: &mut RenderScene) -> usize {
+    let Ok(lights) = bsp.world_lights() else {
+        return 0;
+    };
+    if lights.is_empty() {
+        for chunk in &mut scene.chunks {
+            chunk.dynamic_lights = None;
+        }
+        return 0;
+    }
+    let min_light_value = if bsp.lighting_hdr().map(|l| !l.is_empty()).unwrap_or(false) {
+        0.015
+    } else {
+        0.03
+    };
+    let mut assigned = 0usize;
+    for chunk in &mut scene.chunks {
+        let Some(origin) = chunk.lighting_origin else {
+            chunk.dynamic_lights = None;
+            continue;
+        };
+        let has_ambient = ambient_at(bsp, origin).is_some();
+        let selected = select_dynamic_world_lights(&lights, origin, has_ambient, min_light_value);
+        if selected.any_enabled() {
+            chunk.dynamic_lights = Some(selected);
+            assigned += 1;
+        } else {
+            chunk.dynamic_lights = None;
+        }
+    }
+    assigned
 }
 
 #[cfg(test)]
@@ -925,5 +1178,280 @@ mod tests {
         } else {
             eprintln!("skipping: HL2_DIR unset or maps not found");
         }
+    }
+
+    // ---------- P6 dynamic world lights (noclip WorldLight.ts spec) ----------
+
+    fn test_point_light(origin: [f32; 3], intensity: [f32; 3], radius: f32) -> DWorldLight {
+        DWorldLight {
+            origin,
+            intensity,
+            normal: [0.0, 0.0, 1.0],
+            shadow_cast_offset: [0.0; 3],
+            cluster: -1,
+            light_type: asset_bsp::DWORLD_LIGHT_POINT,
+            style: 0,
+            stopdot: 0.0,
+            stopdot2: 0.0,
+            exponent: 0.0,
+            radius,
+            constant_attn: 0.0,
+            linear_attn: 0.0,
+            quadratic_attn: 1.0,
+            flags: 0,
+            texinfo: -1,
+            owner: -1,
+        }
+    }
+
+    fn worldlight_record(light: &DWorldLight) -> Vec<u8> {
+        let mut rec = vec![0u8; 88];
+        for (i, v) in light.origin.iter().enumerate() {
+            put_f32(&mut rec, i * 4, *v);
+        }
+        for (i, v) in light.intensity.iter().enumerate() {
+            put_f32(&mut rec, 12 + i * 4, *v);
+        }
+        for (i, v) in light.normal.iter().enumerate() {
+            put_f32(&mut rec, 24 + i * 4, *v);
+        }
+        put_i32(&mut rec, 36, light.cluster);
+        put_i32(&mut rec, 40, light.light_type);
+        put_i32(&mut rec, 44, light.style);
+        put_f32(&mut rec, 48, light.stopdot);
+        put_f32(&mut rec, 52, light.stopdot2);
+        put_f32(&mut rec, 56, light.exponent);
+        put_f32(&mut rec, 60, light.radius);
+        put_f32(&mut rec, 64, light.constant_attn);
+        put_f32(&mut rec, 68, light.linear_attn);
+        put_f32(&mut rec, 72, light.quadratic_attn);
+        put_i32(&mut rec, 76, light.flags);
+        put_i32(&mut rec, 80, light.texinfo);
+        put_i32(&mut rec, 84, light.owner);
+        rec
+    }
+
+    #[test]
+    fn fixed_world_light_defaults_and_radius_derivation() {
+        // Point light with all-zero attenuation defaults to quadratic 1,
+        // exponent 0 -> 1, and derives a finite positive radius from the
+        // intensity/min-light-value quadratic.
+        let mut point = test_point_light([0.0; 3], [1.0, 1.0, 1.0], 0.0);
+        point.exponent = 0.0;
+        point.quadratic_attn = 0.0;
+        let fixed = fixed_world_light(point, 0.015);
+        assert_eq!(fixed.quadratic_attn, 1.0);
+        assert_eq!(fixed.exponent, 1.0);
+        assert!(
+            fixed.radius.is_finite() && fixed.radius > 0.0,
+            "{}",
+            fixed.radius
+        );
+        let scalar = 3.0f32.sqrt();
+        let expected = (scalar / 0.015).sqrt();
+        assert!(
+            (fixed.radius - expected).abs() < 1e-3,
+            "{} vs {expected}",
+            fixed.radius
+        );
+
+        // Linear-only radius derivation: (|I|/min - c) / l.
+        let mut linear = test_point_light([0.0; 3], [1.0, 0.0, 0.0], 0.0);
+        linear.constant_attn = 1.0;
+        linear.linear_attn = 0.1;
+        linear.quadratic_attn = 0.0;
+        let fixed = fixed_world_light(linear, 0.03);
+        assert!(
+            (fixed.radius - ((1.0 / 0.03 - 1.0) / 0.1)).abs() < 1e-3,
+            "{}",
+            fixed.radius
+        );
+
+        // Non-finite / negative derived radius falls back to 2000; spot
+        // lights do not get the point exponent fixup.
+        let mut weird = test_point_light([0.0; 3], [1.0, 0.0, 0.0], 0.0);
+        weird.constant_attn = 1.0;
+        weird.linear_attn = -1.0;
+        weird.quadratic_attn = 0.0;
+        let fixed = fixed_world_light(weird, 0.03);
+        assert!(fixed.radius.is_finite() && fixed.radius > 0.0);
+        let mut spot = test_point_light([0.0; 3], [1.0, 0.0, 0.0], 0.0);
+        spot.light_type = asset_bsp::DWORLD_LIGHT_SPOTLIGHT;
+        spot.exponent = 0.0;
+        let fixed = fixed_world_light(spot, 0.03);
+        assert_eq!(fixed.exponent, 0.0, "only point lights get exponent 1");
+    }
+
+    #[test]
+    fn select_dynamic_world_lights_orders_top_four_and_filters() {
+        // Five equal point lights at x=1..5: sorted by 1/d^2 descending,
+        // the farthest (x=5) is dropped from the top-4 cache.
+        let lights: Vec<DWorldLight> = (1..=5)
+            .map(|x| test_point_light([x as f32, 0.0, 0.0], [10.0, 0.0, 0.0], 1000.0))
+            .collect();
+        let selected = select_dynamic_world_lights(&lights, [0.0; 3], false, 0.015);
+        assert!(selected.any_enabled());
+        let positions: Vec<f32> = selected.lights.iter().map(|l| l.position[0]).collect();
+        assert_eq!(
+            positions,
+            vec![1.0, 2.0, 3.0, 4.0],
+            "nearest top-4 in order"
+        );
+        assert!(selected.lights.iter().all(|l| l.kind == 1.0));
+        for (got, want) in selected.lights[0].color.iter().zip([10.0, 0.0, 0.0]) {
+            assert!((got - want).abs() < 1e-5);
+        }
+
+        // InAmbientCube flags are skipped only when the leaf has ambient
+        // samples; without ambient samples the flagged light competes.
+        let mut flagged = lights.clone();
+        flagged[1].flags = DWORLD_LIGHT_FLAG_IN_AMBIENT_CUBE;
+        let flagged_positions = |has_ambient: bool| -> Vec<f32> {
+            select_dynamic_world_lights(&flagged, [0.0; 3], has_ambient, 0.015)
+                .lights
+                .iter()
+                .filter(|l| l.kind > 0.5)
+                .map(|l| l.position[0])
+                .collect()
+        };
+        assert_eq!(flagged_positions(true), vec![1.0, 3.0, 4.0, 5.0]);
+        assert_eq!(flagged_positions(false), vec![1.0, 2.0, 3.0, 4.0]);
+
+        // Radius cutoff, zero/negative intensity, sky-ambient, and
+        // non-finite origins never enter the cache.
+        let mut rejected = vec![
+            test_point_light([1.0, 0.0, 0.0], [10.0, 0.0, 0.0], 0.5), // out of radius
+            test_point_light([1.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1000.0), // zero luma
+            test_point_light([1.0, 0.0, 0.0], [-1.0, -1.0, -1.0], 1000.0), // negative
+            test_point_light([f32::NAN, 0.0, 0.0], [10.0, 0.0, 0.0], 1000.0),
+        ];
+        let mut sky_ambient = test_point_light([1.0, 0.0, 0.0], [10.0, 0.0, 0.0], 1000.0);
+        sky_ambient.light_type = asset_bsp::DWORLD_LIGHT_SKY_AMBIENT;
+        rejected.push(sky_ambient);
+        let none = select_dynamic_world_lights(&rejected, [0.0; 3], false, 0.015);
+        assert!(!none.any_enabled());
+        assert!(none.lights.iter().all(|l| l.kind == 0.0));
+
+        // Spot conversion keeps direction/cone/exponent and normalizes
+        // the axis; sky converts to directional type 3; quake linear
+        // falloff converts to point attenuation (0, linear, 0).
+        let mut spot = test_point_light([3.0, 4.0, 5.0], [1.0, 0.5, 0.25], 1000.0);
+        spot.light_type = asset_bsp::DWORLD_LIGHT_SPOTLIGHT;
+        spot.normal = [0.0, 0.0, 2.0];
+        spot.stopdot = 0.9;
+        spot.stopdot2 = 0.4;
+        spot.exponent = 4.0;
+        let mut sky = test_point_light([0.0; 3], [2.0, 0.0, 0.0], 1000.0);
+        sky.light_type = asset_bsp::DWORLD_LIGHT_SKY;
+        sky.normal = [3.0, 0.0, 4.0];
+        let mut quake = test_point_light([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1000.0);
+        quake.light_type = asset_bsp::DWORLD_LIGHT_QUAKE;
+        quake.linear_attn = 10.0;
+        let selected = select_dynamic_world_lights(&[spot, sky, quake], [0.0; 3], false, 0.015);
+        let by_kind = |kind: f32, position: [f32; 3]| -> DynamicLight {
+            *selected
+                .lights
+                .iter()
+                .find(|l| l.kind == kind && l.position == position)
+                .expect("converted light present")
+        };
+        let converted_spot = by_kind(2.0, [3.0, 4.0, 5.0]);
+        assert!((converted_spot.direction[2] - 1.0).abs() < 1e-6);
+        assert!((converted_spot.stopdot - 0.9).abs() < 1e-6);
+        assert!((converted_spot.stopdot2 - 0.4).abs() < 1e-6);
+        assert!((converted_spot.exponent - 4.0).abs() < 1e-6);
+        let converted_sky = by_kind(3.0, [0.0; 3]);
+        assert!((converted_sky.direction[0] - 0.6).abs() < 1e-6);
+        assert!((converted_sky.direction[2] - 0.8).abs() < 1e-6);
+        let converted_quake = by_kind(1.0, [0.0; 3]);
+        assert_eq!(converted_quake.attenuation, [0.0, 10.0, 0.0]);
+
+        // Surface lights use the 1/max(1,d^2) selection falloff and
+        // convert to an omni point with quadratic attenuation.
+        let mut surface = test_point_light([2.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1000.0);
+        surface.light_type = asset_bsp::DWORLD_LIGHT_SURFACE;
+        let selected = select_dynamic_world_lights(&[surface], [0.0; 3], false, 0.015);
+        assert_eq!(selected.lights[0].kind, 1.0);
+        assert_eq!(selected.lights[0].attenuation, [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn apply_dynamic_world_lights_assigns_prop_chunks_from_worldlight_lump() {
+        // Tree: x >= 0 -> leaf 0 (has one ambient sample), x < 0 -> leaf 1
+        // (no ambient samples). Two world lights: red flagged
+        // InAmbientCube at (5,0,0) and blue at (0,0,0).
+        let mut lumps = tree_lumps(two_leaves_v1(), 1);
+        lumps.push((LUMP_LEAF_AMBIENT_INDEX, ambient_index(&[(1, 0), (0, 0)]), 0));
+        lumps.push((
+            LUMP_LEAF_AMBIENT_LIGHTING,
+            ambient_sample(sample_faces(), [0, 0, 0]),
+            1,
+        ));
+        let mut red = test_point_light([5.0, 0.0, 0.0], [10.0, 0.0, 0.0], 1000.0);
+        red.flags = DWORLD_LIGHT_FLAG_IN_AMBIENT_CUBE;
+        let blue = test_point_light([0.0, 0.0, 0.0], [5.0, 0.0, 0.0], 1000.0);
+        let mut worldlights = worldlight_record(&red);
+        worldlights.extend_from_slice(&worldlight_record(&blue));
+        lumps.push((asset_bsp::LUMP_WORLDLIGHTS, worldlights, 0));
+        let bytes = make_bsp(20, &lumps);
+        let bsp = BspFile::parse(&bytes).expect("synthetic worldlight bsp parses");
+        assert_eq!(bsp.world_lights().expect("world lights").len(), 2);
+
+        let make_chunk = |lighting_origin: Option<[f32; 3]>| engine_core::scene::MeshChunk {
+            lighting_origin,
+            ..Default::default()
+        };
+        let mut scene = RenderScene {
+            chunks: vec![
+                make_chunk(None),                    // world chunk (no dynamic lights)
+                make_chunk(Some([10.0, 0.0, 0.0])),  // leaf 0, has ambient
+                make_chunk(Some([-10.0, 0.0, 0.0])), // leaf 1, no ambient
+            ],
+            ..Default::default()
+        };
+        assert_eq!(apply_dynamic_world_lights(&bsp, &mut scene), 2);
+        assert!(
+            scene.chunks[0].dynamic_lights.is_none(),
+            "world chunk stays lightmapped"
+        );
+        let prop_a = scene.chunks[1].dynamic_lights.expect("prop A lights");
+        let enabled_a: Vec<DynamicLight> = prop_a
+            .lights
+            .iter()
+            .copied()
+            .filter(|l| l.kind > 0.5)
+            .collect();
+        assert_eq!(
+            enabled_a.len(),
+            1,
+            "InAmbientCube red skipped for ambient leaf"
+        );
+        assert_eq!(enabled_a[0].color, [5.0, 0.0, 0.0], "only blue remains");
+
+        let prop_b = scene.chunks[2].dynamic_lights.expect("prop B lights");
+        let enabled_b: Vec<DynamicLight> = prop_b
+            .lights
+            .iter()
+            .copied()
+            .filter(|l| l.kind > 0.5)
+            .collect();
+        assert_eq!(
+            enabled_b.len(),
+            2,
+            "leaf without ambient includes flagged light"
+        );
+        for (got, want) in enabled_b[0].color.iter().zip([5.0, 0.0, 0.0]) {
+            assert!((got - want).abs() < 1e-5, "blue is stronger at (-10,0,0)");
+        }
+        for (got, want) in enabled_b[1].color.iter().zip([10.0, 0.0, 0.0]) {
+            assert!((got - want).abs() < 1e-5);
+        }
+
+        // A map with no world-light records clears stale assignments and
+        // returns 0.
+        let empty_bytes = make_bsp(20, &tree_lumps(two_leaves_v1(), 1));
+        let empty_bsp = BspFile::parse(&empty_bytes).expect("empty worldlight bsp parses");
+        assert_eq!(apply_dynamic_world_lights(&empty_bsp, &mut scene), 0);
+        assert!(scene.chunks.iter().all(|c| c.dynamic_lights.is_none()));
     }
 }

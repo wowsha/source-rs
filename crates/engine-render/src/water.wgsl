@@ -33,14 +33,17 @@
 //      surface is fogged toward `$fogcolor` over `$fogstart..$fogend`
 //      when `$fogenable` is set, else toward the scene fog colour over
 //      the scene fog range (P18 behavior).
-//   6. Reflection: world-space reflect(-V, N). Prefer the high-resolution
-//      2D sky cube; use the wired `$envmap` cubemap (tinted by
-//      `$envmaptint`/`$reflecttint`) when no sky is available or when
-//      `$forceenvmap` asks for it (fog-colour fallback otherwise). Above
-//      water, screen-space reflection against the pre-water scene copy
-//      adds local world reflections (planar reflection targets are not
-//      implemented). `$reflectamount` scales reflection weight and the
-//      far cheap-water blend toward fog.
+//   6. Reflection: world-space reflect(-V, N). Parsed above-water Water
+//      chunks sample the planar reflection target (mirrored-camera
+//      opaque+sky view clipped at the water plane) when the host
+//      rendered one, projected through the reflected camera and
+//      perturbed by the normal/flow maps. Otherwise (or at invalid
+//      projected UVs / `$forceenvmap` / `$forcecheap` / camera
+//      underwater) fall back to the high-resolution 2D sky cube, the
+//      wired `$envmap` cubemap (tinted by `$envmaptint`/`$reflecttint`),
+//      or the fog colour; above-water SSR layers local reflections on
+//      the fallback path. `$reflectamount` scales reflection weight and
+//      the far cheap-water blend toward fog.
 //   7. Fresnel: procedural P18 chunks keep Schlick F0=0.02 with a 0.1
 //      floor; parsed Water VMT chunks use HL2 reflectance (0.2 floor
 //      looking down, 1.0 at grazing) scaled by `$reflectamount`; the
@@ -116,6 +119,18 @@ struct WaterFx {
 @group(2) @binding(0) var scene_color_texture: texture_2d<f32>;
 @group(2) @binding(1) var scene_depth_texture: texture_depth_2d;
 @group(2) @binding(2) var scene_copy_sampler: sampler;
+// Planar water reflection target (HDR opaque+sky rendered from the
+// mirrored camera) and its per-frame reflected view-projection/plane.
+@group(2) @binding(3) var scene_reflection_texture: texture_2d<f32>;
+
+struct ReflectionParams {
+    reflected_view_proj: mat4x4<f32>,
+    plane_z: f32,
+    enabled: f32,
+    _pad: vec2<f32>,
+};
+
+@group(2) @binding(4) var<uniform> reflection_params: ReflectionParams;
 
 @group(3) @binding(0) var sky_rt_texture: texture_2d<f32>;
 @group(3) @binding(1) var sky_lf_texture: texture_2d<f32>;
@@ -277,22 +292,44 @@ struct WaterNormal {
     flow_xy: vec2<f32>,
 };
 
-// Sample the scrolling DUDV / flow map at a time-warped UV. `$bumpmap`
-// maps are scroll-driven; `$flow_timeintervalinseconds` and
-// `$flow_uvscrolldistance` drive the phase.
+// Sample the scrolling DUDV / flow map with Source's two-phase flow
+// blend (noclip `SampleFlowMap`, `Material_Water.ts:25-48`): the DUDV
+// map's RG channels are an unsigned normal decoded to a tangent flow
+// vector (0.5 neutral), which displaces two phase-offset samples by
+// `$flow_uvscrolldistance`, blended with complementary triangle weights
+// over `$flow_timeintervalinseconds`. The lookup UV is aligned to the
+// water's `$scale` UV transform; a slow `$scroll1` drift keeps neutral
+// DUDV fields moving.
 fn sample_flow(fx: WaterFx, uv: vec2<f32>) -> vec2<f32> {
     if (fx.flags.z < 0.5) {
         return vec2<f32>(0.0, 0.0);
     }
     let scale = max(fx.normal_scale_bump.xy, vec2<f32>(0.001, 0.001));
-    let interval = max(fx.flow.y, 0.01);
-    let phase = uniforms.water_time / (interval * 2.0);
-    let scroll = fx.flow.z * 0.5;
-    let base_uv = uv * scale * 0.5;
-    let drift = fx.scroll_normal.xy * uniforms.water_time * 0.6;
-    let flow_uv = base_uv + drift + vec2<f32>(phase * scroll, -phase * scroll * 0.73);
-    let sample = textureSample(water_flow_texture, base_sampler, flow_uv);
-    let raw = raw_rgb(sample.rgb).xy * 2.0 - 1.0;
+    let base_uv = uv * scale;
+    let intervals = uniforms.water_time / (max(fx.flow.y, 0.01) * 2.0);
+    let scroll_time1 = fract(intervals);
+    let scroll_time2 = fract(intervals + 0.5);
+    let phase1 = floor(intervals) * 0.311;
+    let phase2 = floor(intervals + 0.5) * 0.311 + 0.5;
+    let flow_sample = textureSample(water_flow_texture, base_sampler, base_uv);
+    let flow_vector = raw_rgb(flow_sample.rgb).xy * 2.0 - vec2<f32>(1.0, 1.0);
+    let displacement = fx.flow.z * flow_vector;
+    let drift = fx.scroll_normal.xy * uniforms.water_time * 0.35;
+    let sample1 = textureSample(
+        water_flow_texture,
+        base_sampler,
+        base_uv + drift + vec2<f32>(phase1, phase1) + scroll_time1 * displacement,
+    );
+    let sample2 = textureSample(
+        water_flow_texture,
+        base_sampler,
+        base_uv - drift * 0.7 + vec2<f32>(phase2, phase2)
+            + scroll_time2 * displacement,
+    );
+    let weight1 = abs(scroll_time2 * 2.0 - 1.0);
+    let weight2 = abs(scroll_time1 * 2.0 - 1.0);
+    let blended = raw_rgb(sample1.rgb) * weight1 + raw_rgb(sample2.rgb) * weight2;
+    let raw = blended.xy * 2.0 - vec2<f32>(1.0, 1.0);
     // `$flow_bumpstrength` scales the distortion vector (bounded so a
     // pathological VMT cannot fold the refraction UV across the screen).
     return clamp(raw * clamp(fx.flow.x, 0.0, 4.0), vec2<f32>(-2.0), vec2<f32>(2.0));
@@ -582,9 +619,9 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // high resolution and reflects the sky/horizon cleanly; shipped map
     // cubemaps are only 32x32 (LDR), so the wired `$envmap` cubemap
     // (tinted by `$envmaptint`) is preferred only when `$forceenvmap` is
-    // set or no sky cube exists. Above-water parsed water also layers
-    // screen-space reflection against the pre-water scene copy for local
-    // world reflections (planar reflection RT is out of scope).
+    // set or no sky cube exists. Above-water parsed water prefers the
+    // planar reflection target when available, falling back to the
+    // sky/envmap + SSR path.
     let is_abovewater = fx.flow.w > 0.5;
     let force_envmap = fx.envmap_tint.w > 0.5;
     let envmap_available = fx.flags.w > 0.5;
@@ -605,7 +642,49 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     } else {
         reflection = water_fog_linear;
     }
-    if (is_material_water && is_abovewater && !force_envmap && cheap_factor < 0.75) {
+    // Planar reflection target (P18): when the host rendered the mirrored
+    // reflection view (opaque world + sky clipped at the water plane), it
+    // replaces the sky/envmap/SSR approximation. Project this fragment's
+    // world position through the reflected camera and perturb the UV with
+    // the water normal/flow; out-of-range samples fall back to the
+    // sky/envmap colour above. Camera underwater / forceenvmap/forcecheap /
+    // cheap LOD keep the fallback.
+    var planar_used = false;
+    if (
+        reflection_params.enabled > 0.5
+        && is_material_water
+        && is_abovewater
+        && !force_envmap
+        && fx.reflect.x > 0.0
+        && cheap_factor < 0.75
+    ) {
+        let clip = reflection_params.reflected_view_proj * vec4<f32>(input.world_pos, 1.0);
+        if (clip.w > 0.01) {
+            let ndc = clip.xy / clip.w;
+            let base_ref_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            let reflect_strength = clamp(fx.reflect.x, 0.0, 2.0);
+            let distort =
+                wn.tangent_xy * (0.018 * reflect_strength * (1.0 - 0.4 * cheap_factor))
+                + wn.flow_xy * (0.004 * reflect_strength);
+            let ref_uv = base_ref_uv + vec2<f32>(-distort.x, distort.y);
+            if (
+                ref_uv.x >= 0.0 && ref_uv.x <= 1.0
+                && ref_uv.y >= 0.0 && ref_uv.y <= 1.0
+            ) {
+                reflection =
+                    textureSampleLevel(scene_reflection_texture, scene_copy_sampler, ref_uv, 0.0).rgb
+                    / exposure;
+                planar_used = true;
+            }
+        }
+    }
+    if (
+        !planar_used
+        && is_material_water
+        && is_abovewater
+        && !force_envmap
+        && cheap_factor < 0.75
+    ) {
         let ssr_origin = input.world_pos + geo_n * 2.0;
         let ssr_dir = normalize(r + geo_n * 0.02);
         let ssr = screen_space_reflection(ssr_origin, ssr_dir, exposure);

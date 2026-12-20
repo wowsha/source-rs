@@ -122,6 +122,7 @@ use thiserror::Error;
 mod color_correction;
 mod cubemap;
 mod material_fx;
+mod sky;
 mod sprite;
 mod water;
 
@@ -136,6 +137,10 @@ pub use material_fx::{
     bump_settings, detail_settings, envmap_settings, is_half_lambert, is_tree_sway, is_unlit,
     is_unlit_two_texture, is_vertex_lit, parse_vmt_floats, phong_settings, proxy_settings,
     refract_settings, self_illum_settings, unlit_texture2,
+};
+pub use sky::{
+    SKY_HDR_COMPRESSED_SCALE, SkyFaceSettings, decode_hdr_compressed_sky, load_sky_face_texture,
+    sky_face_settings, sky_face_texture_data, tint_ldr_sky_to_hdr,
 };
 pub use sprite::{SpriteFrame, SpriteSheet, parse_spr};
 pub use water::{WaterSettings, water_settings};

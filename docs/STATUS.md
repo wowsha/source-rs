@@ -1,7 +1,7 @@
 # STATUS - autonomous session summary
 
 **Status:** living document
-**Last updated:** 2026-12-20 (vehicles slice landed)
+**Last updated:** 2026-12-20 (visuals wave 2 + vehicles landed)
 **Purpose:** what changed, what it measures, what is still wrong.
 
 ---
@@ -37,6 +37,7 @@
 | **Campaign / props** | `wave-campaign-props` | `engine-campaign` (chapter flow, save/progress, transition, all-map census), campaign menu + chapter cards, `--campaign`/`--chapter`/`--census`; `engine-props` helpers (MDL skin/LOD/bodygroup metadata, DecalModulate, `.vhv`, broken-model specs); enhanced static props (skin/LOD/`.vhv`/fade rules) with `.phy` hull collision preserved, `prop_dynamic`/detail-prop models, `infodecal` decals, canals AIN/route probes, shipped broken-wood/crate swap recipes with persistent remains; `DecalModulate` shader pass |
 | **Post-processing** | `wave-postfx` | HDR `Rgba16Float` scene target + post pass, GPU luminance-histogram auto-exposure (`TonemapDesc`/`env_tonemap_controller` live limits, percent target, rate; fixed exposure remains deterministic for headless screenshots/tests), HDR-gated quarter-res bloom (`bloom_scale`), Source 32³ RGB888 `.raw` colour-correction LUT decode/weighted apply (identity fallback; static entities + runtime events); UI stays LDR after tonemap |
 | **Vehicles** | `wave-vehicles-w10` | New `engine-vehicle` crate (deterministic jeep/airboat physics: throttle/steer/brake/handbrake, gravity + slope tangent/terrain following via `engine_world::CollisionWorld` sweeps, obstacle/wall collision response, airboat water buoyancy/drag/thrust from water scene chunks, jeep boost meter, health/damage, driver seats, entity parsing, bit-identical replay tests) + `app/vehicle.rs` bridge (content-gated `models/buggy.mdl`/`models/airboat.mdl` models in the shared dynamic palette, proximity `E` prompt enter/exit with safe player restore, chase camera + mouse orbit, HUD status, F2/F4 logs, soundscript events via existing `AudioSystem`); APC-model `prop_vehicle_jeep` entries skipped. See `docs/VEHICLES.md` for controls/limitations. |
+| **Visuals wave 2** | `wave-visuals2` | HDR-compressed sky decode + per-face fallback (P20), 3D-sky brush/prop/entity routing (P21), planar water reflection RT + flowmap alignment (P18), leaf-water underwater / `fog_volume` behavior (P39), runtime light-style animation via in-place lightmap repack (P1), top-4 dynamic world lights for props (P6); evidence in §6 |
 | **Docs cleanup** | `ca37da7` | Generic documentation without machine-specific paths or operational notes |
 
 **Test/CI:** workspace tests green, `clippy -D warnings` clean, `fmt` clean at every commit.
@@ -86,12 +87,21 @@ brake/handbrake, `Shift` jeep boost, mouse orbits the chase camera. Flags:
    animated sprite atlases and proxy/frame-index plumbing (P35; static
    world animated textures still use frame 0); pakfile PCF lookup and
    parented particle control points remain.
-4. **Sky / water**: `$hdrcompressedtexture` HDR sky (P20), 3D-sky static
-   props/brush entities, water planar reflection RT and flowmap alignment.
+4. **Sky / water**: `$hdrcompressedtexture` HDR sky (P20), 3D-sky
+   geometry plus static-prop/dynamic-prop/detail-model routing (P21),
+   planar water reflection RT and flowmap alignment (P18) are landed.
+   Residual: the planar reflection prepass renders opaque chunks + 2D sky
+   + sun (not 3D sky or dynamic models), flowmap two-phase blend fixes the
+   lerp exponent at 1.0, and projected-light/reflection fidelity beyond
+   the shipped HL2 water path remains open.
 5. **Props / lighting**: `.vhv` baked prop vertex lighting, static-prop LOD
-   chunks, `prop_dynamic`/detail-prop models, `infodecal` decals and
-   DecalModulate are landed; dynamic top-4 world lights (P6), specialty
-   shaders (P15) and minor prop-detail edge cases remain.
+   chunks, `prop_dynamic`/detail-prop models, `infodecal` decals,
+   DecalModulate, runtime light-style animation (P1) and top-4 dynamic
+   world lights for props (P6) are landed. Residual: dynamic world-light
+   colours are a load-time cache (no per-frame style animation), overflow
+   lights are not folded into the ambient cube, surface lights are treated
+   as omni points, specialty shaders (P15), 4-slice bumped lightmaps and
+   flashlight/projected-light shadow maps (P33) remain.
 6. **Physics / NPC scope**: broken brush `func_breakable` models now stop
    colliding (runtime disabled per brush model + Rapier static collider
    removal) and hide their tagged static scene chunks; mapped wood/metal/
@@ -125,7 +135,7 @@ brake/handbrake, `Shift` jeep boost, mouse orbits the chase camera. Flags:
 | Wave | Items | Crates |
 |---|---|---|
 | W10 | Auto-exposure (P22) + bloom (P23) + colour-correction LUT (P24); detail textures (P9), bump/ssbump (P10), self-illum (P14), refract (P19); texture mips/HDR preservation (P37); decals/sprite completeness | engine-render, engine-assets, engine-world, asset-vmt, app |
-| W11 | HDR sky (P20), 3D-sky props, water planar reflection/flowmap, prop LOD / `.vhv` / dynamic world lights, lightstyle animation | engine-assets, engine-world, engine-render, app |
+| W11 residual | Projected-light/flashlight shadow maps (P33), dynamic-world-light style animation + overflow ambient-cube fold, planar reflection 3D-sky/dynamic-model content, 4-slice bumped lightmaps | engine-world, engine-render, app |
 | Later | Campaign/menu polish, remaining interactable/level coverage, release/M8 sign-off | all |
 
 ## 5. Historical wave evidence (2026-12-16 visual wave)
@@ -153,3 +163,67 @@ brake/handbrake, `Shift` jeep boost, mouse orbits the chase camera. Flags:
   BSP pakfile (79/70 per map), 0 in VPKs.
 - **Harness v2**: PNG views, diff heatmap, region metrics, batch mode,
   manifest, pose exposure/sky options.
+
+## 6. Visuals wave 2 evidence (2026-12-20)
+
+- **P20 HDR sky**: sky materials resolve `$hdrcompressedtexture` first and
+  decode CPU-side to linear `rgb * a * 8 * $color` float mips (`Rgba16Float`
+  upload), falling back per face to LDR materials; the sky shader's old
+  1.35 gain is removed. Shipped `d1_trainstation_01` (`sky_day01_01`),
+  `d2_coast_01` (`sky_day02_02`) and `d1_canals_06` (`sky_day01_05`) all
+  report 6/6 HDR-compressed faces. GPU probe: a 0.2-linear HDR sky face
+  renders sRGB ~124 (no gain), and a missing face binds black without
+  affecting the other faces.
+- **P21 3D skybox**: geometry routes `sky_camera`-area brush entities to
+  `SkyDesc.chunks`; app static props / `prop_dynamic` / detail models in
+  the sky area translate by `-sky_camera.origin`, skip collision/culling and
+  emit LOD0 only. Content: `d2_coast_01` extracts sky chunks with 4 routed
+  static props, `d1_canals_06` 38; routing helper test confirms the
+  sky_camera leaf area contains the skybox origin and excludes the
+  main-world player spawn.
+- **P18 planar water reflection + flowmap**: parsed above-water Water
+  chunks with positive `$reflectamount`, no `$forceenvmap`/`$forcecheap`
+  and non-cheap LOD render an HDR mirrored-camera target (opaque chunks +
+  2D sky + sun, clip z = `world.z - plane_z`) and sample it projected
+  through the reflected view-projection with normal/flow distortion;
+  sky/envmap/SSR remain the fallback. GPU probe: a red opaque ceiling above
+  the water reflects as linear RGB (0.328, 0.150, 0.000), while
+  `$forcecheap` falls back to the green sky cube (0.000, 0.313, 0.000).
+  Flowmap DUDV uses two-phase phase-offset samples, triangle weights,
+  unsigned 0.5-neutral decode and `$scale` UV alignment.
+- **P39 underwater / fog volumes**: lump 36 `dleafwaterdata_t` records plus
+  leaf bounds become `UnderwaterVolume`s; `fog_volume` brush entities
+  become transformed AABBs referencing named `env_fog_controller`s; per-frame
+  `effective_fog` applies the first containing fog volume then underwater
+  fog (water VMT `$fogenable`/`$fogcolor`/`$fogstart`/`$fogend`, with a
+  blue-green fallback) and `leaf_water_reflection_plane` supplies the
+  water-plane reflection height. Content: `d1_canals_06` produces 335
+  underwater volumes (279 wired to water-VMT fog); shipped HL2 maps in the
+  survey contain no `fog_volume` entities, so that path is covered by
+  synthetic AABB/target/fog probes plus a GPU probe rendering red fog inside
+  a fog volume, green underwater fog below `surface_z`, and unfogged white
+  outside/above.
+- **P1 runtime lightstyles**: engine-world 64-slot `LightStyleState`
+  samples default patterns 0-12 and `light*` entity overrides at 10 Hz;
+  `LightmapStyleAnimator` repacks only changed faces (edge-replicated
+  padding) and the renderer re-uploads lightmap pages in place when
+  `RenderScene::lightmap_revision` changes without a cache/geometry rebuild.
+  GPU probe verifies dark -> lit page swap with cache rebuild count
+  unchanged; shipped `d1_eli_01` has baked style-1 faces that animate;
+  `d1_trainstation_01` tracks 7,733 lightmap faces and `d1_town_01` 7,067.
+- **P6 top-4 dynamic world lights**: `world_lights()` records are cache-
+  selected per prop/entity `lighting_origin` (normalized distance falloff ×
+  luma, skipping `InAmbientCube` when leaf ambient exists, radius/luma/type
+  filtering) and supplied per chunk to `textured.wgsl` for diffuse and
+  phong specular (point/spot/directional attenuation and cone formulas).
+  CPU tests cover ordering, filtering/fixups and synthetic BSP assignment;
+  GPU probe: a red point light (intensity 10, 1/d² at distance 5) adds
+  0.4 linear red -> sRGB ~170 over a black-baked prop chunk. Content maps
+  assign caches to hundreds of prop chunks (`d2_coast_01` 483,
+  `d1_trainstation_01` 1,215, `d1_canals_06` 245, `d1_town_01` 542).
+- **Residual limitations**: P33 flashlight/projected-light shadow maps are
+  not implemented; dynamic world lights are a static load-time cache (no
+  light-style animation, ejected overflow lights are not folded into the
+  ambient cube, surface lights map to an omni point); planar reflections
+  omit 3D-sky/dynamic-model content; flowmap uses blend exponent 1.0; 3D-sky
+  material coverage remains the existing textured/flat pipeline subset.

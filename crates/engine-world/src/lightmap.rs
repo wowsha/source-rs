@@ -239,64 +239,77 @@ impl LightmapAtlas {
     /// RGBM-pack accumulated linear luxels (`width*height` entries, row
     /// major) into the page's RGBA8 storage.
     fn write_rect_linear(&mut self, rect: PackedRect, src: &[[f32; 3]]) {
-        debug_assert_eq!(src.len(), (rect.width as usize) * (rect.height as usize));
-        let stride = self.page_size as usize;
-        let page = &mut self.pages[rect.page as usize];
-        let w = rect.width as usize;
-        for row in 0..rect.height as usize {
-            let dst_row = (rect.y as usize + row) * stride + rect.x as usize;
-            for col in 0..w {
-                let [r, g, b, a] = pack_rgbm(src[row * w + col]);
-                let d = (dst_row + col) * 4;
-                page.rgba8[d] = r;
-                page.rgba8[d + 1] = g;
-                page.rgba8[d + 2] = b;
-                page.rgba8[d + 3] = a;
-            }
-        }
-        // Edge-replication padding (right column, bottom row, corner):
-        // linear filtering at a rect edge then blends into this face's
-        // own edge colour instead of zeroed padding. The allocator
-        // reserves exactly these texels, so writes never touch a
-        // neighbouring rect's content. At a page edge there is no
-        // padding texel to fill (the texel-centre clamp in
-        // `face_lm_uvs` keeps samples off the edge there).
-        let (x, y, w, h) = (
-            rect.x as usize,
-            rect.y as usize,
-            rect.width as usize,
-            rect.height as usize,
+        write_rect_linear_page(
+            &mut self.pages[rect.page as usize],
+            self.page_size,
+            rect,
+            src,
         );
-        let texel = |page: &LightmapPage, tx: usize, ty: usize| -> [u8; 4] {
-            let o = (ty * stride + tx) * 4;
-            [
-                page.rgba8[o],
-                page.rgba8[o + 1],
-                page.rgba8[o + 2],
-                page.rgba8[o + 3],
-            ]
-        };
-        let has_right = x + w < stride;
-        let has_bottom = y + h < stride;
-        if has_right {
-            for row in 0..h {
-                let v = texel(page, x + w - 1, y + row);
-                let d = ((y + row) * stride + x + w) * 4;
-                page.rgba8[d..d + 4].copy_from_slice(&v);
-            }
+    }
+}
+
+/// RGBM-pack accumulated linear luxels into `page` at `rect`, including
+/// edge-replicated right/bottom padding (right column, bottom row,
+/// corner) so linear filtering at rect edges never blends into stale or
+/// zeroed padding. Shared by initial atlas packing and runtime
+/// light-style repacks.
+pub(crate) fn write_rect_linear_page(
+    page: &mut LightmapPage,
+    page_size: u32,
+    rect: PackedRect,
+    src: &[[f32; 3]],
+) {
+    let stride = page_size as usize;
+    let x = rect.x as usize;
+    let y = rect.y as usize;
+    let w = rect.width as usize;
+    let h = rect.height as usize;
+    if src.len() < w.saturating_mul(h)
+        || x.saturating_add(w) > stride
+        || y.saturating_add(h) > stride
+    {
+        return;
+    }
+    for row in 0..h {
+        let dst_row = (y + row) * stride + x;
+        for col in 0..w {
+            let [r, g, b, a] = pack_rgbm(src[row * w + col]);
+            let d = (dst_row + col) * 4;
+            page.rgba8[d] = r;
+            page.rgba8[d + 1] = g;
+            page.rgba8[d + 2] = b;
+            page.rgba8[d + 3] = a;
         }
-        if has_bottom {
-            for col in 0..w {
-                let v = texel(page, x + col, y + h - 1);
-                let d = ((y + h) * stride + x + col) * 4;
-                page.rgba8[d..d + 4].copy_from_slice(&v);
-            }
-        }
-        if has_right && has_bottom {
-            let v = texel(page, x + w - 1, y + h - 1);
-            let d = ((y + h) * stride + x + w) * 4;
+    }
+    let texel = |page: &LightmapPage, tx: usize, ty: usize| -> [u8; 4] {
+        let o = (ty * stride + tx) * 4;
+        [
+            page.rgba8[o],
+            page.rgba8[o + 1],
+            page.rgba8[o + 2],
+            page.rgba8[o + 3],
+        ]
+    };
+    let has_right = x + w < stride;
+    let has_bottom = y + h < stride;
+    if has_right {
+        for row in 0..h {
+            let v = texel(page, x + w - 1, y + row);
+            let d = ((y + row) * stride + x + w) * 4;
             page.rgba8[d..d + 4].copy_from_slice(&v);
         }
+    }
+    if has_bottom {
+        for col in 0..w {
+            let v = texel(page, x + col, y + h - 1);
+            let d = ((y + h) * stride + x + col) * 4;
+            page.rgba8[d..d + 4].copy_from_slice(&v);
+        }
+    }
+    if has_right && has_bottom {
+        let v = texel(page, x + w - 1, y + h - 1);
+        let d = ((y + h) * stride + x + w) * 4;
+        page.rgba8[d..d + 4].copy_from_slice(&v);
     }
 }
 
@@ -388,6 +401,36 @@ pub(crate) fn pack_face_with_style(
     }
     let [width, height] = face.lightmap_sample_count()?;
     let start = usize::try_from(face.lightofs()).ok()?;
+    let accum = accumulate_face_style_blocks(
+        lighting,
+        styles,
+        start,
+        width,
+        height,
+        has_bumpmap_samples,
+        style_intensities,
+    )?;
+    let rect = atlas.allocate(width, height)?;
+    atlas.write_rect_linear(rect, &accum);
+    Some(rect)
+}
+
+/// Accumulate every style block of one face into linear RGB luxels
+/// (`width * height`, row-major), validating all style blocks lie inside
+/// `lighting`. Shared by initial packing and runtime light-style repacks.
+#[allow(clippy::too_many_arguments)]
+fn accumulate_face_style_blocks(
+    lighting: &[u8],
+    styles: &[u8],
+    start: usize,
+    width: u32,
+    height: u32,
+    has_bumpmap_samples: bool,
+    style_intensities: &StyleIntensities,
+) -> Option<Vec<[f32; 3]>> {
+    if styles.is_empty() {
+        return None;
+    }
     let luxels = (width as usize).checked_mul(height as usize)?;
     let primary_bytes = luxels.checked_mul(4)?;
     let slices = if has_bumpmap_samples { 4usize } else { 1usize };
@@ -414,9 +457,134 @@ pub(crate) fn pack_face_with_style(
             dst[2] += lin[2] * intensity;
         }
     }
-    let rect = atlas.allocate(width, height)?;
-    atlas.write_rect_linear(rect, &accum);
-    Some(rect)
+    Some(accum)
+}
+
+/// One packed face tracked for runtime light-style repacking: its atlas
+/// rect and the raw light-block location/style list in the lighting lump.
+#[derive(Debug, Clone)]
+pub(crate) struct AnimatedLightmapFace {
+    rect: PackedRect,
+    styles: Vec<u8>,
+    start: usize,
+    width: u32,
+    height: u32,
+    has_bumpmap_samples: bool,
+}
+
+/// Record a successfully packed face for runtime style repacking.
+pub(crate) fn record_animated_face(
+    face: &DFace,
+    rect: PackedRect,
+    has_bumpmap_samples: bool,
+) -> Option<AnimatedLightmapFace> {
+    let start = usize::try_from(face.lightofs()).ok()?;
+    let [width, height] = face.lightmap_sample_count()?;
+    let styles = face.styles();
+    if styles.is_empty() {
+        return None;
+    }
+    Some(AnimatedLightmapFace {
+        rect,
+        styles: styles.to_vec(),
+        start,
+        width,
+        height,
+        has_bumpmap_samples,
+    })
+}
+
+/// Runtime light-style repacker (P1): keeps the face light blocks and
+/// atlas rects produced by [`build_scene_impl`] so [`Self::repack`] can
+/// re-accumulate only faces whose styles changed and write their packed
+/// RGBM rects back into the existing [`LightmapPage`] buffers. The
+/// renderer re-uploads the changed pages without rebuilding geometry.
+#[derive(Debug, Clone)]
+pub struct LightmapStyleAnimator {
+    lighting: Vec<u8>,
+    faces: Vec<AnimatedLightmapFace>,
+    current: StyleIntensities,
+}
+
+impl LightmapStyleAnimator {
+    pub(crate) fn new(
+        lighting: Vec<u8>,
+        faces: Vec<AnimatedLightmapFace>,
+        initial: StyleIntensities,
+    ) -> Self {
+        Self {
+            lighting,
+            faces,
+            current: initial,
+        }
+    }
+
+    /// Number of packed faces whose styles can be repacked at runtime.
+    pub fn face_count(&self) -> usize {
+        if self.lighting.is_empty() {
+            0
+        } else {
+            self.faces.len()
+        }
+    }
+
+    /// Current intensity table this animator's pages were packed with.
+    pub fn intensities(&self) -> &StyleIntensities {
+        &self.current
+    }
+
+    /// Repack pages for `intensities`. Returns true when at least one
+    /// face actually changed (a style on that face changed) and pages
+    /// were rewritten; false means pages are untouched and need no
+    /// re-upload. Faces whose styles did not change keep their bytes.
+    pub fn repack(&mut self, intensities: &StyleIntensities, pages: &mut [LightmapPage]) -> bool {
+        let mut changed_styles = [false; MAX_LIGHTSTYLES];
+        let mut any_style_changed = false;
+        for (style, changed) in changed_styles.iter_mut().enumerate() {
+            let new_value = intensities.get(style).copied().unwrap_or(1.0);
+            let old_value = self.current[style];
+            if (new_value - old_value).abs() > 1.0e-6
+                || (new_value.is_finite() != old_value.is_finite())
+            {
+                *changed = true;
+                any_style_changed = true;
+            }
+        }
+        if !any_style_changed {
+            return false;
+        }
+        let mut touched = false;
+        for face in &self.faces {
+            let affects_face = face.styles.iter().any(|&style_id| {
+                changed_styles
+                    .get(style_id as usize)
+                    .copied()
+                    .unwrap_or(false)
+            });
+            if !affects_face {
+                continue;
+            }
+            let Some(accum) = accumulate_face_style_blocks(
+                &self.lighting,
+                &face.styles,
+                face.start,
+                face.width,
+                face.height,
+                face.has_bumpmap_samples,
+                intensities,
+            ) else {
+                continue;
+            };
+            let Some(page) = pages.get_mut(face.rect.page as usize) else {
+                continue;
+            };
+            let page_size = page.width;
+            write_rect_linear_page(page, page_size, face.rect, &accum);
+            touched = true;
+        }
+        self.current = *intensities;
+        touched
+    }
 }
 
 /// [`pack_face_with_style`] with default (all-1.0) style intensities
@@ -851,5 +1019,92 @@ mod tests {
         // Out-of-range fractions clamp to the texel-centre range.
         let clamped = disp_face_lm_uvs(&[[-1.0, 2.0]], rect, 100);
         assert_eq!(clamped, vec![[(10.0 + 0.5) / p, (20.0 + 4.5) / p]]);
+    }
+
+    #[test]
+    fn lightmap_style_animator_repacks_only_changed_faces_and_padding() {
+        // Two 1x1 faces: A style 0 red at offset 0; B styles 0 red and
+        // style 1 green at offset 4. Default intensities all 1.0.
+        let lighting = [
+            255, 0, 0, 0, // face A style 0: linear red 1.0
+            255, 0, 0, 0, // face B style 0: linear red 1.0
+            0, 255, 0, 0, // face B style 1: linear green 1.0
+        ];
+        let face_a = face([0, 255, 255, 255], 0, [0, 0]);
+        let face_b = face([0, 1, 255, 255], 4, [0, 0]);
+        let initial = default_style_intensities();
+        let mut atlas = LightmapAtlas::new(64);
+        let rect_a =
+            pack_face_with_style(&mut atlas, &face_a, &lighting, &initial, false).expect("pack A");
+        let rect_b =
+            pack_face_with_style(&mut atlas, &face_b, &lighting, &initial, false).expect("pack B");
+        let mut pages = atlas.into_pages();
+        let record_a = record_animated_face(&face_a, rect_a, false).expect("record A");
+        let record_b = record_animated_face(&face_b, rect_b, false).expect("record B");
+        let mut animator =
+            LightmapStyleAnimator::new(lighting.to_vec(), vec![record_a, record_b], initial);
+        assert_eq!(animator.face_count(), 2);
+
+        let page = &pages[0];
+        let stride = page.width as usize;
+        let texel = |page: &LightmapPage, x: u32, y: u32| -> [u8; 4] {
+            let o = ((y as usize) * stride + x as usize) * 4;
+            page.rgba8[o..o + 4].try_into().expect("4-byte texel")
+        };
+        let uncompressed_red_green = |px: [u8; 4]| unpack_rgbm(px);
+        let b_before = texel(page, rect_b.x, rect_b.y);
+        let lin_b = uncompressed_red_green(b_before);
+        assert!((lin_b[0] - 1.0).abs() < 0.02, "B red {lin_b:?}");
+        assert!((lin_b[1] - 1.0).abs() < 0.02, "B green {lin_b:?}");
+        let a_before = texel(page, rect_a.x, rect_a.y);
+
+        // Turning only style 1 off changes only face B; A's bytes and
+        // padding stay untouched, and B's right/bottom padding tracks
+        // the new edge colour (red only).
+        let mut intensities = default_style_intensities();
+        intensities[1] = 0.0;
+        assert!(animator.repack(&intensities, &mut pages));
+        let page = &pages[0];
+        assert_eq!(texel(page, rect_a.x, rect_a.y), a_before, "A untouched");
+        let lin_b = uncompressed_red_green(texel(page, rect_b.x, rect_b.y));
+        assert!((lin_b[0] - 1.0).abs() < 0.02, "B red kept {lin_b:?}");
+        assert!(lin_b[1] < 0.02, "B green removed {lin_b:?}");
+        assert_eq!(
+            texel(page, rect_b.x + rect_b.width, rect_b.y),
+            texel(page, rect_b.x + rect_b.width - 1, rect_b.y),
+            "right padding replicates new edge"
+        );
+        assert_eq!(
+            texel(page, rect_b.x, rect_b.y + rect_b.height),
+            texel(page, rect_b.x, rect_b.y + rect_b.height - 1),
+            "bottom padding replicates new edge"
+        );
+        let pixels_after_first = pages[0].rgba8.clone();
+
+        // Re-applying identical intensities reports no change and leaves
+        // the page bytes untouched.
+        assert!(!animator.repack(&intensities, &mut pages));
+        assert_eq!(pages[0].rgba8, pixels_after_first);
+
+        // Turning style 0 off changes both faces (black + padding).
+        intensities[0] = 0.0;
+        assert!(animator.repack(&intensities, &mut pages));
+        let page = &pages[0];
+        for rect in [rect_a, rect_b] {
+            for dy in 0..=1u32 {
+                for dx in 0..=1u32 {
+                    let lin = unpack_rgbm(texel(page, rect.x + dx, rect.y + dy));
+                    assert!(lin.iter().all(|c| *c < 1e-4), "{lin:?} must be black");
+                }
+            }
+        }
+
+        // No faces / no lighting => face_count 0 and repack is a no-op.
+        let mut empty =
+            LightmapStyleAnimator::new(Vec::new(), Vec::new(), default_style_intensities());
+        assert_eq!(empty.face_count(), 0);
+        let mut changed = default_style_intensities();
+        changed[1] = 0.5;
+        assert!(!empty.repack(&changed, &mut pages));
     }
 }

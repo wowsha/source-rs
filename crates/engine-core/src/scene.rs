@@ -506,6 +506,44 @@ impl Default for RefractParams {
     }
 }
 
+/// One dynamic world light selected for prop/entity shading (P6/P33):
+/// a point, spotlight, or directional sky light evaluated per fragment
+/// in `textured.wgsl` (noclip `WorldLight` shader layout).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DynamicLight {
+    /// World position (point/spot); zero for directional lights.
+    pub position: [f32; 3],
+    /// Linear-light intensity colour (already style-scaled by the CPU).
+    pub color: [f32; 3],
+    /// Direction vector (spot/surface cone axis or directional light
+    /// direction; unit length where relevant).
+    pub direction: [f32; 3],
+    /// Distance attenuation coefficients `(constant, linear, quadratic)`:
+    /// `1 / (c + l*d + q*d^2)`.
+    pub attenuation: [f32; 3],
+    /// Shader light type: `0` none, `1` point, `2` spot, `3` directional.
+    pub kind: f32,
+    /// Spot penumbra exponent.
+    pub exponent: f32,
+    /// Spot inner cone cosine (`stopdot`, DistAttenuation.w).
+    pub stopdot: f32,
+    /// Spot outer cone cosine (`stopdot2`, Direction.w).
+    pub stopdot2: f32,
+}
+
+/// Up to four dynamic world lights cached at a prop/entity lighting
+/// origin (noclip `LightCache` top-4 by distance falloff × intensity).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DynamicLights {
+    pub lights: [DynamicLight; 4],
+}
+
+impl DynamicLights {
+    pub fn any_enabled(&self) -> bool {
+        self.lights.iter().any(|light| light.kind > 0.5)
+    }
+}
+
 /// One draw unit: positions + indices + a flat colour. Normals and
 /// materials arrive in later milestones (M2/M3).
 #[derive(Debug, Clone, Default)]
@@ -596,6 +634,10 @@ pub struct MeshChunk {
     pub unlit_two_texture: bool,
     /// `$treesway`: gentle vertex-shader wind displacement.
     pub tree_sway: bool,
+    /// Top-4 dynamic world lights cached at this prop/entity's lighting
+    /// origin (P6). `None` = no dynamic contribution (world lightmapped
+    /// chunks, environment geometry).
+    pub dynamic_lights: Option<DynamicLights>,
 }
 
 /// How a chunk interacts with the scene distance fog (`env_fog_controller`).
@@ -729,13 +771,41 @@ pub struct ColorCorrectionDesc {
 }
 
 /// Per-frame fog parameters (from `env_fog_controller`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FogParams {
     pub enabled: bool,
     pub color: [f32; 3],
     pub start: f32,
     pub end: f32,
     pub max_density: f32,
+}
+
+/// One `fog_volume` brush region (P39): when the camera is inside the
+/// world-space bounds, the renderer switches the per-frame fog to
+/// `fog` (`None` = fall back to the map's master/base fog). Uniform-only:
+/// changing fog never rebuilds cached geometry/textures.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FogVolume {
+    pub mins: [f32; 3],
+    pub maxs: [f32; 3],
+    /// Resolved `fogname` controller (`None` = master/base fog).
+    pub fog: Option<FogParams>,
+}
+
+/// One `LEAFWATERDATA` underwater leaf volume (P39): camera positions
+/// inside the leaf bounds and at/below `surface_z` (but not below `min_z`)
+/// are underwater. `fog` is the optional water-material fog resolved by
+/// the app (`$fogenable`/`$fogcolor`/`$fogstart`/`$fogend`); `None` uses
+/// the renderer's blue-green underwater fallback.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnderwaterVolume {
+    pub mins: [f32; 3],
+    pub maxs: [f32; 3],
+    pub surface_z: f32,
+    pub min_z: f32,
+    /// Water surface material name from the lump-36 surface texinfo.
+    pub surface_material: Option<String>,
+    pub fog: Option<FogParams>,
 }
 
 /// 2D skybox plus optional 3D sky geometry.
@@ -768,6 +838,22 @@ pub struct RenderScene {
     /// Active weighted colour-correction 3D LUT (`color_correction`
     /// entity / runtime event). `None` = identity fallback.
     pub color_correction: Option<ColorCorrectionDesc>,
+    /// Optional override for the planar water-reflection plane height
+    /// (`z` in Hammer units), e.g. the leaf-water surface under the
+    /// camera. `None` lets the renderer derive it from the nearest visible
+    /// above-water `Water` chunk. Uniform-only: not part of the cache
+    /// signature.
+    pub water_reflection_plane: Option<f32>,
+    /// `fog_volume` regions (P39) and their optional target fog
+    /// controllers; the renderer picks the first containing the camera.
+    pub fog_volumes: Vec<FogVolume>,
+    /// Leaf-water underwater volumes (P39) from lump 36 + leaf bboxes;
+    /// drive camera-underwater fog and the planar reflection plane.
+    pub underwater_volumes: Vec<UnderwaterVolume>,
+    /// Revision counter for in-place `lightmap_pages` content updates
+    /// (runtime light-style repacks, P1). The renderer re-uploads page
+    /// textures when this changes without rebuilding geometry/bind groups.
+    pub lightmap_revision: u64,
 }
 
 impl RenderScene {

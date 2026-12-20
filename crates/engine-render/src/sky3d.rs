@@ -60,7 +60,8 @@ impl Sky3dParams {
             znear: camera.znear,
             zfar: camera.zfar,
         };
-        let (fog_start, fog_end) = match scene.fog.as_ref() {
+        let effective_fog = crate::effective_fog(scene, camera.eye);
+        let (fog_start, fog_end) = match effective_fog {
             Some(fog) if fog.enabled => (
                 finite_or(fog.start, 0.0) * scale,
                 finite_or(fog.end, 0.0) * scale,
