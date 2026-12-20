@@ -71,6 +71,15 @@ impl NavType {
     }
 }
 
+/// Raw `NodeType_e` value for ground nodes (`NODE_GROUND` in Source).
+pub const NODE_GROUND: u8 = 2;
+/// Raw `NodeType_e` value for air nodes (`NODE_AIR` in Source).
+pub const NODE_AIR: u8 = 3;
+/// Raw `NodeType_e` value for climb nodes (`NODE_CLIMB` in Source).
+pub const NODE_CLIMB: u8 = 4;
+/// Raw `NodeType_e` value for water nodes (`NODE_WATER` in Source).
+pub const NODE_WATER: u8 = 5;
+
 /// One AI graph node: world position, facing yaw, per-hull vertical
 /// offsets, node type/info hint bits, and zone id.
 #[derive(Debug, Clone, PartialEq)]
@@ -97,9 +106,13 @@ impl AiNode {
         [self.x, self.y, self.z]
     }
 
-    /// Whether the node is a ground node (`NODE_GROUND = 0`).
+    /// Whether the node is a ground node (`NODE_GROUND`).
+    ///
+    /// Source's `NodeType_e` starts at `NODE_ANY = 0`, `NODE_DELETED = 1`,
+    /// then `NODE_GROUND = 2`, `NODE_AIR = 3`, `NODE_CLIMB = 4`,
+    /// `NODE_WATER = 5`; the raw byte is stored in the `.ain` node record.
     pub fn is_ground(&self) -> bool {
-        self.node_type == 0
+        self.node_type == NODE_GROUND
     }
 
     /// Whether the node carries any `node_info` hint flag (`bits_NODE_*`).
@@ -436,8 +449,8 @@ mod tests {
         buf.extend_from_slice(&AIN_VERSION.to_le_bytes());
         buf.extend_from_slice(&1234i32.to_le_bytes());
         buf.extend_from_slice(&2i32.to_le_bytes());
-        push_node(&mut buf, [1.0, 2.0, 3.0], 45.0, 0);
-        push_node(&mut buf, [10.0, 20.0, 30.0], 90.0, 4);
+        push_node(&mut buf, [1.0, 2.0, 3.0], 45.0, NODE_GROUND);
+        push_node(&mut buf, [10.0, 20.0, 30.0], 90.0, NODE_CLIMB);
         buf.extend_from_slice(&2i32.to_le_bytes());
         push_link(&mut buf, 0, 1, 1);
         push_link(&mut buf, 1, 0, 1);

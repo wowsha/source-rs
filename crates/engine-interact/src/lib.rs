@@ -25,9 +25,9 @@ pub use pickups::{
     StationKind, ammo_crate_profile, apply_pickup, weapon_ammo,
 };
 pub use world::{
-    DEBRIS_MODEL, EXPLOSIVE_DAMAGE, EXPLOSIVE_RADIUS, GRAVITY, InteractEvent, InteractSummary,
-    InteractWorld, PICKUP_INFLATE, PICKUP_REJECT_COOLDOWN, PROP_GROUND_FRICTION, PROP_MAX_SPEED,
-    PROP_RESTITUTION, PROP_SLEEP_ANGVEL, PROP_SLEEP_SPEED, PROP_SLEEP_TIME, PhysicsProp, Pickup,
-    PlayerContact, STATION_USE_RANGE, Station, TARGET_TAG, TargetCategory, Vitals,
-    decode_interact_target, heuristic_prop_bounds, interact_target_id, required_models,
+    BrokenRemain, DEBRIS_MODEL, EXPLOSIVE_DAMAGE, EXPLOSIVE_RADIUS, GRAVITY, InteractEvent,
+    InteractSummary, InteractWorld, PICKUP_INFLATE, PICKUP_REJECT_COOLDOWN, PROP_GROUND_FRICTION,
+    PROP_MAX_SPEED, PROP_RESTITUTION, PROP_SLEEP_ANGVEL, PROP_SLEEP_SPEED, PROP_SLEEP_TIME,
+    PhysicsProp, Pickup, PlayerContact, STATION_USE_RANGE, Station, TARGET_TAG, TargetCategory,
+    Vitals, decode_interact_target, heuristic_prop_bounds, interact_target_id, required_models,
 };

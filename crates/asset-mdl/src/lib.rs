@@ -305,10 +305,43 @@ fn remap_vertex(fixups: &[Fixup], dst_idx: usize) -> usize {
     dst_idx
 }
 
-// ---- the parser ----
+/// Options for [`load_meshes_with_options`]: skin family, LOD and
+/// bodygroup/submodel selection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MeshLoadOptions {
+    /// Skin family index (clamped to 0 when out of range / no families).
+    pub skin: usize,
+    /// LOD index (clamped to the last LOD present).
+    pub lod: usize,
+    /// Per-body-part submodel selection (the `body` entity key / Hammer
+    /// bodygroup value). Missing entries default to submodel 0. Values out
+    /// of range fall back to submodel 0.
+    pub bodygroups: Vec<u8>,
+    /// Legacy mode: merge every submodel of every body part instead of
+    /// selecting one submodel per body part. `load_meshes` keeps this on
+    /// for backwards compatibility; prop rendering uses `false`.
+    pub all_submodels: bool,
+}
 
-/// Parse MDL + VVD + VTX bytes into LOD0 meshes (one per material).
+/// Parse MDL + VVD + VTX bytes into LOD0 meshes (one per material),
+/// merging all submodels of every body part (legacy `load_meshes`
+/// behaviour; skin family 0).
 pub fn load_meshes(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Result<Vec<ModelMesh>, MdlError> {
+    let options = MeshLoadOptions {
+        all_submodels: true,
+        ..MeshLoadOptions::default()
+    };
+    load_meshes_with_options(mdl, vvd, vtx, &options)
+}
+
+/// Parse MDL + VVD + VTX bytes selecting skin family, LOD and bodygroup
+/// submodels (one mesh per material merged across selected submodels).
+pub fn load_meshes_with_options(
+    mdl: &[u8],
+    vvd: &[u8],
+    vtx: &[u8],
+    options: &MeshLoadOptions,
+) -> Result<Vec<ModelMesh>, MdlError> {
     // ---------- MDL header ----------
     if mdl.len() < 8 {
         return Err(MdlError::TooShort);
@@ -403,11 +436,17 @@ pub fn load_meshes(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Result<Vec<ModelMesh>,
         base_materials.push(join_material(first_cd, &tex_name));
     }
 
-    // Skin table (family-major u16s; we always use skin family 0).
+    // Skin table (family-major u16s). Out-of-range skin requests fall back
+    // to family 0 (matching noclip's `if (skin >= len) skin = 0`).
     let mut skin_refs: Vec<u16> = Vec::with_capacity(skin_count);
     for i in 0..skin_count {
         skin_refs.push(u16_at(mdl, skin_index + i * 2, "mdl skinref")?);
     }
+    let skin_family = if num_skin_families > 0 && options.skin < num_skin_families {
+        options.skin
+    } else {
+        0
+    };
     let texture_for_skinref = |skinref: usize| -> Result<usize, MdlError> {
         let tex_idx = if num_skin_families > 0 && num_skinref > 0 {
             if skinref >= num_skinref {
@@ -415,7 +454,7 @@ pub fn load_meshes(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Result<Vec<ModelMesh>,
                     "mesh skinref {skinref} >= numskinref {num_skinref}"
                 )));
             }
-            usize::from(skin_refs[skinref])
+            usize::from(skin_refs[skin_family * num_skinref + skinref])
         } else {
             skinref
         };
@@ -566,53 +605,71 @@ pub fn load_meshes(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Result<Vec<ModelMesh>,
         "vtx body parts",
     )?;
 
-    // LOD0 material names: base names with LOD0 replacements applied.
-    let mut lod0_materials = base_materials.clone();
+    // Per-LOD material names: base names with that LOD's VTX replacements
+    // applied.
+    let mut lod_materials: Vec<Vec<String>> = Vec::with_capacity(vtx_num_lods);
     if mat_repl_offset_raw != 0 {
-        let list_off = count_i32(mat_repl_offset_raw, "vtx materialReplacementListOffset")?;
-        check_array(list_off, 1, 8, vtx.len(), "vtx material replacement list")?;
-        let num_replacements = count_i32(
-            i32_at(vtx, list_off, "vtx numReplacements")?,
-            "vtx numReplacements",
-        )?;
-        let repl_base = rel(
-            list_off,
-            i32_at(vtx, list_off + 4, "vtx replacementOffset")?,
-            "vtx replacementOffset",
-        )?;
+        let list_base = count_i32(mat_repl_offset_raw, "vtx materialReplacementListOffset")?;
         check_array(
-            repl_base,
-            num_replacements,
-            6,
+            list_base,
+            vtx_num_lods,
+            8,
             vtx.len(),
-            "vtx material replacements",
+            "vtx material replacement list",
         )?;
-        for i in 0..num_replacements {
-            let rec = repl_base + i * 6;
-            let material_id = i16::from_le_bytes([
-                u8_at(vtx, rec, "vtx replacement materialID")?,
-                u8_at(vtx, rec + 1, "vtx replacement materialID")?,
-            ]);
-            let material_id = usize::try_from(material_id).map_err(|_| {
-                corrupt(format!(
-                    "vtx material replacement {i}: negative materialID {material_id}"
-                ))
-            })?;
-            if material_id >= lod0_materials.len() {
-                return Err(corrupt(format!(
-                    "vtx material replacement {i}: materialID {material_id} out of range ({} materials)",
-                    lod0_materials.len()
-                )));
-            }
-            let name_off = rel(
-                rec,
-                i32_at(vtx, rec + 2, "vtx replacement name offset")?,
-                "vtx replacement name",
+        for lod_idx in 0..vtx_num_lods {
+            let list_off = list_base + lod_idx * 8;
+            let num_replacements = count_i32(
+                i32_at(vtx, list_off, "vtx numReplacements")?,
+                "vtx numReplacements",
             )?;
-            let repl_name = cstr_at(vtx, name_off, "vtx replacement material")?;
-            lod0_materials[material_id] = join_material(first_cd, &repl_name);
+            let repl_base = rel(
+                list_off,
+                i32_at(vtx, list_off + 4, "vtx replacementOffset")?,
+                "vtx replacementOffset",
+            )?;
+            check_array(
+                repl_base,
+                num_replacements,
+                6,
+                vtx.len(),
+                "vtx material replacements",
+            )?;
+            let mut materials = base_materials.clone();
+            for i in 0..num_replacements {
+                let rec = repl_base + i * 6;
+                let material_id = i16::from_le_bytes([
+                    u8_at(vtx, rec, "vtx replacement materialID")?,
+                    u8_at(vtx, rec + 1, "vtx replacement materialID")?,
+                ]);
+                let material_id = usize::try_from(material_id).map_err(|_| {
+                    corrupt(format!(
+                        "vtx material replacement {i}: negative materialID {material_id}"
+                    ))
+                })?;
+                if material_id >= materials.len() {
+                    return Err(corrupt(format!(
+                        "vtx material replacement {i}: materialID {material_id} out of range ({} materials)",
+                        materials.len()
+                    )));
+                }
+                let name_off = rel(
+                    rec,
+                    i32_at(vtx, rec + 2, "vtx replacement name offset")?,
+                    "vtx replacement name",
+                )?;
+                let repl_name = cstr_at(vtx, name_off, "vtx replacement material")?;
+                materials[material_id] = join_material(first_cd, &repl_name);
+            }
+            lod_materials.push(materials);
+        }
+    } else {
+        for _ in 0..vtx_num_lods {
+            lod_materials.push(base_materials.clone());
         }
     }
+    let selected_lod = options.lod.min(vtx_num_lods.saturating_sub(1));
+    let selected_materials = &lod_materials[selected_lod];
 
     let topology_extra = if mdl_version >= 49 {
         VTX_TOPOLOGY_EXTRA
@@ -632,6 +689,12 @@ pub fn load_meshes(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Result<Vec<ModelMesh>,
             i32_at(mdl, mdl_bp + 0x04, "mdl bodypart nummodels")?,
             "mdl bodypart nummodels",
         )?;
+        let selected_submodel: Option<usize> = if options.all_submodels || mdl_num_models == 0 {
+            None
+        } else {
+            let wanted = usize::from(options.bodygroups.get(bp).copied().unwrap_or(0));
+            Some(if wanted < mdl_num_models { wanted } else { 0 })
+        };
         let mdl_models_base = rel(
             mdl_bp,
             i32_at(mdl, mdl_bp + 0x0C, "mdl bodypart modelindex")?,
@@ -663,6 +726,9 @@ pub fn load_meshes(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Result<Vec<ModelMesh>,
         check_array(vtx_models_base, vtx_num_models, 8, vtx.len(), "vtx models")?;
 
         for m in 0..mdl_num_models {
+            if selected_submodel.is_some_and(|selected| selected != m) {
+                continue;
+            }
             let mdl_model = mdl_models_base + m * MDL_MODEL_STRIDE;
             let mdl_num_meshes = count_i32(
                 i32_at(mdl, mdl_model + 0x48, "mdl model nummeshes")?,
@@ -705,20 +771,19 @@ pub fn load_meshes(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Result<Vec<ModelMesh>,
             )?;
             check_array(vtx_lods_base, vtx_num_lods, 12, vtx.len(), "vtx model LODs")?;
 
-            // LOD 0 only.
-            let vtx_lod0 = vtx_lods_base;
+            let vtx_lod = vtx_lods_base + selected_lod * 12;
             let vtx_num_meshes = count_i32(
-                i32_at(vtx, vtx_lod0, "vtx LOD numMeshes")?,
+                i32_at(vtx, vtx_lod, "vtx LOD numMeshes")?,
                 "vtx LOD numMeshes",
             )?;
             if vtx_num_meshes != mdl_num_meshes {
                 return Err(corrupt(format!(
-                    "body part {bp} model {m}: vtx LOD0 numMeshes {vtx_num_meshes} != mdl nummeshes {mdl_num_meshes}"
+                    "body part {bp} model {m}: vtx LOD{selected_lod} numMeshes {vtx_num_meshes} != mdl nummeshes {mdl_num_meshes}"
                 )));
             }
             let vtx_meshes_base = rel(
-                vtx_lod0,
-                i32_at(vtx, vtx_lod0 + 4, "vtx LOD meshOffset")?,
+                vtx_lod,
+                i32_at(vtx, vtx_lod + 4, "vtx LOD meshOffset")?,
                 "vtx LOD meshes",
             )?;
             check_array(
@@ -739,7 +804,7 @@ pub fn load_meshes(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Result<Vec<ModelMesh>,
                     i32_at(mdl, mdl_mesh + 0x0C, "mdl mesh vertexoffset")?,
                     "mdl mesh vertexoffset",
                 )?;
-                let material = lod0_materials[texture_for_skinref(skinref)?].clone();
+                let material = selected_materials[texture_for_skinref(skinref)?].clone();
 
                 let vtx_mesh = vtx_meshes_base + mesh_idx * VTX_MESH_STRIDE;
                 let num_strip_groups = count_i32(
