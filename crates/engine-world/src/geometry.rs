@@ -241,10 +241,12 @@
 use std::collections::{BTreeMap, HashSet};
 
 use asset_bsp::{
-    BspFile, CDispTri, CDispVert, DDispInfo, DFace, DModel, DOVerlay, DetailProps, EntityEntry,
+    BspFile, CDispTri, CDispVert, DDispInfo, DFace, DLeaf, DModel, DOVerlay, DetailProps,
+    EntityEntry,
 };
 use engine_core::scene::{
-    FogParams, MeshChunk, RenderScene, SkyDesc, SunDesc, SurfaceKind, TonemapDesc,
+    FogParams, FogVolume, MeshChunk, RenderScene, SkyDesc, SunDesc, SurfaceKind, TonemapDesc,
+    UnderwaterVolume,
 };
 use glam::{Mat4, Vec3};
 
@@ -1076,6 +1078,23 @@ fn entity_color(entity: &EntityEntry, key: &str) -> [f32; 3] {
 /// `fogdir` / `fogblend` sky blending is not represented in
 /// [`FogParams`] (noclip leaves it TODO too). Load-time selection only:
 /// per-area switching (`fog_volume`, `setfogcontroller`) is later work.
+fn env_fog_controller_params(entity: &EntityEntry) -> (bool, Option<String>, FogParams) {
+    let enabled = entity_f32(entity, "fogenable").is_some_and(|v| v != 0.0);
+    let params = FogParams {
+        enabled,
+        color: fog_color(entity),
+        start: entity_f32(entity, "fogstart").unwrap_or(0.0),
+        end: entity_f32(entity, "fogend").unwrap_or(0.0),
+        max_density: entity_f32(entity, "fogmaxdensity").unwrap_or(1.0),
+    };
+    let is_master = entity_i32(entity, "spawnflags").is_some_and(|f| f & 0x01 != 0);
+    let targetname = entity
+        .get_str("targetname")
+        .map(|n| n.trim().to_ascii_lowercase())
+        .filter(|n| !n.is_empty());
+    (is_master, targetname, params)
+}
+
 fn env_fog(entities: &[EntityEntry]) -> Option<FogParams> {
     let mut first: Option<FogParams> = None;
     let mut master: Option<FogParams> = None;
@@ -1086,15 +1105,7 @@ fn env_fog(entities: &[EntityEntry]) -> Option<FogParams> {
         if !is_fog {
             continue;
         }
-        let enabled = entity_f32(entity, "fogenable").is_some_and(|v| v != 0.0);
-        let params = FogParams {
-            enabled,
-            color: fog_color(entity),
-            start: entity_f32(entity, "fogstart").unwrap_or(0.0),
-            end: entity_f32(entity, "fogend").unwrap_or(0.0),
-            max_density: entity_f32(entity, "fogmaxdensity").unwrap_or(1.0),
-        };
-        let is_master = entity_i32(entity, "spawnflags").is_some_and(|f| f & 0x01 != 0);
+        let (is_master, _target, params) = env_fog_controller_params(entity);
         if first.is_none() {
             first = Some(params);
         }
@@ -1103,6 +1114,142 @@ fn env_fog(entities: &[EntityEntry]) -> Option<FogParams> {
         }
     }
     master.or(first)
+}
+
+/// `fog_volume` brush entities (P39): world-space AABB of the referenced
+/// brush model transformed by the entity's spawn transform, paired with
+/// the named `env_fog_controller` parameters (`fogname`; first controller
+/// with that targetname wins, `None` = fall back to the map's base fog).
+fn fog_volumes_from_entities(entities: &[EntityEntry], models: &[DModel]) -> Vec<FogVolume> {
+    let controllers: Vec<(String, FogParams)> = entities
+        .iter()
+        .filter(|e| entity_is(e, "env_fog_controller"))
+        .filter_map(|e| {
+            let (_master, target, params) = env_fog_controller_params(e);
+            target.map(|name| (name, params))
+        })
+        .collect();
+    let mut volumes = Vec::new();
+    for entity in entities {
+        if !entity_is(entity, "fog_volume") {
+            continue;
+        }
+        let Some(model_index) = entity
+            .get_str("model")
+            .and_then(parse_brush_model_index)
+            .filter(|&index| index > 0)
+        else {
+            continue;
+        };
+        let Some(model) = models.get(model_index) else {
+            continue;
+        };
+        if model
+            .mins
+            .iter()
+            .chain(model.maxs.iter())
+            .any(|v| !v.is_finite())
+        {
+            continue;
+        }
+        let origin = finite_or_zero(entity.origin().unwrap_or([0.0, 0.0, 0.0]));
+        let angles = finite_or_zero(entity.angles().unwrap_or([0.0, 0.0, 0.0]));
+        let transform = entity_transform(origin, angles);
+        let mut mins = [f32::INFINITY; 3];
+        let mut maxs = [f32::NEG_INFINITY; 3];
+        for xi in 0..2 {
+            for yi in 0..2 {
+                for zi in 0..2 {
+                    let corner = [
+                        if xi == 0 {
+                            model.mins[0]
+                        } else {
+                            model.maxs[0]
+                        },
+                        if yi == 0 {
+                            model.mins[1]
+                        } else {
+                            model.maxs[1]
+                        },
+                        if zi == 0 {
+                            model.mins[2]
+                        } else {
+                            model.maxs[2]
+                        },
+                    ];
+                    let p = transform.transform_point3(Vec3::from_array(corner));
+                    for axis in 0..3 {
+                        mins[axis] = mins[axis].min(p[axis]);
+                        maxs[axis] = maxs[axis].max(p[axis]);
+                    }
+                }
+            }
+        }
+        if mins.iter().chain(maxs.iter()).any(|v| !v.is_finite()) {
+            continue;
+        }
+        let fog = entity
+            .get_str("fogname")
+            .map(|n| n.trim().to_ascii_lowercase())
+            .filter(|n| !n.is_empty())
+            .and_then(|name| {
+                controllers
+                    .iter()
+                    .find(|(target, _)| *target == name)
+                    .map(|(_, params)| *params)
+            });
+        volumes.push(FogVolume { mins, maxs, fog });
+    }
+    volumes
+}
+
+/// Leaf-water underwater volumes (P39): leaves referencing valid
+/// `dleafwaterdata_t` records become camera-inside AABBs with the surface
+/// material name resolved through the leaf surface texinfo.
+fn underwater_volumes_from_bsp(
+    bsp: &BspFile,
+    resolved_texinfos: &[ResolvedTexInfo],
+) -> Vec<UnderwaterVolume> {
+    let Ok(water_data) = bsp.leaf_water_data() else {
+        return Vec::new();
+    };
+    if water_data.is_empty() {
+        return Vec::new();
+    }
+    let Ok(leaves) = bsp.leaves() else {
+        return Vec::new();
+    };
+    let mut volumes = Vec::new();
+    for leaf in &leaves {
+        let id = leaf.leaf_water_data_id;
+        if id < 0 {
+            continue;
+        }
+        let Some(data) = water_data.get(id as usize) else {
+            continue;
+        };
+        if !data.surface_z.is_finite() || !data.min_z.is_finite() {
+            continue;
+        }
+        let mins = leaf.mins.map(f32::from);
+        let maxs = leaf.maxs.map(f32::from);
+        if mins.iter().chain(maxs.iter()).any(|v| !v.is_finite()) {
+            continue;
+        }
+        let surface_material = usize::try_from(data.surface_texinfo)
+            .ok()
+            .and_then(|index| resolved_texinfos.get(index))
+            .map(|resolved| resolved.material.clone());
+        volumes.push(UnderwaterVolume {
+            mins,
+            maxs,
+            surface_z: data.surface_z,
+            min_z: data.min_z,
+            surface_material,
+            fog: None,
+        });
+    }
+    volumes
 }
 
 /// Whether `classname` matches (case-insensitive, trimmed).
@@ -1131,6 +1278,64 @@ fn first_sky_camera(entities: &[EntityEntry]) -> Option<SkyCamera> {
         origin,
         scale: 1.0 / entity_scale,
     })
+}
+
+/// The 3D-skybox partition of a map: the `sky_camera` origin (the
+/// translation into skybox space) and the areaportal leaf area that owns
+/// the skybox geometry/entities. `area > 0`; absent when the map has no
+/// `sky_camera` or the camera is in the main area 0.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkyRegion {
+    pub origin: [f32; 3],
+    pub area: i16,
+}
+
+fn model0_headnode(models: &[DModel]) -> i32 {
+    models
+        .first()
+        .map(|model| model.headnode)
+        .filter(|&headnode| headnode >= 0)
+        .unwrap_or(0)
+}
+
+fn leaf_area_at(bsp: &BspFile, models: &[DModel], point: [f32; 3]) -> Option<i16> {
+    let leaf_index = leaf_index_at(bsp, model0_headnode(models), point)?;
+    let leaves = bsp.leaves().ok()?;
+    leaves.get(leaf_index).map(DLeaf::area)
+}
+
+fn sky_region_for_camera(
+    bsp: &BspFile,
+    models: &[DModel],
+    camera: &SkyCamera,
+) -> Option<SkyRegion> {
+    let area = leaf_area_at(bsp, models, camera.origin)?;
+    (area > 0).then_some(SkyRegion {
+        origin: camera.origin,
+        area,
+    })
+}
+
+/// The map's 3D-skybox region (`sky_camera` origin + leaf area), if the
+/// map has a `sky_camera` outside the main area 0. Used by the app layer
+/// to route skybox static props/brush entities/detail geometry into the
+/// scaled sky prepass instead of the main scene.
+pub fn sky_region(bsp: &BspFile) -> Option<SkyRegion> {
+    let entities = bsp.entities().ok()?;
+    let camera = first_sky_camera(&entities)?;
+    let models = bsp.models().ok()?;
+    sky_region_for_camera(bsp, models, &camera)
+}
+
+/// Whether `point` lies in a leaf belonging to `region`'s areaportal area.
+pub fn sky_region_contains(bsp: &BspFile, region: &SkyRegion, point: [f32; 3]) -> bool {
+    if point.iter().any(|v| !v.is_finite()) {
+        return false;
+    }
+    let Ok(models) = bsp.models() else {
+        return false;
+    };
+    leaf_area_at(bsp, models, point) == Some(region.area)
 }
 
 /// Leaf containing `point` via the BSP node tree (same traversal as
@@ -2222,8 +2427,26 @@ pub fn build_scene_with_stats_and_style_intensities_excluding(
     style_intensities: &lightmap::StyleIntensities,
     skip_models: &HashSet<usize>,
 ) -> Result<(RenderScene, WorldStats), WorldError> {
-    let (scene, stats, _) = build_scene_impl(data, style_intensities, false, skip_models)?;
+    let (scene, stats, _, _) = build_scene_impl(data, style_intensities, false, skip_models)?;
     Ok((scene, stats))
+}
+
+/// Non-culling scene build with the runtime light-style animator (P1):
+/// returns the same scene/stats as [`build_scene_with_stats_excluding`]
+/// plus a [`lightmap::LightmapStyleAnimator`] holding per-face raw light
+/// blocks and atlas rects so animated styles can repack lightmap pages
+/// without rebuilding geometry.
+pub fn build_scene_with_stats_excluding_with_lightmap(
+    data: &[u8],
+    skip_models: &HashSet<usize>,
+) -> Result<(RenderScene, WorldStats, lightmap::LightmapStyleAnimator), WorldError> {
+    let (scene, stats, _, animator) = build_scene_impl(
+        data,
+        &lightmap::default_style_intensities(),
+        false,
+        skip_models,
+    )?;
+    Ok((scene, stats, animator))
 }
 
 /// Culling-enabled variant of [`build_scene_with_stats`] (M8 P38).
@@ -2247,7 +2470,7 @@ pub fn build_scene_with_culling_excluding(
     data: &[u8],
     skip_models: &HashSet<usize>,
 ) -> Result<(RenderScene, WorldStats, SceneCull), WorldError> {
-    let (scene, stats, cull) = build_scene_impl(
+    let (scene, stats, cull, _) = build_scene_impl(
         data,
         &lightmap::default_style_intensities(),
         true,
@@ -2260,12 +2483,48 @@ pub fn build_scene_with_culling_excluding(
     ))
 }
 
+/// Culling-enabled scene build returning the runtime light-style animator
+/// (see [`build_scene_with_stats_excluding_with_lightmap`]).
+pub fn build_scene_with_culling_excluding_with_lightmap(
+    data: &[u8],
+    skip_models: &HashSet<usize>,
+) -> Result<
+    (
+        RenderScene,
+        WorldStats,
+        SceneCull,
+        lightmap::LightmapStyleAnimator,
+    ),
+    WorldError,
+> {
+    let (scene, stats, cull, animator) = build_scene_impl(
+        data,
+        &lightmap::default_style_intensities(),
+        true,
+        skip_models,
+    )?;
+    Ok((
+        scene,
+        stats,
+        cull.expect("build_scene_impl(true) returns culling"),
+        animator,
+    ))
+}
+
 fn build_scene_impl(
     data: &[u8],
     style_intensities: &lightmap::StyleIntensities,
     split_for_culling: bool,
     skip_models: &HashSet<usize>,
-) -> Result<(RenderScene, WorldStats, Option<SceneCull>), WorldError> {
+) -> Result<
+    (
+        RenderScene,
+        WorldStats,
+        Option<SceneCull>,
+        lightmap::LightmapStyleAnimator,
+    ),
+    WorldError,
+> {
     let bsp = BspFile::parse(data)?;
     let vertices = bsp.vertices()?;
     let edges = bsp.edges()?;
@@ -2303,6 +2562,7 @@ fn build_scene_impl(
         lighting_hdr
     };
     let mut atlas = LightmapAtlas::default();
+    let mut animated_faces: Vec<lightmap::AnimatedLightmapFace> = Vec::new();
 
     let Some(model0) = models.first() else {
         return Err(geometry_error(
@@ -2364,16 +2624,18 @@ fn build_scene_impl(
     // placements are not invented), never model 0.
     let entities = bsp.entities().unwrap_or_default();
     let sky_camera = first_sky_camera(&entities);
-    let sky_face_set: HashSet<usize> = sky_camera
+    let sky_region_info =
+        sky_camera.and_then(|camera| sky_region_for_camera(&bsp, models, &camera));
+    let mut sky_face_set: HashSet<usize> = sky_camera
         .map(|camera| sky_face_indices(&bsp, models, camera.origin))
         .unwrap_or_default();
     let (placements, skipped) = brush_placements(&entities, models, faces, skip_models);
     stats.brush_skipped = skipped;
     // (face index, spawn transform, is-brush-model face,
-    // is-func_water_analog face)
-    let mut jobs: Vec<(usize, Option<Mat4>, bool, bool)> =
-        Vec::with_capacity(num_faces + placements.len() * 4);
-    jobs.extend((first_face..face_end).map(|i| (i, None, false, false)));
+    // is-func_water_analog face, skybox translation origin)
+    type FaceJob = (usize, Option<Mat4>, bool, bool, Option<[f32; 3]>);
+    let mut jobs: Vec<FaceJob> = Vec::with_capacity(num_faces + placements.len() * 4);
+    jobs.extend((first_face..face_end).map(|i| (i, None, false, false, None)));
     // Face -> spawn transform for overlay clipping (brush-model
     // faces are model-local; overlay planes are world-space).
     let mut face_transforms: std::collections::HashMap<usize, Mat4> =
@@ -2390,13 +2652,35 @@ fn build_scene_impl(
             continue;
         };
         stats.brush_models += 1;
-        jobs.extend((first..end).map(|i| (i, Some(placement.transform), true, placement.is_water)));
+        // Brush entities in the sky_camera leaf area (e.g. scaled skybox
+        // buildings from a func_brush/func_detail-style model) render in
+        // the scaled 3D sky prepass translated by -sky_camera.origin,
+        // never in the main scene.
+        let placement_origin = placement.transform.transform_point3(Vec3::ZERO).to_array();
+        let sky_origin = sky_region_info.and_then(|region| {
+            (leaf_area_at(&bsp, models, placement_origin) == Some(region.area))
+                .then_some(region.origin)
+        });
+        if sky_origin.is_some() {
+            for i in first..end {
+                sky_face_set.insert(i);
+            }
+        }
+        jobs.extend((first..end).map(|i| {
+            (
+                i,
+                Some(placement.transform),
+                true,
+                placement.is_water,
+                sky_origin,
+            )
+        }));
         for i in first..end {
             face_transforms.insert(i, placement.transform);
         }
     }
 
-    for &(face_index, transform, is_brush, is_water_brush) in &jobs {
+    for &(face_index, transform, is_brush, is_water_brush, brush_sky_origin) in &jobs {
         let face = &faces[face_index];
         stats.faces += 1;
         if is_brush {
@@ -2563,6 +2847,11 @@ fn build_scene_impl(
                                 atlas.page_size(),
                             ),
                         };
+                        if let Some(record) =
+                            lightmap::record_animated_face(face, rect, has_bumpmap_samples)
+                        {
+                            animated_faces.push(record);
+                        }
                         (rect, uvs)
                     })
                 }
@@ -2581,8 +2870,15 @@ fn build_scene_impl(
 
         let surface = face_surface_kind(resolved, &material, is_water_brush);
         let has_blend = disp_grid.is_some();
-        let is_sky_face = !is_brush && sky_face_set.contains(&face_index);
-        let sky_origin = is_sky_face.then(|| sky_camera.map_or([0.0; 3], |camera| camera.origin));
+        let is_sky_face =
+            brush_sky_origin.is_some() || (!is_brush && sky_face_set.contains(&face_index));
+        let sky_origin = if let Some(origin) = brush_sky_origin {
+            Some(origin)
+        } else if is_sky_face {
+            Some(sky_camera.map_or([0.0; 3], |camera| camera.origin))
+        } else {
+            None
+        };
         let emit_positions_pre: &[[f32; 3]] = match &disp_grid {
             Some(grid) => &grid.positions,
             None => &polygon,
@@ -2638,13 +2934,26 @@ fn build_scene_impl(
             Some(grid) => &grid.positions,
             None => &polygon,
         };
-        if is_sky_face {
-            let origin = sky_camera.map_or([0.0; 3], |camera| camera.origin);
-            chunk.positions.extend(
-                emit_positions
-                    .iter()
-                    .map(|p| [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]]),
-            );
+        if let Some(origin) = sky_origin {
+            // Skybox faces (model-0 world or brush entities in the
+            // sky_camera area) are translated into skybox space after
+            // their entity transform; skybox control geometry is authored
+            // at 1/sky_camera.scale.
+            match transform {
+                None => chunk.positions.extend(
+                    emit_positions
+                        .iter()
+                        .map(|p| [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]]),
+                ),
+                Some(mat) => chunk.positions.extend(emit_positions.iter().map(|p| {
+                    let world = mat.transform_point3(Vec3::from_array(*p));
+                    [
+                        world.x - origin[0],
+                        world.y - origin[1],
+                        world.z - origin[2],
+                    ]
+                })),
+            }
         } else {
             match transform {
                 None => chunk.positions.extend_from_slice(emit_positions),
@@ -2893,16 +3202,27 @@ fn build_scene_impl(
     } else {
         None
     };
+    let animator = lightmap::LightmapStyleAnimator::new(
+        if animated_faces.is_empty() {
+            Vec::new()
+        } else {
+            lighting.to_vec()
+        },
+        animated_faces,
+        *style_intensities,
+    );
     let scene = RenderScene {
         chunks: chunk_vec,
         lightmap_pages: pages,
         fog: env_fog(&entities),
+        fog_volumes: fog_volumes_from_entities(&entities, models),
+        underwater_volumes: underwater_volumes_from_bsp(&bsp, &resolved_texinfos),
         sky: sky_desc(&entities, sky_chunk_vec),
         sun: env_sun(&entities),
         tonemap: env_tonemap(&entities),
         ..Default::default()
     };
-    Ok((scene, stats, cull))
+    Ok((scene, stats, cull, animator))
 }
 
 /// Build local-space render meshes for one brush model (`model "*N"`).
@@ -7445,5 +7765,173 @@ mod tests {
                 assert!(full > 0, "coast: fully second-texture verts exist");
             }
         }
+    }
+
+    // ---------- P39: fog_volume entities + leaf-water underwater volumes ----------
+
+    fn kv_entity(pairs: &[(&str, &str)]) -> EntityEntry {
+        EntityEntry {
+            fields: asset_kv::KvObject {
+                entries: pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), asset_kv::KvValue::Str(v.to_string())))
+                    .collect(),
+            },
+        }
+    }
+
+    #[test]
+    fn fog_volumes_from_entities_transform_brush_models_and_resolve_targets() {
+        let brush = DModel {
+            mins: [-10.0, -20.0, -30.0],
+            maxs: [10.0, 20.0, 30.0],
+            origin: [0.0; 3],
+            headnode: -1,
+            firstface: 0,
+            numfaces: 0,
+        };
+        let model0 = DModel {
+            mins: [-1.0; 3],
+            maxs: [1.0; 3],
+            origin: [0.0; 3],
+            headnode: 0,
+            firstface: 0,
+            numfaces: 0,
+        };
+        let entities = vec![
+            kv_entity(&[
+                ("classname", "env_fog_controller"),
+                ("targetname", "Alpha"),
+                ("spawnflags", "0"),
+                ("fogenable", "1"),
+                ("fogcolor", "255 0 0"),
+                ("fogstart", "10"),
+                ("fogend", "100"),
+            ]),
+            kv_entity(&[
+                ("classname", "fog_volume"),
+                ("model", "*1"),
+                ("origin", "100 200 300"),
+                ("angles", "0 0 0"),
+                ("fogname", "alpha"),
+            ]),
+            kv_entity(&[
+                ("classname", "fog_volume"),
+                ("model", "*1"),
+                ("origin", "0 0 0"),
+                ("angles", "0 90 0"),
+                ("fogname", "missing"),
+            ]),
+            // Model 0 / missing / unparsable models are skipped.
+            kv_entity(&[("classname", "fog_volume"), ("model", "*0")]),
+            kv_entity(&[("classname", "fog_volume"), ("model", "nope")]),
+        ];
+        let volumes = fog_volumes_from_entities(&entities, &[model0, brush]);
+        assert_eq!(volumes.len(), 2, "only the two valid brush volumes");
+        assert_eq!(volumes[0].mins, [90.0, 180.0, 270.0]);
+        assert_eq!(volumes[0].maxs, [110.0, 220.0, 330.0]);
+        let fog = volumes[0]
+            .fog
+            .expect("targetname match is case-insensitive");
+        assert!(fog.enabled);
+        assert_eq!(fog.color, [1.0, 0.0, 0.0]);
+        assert_eq!(fog.start, 10.0);
+        assert_eq!(fog.end, 100.0);
+        // Unknown fogname -> None (base fog fallback), rotated AABB swaps
+        // the 20-wide x extent with the 40-wide y extent around the origin.
+        assert!(volumes[1].fog.is_none());
+        assert!((volumes[1].mins[0] + 20.0).abs() < 1e-4, "{:?}", volumes[1]);
+        assert!((volumes[1].maxs[0] - 20.0).abs() < 1e-4);
+        assert!((volumes[1].mins[1] + 10.0).abs() < 1e-4);
+        assert!((volumes[1].maxs[1] - 10.0).abs() < 1e-4);
+        assert_eq!(volumes[1].mins[2], -30.0);
+        assert_eq!(volumes[1].maxs[2], 30.0);
+    }
+
+    /// P39 HL2 content: shipped `d1_canals_06` carries ten leaf-water
+    /// records in lump 36 (120 bytes) referenced by leaf
+    /// `leaf_water_data_id`; the scene builder turns referenced leaves
+    /// into finite underwater volumes with resolved surface materials.
+    #[test]
+    fn hl2_canals_underwater_volumes_extracted() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        let path = maps.join("d1_canals_06.bsp");
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return;
+        }
+        let bytes = std::fs::read(&path).expect("read canals_06");
+        let (scene, _) = build_scene_with_stats(&bytes).expect("canals_06 builds");
+        let volumes = &scene.underwater_volumes;
+        assert!(
+            !volumes.is_empty(),
+            "canals_06 lump 36 records must produce underwater volumes"
+        );
+        let named = volumes
+            .iter()
+            .filter(|v| v.surface_material.as_deref().is_some_and(|m| !m.is_empty()))
+            .count();
+        eprintln!(
+            "canals_06 underwater volumes={} named={} first={:?}",
+            volumes.len(),
+            named,
+            volumes.first()
+        );
+        assert!(named > 0, "surface texinfo resolves to a material name");
+        for volume in volumes {
+            assert!(volume.mins.iter().all(|v| v.is_finite()));
+            assert!(volume.maxs.iter().all(|v| v.is_finite()));
+            assert!(volume.surface_z.is_finite() && volume.min_z.is_finite());
+            for axis in 0..3 {
+                assert!(
+                    volume.mins[axis] <= volume.maxs[axis],
+                    "inverted underwater leaf bbox {volume:?}"
+                );
+            }
+            assert!(
+                volume.surface_z >= volume.min_z,
+                "water surface below leaf floor {volume:?}"
+            );
+            assert!(volume.fog.is_none(), "fog is wired by the app from VMTs");
+        }
+    }
+
+    /// P21 routing helper: on `d2_coast_01` the `sky_camera` leaf area
+    /// (area 2) contains the sky_camera origin and excludes a main-world
+    /// info_player_start spot; non-finite queries are rejected.
+    #[test]
+    fn hl2_coast_sky_region_contains_skybox_and_excludes_main_world() {
+        let Some(maps) = hl2_maps_dir() else {
+            eprintln!("skipping: HL2_DIR unset");
+            return;
+        };
+        let path = maps.join("d2_coast_01.bsp");
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return;
+        }
+        let bytes = std::fs::read(&path).expect("read coast");
+        let bsp = BspFile::parse(&bytes).expect("coast parses");
+        let region = sky_region(&bsp).expect("coast has a 3D skybox region");
+        assert_eq!(region.area, 2);
+        assert_eq!(region.origin, [6784.0, -9664.0, -3072.0]);
+        assert!(
+            sky_region_contains(&bsp, &region, region.origin),
+            "sky_camera origin lies in its own leaf area"
+        );
+        assert!(!sky_region_contains(&bsp, &region, [f32::NAN, 0.0, 0.0]));
+        let entities = bsp.entities().expect("entities");
+        let spawn = entities
+            .iter()
+            .find(|e| entity_is(e, "info_player_start"))
+            .and_then(|e| e.origin())
+            .unwrap_or([0.0, 0.0, 0.0]);
+        assert!(
+            !sky_region_contains(&bsp, &region, spawn),
+            "main-world spawn {spawn:?} must not be routed into the sky"
+        );
     }
 }

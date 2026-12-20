@@ -21,7 +21,7 @@
 //! This module also holds the cubemap GPU upload and the CPU mirrors of
 //! the shader formulae used by tests.
 
-use engine_core::scene::{CubemapData, MeshChunk};
+use engine_core::scene::{CubemapData, DynamicLights, MeshChunk};
 
 /// Per-chunk material-fx uniform, laid out like the WGSL
 /// `MaterialFx` struct (seven `vec4<f32>`, 112 bytes).
@@ -275,6 +275,89 @@ impl MaterialExtUniform {
             0.0,
         ];
         ext
+    }
+}
+
+/// One dynamic world light laid out like the WGSL `WorldLight` struct
+/// (four `vec4<f32>`, 64 bytes): `position_kind` = xyz position, w type
+/// (0 none, 1 point, 2 spot, 3 directional); `color_exponent` = rgb
+/// intensity, w spot exponent; `attenuation_stopdot` = xyz
+/// (constant, linear, quadratic) attenuation, w inner cone cosine;
+/// `direction_stopdot2` = xyz direction, w outer cone cosine.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct DynamicLightUniform {
+    pub position_kind: [f32; 4],
+    pub color_exponent: [f32; 4],
+    pub attenuation_stopdot: [f32; 4],
+    pub direction_stopdot2: [f32; 4],
+}
+
+impl DynamicLightUniform {
+    pub(crate) fn disabled() -> Self {
+        Self {
+            position_kind: [0.0; 4],
+            color_exponent: [0.0; 4],
+            attenuation_stopdot: [0.0; 4],
+            direction_stopdot2: [0.0; 4],
+        }
+    }
+}
+
+/// Per-chunk top-4 dynamic world lights (256 bytes, matches the WGSL
+/// `DynamicLightsUniform.lights` array bound at group 1 binding 18).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct DynamicLightsUniform {
+    pub lights: [DynamicLightUniform; 4],
+}
+
+impl DynamicLightsUniform {
+    pub(crate) fn disabled() -> Self {
+        Self {
+            lights: [DynamicLightUniform::disabled(); 4],
+        }
+    }
+
+    pub(crate) fn from_lights(lights: Option<&DynamicLights>) -> Self {
+        let mut uniform = Self::disabled();
+        let Some(lights) = lights else {
+            return uniform;
+        };
+        let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        for (slot, light) in uniform.lights.iter_mut().zip(lights.lights.iter()) {
+            let kind = finite(light.kind, 0.0).round().clamp(0.0, 3.0);
+            if kind < 0.5 {
+                continue;
+            }
+            *slot = DynamicLightUniform {
+                position_kind: [
+                    finite(light.position[0], 0.0),
+                    finite(light.position[1], 0.0),
+                    finite(light.position[2], 0.0),
+                    kind,
+                ],
+                color_exponent: [
+                    finite(light.color[0], 0.0).max(0.0),
+                    finite(light.color[1], 0.0).max(0.0),
+                    finite(light.color[2], 0.0).max(0.0),
+                    finite(light.exponent, 1.0),
+                ],
+                attenuation_stopdot: [
+                    finite(light.attenuation[0], 0.0),
+                    finite(light.attenuation[1], 0.0),
+                    finite(light.attenuation[2], 1.0),
+                    finite(light.stopdot, 1.0),
+                ],
+                direction_stopdot2: [
+                    finite(light.direction[0], 0.0),
+                    finite(light.direction[1], 0.0),
+                    finite(light.direction[2], 1.0),
+                    finite(light.stopdot2, 0.0),
+                ],
+            };
+        }
+        uniform
     }
 }
 

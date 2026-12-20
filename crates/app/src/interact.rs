@@ -1360,6 +1360,8 @@ mod tests {
             last_frame: now,
             last_frame_dt: 0.0,
             fx: loaded.fx,
+            lighting: loaded.lighting,
+            lighting_time: 0.0,
             combat,
             gameplay: loaded.gameplay,
             viewmodel: crate::viewmodel::ViewmodelController::disabled(),

@@ -51,8 +51,10 @@ mod audio;
 mod campaign;
 mod census;
 mod combat;
+mod environment;
 mod gameplay;
 mod interact;
+mod lighting_runtime;
 mod physics;
 mod postfx;
 mod prop_detail;
@@ -2354,6 +2356,9 @@ struct SkyStats {
     base: String,
     /// Faces with a resolved texture index (0..=6).
     resolved: usize,
+    /// Resolved faces uploaded through the linear HDR float path
+    /// (`$hdrcompressedtexture` decode or non-white `$color` tint).
+    hdr_faces: usize,
 }
 
 /// `base` without a trailing `_hdr` (case-insensitive); unchanged
@@ -2405,6 +2410,7 @@ fn sky_candidate_bases(base: &str) -> Vec<String> {
 
 /// Material names to try for one sky face, in order:
 /// `skybox/<candidate_base><suffix>` per [`sky_candidate_bases`].
+#[cfg(test)]
 fn sky_face_material_candidates(base: &str, suffix: &str) -> Vec<String> {
     sky_candidate_bases(base)
         .into_iter()
@@ -2418,6 +2424,7 @@ fn sky_face_material_candidates(base: &str, suffix: &str) -> Vec<String> {
 /// against both pre-existing entries and earlier faces, and
 /// `sky.faces[i]` is set to the winning index. Faces that resolve
 /// nothing stay `None`. A missing/empty base resolves nothing.
+#[cfg(test)]
 fn resolve_sky_faces_with<F>(scene: &mut RenderScene, mut resolve: F) -> SkyStats
 where
     F: FnMut(&str) -> Option<TextureData>,
@@ -2429,6 +2436,7 @@ where
     let mut stats = SkyStats {
         base: base.clone(),
         resolved: 0,
+        hdr_faces: 0,
     };
     sky.faces = [None; 6];
     if !base.is_empty() {
@@ -2471,6 +2479,90 @@ where
     stats
 }
 
+/// HDR-preferred per-face material candidates (P20): `_hdr` material
+/// variants first, then the plain LDR names, deduplicated. Each candidate
+/// is still resolved independently per face so a missing HDR face falls
+/// back to its LDR material without affecting the other five faces.
+fn sky_face_material_candidates_hdr(base: &str, suffix: &str) -> Vec<String> {
+    let mut bases = sky_candidate_bases(base);
+    bases.sort_by_key(|candidate| {
+        if candidate
+            .get(candidate.len().saturating_sub(4)..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case("_hdr"))
+        {
+            0
+        } else {
+            1
+        }
+    });
+    bases
+        .into_iter()
+        .map(|candidate| format!("skybox/{candidate}{suffix}"))
+        .collect()
+}
+
+/// Resolve each sky face independently from a content database, trying
+/// HDR materials first (`sky` shader `$hdrcompressedtexture` decoded to
+/// linear `rgb * a * 8 * $color`, or `$hdrbasetexture`) and falling back
+/// per face to the LDR material (`$basetexture`). Resolved textures are
+/// appended deduped by normalized texture name like
+/// [`resolve_sky_faces_with`]. Faces resolving nothing stay `None`.
+fn resolve_sky_faces_from_db(scene: &mut RenderScene, db: &AssetDb) -> SkyStats {
+    let Some(mut sky) = scene.sky.take() else {
+        return SkyStats::default();
+    };
+    let base = sky.material_base.trim().to_string();
+    let mut stats = SkyStats {
+        base: base.clone(),
+        resolved: 0,
+        hdr_faces: 0,
+    };
+    sky.faces = [None; 6];
+    if !base.is_empty() {
+        let mut index_by_texture_name: HashMap<String, u32> = HashMap::new();
+        for (index, texture) in scene.textures.iter().enumerate() {
+            if !texture.name.is_empty() {
+                index_by_texture_name
+                    .entry(normalize_name_key(&texture.name))
+                    .or_insert_with(|| u32::try_from(index).expect("texture count fits u32"));
+            }
+        }
+        for (face, suffix) in SKY_FACE_SUFFIXES.iter().enumerate() {
+            for candidate in sky_face_material_candidates_hdr(&base, suffix) {
+                let Some(texture) = engine_assets::load_sky_face_texture(db, &candidate) else {
+                    continue;
+                };
+                let is_hdr = texture.mips.first().is_some_and(|mip| {
+                    matches!(mip.data, engine_core::scene::TextureLevelData::Rgba32F(_))
+                });
+                let texture_key = if texture.name.is_empty() {
+                    normalize_name_key(&candidate)
+                } else {
+                    normalize_name_key(&texture.name)
+                };
+                let index = match index_by_texture_name.get(&texture_key) {
+                    Some(&existing) => existing,
+                    None => {
+                        let new_index =
+                            u32::try_from(scene.textures.len()).expect("texture count fits u32");
+                        index_by_texture_name.insert(texture_key, new_index);
+                        scene.textures.push(texture);
+                        new_index
+                    }
+                };
+                sky.faces[face] = Some(index);
+                stats.resolved += 1;
+                if is_hdr {
+                    stats.hdr_faces += 1;
+                }
+                break;
+            }
+        }
+    }
+    scene.sky = Some(sky);
+    stats
+}
+
 /// Resolve sky faces from a content database. Skipped (faces stay
 /// `None`, the `SkyDesc` itself is kept) under `--no-textures`; the
 /// caller clears the whole sky under `--no-sky` via
@@ -2487,11 +2579,19 @@ fn resolve_sky_faces(
         .map(|sky| sky.material_base.trim().to_string())
         .unwrap_or_default();
     if no_sky || no_textures {
-        return SkyStats { base, resolved: 0 };
+        return SkyStats {
+            base,
+            resolved: 0,
+            hdr_faces: 0,
+        };
     }
     match db {
-        Some(db) => resolve_sky_faces_with(scene, |name| db.texture_data(name).ok().flatten()),
-        None => SkyStats { base, resolved: 0 },
+        Some(db) => resolve_sky_faces_from_db(scene, db),
+        None => SkyStats {
+            base,
+            resolved: 0,
+            hdr_faces: 0,
+        },
     }
 }
 
@@ -2506,6 +2606,9 @@ fn sky_log_line(stats: &SkyStats, no_sky: bool, no_textures: bool) -> String {
         };
     }
     let mut line = format!("sky: {} faces resolved {}/6", stats.base, stats.resolved);
+    if stats.hdr_faces > 0 {
+        line.push_str(&format!(" ({} HDR-compressed)", stats.hdr_faces));
+    }
     if no_sky {
         line.push_str(" (--no-sky)");
     } else if no_textures {
@@ -2543,6 +2646,9 @@ fn apply_ab_flags(scene: &mut RenderScene, no_sky: bool, no_fog: bool) {
     }
     if no_fog {
         scene.fog = None;
+        // A/B `--no-fog` disables per-volume and underwater fog as well.
+        scene.fog_volumes.clear();
+        scene.underwater_volumes.clear();
     }
 }
 
@@ -3009,6 +3115,7 @@ where
                 unlit: false,
                 unlit_two_texture: false,
                 tree_sway: false,
+                dynamic_lights: None,
             });
             if let (Some(cull), Some(meta)) = (cull.as_deref_mut(), cull_meta) {
                 cull.chunks.push(meta);
@@ -3198,6 +3305,8 @@ struct LoadedMap {
     /// M8 P38 chunk culling descriptors (parallel to `scene.chunks`);
     /// `None` when `--no-cull` was requested.
     cull: Option<SceneCull>,
+    /// Runtime baked light-style animation/repacker (P1).
+    lighting: lighting_runtime::LightingRuntime,
     /// Gameplay entity/AI runtime (absent with `--no-entities` or on init error).
     gameplay: Option<gameplay::Gameplay>,
 }
@@ -3278,16 +3387,22 @@ fn load_map_with_entities(
         );
     }
     let start = Instant::now();
-    let (mut scene, stats, mut cull) = if enable_cull {
-        let (scene, stats, cull) =
-            engine_world::build_scene_with_culling_excluding(&bytes, &dynamic_brush_models)
-                .with_context(|| format!("failed to build geometry from {}", path.display()))?;
-        (scene, stats, Some(cull))
+    let (mut scene, stats, mut cull, lightmap_animator) = if enable_cull {
+        let (scene, stats, cull, animator) =
+            engine_world::build_scene_with_culling_excluding_with_lightmap(
+                &bytes,
+                &dynamic_brush_models,
+            )
+            .with_context(|| format!("failed to build geometry from {}", path.display()))?;
+        (scene, stats, Some(cull), animator)
     } else {
-        let (scene, stats) =
-            engine_world::build_scene_with_stats_excluding(&bytes, &dynamic_brush_models)
-                .with_context(|| format!("failed to build geometry from {}", path.display()))?;
-        (scene, stats, None)
+        let (scene, stats, animator) =
+            engine_world::build_scene_with_stats_excluding_with_lightmap(
+                &bytes,
+                &dynamic_brush_models,
+            )
+            .with_context(|| format!("failed to build geometry from {}", path.display()))?;
+        (scene, stats, None, animator)
     };
     let elapsed = start.elapsed();
 
@@ -3430,6 +3545,16 @@ fn load_map_with_entities(
     // `wire_textures`), prop chunks included.
     let mut material_stats = wire_textures(&mut scene, db.as_ref(), no_textures);
     material_stats.props_spawned = prop_stats.spawned;
+    environment::wire_underwater_fog(&mut scene, db.as_ref());
+    if let Ok(bsp) = BspFile::parse(&bytes) {
+        let lit_chunks = engine_world::lighting::apply_dynamic_world_lights(&bsp, &mut scene);
+        if lit_chunks > 0 {
+            eprintln!(
+                "world lights: {} top-4 prop/entity light caches assigned",
+                lit_chunks
+            );
+        }
+    }
     eprintln!("{}", material_stats.log_line(load_start.elapsed()));
 
     // Sky faces resolve after wiring (which rebuilds `scene.textures`),
@@ -3441,6 +3566,19 @@ fn load_map_with_entities(
     postfx::wire_static_color_correction(&mut scene, &bytes, db.as_ref());
     eprintln!("{}", sky_log_line(&sky_stats, no_sky, no_textures));
     eprintln!("{}", fog_log_line(scene.fog.as_ref(), no_fog));
+    if !scene.fog_volumes.is_empty() || !scene.underwater_volumes.is_empty() {
+        let vmt_fog = scene
+            .underwater_volumes
+            .iter()
+            .filter(|volume| volume.fog.is_some())
+            .count();
+        eprintln!(
+            "fog volumes: {} regions; underwater volumes: {} ({} water-VMT fog)",
+            scene.fog_volumes.len(),
+            scene.underwater_volumes.len(),
+            vmt_fog
+        );
+    }
     eprintln!(
         "{}",
         scene_stats_line(&scene, sky_stats.resolved, no_sky, no_fog, no_textures)
@@ -3511,6 +3649,13 @@ fn load_map_with_entities(
             }
         }
     };
+    let lighting = lighting_runtime::LightingRuntime::new(&bytes, lightmap_animator);
+    if lighting.animated_face_count() > 0 {
+        eprintln!(
+            "lighting: {} lightmap faces tracked for runtime light styles",
+            lighting.animated_face_count()
+        );
+    }
     let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
     match process_peak_memory_mb() {
         Some(mb) => eprintln!("load complete: {load_ms:.1}ms, peak memory {mb:.1} MB"),
@@ -3528,6 +3673,7 @@ fn load_map_with_entities(
         chunk_rules,
         fx,
         cull,
+        lighting,
         gameplay,
     })
 }
@@ -3739,7 +3885,8 @@ fn run_screenshot(
         .expect("caller checked screenshot is set");
     let (mode, camera) = resolve_view_camera(args, loaded);
     let mut renderer = prepare_headless_renderer(args)?;
-    let scene = scene_with_exposure(&loaded.scene, args.exposure);
+    let mut scene = scene_with_exposure(&loaded.scene, args.exposure);
+    loaded.lighting.apply_time(&mut scene, args.particle_time);
     loaded.fx.advance_to(args.particle_time);
     let (materials, draws) = loaded.fx.frame(camera.eye);
     let particle_frame = engine_render::particles::ParticleFrame { materials, draws };
@@ -3859,7 +4006,8 @@ fn run_benchmark(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyho
     let (mode, camera) = resolve_view_camera(args, loaded);
     let camera_for_cull = camera;
     let mut renderer = prepare_headless_renderer(args)?;
-    let scene = scene_with_exposure(&loaded.scene, args.exposure);
+    let mut scene = scene_with_exposure(&loaded.scene, args.exposure);
+    loaded.lighting.apply_time(&mut scene, args.particle_time);
     renderer.set_scene_epoch(Some(1));
     loaded.fx.advance_to(args.particle_time);
     let (materials, draws) = loaded.fx.frame(camera.eye);
@@ -4027,6 +4175,10 @@ struct App {
     last_frame_dt: f32,
     /// Map particle / sprite-card effects (PCF systems + legacy emitters).
     fx: world_fx::WorldFx,
+    /// Runtime baked light-style animation/repacker (P1).
+    lighting: lighting_runtime::LightingRuntime,
+    /// Light-style animation clock (seconds; seeded from `--particle-time`).
+    lighting_time: f32,
     /// Weapons / vitals / HUD snapshot (app combat module).
     combat: combat::AppCombat,
     /// Gameplay entity/AI runtime (absent with `--no-entities`).
@@ -4548,6 +4700,8 @@ impl App {
         self.base_tonemap = loaded.scene.tonemap;
         self.color_correction_runtime = false;
         self.scene = loaded.scene;
+        self.lighting = loaded.lighting;
+        self.lighting_time = self.load_cfg.particle_time;
         self.collision = loaded.collision;
         self.fx = loaded.fx;
         self.cull = loaded.cull;
@@ -4622,6 +4776,8 @@ impl App {
                     self.base_tonemap = loaded.scene.tonemap;
                     self.color_correction_runtime = false;
                     self.scene = loaded.scene;
+                    self.lighting = loaded.lighting;
+                    self.lighting_time = self.load_cfg.particle_time;
                     self.collision = loaded.collision;
                     self.fx = loaded.fx;
                     self.cull = loaded.cull;
@@ -5386,6 +5542,9 @@ impl ApplicationHandler for App {
                 let empty_models = engine_render::DynamicModelFrame::default();
                 let models_ref = model_frame.as_ref().unwrap_or(&empty_models);
                 let visible = cull_enabled.then_some(self.visible_mask.as_slice());
+                self.lighting
+                    .apply_time(&mut self.scene, self.lighting_time);
+                self.lighting_time += dt.clamp(0.0, MAX_ACCUMULATED_DT);
                 let scene = &self.scene;
                 let viewmodel = &self.viewmodel;
                 let Some(renderer) = &mut self.renderer else {
@@ -5656,6 +5815,8 @@ fn run_windowed(
         last_frame: now,
         last_frame_dt: 0.0,
         fx: loaded.fx,
+        lighting: loaded.lighting,
+        lighting_time: args.particle_time,
         combat,
         gameplay: loaded.gameplay,
         viewmodel,
@@ -5773,6 +5934,7 @@ fn run_menu_screenshot(
         tonemap.exposure = exposure;
         scene.tonemap = Some(tonemap);
     }
+    loaded.lighting.apply_time(&mut scene, args.particle_time);
     let mut ui = ui_host::UiHost::default();
     ui.set_map_list(ui_host::discover_maps(content));
     ui.menu.open_main();
@@ -7092,6 +7254,50 @@ mod tests {
     }
 
     #[test]
+    fn hdr_sky_candidates_strip_hdr_dupes_and_order_hdr_first() {
+        // Real resolver order (P20): `_hdr` material variants first, then
+        // the plain LDR material, each deduplicated. A base already
+        // carrying `_hdr` maps to the same two candidates. The old
+        // `sky_face_material_candidates` helper keeps its LDR-first order
+        // for the existing synthetic test above.
+        assert_eq!(
+            sky_face_material_candidates_hdr("sky_day01_01", "rt"),
+            ["skybox/sky_day01_01_hdrrt", "skybox/sky_day01_01rt"]
+        );
+        assert_eq!(
+            sky_face_material_candidates_hdr("sky_day01_01_hdr", "lf"),
+            ["skybox/sky_day01_01_hdrlf", "skybox/sky_day01_01lf"]
+        );
+        assert_eq!(
+            sky_face_material_candidates_hdr("sky_day02_02_hdr", "dn"),
+            ["skybox/sky_day02_02_hdrdn", "skybox/sky_day02_02dn"]
+        );
+        // `materials/` / `skybox/` prefixes and backslashes normalize.
+        assert_eq!(
+            sky_face_material_candidates_hdr("materials/skybox\\sky_day01_01_hdr", "up"),
+            ["skybox/sky_day01_01_hdrup", "skybox/sky_day01_01up"]
+        );
+        // `SkyStats` log appends the HDR count only when non-zero.
+        let stats = SkyStats {
+            base: "sky_day01_01".to_string(),
+            resolved: 6,
+            hdr_faces: 6,
+        };
+        assert_eq!(
+            sky_log_line(&stats, false, false),
+            "sky: sky_day01_01 faces resolved 6/6 (6 HDR-compressed)"
+        );
+        let ldr = SkyStats {
+            hdr_faces: 0,
+            ..stats
+        };
+        assert_eq!(
+            sky_log_line(&ldr, false, false),
+            "sky: sky_day01_01 faces resolved 6/6"
+        );
+    }
+
+    #[test]
     fn no_sky_and_no_fog_flags_clear_faces_and_fog() {
         let mut scene = fake_sky_scene("sky_day01_01");
         scene.sky.as_mut().expect("sky").faces = [Some(0); 6];
@@ -7107,10 +7313,32 @@ mod tests {
         assert_eq!(stats.resolved, 0);
         assert_eq!(stats.base, "sky_day01_01");
         assert!(sky_log_line(&stats, true, false).contains("--no-sky"));
-        // ...and applying the flags clears sky (faces included) + fog.
+        scene.fog_volumes = vec![engine_core::scene::FogVolume {
+            mins: [-1.0; 3],
+            maxs: [1.0; 3],
+            fog: Some(FogParams {
+                enabled: true,
+                color: [1.0, 0.0, 0.0],
+                start: 0.0,
+                end: 1.0,
+                max_density: 1.0,
+            }),
+        }];
+        scene.underwater_volumes = vec![engine_core::scene::UnderwaterVolume {
+            mins: [-1.0; 3],
+            maxs: [1.0; 3],
+            surface_z: 0.0,
+            min_z: -10.0,
+            surface_material: None,
+            fog: None,
+        }];
+        // ...and applying the flags clears sky (faces included) + fog
+        // volumes/underwater volumes.
         apply_ab_flags(&mut scene, true, true);
         assert!(scene.sky.is_none());
         assert!(scene.fog.is_none());
+        assert!(scene.fog_volumes.is_empty());
+        assert!(scene.underwater_volumes.is_empty());
         // Without the flags both survive.
         let mut scene = fake_sky_scene("sky_day01_01");
         scene.fog = Some(FogParams {
@@ -8407,12 +8635,26 @@ mod tests {
         .expect("trainstation loads");
         let sky = loaded.scene.sky.as_ref().expect("trainstation has a sky");
         let faces = sky.faces.iter().filter(|face| face.is_some()).count();
+        let hdr_faces = sky
+            .faces
+            .iter()
+            .filter_map(|face| face.and_then(|index| loaded.scene.textures.get(index as usize)))
+            .filter(|texture| {
+                texture.mips.first().is_some_and(|mip| {
+                    matches!(mip.data, engine_core::scene::TextureLevelData::Rgba32F(_))
+                })
+            })
+            .count();
         println!(
-            "sky gated: base {:?} faces {}/6 {:?}; {}",
+            "sky gated: base {:?} faces {}/6 ({hdr_faces} HDR-compressed) {:?}; {}",
             sky.material_base,
             faces,
             sky.faces,
             fog_log_line(loaded.scene.fog.as_ref(), false)
+        );
+        assert!(
+            hdr_faces > 0,
+            "trainstation sky faces must decode HDR-compressed linear mips"
         );
         println!(
             "{}",
@@ -8930,6 +9172,16 @@ mod tests {
         .expect("coast loads");
         let sky = loaded.scene.sky.as_ref().expect("coast has a sky");
         let faces = sky.faces.iter().filter(|face| face.is_some()).count();
+        let hdr_faces = sky
+            .faces
+            .iter()
+            .filter_map(|face| face.and_then(|index| loaded.scene.textures.get(index as usize)))
+            .filter(|texture| {
+                texture.mips.first().is_some_and(|mip| {
+                    matches!(mip.data, engine_core::scene::TextureLevelData::Rgba32F(_))
+                })
+            })
+            .count();
         let water_chunks = loaded
             .scene
             .chunks
@@ -8969,6 +9221,18 @@ mod tests {
             scene_stats_line(&loaded.scene, faces, false, false, false)
         );
         assert_eq!(faces, 6, "all six sky faces resolve on coast");
+        assert!(
+            hdr_faces > 0,
+            "coast HDR-compressed sky faces decode to linear Rgba32F mips"
+        );
+        assert!(
+            !sky.chunks.is_empty(),
+            "coast 3D skybox geometry lands in SkyDesc.chunks"
+        );
+        assert!(
+            loaded.detail_report.sky_static_props > 0,
+            "coast skybox static props route into SkyDesc.chunks (sky3d report)"
+        );
         assert!(water_chunks > 0, "coast must have water chunks, got 0");
         assert!(
             !sprite_chunks.is_empty(),

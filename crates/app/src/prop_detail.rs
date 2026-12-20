@@ -118,11 +118,17 @@ pub struct PropDetailReport {
     /// Foliage/tree props whose canopy AABB was replaced by a trunk/base
     /// footprint collider so walkable routes are not blocked.
     pub collision_trunk_shrunk: usize,
+    /// Static props / prop_dynamic entities / detail models living in the
+    /// `sky_camera` areaportal region routed into `SkyDesc.chunks` instead
+    /// of the main scene (translated by -sky_camera.origin, no collision).
+    pub sky_static_props: usize,
+    pub sky_prop_dynamics: usize,
+    pub sky_detail_models: usize,
 }
 
 impl PropDetailReport {
     pub fn log_line(&self, elapsed: std::time::Duration) -> String {
-        format!(
+        let mut line = format!(
             "detail: prop_dynamic {}/{} spawned ({} models, {} with DefaultAnim, {} skinned, {} missing); \
              detail models {} spawned/{} missing ({} tris, {} records); \
              infodecals {} spawned/{} missing ({} material, {} unprojected; {} tris, {} DecalModulate); \
@@ -152,7 +158,14 @@ impl PropDetailReport {
             self.collision_nonsolid_skipped,
             self.collision_trunk_shrunk,
             elapsed.as_secs_f64() * 1000.0,
-        )
+        );
+        if self.sky_static_props + self.sky_prop_dynamics + self.sky_detail_models > 0 {
+            line.push_str(&format!(
+                "; sky3d: {} static props, {} dynamic, {} detail models",
+                self.sky_static_props, self.sky_prop_dynamics, self.sky_detail_models
+            ));
+        }
+        line
     }
 }
 
@@ -452,6 +465,7 @@ fn emit_mesh_chunks(
     baked_vertex_light: Option<&[[f32; 3]]>,
     light_origin: [f32; 3],
     prop_clusters: Option<Vec<u16>>,
+    sky_origin: Option<[f32; 3]>,
 ) -> (usize, usize) {
     let rotation3 = glam::Mat3::from_mat4(rotation);
     let mut triangles = 0usize;
@@ -476,11 +490,29 @@ fn emit_mesh_chunks(
     } else {
         Some(ambient.map(|cube| cube.average()).unwrap_or(prop_color))
     };
+    // Skybox props are stored at 1/sky_camera.scale world positions around
+    // the sky camera; translating by -sky_origin puts them into the same
+    // skybox space as the extracted 3D-sky brush geometry (the sky prepass
+    // renders them; they never enter the main scene/collision).
+    let to_sky = sky_origin.is_some() && scene.sky.is_some();
+    let sky_offset = sky_origin.unwrap_or([0.0; 3]);
     for mesh in meshes {
         let positions: Vec<[f32; 3]> = mesh
             .positions
             .iter()
-            .map(|p| (rotation.transform_point3(Vec3::from_array(*p) * scale) + origin).to_array())
+            .map(|p| {
+                let world =
+                    (rotation.transform_point3(Vec3::from_array(*p) * scale) + origin).to_array();
+                if to_sky {
+                    [
+                        world[0] - sky_offset[0],
+                        world[1] - sky_offset[1],
+                        world[2] - sky_offset[2],
+                    ]
+                } else {
+                    world
+                }
+            })
             .collect();
         let normals: Vec<[f32; 3]> = mesh
             .normals
@@ -507,7 +539,7 @@ fn emit_mesh_chunks(
             }
         };
         vertex_offset += mesh.positions.len();
-        let cull_meta = cull.is_some().then(|| {
+        let cull_meta = (cull.is_some() && !to_sky).then(|| {
             let mut chunk = engine_world::ChunkCull::from_positions(&positions);
             if let Some(clusters) = &prop_clusters
                 && !clusters.is_empty()
@@ -519,7 +551,7 @@ fn emit_mesh_chunks(
             chunk
         });
         triangles += mesh.indices.len() / 3;
-        scene.chunks.push(MeshChunk {
+        let chunk = MeshChunk {
             positions,
             uv: mesh.uv.clone(),
             lm_uv: Vec::new(),
@@ -550,9 +582,17 @@ fn emit_mesh_chunks(
             unlit: false,
             unlit_two_texture: false,
             tree_sway: false,
-        });
-        if let (Some(cull), Some(meta)) = (cull.as_deref_mut(), cull_meta) {
-            cull.chunks.push(meta);
+            dynamic_lights: None,
+        };
+        if to_sky {
+            if let Some(sky) = scene.sky.as_mut() {
+                sky.chunks.push(chunk);
+            }
+        } else {
+            scene.chunks.push(chunk);
+            if let (Some(cull), Some(meta)) = (cull.as_deref_mut(), cull_meta) {
+                cull.chunks.push(meta);
+            }
         }
         chunk_count += 1;
     }
@@ -597,6 +637,10 @@ pub fn spawn_static_props_enhanced(
     let Ok(Some(prps)) = bsp.static_props() else {
         return stats;
     };
+    let sky_region = scene
+        .sky
+        .as_ref()
+        .and_then(|_| engine_world::sky_region(&bsp));
     let Some(db) = db else {
         // Without a content database every model is missing (matches the
         // historical spawner behavior).
@@ -687,8 +731,16 @@ pub fn spawn_static_props_enhanced(
         let rotation = engine_world::entity_angle_matrix(prop.angles);
         let rotation3 = glam::Mat3::from_mat4(rotation);
         let origin = Vec3::from_array(prop.origin);
+        let sky_origin = sky_region
+            .filter(|region| engine_world::sky_region_contains(&bsp, region, prop.origin))
+            .map(|region| region.origin);
+        let in_sky = sky_origin.is_some();
+        if in_sky {
+            report.sky_static_props += 1;
+        }
         let source = CollisionSource::Prop(u32::try_from(prop_index).unwrap_or(u32::MAX));
-        if prop.solid != 0
+        if !in_sky
+            && prop.solid != 0
             && let Some(world) = collision.as_deref_mut()
         {
             // Source solid props prefer their `.phy` convex hulls (exact for
@@ -753,9 +805,12 @@ pub fn spawn_static_props_enhanced(
         };
         let ambient = engine_world::lighting::ambient_at(&bsp, light_origin);
         let prop_color = engine_world::lighting::prop_tint(&bsp, light_origin);
-        let prop_clusters = cull
-            .as_ref()
-            .and_then(|cull| cull.world.clusters_for_leaves(prop.leaves(&prps.leaves)));
+        let prop_clusters = if in_sky {
+            None
+        } else {
+            cull.as_ref()
+                .and_then(|cull| cull.world.clusters_for_leaves(prop.leaves(&prps.leaves)))
+        };
 
         // LOD switch intervals (only emitted when the MDL declares LODs
         // with meaningful switch points).
@@ -795,6 +850,11 @@ pub fn spawn_static_props_enhanced(
         }
         let mut vhv_used = false;
         for (lod_index, lod) in model.lods.iter().enumerate() {
+            // The 3D sky prepass draws all sky chunks without distance
+            // culling, so emit only LOD0 there (never overlapping LODs).
+            if in_sky && lod_index > 0 {
+                break;
+            }
             let (lod_min, lod_max) = lod_ranges
                 .get(lod_index)
                 .copied()
@@ -819,6 +879,7 @@ pub fn spawn_static_props_enhanced(
                 baked_slice,
                 light_origin,
                 prop_clusters.clone(),
+                sky_origin,
             );
             stats.triangles += triangles;
             if lod_index > 0 {
@@ -828,7 +889,7 @@ pub fn spawn_static_props_enhanced(
                 vhv_used = true;
                 report.vhv_loaded += 1;
             }
-            let needs_rule = lod_min > 0.0 || max_distance.is_finite();
+            let needs_rule = !in_sky && (lod_min > 0.0 || max_distance.is_finite());
             if needs_rule {
                 let center = scene
                     .chunks
@@ -1003,7 +1064,22 @@ pub fn spawn_prop_dynamics(
         let rotation = engine_world::entity_angle_matrix(angles);
         let ambient = engine_world::lighting::ambient_at(bsp, origin.to_array());
         let prop_color = engine_world::lighting::prop_tint(bsp, origin.to_array());
-        let clusters = clusters_for_origin(cull.as_deref(), origin);
+        let sky_region = scene
+            .sky
+            .as_ref()
+            .and_then(|_| engine_world::sky_region(bsp));
+        let sky_origin = sky_region
+            .filter(|region| engine_world::sky_region_contains(bsp, region, origin.to_array()))
+            .map(|region| region.origin);
+        let in_sky = sky_origin.is_some();
+        if in_sky {
+            report.sky_prop_dynamics += 1;
+        }
+        let clusters = if in_sky {
+            None
+        } else {
+            clusters_for_origin(cull.as_deref(), origin)
+        };
         let chunk_start = scene.chunks.len();
         let (chunks_added, triangles) = emit_mesh_chunks(
             scene,
@@ -1017,10 +1093,11 @@ pub fn spawn_prop_dynamics(
             None,
             origin.to_array(),
             clusters,
+            sky_origin,
         );
         let _ = triangles;
         let (fade_min, fade_max) = parse_fade_rule(entry);
-        if fade_min > 0.0 || fade_max.is_finite() {
+        if !in_sky && (fade_min > 0.0 || fade_max.is_finite()) {
             let center = scene
                 .chunks
                 .get(chunk_start)
@@ -1064,6 +1141,10 @@ pub fn spawn_detail_models(
     };
     let mut model_cache: HashMap<String, Option<CachedModel>> = HashMap::new();
     let mut material_cache: HashMap<String, (String, bool)> = HashMap::new();
+    let sky_region = scene
+        .sky
+        .as_ref()
+        .and_then(|_| engine_world::sky_region(bsp));
     for placement in placements {
         let key = crate::normalize_name_key(&placement.model);
         if !model_cache.contains_key(&key) {
@@ -1100,9 +1181,19 @@ pub fn spawn_detail_models(
         } else {
             engine_world::lighting::prop_tint(bsp, placement.origin)
         };
-        let clusters = cull
-            .as_ref()
-            .and_then(|cull| cull.world.clusters_for_leaves(&[placement.leaf]));
+        let sky_origin = sky_region
+            .filter(|region| engine_world::sky_region_contains(bsp, region, placement.origin))
+            .map(|region| region.origin);
+        let in_sky = sky_origin.is_some();
+        if in_sky {
+            report.sky_detail_models += 1;
+        }
+        let clusters = if in_sky {
+            None
+        } else {
+            cull.as_ref()
+                .and_then(|cull| cull.world.clusters_for_leaves(&[placement.leaf]))
+        };
         let (_, triangles) = emit_mesh_chunks(
             scene,
             cull.as_deref_mut(),
@@ -1115,6 +1206,7 @@ pub fn spawn_detail_models(
             None,
             placement.origin,
             clusters,
+            sky_origin,
         );
         report.detail_models_spawned += 1;
         report.detail_model_triangles += triangles;
@@ -1234,6 +1326,7 @@ pub fn spawn_infodecals(
             unlit: false,
             unlit_two_texture: false,
             tree_sway: false,
+            dynamic_lights: None,
         });
         if let (Some(cull), Some(meta)) = (cull.as_deref_mut(), cull_meta) {
             cull.chunks.push(meta);

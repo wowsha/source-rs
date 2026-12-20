@@ -43,6 +43,7 @@ use engine_core::scene::{
     Camera, CubemapData, FogMode, FogParams, LightmapPage, MeshChunk, RenderScene, SkyDesc,
     SunDesc, SurfaceKind, TextureData, TonemapDesc,
 };
+use glam::Mat4;
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 
@@ -59,8 +60,8 @@ pub use dynamic::{DynamicModel, DynamicModelFrame, DynamicModelInstance, Dynamic
 pub use post::HISTOGRAM_BUCKETS;
 
 use material_fx::{
-    MaterialExtUniform, MaterialFxUniform, UploadedCubemap, chunk_vertex_normal, fx_digest,
-    make_cubemap_sampler, upload_cubemap,
+    DynamicLightsUniform, MaterialExtUniform, MaterialFxUniform, UploadedCubemap,
+    chunk_vertex_normal, fx_digest, make_cubemap_sampler, upload_cubemap,
 };
 use water_fx::{WaterFxUniform, water_params_digest};
 
@@ -368,6 +369,69 @@ struct FogUniforms {
     start: f32,
     end: f32,
     max_density: f32,
+}
+
+/// Fallback underwater fog colour (display/gamma units, blue-green).
+const DEFAULT_UNDERWATER_FOG_COLOR: [f32; 3] = [0.08, 0.28, 0.34];
+/// Fallback underwater fog distance range (Hammer units).
+const DEFAULT_UNDERWATER_FOG_END: f32 = 512.0;
+
+fn point_in_volume_bounds(eye: [f32; 3], mins: [f32; 3], maxs: [f32; 3]) -> bool {
+    if eye
+        .iter()
+        .chain(mins.iter())
+        .chain(maxs.iter())
+        .any(|v| !v.is_finite())
+    {
+        return false;
+    }
+    (0..3).all(|axis| eye[axis] >= mins[axis] - 1.0 && eye[axis] <= maxs[axis] + 1.0)
+}
+
+/// Per-frame fog selection (P39): `fog_volume` regions switch to their
+/// target `env_fog_controller` (`None` falls back to the map's base fog);
+/// camera positions inside an underwater leaf-water volume override with
+/// the water-material fog (or a blue-green fallback). Fog is uniform-only
+/// data so this never enters the scene cache signature.
+pub(crate) fn effective_fog(scene: &RenderScene, eye: glam::Vec3) -> Option<FogParams> {
+    let eye_arr = [eye.x, eye.y, eye.z];
+    let mut fog = scene.fog;
+    if let Some(volume) = scene
+        .fog_volumes
+        .iter()
+        .find(|volume| point_in_volume_bounds(eye_arr, volume.mins, volume.maxs))
+    {
+        fog = volume.fog.or(fog);
+    }
+    if let Some(volume) = scene.underwater_volumes.iter().find(|volume| {
+        point_in_volume_bounds(eye_arr, volume.mins, volume.maxs)
+            && eye_arr[2] < volume.surface_z
+            && eye_arr[2] >= volume.min_z - 1.0
+    }) {
+        fog = Some(volume.fog.unwrap_or(FogParams {
+            enabled: true,
+            color: DEFAULT_UNDERWATER_FOG_COLOR,
+            start: 0.0,
+            end: DEFAULT_UNDERWATER_FOG_END,
+            max_density: 1.0,
+        }));
+    }
+    fog
+}
+
+/// Planar-reflection water plane supplied by leaf-water volumes when the
+/// camera is above a water surface inside its leaf bounds; `None` falls
+/// back to the nearest visible above-water `Water` chunk.
+fn leaf_water_reflection_plane(scene: &RenderScene, eye: glam::Vec3) -> Option<f32> {
+    let eye_arr = [eye.x, eye.y, eye.z];
+    scene
+        .underwater_volumes
+        .iter()
+        .find(|volume| {
+            point_in_volume_bounds(eye_arr, volume.mins, volume.maxs)
+                && eye.z > volume.surface_z + 1.0e-3
+        })
+        .map(|volume| volume.surface_z)
 }
 
 fn fog_uniforms(fog: Option<&FogParams>) -> FogUniforms {
@@ -709,6 +773,8 @@ pub struct Renderer {
     /// Camera uniform buffer + bind group, created once; contents are
     /// refreshed per frame via `queue.write_buffer`.
     uniforms: UniformCache,
+    /// Mirrored-camera uniform for the planar water reflection prepass.
+    reflection_uniforms: UniformCache,
     sampler: wgpu::Sampler,
     lightmap_sampler: wgpu::Sampler,
     /// Cached scene texture/page/geometry uploads, keyed by signature.
@@ -1079,6 +1145,19 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
                     },
                     count: None,
                 },
+                // P6 per-chunk top-4 dynamic world lights storage buffer.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 18,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            size_of::<DynamicLightsUniform>() as u64,
+                        ),
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -1199,6 +1278,30 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                // P18 planar water reflection colour target (HDR) and its
+                // per-frame reflected view-projection/plane uniform.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            size_of::<ReflectionParams>() as u64
+                        ),
+                    },
                     count: None,
                 },
             ],
@@ -1944,16 +2047,79 @@ fn make_scene_copy_textures(
     (color, depth)
 }
 
+/// Per-frame planar water-reflection parameters (group 2 binding 4 of
+/// the water pipelines): reflected camera view-projection with its clip-z
+/// row replaced by the water-plane equation (`clip.z = world.z - plane_z`,
+/// culling everything below the surface) plus an enable flag. 80 bytes,
+/// std140-compatible.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ReflectionParams {
+    reflected_view_proj: [f32; 16],
+    plane_z: f32,
+    enabled: f32,
+    _pad: [f32; 2],
+}
+
+impl ReflectionParams {
+    fn from_plane(camera: &Camera, plane_z: Option<f32>) -> Self {
+        match plane_z {
+            Some(z) if z.is_finite() => Self {
+                reflected_view_proj: reflection_view_proj(camera, z).to_cols_array(),
+                plane_z: z,
+                enabled: 1.0,
+                _pad: [0.0; 2],
+            },
+            _ => Self {
+                reflected_view_proj: Mat4::IDENTITY.to_cols_array(),
+                plane_z: 0.0,
+                enabled: 0.0,
+                _pad: [0.0; 2],
+            },
+        }
+    }
+}
+
+/// Camera mirrored across the horizontal plane `z = plane_z`: eye z is
+/// reflected, forward/up z components negated. Rendering the actual world
+/// through this camera's view-projection gives the planar reflection
+/// image; the projection's clip-space z row is replaced by the plane
+/// equation so geometry below the water surface is clipped.
+fn mirrored_reflection_camera(camera: &Camera, plane_z: f32) -> Camera {
+    Camera {
+        eye: glam::Vec3::new(camera.eye.x, camera.eye.y, 2.0 * plane_z - camera.eye.z),
+        forward: glam::Vec3::new(camera.forward.x, camera.forward.y, -camera.forward.z),
+        up: glam::Vec3::new(camera.up.x, camera.up.y, -camera.up.z),
+        ..*camera
+    }
+}
+
+/// Reflected camera view-projection with clip z = world.z - plane_z so
+/// fragments below the water plane are clipped at the near plane while
+/// above-water geometry keeps valid `0 <= z <= w` depth.
+fn reflection_view_proj(camera: &Camera, plane_z: f32) -> Mat4 {
+    let mut vp = mirrored_reflection_camera(camera, plane_z).view_proj();
+    vp.x_axis.z = 0.0;
+    vp.y_axis.z = 0.0;
+    vp.z_axis.z = 1.0;
+    vp.w_axis.z = -plane_z;
+    vp
+}
+
 /// Bind group for the scene-copy layout (group 1 of flat water /
 /// group 2 of textured water): copied colour view, copied depth view,
-/// and the clamp sampler (the lightmap sampler object serves here —
-/// clamp-to-edge linear is exactly what screen-space samples need).
+/// the clamp sampler (the lightmap sampler object serves here -
+/// clamp-to-edge linear is exactly what screen-space samples need), the
+/// planar-reflection colour view and its per-frame parameters.
+#[allow(clippy::too_many_arguments)]
 fn make_scene_copy_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     color_view: &wgpu::TextureView,
     depth_view: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
+    reflection_view: &wgpu::TextureView,
+    reflection_params: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("engine-render:scene-copy"),
@@ -1970,6 +2136,14 @@ fn make_scene_copy_bind_group(
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(reflection_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: reflection_params.as_entire_binding(),
             },
         ],
     })
@@ -2076,6 +2250,42 @@ struct UniformCache {
 }
 
 impl UniformCache {
+    /// Refresh the planar-reflection camera uniform: uses the mirrored
+    /// camera's eye/forward/right/up and the water-plane-clipped
+    /// view-projection while keeping fog/sun/exposure/water uniforms.
+    #[allow(clippy::too_many_arguments)]
+    fn update_reflection(
+        &self,
+        queue: &wgpu::Queue,
+        camera: &Camera,
+        plane_z: f32,
+        lightmap_scale: f32,
+        lighting_mode: LightingMode,
+        fog: Option<&FogParams>,
+        sun: Option<&SunDesc>,
+        exposure: f32,
+        water_time: f32,
+        sky_enabled: f32,
+    ) {
+        let mirrored = mirrored_reflection_camera(camera, plane_z);
+        let mut uniforms = uniforms_for_with_exposure(
+            &mirrored,
+            lightmap_scale,
+            lighting_mode,
+            fog,
+            sun,
+            exposure,
+            water_time,
+            sky_enabled,
+        );
+        uniforms.view_proj = reflection_view_proj(camera, plane_z).to_cols_array();
+        queue.write_buffer(
+            &self.buffer,
+            0,
+            bytemuck::cast_slice(std::slice::from_ref(&uniforms)),
+        );
+    }
+
     fn new(device: &wgpu::Device, bind_group_layout: &wgpu::BindGroupLayout) -> Self {
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("engine-render:uniforms"),
@@ -2407,6 +2617,80 @@ fn upload_lightmap_page(
     )
 }
 
+/// Write an RGBA8 mip-0 payload into an existing (1-mip) texture, padding
+/// rows to wgpu's 256-byte copy alignment.
+fn write_rgba8_mip0(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    rgba8: &[u8],
+) -> Option<()> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if width == 0 || height == 0 || rgba8.len() != expected {
+        return None;
+    }
+    let unpadded_row = width as usize * 4;
+    let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+    let padded_row = unpadded_row.div_ceil(alignment) * alignment;
+    let mut padded: Vec<u8> = Vec::new();
+    let data: &[u8] = if padded_row == unpadded_row {
+        rgba8
+    } else {
+        padded.resize(padded_row * height as usize, 0);
+        for row in 0..height as usize {
+            let src = row * unpadded_row;
+            let dst = row * padded_row;
+            padded[dst..dst + unpadded_row].copy_from_slice(&rgba8[src..src + unpadded_row]);
+        }
+        &padded
+    };
+    let bytes_per_row = u32::try_from(padded_row).ok()?;
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(bytes_per_row),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    Some(())
+}
+
+/// Re-upload existing lightmap page textures after a runtime light-style
+/// repack (`RenderScene::lightmap_revision` change). Page sizes/formats
+/// are unchanged; bind groups keep sampling the same texture handles.
+fn write_lightmap_pages(
+    queue: &wgpu::Queue,
+    uploaded: &[Option<UploadedTexture>],
+    pages: &[LightmapPage],
+) {
+    for (slot, page) in uploaded.iter().zip(pages.iter()) {
+        if let Some(texture) = slot {
+            let _ = write_rgba8_mip0(
+                queue,
+                &texture.texture,
+                page.width,
+                page.height,
+                &page.rgba8,
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn upload_rgba8(
     device: &wgpu::Device,
@@ -2446,42 +2730,7 @@ fn upload_rgba8(
 
     // `queue.write_texture` accepts tight rows, but pad to the 256-byte
     // copy alignment anyway so the layout is valid on every backend/call.
-    let unpadded_row = width as usize * 4;
-    let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
-    let padded_row = unpadded_row.div_ceil(alignment) * alignment;
-    let mut padded: Vec<u8> = Vec::new();
-    let data: &[u8] = if padded_row == unpadded_row {
-        rgba8
-    } else {
-        padded.resize(padded_row * height as usize, 0);
-        for row in 0..height as usize {
-            let src = row * unpadded_row;
-            let dst = row * padded_row;
-            padded[dst..dst + unpadded_row].copy_from_slice(&rgba8[src..src + unpadded_row]);
-        }
-        &padded
-    };
-    let bytes_per_row = u32::try_from(padded_row).ok()?;
-
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        data,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(bytes_per_row),
-            rows_per_image: Some(height),
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
+    write_rgba8_mip0(queue, &texture, width, height, rgba8)?;
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     Some(UploadedTexture { texture, view })
 }
@@ -2514,6 +2763,7 @@ fn make_texture_bind_group(
     self_illum_view: &wgpu::TextureView,
     refract_tint_view: &wgpu::TextureView,
     material_ext_buffer: &wgpu::Buffer,
+    dynamic_lights_buffer: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("engine-render:texture"),
@@ -2591,6 +2841,10 @@ fn make_texture_bind_group(
                 binding: 17,
                 resource: material_ext_buffer.as_entire_binding(),
             },
+            wgpu::BindGroupEntry {
+                binding: 18,
+                resource: dynamic_lights_buffer.as_entire_binding(),
+            },
         ],
     })
 }
@@ -2662,24 +2916,38 @@ fn make_water_texture_bind_group(
 
 /// Sky bind group (group 1 of the sky pipeline): face textures
 /// rt/lf/bk/ft/up/dn at bindings 0..=5 plus the clamp sampler.
-/// Returns `None` unless `sky` is present and every face index is in
-/// range and uploaded — a partial sky is skipped whole (clear colour
-/// shows), never panics.
+/// Per-face fallback: each resolved+uploaded face binds its own view;
+/// a missing/out-of-range/failed face binds a 1x1 black fallback so the
+/// other faces still render (clear colour / black on the missing face).
+/// Returns `None` only when no face resolves at all.
 fn make_sky_bind_group(
     device: &wgpu::Device,
     sky_bind_group_layout: &wgpu::BindGroupLayout,
     clamp_sampler: &wgpu::Sampler,
     textures: &[Option<UploadedTexture>],
     sky: Option<&SkyDesc>,
+    fallback_view: &wgpu::TextureView,
 ) -> Option<wgpu::BindGroup> {
     let sky = sky?;
-    let mut entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::with_capacity(6);
-    for face in &sky.faces {
-        let index = (*face).and_then(|i| usize::try_from(i).ok())?;
-        let uploaded = textures.get(index).and_then(Option::as_ref)?;
+    if sky.faces.iter().all(|face| {
+        face.and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| textures.get(i))
+            .and_then(Option::as_ref)
+            .is_none()
+    }) {
+        return None;
+    }
+    let mut entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::with_capacity(7);
+    for (binding, face) in sky.faces.iter().enumerate() {
+        let view = face
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| textures.get(i))
+            .and_then(Option::as_ref)
+            .map(|uploaded| &uploaded.view)
+            .unwrap_or(fallback_view);
         entries.push(wgpu::BindGroupEntry {
-            binding: u32::try_from(entries.len()).ok()?,
-            resource: wgpu::BindingResource::TextureView(&uploaded.view),
+            binding: u32::try_from(binding).ok()?,
+            resource: wgpu::BindingResource::TextureView(view),
         });
     }
     entries.push(wgpu::BindGroupEntry {
@@ -2824,6 +3092,8 @@ struct ChunkRouting {
     /// Digest of the chunk's extended material parameters (detail/bump/
     /// self-illum/refract/unlit/sway).
     ext_digest: u64,
+    /// Digest of the chunk's top-4 dynamic world lights (P6).
+    dynamic_lights_digest: u64,
 }
 
 /// Per-chunk cache identity (routing + geometry shape + baked scalars).
@@ -2868,6 +3138,9 @@ fn chunk_routing(chunk: &MeshChunk) -> ChunkRouting {
         refract_tint_texture: chunk.refract.and_then(|r| r.tint_texture),
         ext_digest: fx_digest(&MaterialExtUniform::from_chunk(
             chunk, true, true, true, true, true,
+        )),
+        dynamic_lights_digest: fx_digest(&DynamicLightsUniform::from_lights(
+            chunk.dynamic_lights.as_ref(),
         )),
     }
 }
@@ -3353,6 +3626,9 @@ struct SceneCache {
     dummy_sky_bind_group: Option<wgpu::BindGroup>,
     /// 1x1 white sRGB texture backing the dummy sky bind group.
     dummy_sky: UploadedTexture,
+    /// 1x1 black face bound in place of an unresolved/missing 2D sky face
+    /// (per-face fallback: the other five faces still render).
+    dummy_sky_black: UploadedTexture,
     /// Per-chunk GPU geometry, parallel to the cached scene's chunks.
     geometry: Vec<Option<ChunkBuffers>>,
     /// Per-chunk GPU geometry for the 3D skybox chunks, parallel to
@@ -3378,6 +3654,12 @@ struct SceneCache {
     /// Per-scene extended material storage buffer (group 1 binding 17);
     /// same indexing as `material_fx_buffer`.
     material_ext_buffer: Option<wgpu::Buffer>,
+    /// Per-scene dynamic world-lights storage buffer (group 1 binding 18);
+    /// same indexing as `material_fx_buffer`.
+    dynamic_lights_buffer: Option<wgpu::Buffer>,
+    /// `RenderScene::lightmap_revision` currently uploaded to the GPU
+    /// lightmap page textures (P1 runtime style repacks).
+    lightmap_revision: Option<u64>,
     stats: CacheStats,
 }
 
@@ -3422,6 +3704,16 @@ impl SceneCache {
             "engine-render:sky-dummy",
         )
         .expect("1x1 dummy sky must upload");
+        let dummy_sky_black = upload_rgba8(
+            device,
+            queue,
+            1,
+            1,
+            &[0, 0, 0, 255],
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            "engine-render:sky-face-missing",
+        )
+        .expect("1x1 black sky face must upload");
         let sky3d_uniforms = sky3d::Sky3dUniformCache::new(device, sky3d_params_layout);
         let dummy_cubemap = upload_cubemap(
             device,
@@ -3443,6 +3735,7 @@ impl SceneCache {
             sky_bind_group: None,
             dummy_sky_bind_group: None,
             dummy_sky,
+            dummy_sky_black,
             geometry: Vec::new(),
             sky_geometry: Vec::new(),
             dummy_texture_bind_group: None,
@@ -3454,6 +3747,8 @@ impl SceneCache {
             material_fx_buffer: None,
             water_fx_buffer: None,
             material_ext_buffer: None,
+            dynamic_lights_buffer: None,
+            lightmap_revision: None,
             stats: CacheStats::default(),
         }
     }
@@ -3492,9 +3787,17 @@ impl SceneCache {
     ) {
         let signature = scene_signature(scene);
         if self.signature.as_ref() == Some(&signature) {
+            // Runtime light-style repacks (P1) update lightmap page
+            // contents in place: re-upload the page textures without
+            // rebuilding geometry or texture bind groups.
+            if self.lightmap_revision != Some(scene.lightmap_revision) {
+                write_lightmap_pages(queue, &self.lightmap_pages, &scene.lightmap_pages);
+                self.lightmap_revision = Some(scene.lightmap_revision);
+            }
             return;
         }
         self.signature = Some(signature);
+        self.lightmap_revision = Some(scene.lightmap_revision);
         self.stats.cache_rebuilds += 1;
         self.stats.geometry_rebuilds += 1;
 
@@ -3615,6 +3918,26 @@ impl SceneCache {
             .material_ext_buffer
             .as_ref()
             .expect("material-ext buffer was just created");
+
+        // Per-scene dynamic world-lights buffer (entry 0 disabled, one
+        // entry per chunk indexed by the same baked fx_index attribute).
+        let mut dynamic_entries = Vec::with_capacity(scene.chunks.len() + 1);
+        dynamic_entries.push(DynamicLightsUniform::disabled());
+        for chunk in &scene.chunks {
+            dynamic_entries.push(DynamicLightsUniform::from_lights(
+                chunk.dynamic_lights.as_ref(),
+            ));
+        }
+        let dynamic_lights_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("engine-render:dynamic-lights"),
+            contents: bytemuck::cast_slice(&dynamic_entries),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        self.dynamic_lights_buffer = Some(dynamic_lights_buffer);
+        let dynamic_lights_buffer = self
+            .dynamic_lights_buffer
+            .as_ref()
+            .expect("dynamic-lights buffer was just created");
 
         // One bind group per routing key the chunks use (main world and
         // 3D sky chunks share the pool).
@@ -3768,6 +4091,7 @@ impl SceneCache {
                 &self_illum_view,
                 &refract_tint_view,
                 ext_buffer,
+                dynamic_lights_buffer,
             );
             self.texture_bind_groups.insert(key, bind_group);
             if chunk.surface == SurfaceKind::Water {
@@ -3798,6 +4122,7 @@ impl SceneCache {
             lightmap_sampler,
             &self.textures,
             scene.sky.as_ref(),
+            &self.dummy_sky_black.view,
         );
         // Dummy sky bind group (P18): built once (the layout object is
         // pipeline-fixed), bound to water draws whenever the scene
@@ -3842,6 +4167,7 @@ impl SceneCache {
                 &self.dummy_lightmap.view,
                 &self.dummy_lightmap.view,
                 ext_buffer,
+                dynamic_lights_buffer,
             ));
         }
 
@@ -3931,6 +4257,99 @@ struct SceneCopyTargets<'a> {
     bind_group: &'a wgpu::BindGroup,
 }
 
+/// Planar-reflection render target + mirrored-camera uniform for one
+/// frame's water pass. `encode_scene` renders opaque chunks + sky/sun
+/// into `color_view` from this camera before the main scene; the water
+/// shader samples it through `reflection_view_proj`.
+struct ReflectionTargets<'a> {
+    color_view: &'a wgpu::TextureView,
+    depth_view: &'a wgpu::TextureView,
+    uniforms: &'a UniformCache,
+}
+
+/// Whether `chunk` should use the planar reflection target in the water
+/// shader: parsed Water material, above-water side, positive
+/// `$reflectamount`, and neither `$forceenvmap` nor `$forcecheap`. Flat
+/// procedurally-parameterised chunks keep the sky/envmap path.
+fn chunk_wants_planar_reflection(chunk: &MeshChunk) -> bool {
+    if chunk.surface != SurfaceKind::Water || chunk.texture.is_none() {
+        return false;
+    }
+    let Some(params) = chunk.water else {
+        return false;
+    };
+    params.above_water
+        && params.reflect_amount.is_finite()
+        && params.reflect_amount > 0.0
+        && !params.force_envmap
+        && !params.force_cheap
+}
+
+fn chunk_plane_z(chunk: &MeshChunk) -> Option<f32> {
+    let mut sum = 0.0f64;
+    let mut count = 0u32;
+    for p in &chunk.positions {
+        if p[2].is_finite() {
+            sum += f64::from(p[2]);
+            count += 1;
+        }
+    }
+    (count > 0).then_some((sum / f64::from(count)) as f32)
+}
+
+/// Choose the planar reflection water plane for this frame, or `None`
+/// to fall back to the sky/envmap reflection. Requires at least one
+/// visible drawable above-water Water chunk with planar-eligible params
+/// and `reflect_amount > 0`, the camera above that plane, and some
+/// reflection content other than water (sky cube or opaque chunks) so
+/// empty scenes fall back to `$envmap`.
+fn water_reflection_plane(
+    scene: &RenderScene,
+    cache: &SceneCache,
+    camera: &Camera,
+    visible: Option<&[bool]>,
+) -> Option<f32> {
+    let sky_present = cache.sky_bind_group.is_some()
+        || scene
+            .sky
+            .as_ref()
+            .is_some_and(|sky| sky.faces.iter().any(Option::is_some));
+    let has_opaque_content = scene
+        .chunks
+        .iter()
+        .zip(cache.geometry.iter())
+        .enumerate()
+        .any(|(index, (chunk, buffers))| {
+            buffers.is_some()
+                && chunk_visible(visible, index)
+                && chunk.surface != SurfaceKind::Water
+                && !chunk.translucent
+        });
+    if !sky_present && !has_opaque_content {
+        return None;
+    }
+    let explicit_plane = scene
+        .water_reflection_plane
+        .or_else(|| leaf_water_reflection_plane(scene, camera.eye));
+    let mut best: Option<(f32, f32)> = None;
+    for (chunk, buffers) in scene.chunks.iter().zip(cache.geometry.iter()) {
+        if buffers.is_none() || !chunk_wants_planar_reflection(chunk) {
+            continue;
+        }
+        let Some(plane_z) = explicit_plane.or_else(|| chunk_plane_z(chunk)) else {
+            continue;
+        };
+        if !plane_z.is_finite() || camera.eye.z <= plane_z + 1.0e-3 {
+            continue;
+        }
+        let dist = chunk_centroid_distance2(chunk, camera.eye);
+        if best.is_none_or(|(best_dist, _)| dist < best_dist) {
+            best = Some((dist, plane_z));
+        }
+    }
+    best.map(|(_, plane_z)| plane_z)
+}
+
 /// Encode the whole frame for both entry points: pass 1 draws opaque
 /// chunks, the sky cube and the sun disc; the colour and depth
 /// targets are then copied (only when a water chunk exists, so plain
@@ -3968,6 +4387,7 @@ fn encode_scene(
     depth_texture: &wgpu::Texture,
     depth_view: &wgpu::TextureView,
     scene_copy: Option<SceneCopyTargets<'_>>,
+    reflection: Option<ReflectionTargets<'_>>,
     visible: Option<&[bool]>,
 ) -> FrameStats {
     let mut stats = FrameStats::default();
@@ -3995,6 +4415,62 @@ fn encode_scene(
             }
         }
     }
+    // Planar water reflection prepass (P18): render opaque chunks + 2D
+    // sky + sun from the water-plane-mirrored camera into a separate HDR
+    // target. Water is excluded (a surface cannot reflect itself), as are
+    // translucent/refract chunks. Skipped entirely when no planar plane
+    // was selected (the water shader then falls back to sky/envmap/SSR).
+    if let Some(refl) = reflection {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("engine-render:water-reflection"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: refl.color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: refl.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        for (index, (chunk, buffers)) in scene.chunks.iter().zip(cache.geometry.iter()).enumerate()
+        {
+            let Some(buffers) = buffers.as_ref() else {
+                continue;
+            };
+            if !chunk_visible(visible, index)
+                || chunk.translucent
+                || chunk.surface == SurfaceKind::Water
+            {
+                continue;
+            }
+            draw_one_chunk(
+                &mut pass,
+                chunk,
+                Some(buffers),
+                refl.uniforms,
+                pipelines,
+                cache,
+                false,
+                None,
+                None,
+            );
+        }
+        draw_sky_cube(&mut pass, refl.uniforms, pipelines, cache);
+        draw_sun(&mut pass, scene, refl.uniforms, pipelines);
+    }
+
     // P21 sky prepass: when a 2D sky cube or 3D skybox geometry is
     // present, draw the sky backdrop first (2D cube, opaque 3D sky,
     // sun disc, translucent 3D sky), then clear depth and draw the
@@ -4538,6 +5014,7 @@ impl Renderer {
         let uniform_layout = built.bind_group_layout.clone();
         let sky3d_params_layout = built.sky3d.params_layout.clone();
         let uniforms = UniformCache::new(&device, &uniform_layout);
+        let reflection_uniforms = UniformCache::new(&device, &uniform_layout);
         let sampler = make_sampler(&device);
         let lightmap_sampler = make_lightmap_sampler(&device);
         let cache = SceneCache::new(&device, &queue, &sky3d_params_layout);
@@ -4556,6 +5033,7 @@ impl Renderer {
             queue,
             pipelines,
             uniforms,
+            reflection_uniforms,
             sampler,
             lightmap_sampler,
             cache,
@@ -4707,6 +5185,7 @@ impl Renderer {
         if let Some(epoch) = self.scene_epoch
             && self.validated_epoch == Some(epoch)
             && self.cache.signature.is_some()
+            && self.cache.lightmap_revision == Some(scene.lightmap_revision)
         {
             return;
         }
@@ -5007,12 +5486,13 @@ impl Renderer {
             auto_exposure,
             frame_dt,
         );
+        let frame_fog = effective_fog(scene, camera.eye);
         self.uniforms.update(
             &self.queue,
             camera,
             self.lightmap_scale,
             self.lighting_mode,
-            scene.fog.as_ref(),
+            frame_fog.as_ref(),
             scene.sun.as_ref(),
             exposure,
             self.started.elapsed().as_secs_f32(),
@@ -5029,7 +5509,7 @@ impl Renderer {
                 .prepare_frame(&device, &queue, skinned_frame, camera);
         }
 
-        // M7b scene copies exist only for visible water chunks (the
+        // M7b scene copies exist only for visible water/refract chunks (the
         // headless colour/depth targets are already recreated per call,
         // so the copies simply join them; the bind group is per-call).
         let has_water = scene
@@ -5040,9 +5520,39 @@ impl Renderer {
             .any(|(index, (chunk, buffers))| {
                 buffers.is_some() && chunk_visible(visible, index) && chunk_needs_scene_copy(chunk)
             });
-        let (copy_color, copy_depth, copy_bind_group) = if has_water {
+        let planar_plane = if has_water {
+            water_reflection_plane(scene, &self.cache, camera, visible)
+        } else {
+            None
+        };
+        let mut copy_color = None;
+        let mut copy_depth = None;
+        let mut copy_bind_group = None;
+        let mut reflection_color = None;
+        let mut reflection_depth = None;
+        let mut reflection_color_view = None;
+        let mut reflection_depth_view = None;
+        let mut reflection_params_buffer = None;
+        if has_water {
             let (color, depth) =
                 make_scene_copy_textures(&self.device, width, height, post::HDR_COLOR_FORMAT);
+            let refl_color = post::make_hdr_texture(
+                &self.device,
+                width,
+                height,
+                "engine-render:water-reflection",
+            );
+            let refl_depth = make_depth_texture(&self.device, width, height);
+            let refl_color_view = refl_color.create_view(&wgpu::TextureViewDescriptor::default());
+            let refl_depth_view = refl_depth.create_view(&wgpu::TextureViewDescriptor::default());
+            let params = ReflectionParams::from_plane(camera, planar_plane);
+            let params_buffer = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("engine-render:water-reflection-params"),
+                    contents: bytemuck::bytes_of(&params),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                });
             let layout = self
                 .pipelines
                 .get(post::HDR_COLOR_FORMAT)
@@ -5055,11 +5565,33 @@ impl Renderer {
                 &color.create_view(&wgpu::TextureViewDescriptor::default()),
                 &depth.create_view(&wgpu::TextureViewDescriptor::default()),
                 &self.lightmap_sampler,
+                &refl_color_view,
+                &params_buffer,
             );
-            (Some(color), Some(depth), Some(bind_group))
-        } else {
-            (None, None, None)
-        };
+            copy_color = Some(color);
+            copy_depth = Some(depth);
+            copy_bind_group = Some(bind_group);
+            reflection_color = Some(refl_color);
+            reflection_depth = Some(refl_depth);
+            reflection_color_view = Some(refl_color_view);
+            reflection_depth_view = Some(refl_depth_view);
+            reflection_params_buffer = Some(params_buffer);
+        }
+        let _ = &reflection_params_buffer;
+        if let Some(plane_z) = planar_plane {
+            self.reflection_uniforms.update_reflection(
+                &self.queue,
+                camera,
+                plane_z,
+                self.lightmap_scale,
+                self.lighting_mode,
+                frame_fog.as_ref(),
+                scene.sun.as_ref(),
+                exposure,
+                self.started.elapsed().as_secs_f32(),
+                sky_enabled,
+            );
+        }
 
         let mut encoder = self
             .device
@@ -5073,6 +5605,14 @@ impl Renderer {
                     color,
                     depth,
                     bind_group,
+                }),
+                _ => None,
+            };
+            let reflection = match (planar_plane, &reflection_color_view, &reflection_depth_view) {
+                (Some(_), Some(color_view), Some(depth_view)) => Some(ReflectionTargets {
+                    color_view,
+                    depth_view,
+                    uniforms: &self.reflection_uniforms,
                 }),
                 _ => None,
             };
@@ -5095,6 +5635,7 @@ impl Renderer {
                 &depth_texture,
                 &depth_view,
                 scene_copy,
+                reflection,
                 visible,
             );
         }
@@ -5124,6 +5665,11 @@ impl Renderer {
                 draw_list,
             );
         }
+        let _keep_reflection_textures = (
+            &reflection_color,
+            &reflection_depth,
+            &reflection_params_buffer,
+        );
 
         let readback_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("engine-render:readback"),
@@ -5270,9 +5816,38 @@ impl Renderer {
             .any(|(index, (chunk, buffers))| {
                 buffers.is_some() && chunk_visible(visible, index) && chunk_needs_scene_copy(chunk)
             });
-        let (copy_color, copy_depth, copy_bind_group) = if has_water {
+        let planar_plane = if has_water {
+            water_reflection_plane(scene, &self.cache, camera, visible)
+        } else {
+            None
+        };
+        let mut copy_color = None;
+        let mut copy_depth = None;
+        let mut copy_bind_group = None;
+        let mut reflection_color = None;
+        let mut reflection_depth = None;
+        let mut reflection_color_view = None;
+        let mut reflection_depth_view = None;
+        if has_water {
             let (color, depth) =
                 make_scene_copy_textures(&self.device, width, height, post::HDR_COLOR_FORMAT);
+            let refl_color = post::make_hdr_texture(
+                &self.device,
+                width,
+                height,
+                "engine-render:water-reflection",
+            );
+            let refl_depth = make_depth_texture(&self.device, width, height);
+            let refl_color_view = refl_color.create_view(&wgpu::TextureViewDescriptor::default());
+            let refl_depth_view = refl_depth.create_view(&wgpu::TextureViewDescriptor::default());
+            let params = ReflectionParams::from_plane(camera, planar_plane);
+            let params_buffer = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("engine-render:water-reflection-params"),
+                    contents: bytemuck::bytes_of(&params),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                });
             let layout = self
                 .pipelines
                 .get(post::HDR_COLOR_FORMAT)
@@ -5285,11 +5860,19 @@ impl Renderer {
                 &color.create_view(&wgpu::TextureViewDescriptor::default()),
                 &depth.create_view(&wgpu::TextureViewDescriptor::default()),
                 &self.lightmap_sampler,
+                &refl_color_view,
+                &params_buffer,
             );
-            (Some(color), Some(depth), Some(bind_group))
-        } else {
-            (None, None, None)
-        };
+            copy_color = Some(color);
+            copy_depth = Some(depth);
+            copy_bind_group = Some(bind_group);
+            reflection_color = Some(refl_color);
+            reflection_depth = Some(refl_depth);
+            reflection_color_view = Some(refl_color_view);
+            reflection_depth_view = Some(refl_depth_view);
+        }
+        let _keep_reflection = (&reflection_color, &reflection_depth);
+        let frame_fog = effective_fog(scene, camera.eye);
 
         // 1x1 fence readback: forces GPU completion each frame so the
         // measured wall time is a real frame time, not just submit cost.
@@ -5321,13 +5904,27 @@ impl Renderer {
                 camera,
                 self.lightmap_scale,
                 self.lighting_mode,
-                scene.fog.as_ref(),
+                frame_fog.as_ref(),
                 scene.sun.as_ref(),
                 exposure,
                 self.started.elapsed().as_secs_f32(),
                 sky_enabled,
             );
             self.cache.update_sky3d_params(&self.queue, camera, scene);
+            if let Some(plane_z) = planar_plane {
+                self.reflection_uniforms.update_reflection(
+                    &self.queue,
+                    camera,
+                    plane_z,
+                    self.lightmap_scale,
+                    self.lighting_mode,
+                    frame_fog.as_ref(),
+                    scene.sun.as_ref(),
+                    exposure,
+                    self.started.elapsed().as_secs_f32(),
+                    sky_enabled,
+                );
+            }
             {
                 let device = self.device.clone();
                 let queue = self.queue.clone();
@@ -5357,6 +5954,14 @@ impl Renderer {
                 }
                 _ => None,
             };
+            let reflection = match (planar_plane, &reflection_color_view, &reflection_depth_view) {
+                (Some(_), Some(color_view), Some(depth_view)) => Some(ReflectionTargets {
+                    color_view,
+                    depth_view,
+                    uniforms: &self.reflection_uniforms,
+                }),
+                _ => None,
+            };
             {
                 let built_pipelines = self
                     .pipelines
@@ -5377,6 +5982,7 @@ impl Renderer {
                     &depth_texture,
                     &depth_view,
                     scene_copy,
+                    reflection,
                     visible,
                 );
             }
@@ -5496,6 +6102,8 @@ pub struct WindowRenderer {
     /// Camera uniform buffer + bind group, created once; contents are
     /// refreshed per frame via `queue.write_buffer`.
     uniforms: UniformCache,
+    /// Mirrored-camera uniform for the planar water reflection prepass.
+    reflection_uniforms: UniformCache,
     sampler: wgpu::Sampler,
     lightmap_sampler: wgpu::Sampler,
     cache: SceneCache,
@@ -5526,6 +6134,11 @@ pub struct WindowRenderer {
     scene_color_texture: Option<wgpu::Texture>,
     scene_depth_texture: Option<wgpu::Texture>,
     scene_copy_bind_group: Option<wgpu::BindGroup>,
+    /// Planar water-reflection colour/depth targets and their per-frame
+    /// parameter buffer at the current surface size.
+    reflection_color_texture: Option<wgpu::Texture>,
+    reflection_depth_texture: Option<wgpu::Texture>,
+    reflection_params_buffer: Option<wgpu::Buffer>,
     /// Construction instant for the water ripple `water_time` uniform.
     started: Instant,
     /// Optional caller-supplied static-scene epoch. When `scene_epoch` is
@@ -5629,6 +6242,7 @@ impl WindowRenderer {
         let uniform_layout = built.bind_group_layout.clone();
         let sky3d_params_layout = built.sky3d.params_layout.clone();
         let uniforms = UniformCache::new(&device, &uniform_layout);
+        let reflection_uniforms = UniformCache::new(&device, &uniform_layout);
         let sampler = make_sampler(&device);
         let lightmap_sampler = make_lightmap_sampler(&device);
         let cache = SceneCache::new(&device, &queue, &sky3d_params_layout);
@@ -5652,6 +6266,7 @@ impl WindowRenderer {
             queue,
             pipelines,
             uniforms,
+            reflection_uniforms,
             sampler,
             lightmap_sampler,
             cache,
@@ -5671,6 +6286,9 @@ impl WindowRenderer {
             scene_color_texture: None,
             scene_depth_texture: None,
             scene_copy_bind_group: None,
+            reflection_color_texture: None,
+            reflection_depth_texture: None,
+            reflection_params_buffer: None,
             started: Instant::now(),
             scene_epoch: None,
             validated_epoch: None,
@@ -5807,6 +6425,7 @@ impl WindowRenderer {
         if let Some(epoch) = self.scene_epoch
             && self.validated_epoch == Some(epoch)
             && self.cache.signature.is_some()
+            && self.cache.lightmap_revision == Some(scene.lightmap_revision)
         {
             return;
         }
@@ -5878,32 +6497,72 @@ impl WindowRenderer {
         self.scene_color_texture = None;
         self.scene_depth_texture = None;
         self.scene_copy_bind_group = None;
+        self.reflection_color_texture = None;
+        self.reflection_depth_texture = None;
+        self.reflection_params_buffer = None;
     }
 
-    /// Create the M7b scene-colour/depth copies (and their bind group)
-    /// at the current surface size if they are stale. Called only for
-    /// water scenes, so non-water frames never allocate them.
+    /// Create the M7b scene-colour/depth copies and planar-reflection
+    /// targets (plus their bind group) at the current surface size if
+    /// they are stale. Called only for water/refract scenes, so non-water
+    /// frames never allocate them.
     fn ensure_scene_copy_targets(&mut self) {
-        let stale = match (&self.scene_color_texture, &self.scene_depth_texture) {
-            (Some(color), Some(depth)) => {
+        let width = self.config.width.max(1);
+        let height = self.config.height.max(1);
+        let stale = match (
+            &self.scene_color_texture,
+            &self.scene_depth_texture,
+            &self.reflection_color_texture,
+            &self.reflection_depth_texture,
+        ) {
+            (Some(color), Some(depth), Some(refl_color), Some(refl_depth)) => {
                 let (cs, ds) = (color.size(), depth.size());
-                cs.width != self.config.width
-                    || cs.height != self.config.height
-                    || ds.width != self.config.width
-                    || ds.height != self.config.height
+                let (rs, rds) = (refl_color.size(), refl_depth.size());
+                cs.width != width
+                    || cs.height != height
+                    || ds.width != width
+                    || ds.height != height
+                    || rs.width != width
+                    || rs.height != height
+                    || rds.width != width
+                    || rds.height != height
                     || self.scene_copy_bind_group.is_none()
+                    || self.reflection_params_buffer.is_none()
             }
             _ => true,
         };
         if !stale {
             return;
         }
-        let (color, depth) = make_scene_copy_textures(
+        let (color, depth) =
+            make_scene_copy_textures(&self.device, width, height, post::HDR_COLOR_FORMAT);
+        let refl_color = post::make_hdr_texture(
             &self.device,
-            self.config.width.max(1),
-            self.config.height.max(1),
-            post::HDR_COLOR_FORMAT,
+            width,
+            height,
+            "engine-render:water-reflection",
         );
+        let refl_depth = make_depth_texture(&self.device, width, height);
+        let refl_color_view = refl_color.create_view(&wgpu::TextureViewDescriptor::default());
+        let params = ReflectionParams::from_plane(
+            &Camera {
+                eye: glam::Vec3::ZERO,
+                forward: glam::Vec3::X,
+                up: glam::Vec3::Z,
+                fov_y_deg: 60.0,
+                aspect: 1.0,
+                znear: 0.1,
+                zfar: 1000.0,
+            },
+            None,
+        );
+        let params_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("engine-render:water-reflection-params"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
         let layout = self
             .pipelines
             .get(post::HDR_COLOR_FORMAT)
@@ -5916,10 +6575,15 @@ impl WindowRenderer {
             &color.create_view(&wgpu::TextureViewDescriptor::default()),
             &depth.create_view(&wgpu::TextureViewDescriptor::default()),
             &self.lightmap_sampler,
+            &refl_color_view,
+            &params_buffer,
         );
         self.scene_color_texture = Some(color);
         self.scene_depth_texture = Some(depth);
         self.scene_copy_bind_group = Some(bind_group);
+        self.reflection_color_texture = Some(refl_color);
+        self.reflection_depth_texture = Some(refl_depth);
+        self.reflection_params_buffer = Some(params_buffer);
     }
 
     fn ensure_depth_texture(&mut self) {
@@ -6234,12 +6898,13 @@ impl WindowRenderer {
             auto_exposure,
             frame_dt,
         );
+        let frame_fog = effective_fog(scene, camera.eye);
         self.uniforms.update(
             &self.queue,
             camera,
             self.lightmap_scale,
             self.lighting_mode,
-            scene.fog.as_ref(),
+            frame_fog.as_ref(),
             scene.sun.as_ref(),
             exposure,
             self.started.elapsed().as_secs_f32(),
@@ -6265,9 +6930,41 @@ impl WindowRenderer {
             .any(|(index, (chunk, buffers))| {
                 buffers.is_some() && chunk_visible(visible, index) && chunk_needs_scene_copy(chunk)
             });
+        let planar_plane = if has_water {
+            water_reflection_plane(scene, &self.cache, camera, visible)
+        } else {
+            None
+        };
         if has_water {
             self.ensure_scene_copy_targets();
         }
+        if has_water && let Some(plane_z) = planar_plane {
+            let params = ReflectionParams::from_plane(camera, Some(plane_z));
+            if let Some(buffer) = &self.reflection_params_buffer {
+                self.queue
+                    .write_buffer(buffer, 0, bytemuck::bytes_of(&params));
+            }
+            self.reflection_uniforms.update_reflection(
+                &self.queue,
+                camera,
+                plane_z,
+                self.lightmap_scale,
+                self.lighting_mode,
+                frame_fog.as_ref(),
+                scene.sun.as_ref(),
+                exposure,
+                self.started.elapsed().as_secs_f32(),
+                sky_enabled,
+            );
+        }
+        let reflection_color_view = self
+            .reflection_color_texture
+            .as_ref()
+            .map(|tex| tex.create_view(&wgpu::TextureViewDescriptor::default()));
+        let reflection_depth_view = self
+            .reflection_depth_texture
+            .as_ref()
+            .map(|tex| tex.create_view(&wgpu::TextureViewDescriptor::default()));
 
         let mut encoder = self
             .device
@@ -6288,6 +6985,14 @@ impl WindowRenderer {
                         bind_group,
                     })
                 }
+                _ => None,
+            };
+            let reflection = match (planar_plane, &reflection_color_view, &reflection_depth_view) {
+                (Some(_), Some(color_view), Some(depth_view)) => Some(ReflectionTargets {
+                    color_view,
+                    depth_view,
+                    uniforms: &self.reflection_uniforms,
+                }),
                 _ => None,
             };
             let built_pipelines = self
@@ -6311,6 +7016,7 @@ impl WindowRenderer {
                     .expect("depth texture ensured above"),
                 &depth_view,
                 scene_copy,
+                reflection,
                 visible,
             );
         }
@@ -6363,9 +7069,10 @@ impl WindowRenderer {
 mod tests {
     use super::*;
     use engine_core::scene::{
-        BumpParams, Camera, DetailParams, EnvmapParams, FogParams, LightmapPage, MeshChunk,
-        PhongParams, RefractParams, RenderScene, SelfIllumParams, SkyDesc, SunDesc, SurfaceKind,
-        TextureData, TextureLevel, TonemapDesc, WaterParams, detail_mode,
+        BumpParams, Camera, DetailParams, DynamicLight, DynamicLights, EnvmapParams, FogParams,
+        FogVolume, LightmapPage, MeshChunk, PhongParams, RefractParams, RenderScene,
+        SelfIllumParams, SkyDesc, SunDesc, SurfaceKind, TextureData, TextureLevel, TonemapDesc,
+        UnderwaterVolume, WaterParams, detail_mode,
     };
     use glam::Vec3;
 
@@ -12448,5 +13155,522 @@ mod tests {
         assert_eq!(mips.len(), 2);
         assert_eq!((mips[1].0, mips[1].1), (1, 1));
         assert_eq!(mips[1].2, vec![128, 128, 128, 255]);
+    }
+
+    // ---------- P20/P18/P39/P1/P6 follow-up probes ----------
+
+    /// CPU (P18): the mirrored planar-reflection view-projection replaces
+    /// clip z with the plane equation `world.z - plane_z`, so geometry on
+    /// the water plane clips to z=0 and below-plane geometry is clipped,
+    /// while the camera itself is mirrored across the plane (eye z
+    /// reflected, forward/up z negated). The reflection target and the
+    /// water shader both project through this same matrix, so sampling a
+    /// fragment's own projected UV resolves the mirrored eye's ray through
+    /// that water point.
+    #[test]
+    fn reflection_view_proj_mirrors_plane_and_clips_below() {
+        let camera = camera_pose(
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::new(1.0, 0.0, -0.1).normalize(),
+            Vec3::new(0.1, 0.0, 1.0).normalize(),
+        );
+        for plane_z in [0.0f32, 2.5] {
+            let reflected_vp = reflection_view_proj(&camera, plane_z);
+            for (point, expected_z) in [
+                (Vec3::new(2.0, 3.0, plane_z), 0.0),
+                (Vec3::new(-14.0, 8.0, plane_z), 0.0),
+                (Vec3::new(2.0, 3.0, plane_z - 0.5), -0.5),
+                (Vec3::new(2.0, 3.0, plane_z + 0.75), 0.75),
+            ] {
+                let clip = reflected_vp * point.extend(1.0);
+                assert!(
+                    (clip.z - expected_z).abs() < 1e-4,
+                    "clip.z must equal world.z - plane_z: got {}, want {expected_z}",
+                    clip.z
+                );
+            }
+            assert_eq!(reflected_vp.z_axis.z, 1.0);
+            assert_eq!(reflected_vp.w_axis.z, -plane_z);
+
+            // Camera mirrored across the plane: eye z reflected,
+            // forward/up z negated, horizontal components preserved.
+            let mirrored = mirrored_reflection_camera(&camera, plane_z);
+            assert_eq!(
+                mirrored.eye,
+                Vec3::new(camera.eye.x, camera.eye.y, 2.0 * plane_z - camera.eye.z)
+            );
+            assert_eq!(
+                mirrored.forward,
+                Vec3::new(camera.forward.x, camera.forward.y, -camera.forward.z)
+            );
+            assert_eq!(
+                mirrored.up,
+                Vec3::new(camera.up.x, camera.up.y, -camera.up.z)
+            );
+        }
+    }
+
+    /// GPU (P18): planar reflection samples opaque world geometry (red
+    /// ceiling above the camera) projected through the mirrored camera,
+    /// not the green 2D sky cube. Camera looks down at the water plane
+    /// from z=1; a red opaque ceiling sits above it at z=2. The mirrored
+    /// camera sees the ceiling; the water reflection fallback (sky cube
+    /// sampled straight up) would be green, and SSR has no upward screen
+    /// geometry to hit. `$forcecheap` disables the planar path to prove
+    /// the red pixels come from the mirrored reflection target.
+    #[test]
+    fn planar_water_reflection_uses_mirrored_opaque_not_sky() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let white = solid_color_texture_2x2("planar-water-base", [255, 255, 255, 255]);
+        let textures: Vec<TextureData> = std::iter::once(white)
+            .chain(
+                (0..6)
+                    .map(|i| solid_color_texture_2x2(&format!("planar-sky-{i}"), [0, 255, 0, 255])),
+            )
+            .collect();
+        let sky = sky_with_faces([Some(1), Some(2), Some(3), Some(4), Some(5), Some(6)]);
+        let mut water =
+            horizontal_quad(0.0, -100.0, 100.0, -100.0, 100.0, [1.0, 1.0, 1.0], Some(0));
+        water.surface = SurfaceKind::Water;
+        let water_params = WaterParams {
+            refract_amount: 0.0,
+            refract_tint: [0.0, 0.0, 0.0],
+            reflect_amount: 1.0,
+            reflect_tint: [1.0, 1.0, 1.0],
+            fog_enabled: false,
+            above_water: true,
+            ..Default::default()
+        };
+        water.water = Some(water_params);
+        // Red opaque ceiling above the camera (z=2 > eye z=1).
+        let ceiling = horizontal_quad(2.0, -30.0, 30.0, -30.0, 30.0, [1.0, 0.0, 0.0], None);
+        let scene = RenderScene {
+            chunks: vec![ceiling.clone(), water.clone()],
+            textures: textures.clone(),
+            sky: Some(sky.clone()),
+            fog: Some(FogParams {
+                enabled: true,
+                color: [0.0, 0.0, 0.0],
+                start: 0.0,
+                end: 1_000_000.0,
+                max_density: 1.0,
+            }),
+            ..Default::default()
+        };
+        // Look down at the water at (0, 5, 0) from eye (0, 0, 1): center
+        // pixel is water with reflected ray going up through the ceiling.
+        let camera = camera_pose(
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 5.0, -1.0).normalize(),
+            Vec3::new(0.0, 1.0, 5.0).normalize(),
+        );
+        let image = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("planar reflection render");
+        let planar_mean = mean_linear_region(&image, 28, 36, 28, 36);
+        println!("P18 planar reflection evidence: {planar_mean:?}");
+        assert!(
+            planar_mean[0] > planar_mean[1] + 0.08 && planar_mean[0] > 0.12,
+            "planar water must reflect the red opaque ceiling, not green sky: {planar_mean:?}"
+        );
+
+        // Same scene with $forcecheap: planar target is skipped and the
+        // reflection falls back to the green sky cube.
+        let mut cheap_scene = scene.clone();
+        cheap_scene.chunks[1]
+            .water
+            .as_mut()
+            .expect("water params")
+            .force_cheap = true;
+        let cheap_image = renderer
+            .render_rgba(&cheap_scene, &camera, SIZE, SIZE)
+            .expect("cheap fallback render");
+        let cheap_mean = mean_linear_region(&cheap_image, 28, 36, 28, 36);
+        println!("P18 planar forced-cheap fallback evidence: {cheap_mean:?}");
+        assert!(
+            cheap_mean[1] > cheap_mean[0] + 0.08,
+            "$forcecheap must fall back to the green sky, not the red reflected ceiling: {cheap_mean:?}"
+        );
+    }
+
+    /// CPU (P39): effective_fog picks the containing fog_volume's target
+    /// controller (or base fog fallback) and overrides it with underwater
+    /// fog when the camera is inside a leaf-water volume below its
+    /// surface; leaf_water_reflection_plane returns the surface z above
+    /// the plane. `--no-fog` scenes clear the volume lists (app side).
+    #[test]
+    fn effective_fog_selects_fog_volume_and_underwater_fog() {
+        let base = fog_params(true, [0.0, 0.0, 0.0], 10.0, 100.0);
+        let volume_fog = fog_params(true, [1.0, 0.0, 0.0], 20.0, 200.0);
+        let underwater_fog = fog_params(true, [0.0, 1.0, 0.0], 0.0, 50.0);
+        let eye = Vec3::new(0.0, 0.0, 0.0);
+        let mut scene = RenderScene {
+            fog: Some(base),
+            fog_volumes: vec![FogVolume {
+                mins: [-5.0, -5.0, -5.0],
+                maxs: [5.0, 5.0, 5.0],
+                fog: Some(volume_fog),
+            }],
+            ..Default::default()
+        };
+        // Outside fields: base fog.
+        assert_eq!(
+            effective_fog(&scene, Vec3::new(100.0, 0.0, 0.0)),
+            Some(base)
+        );
+        assert_eq!(effective_fog(&scene, eye), Some(volume_fog));
+        // Fog volume with no resolved target controller falls back to base.
+        scene.fog_volumes[0].fog = None;
+        assert_eq!(effective_fog(&scene, eye), Some(base));
+        scene.fog_volumes.clear();
+
+        // Underwater volume below surface_z with the camera in-bounds:
+        // resolves the water-material fog when present, else the
+        // blue-green fallback; above the surface / outside bounds or
+        // below the floor it does not apply.
+        scene.underwater_volumes = vec![UnderwaterVolume {
+            mins: [-20.0, -20.0, -20.0],
+            maxs: [20.0, 20.0, 20.0],
+            surface_z: 1.0,
+            min_z: -10.0,
+            surface_material: Some("water/canal".to_string()),
+            fog: Some(underwater_fog),
+        }];
+        assert_eq!(effective_fog(&scene, eye), Some(underwater_fog));
+        let above = Vec3::new(0.0, 0.0, 2.0);
+        assert_eq!(effective_fog(&scene, above), Some(base));
+        assert_eq!(
+            leaf_water_reflection_plane(&scene, above),
+            Some(1.0),
+            "camera above the water plane gets its leaf-water plane"
+        );
+        assert_eq!(
+            leaf_water_reflection_plane(&scene, eye),
+            None,
+            "camera below the surface has no reflection plane"
+        );
+        // Fallback fog when the app did not resolve a Water VMT.
+        scene.underwater_volumes[0].fog = None;
+        let fallback = effective_fog(&scene, eye).expect("underwater fallback fog");
+        assert!(fallback.enabled);
+        assert_ne!(fallback.color, base.color);
+        assert_eq!(fallback.start, 0.0);
+        // Floor and bounds guards.
+        assert_eq!(
+            effective_fog(&scene, Vec3::new(0.0, 0.0, -12.0)),
+            Some(base)
+        );
+        assert_eq!(
+            effective_fog(&scene, Vec3::new(100.0, 0.0, 0.0)),
+            Some(base)
+        );
+    }
+
+    /// GPU (P39): the renderer applies effective fog per frame from the
+    /// scene's fog_volumes/underwater_volumes over the base fog. White
+    /// wall at 10 units; a fog volume containing the camera turns it red
+    /// (full-density short range), an underwater volume below the camera
+    /// turns it green, and moving the camera outside / above reverts to
+    /// the unfogged white wall. Fog stays uniform-only (no cache rebuild).
+    #[test]
+    fn fog_volumes_and_underwater_fog_apply_in_renderer() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let wall = quad_at(10.0, 5.0, [0.0, 0.0, 0.0], quad_uvs(), Some(0));
+        let base_scene = RenderScene {
+            chunks: vec![wall],
+            textures: vec![solid_color_texture("p39-wall", [255, 255, 255, 255])],
+            ..Default::default()
+        };
+        let white = renderer
+            .render_rgba(&base_scene, &camera, SIZE, SIZE)
+            .expect("baseline render");
+        let white_px = center(&white);
+        assert!(
+            white_px[0] > 240 && white_px[1] > 240 && white_px[2] > 240,
+            "baseline white wall: {white_px:?}"
+        );
+        let rebuilds_before = renderer.cache_rebuilds();
+
+        let full_red = fog_params(true, [1.0, 0.0, 0.0], 0.0, 1.0);
+        let mut volume_scene = base_scene.clone();
+        volume_scene.fog_volumes = vec![FogVolume {
+            mins: [-1.0, -1.0, -1.0],
+            maxs: [1.0, 1.0, 1.0],
+            fog: Some(full_red),
+        }];
+        let red = renderer
+            .render_rgba(&volume_scene, &camera, SIZE, SIZE)
+            .expect("fog volume render");
+        let red_px = center(&red);
+        println!("P39 fog-volume evidence: {red_px:?}");
+        assert!(
+            red_px[0] > 240 && red_px[1] < 20 && red_px[2] < 20,
+            "camera inside fog_volume must use its red target fog: {red_px:?}"
+        );
+        assert_eq!(
+            renderer.cache_rebuilds(),
+            rebuilds_before,
+            "fog volumes must not rebuild cached geometry"
+        );
+
+        // Camera outside the fog volume reverts to the unfogged white wall.
+        volume_scene.fog_volumes[0].mins = [10.0, 10.0, 10.0];
+        volume_scene.fog_volumes[0].maxs = [11.0, 11.0, 11.0];
+        let outside = renderer
+            .render_rgba(&volume_scene, &camera, SIZE, SIZE)
+            .expect("outside volume render");
+        let outside_px = center(&outside);
+        assert!(
+            outside_px[0] > 240 && outside_px[1] > 240 && outside_px[2] > 240,
+            "outside fog volume must keep base (disabled) fog: {outside_px:?}"
+        );
+
+        // Underwater volume: camera eye z=0 is below surface_z=0.5 and
+        // above min_z -> green water fog; raising surface_z below the eye
+        // disables it.
+        let full_green = fog_params(true, [0.0, 1.0, 0.0], 0.0, 1.0);
+        let mut underwater_scene = base_scene.clone();
+        underwater_scene.underwater_volumes = vec![UnderwaterVolume {
+            mins: [-1.0, -1.0, -1.0],
+            maxs: [1.0, 1.0, 1.0],
+            surface_z: 0.5,
+            min_z: -10.0,
+            surface_material: None,
+            fog: Some(full_green),
+        }];
+        let green = renderer
+            .render_rgba(&underwater_scene, &camera, SIZE, SIZE)
+            .expect("underwater fog render");
+        let green_px = center(&green);
+        println!("P39 underwater-fog evidence: {green_px:?}");
+        assert!(
+            green_px[1] > 240 && green_px[0] < 20 && green_px[2] < 20,
+            "camera underwater must use the green leaf-water fog: {green_px:?}"
+        );
+        underwater_scene.underwater_volumes[0].surface_z = -0.5;
+        let surfaced = renderer
+            .render_rgba(&underwater_scene, &camera, SIZE, SIZE)
+            .expect("surfaced render");
+        let surfaced_px = center(&surfaced);
+        assert!(
+            surfaced_px[0] > 240 && surfaced_px[1] > 240 && surfaced_px[2] > 240,
+            "camera above surface_z must not use underwater fog: {surfaced_px:?}"
+        );
+    }
+
+    /// GPU (P1): runtime light-style repacks update the scene's
+    /// lightmap page bytes and bump `RenderScene::lightmap_revision`; the
+    /// renderer re-uploads pages in place without rebuilding geometry or
+    /// texture bind groups, including on the static scene-epoch fast path.
+    #[test]
+    fn lightmap_revision_reuploads_pages_in_place_without_cache_rebuild() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let mut scene = RenderScene {
+            chunks: vec![lightmapped_quad(Some(0), true)],
+            textures: vec![solid_texture("p1-base", 255)],
+            lightmap_pages: vec![solid_lightmap_page(0.0)],
+            ..Default::default()
+        };
+        renderer.set_scene_epoch(Some(1));
+        let dark = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("dark lightmap render");
+        assert!(
+            center(&dark).iter().take(3).all(|&v| v < 20),
+            "zero lightmap page renders black: {:?}",
+            center(&dark)
+        );
+        assert_eq!(renderer.cache_rebuilds(), 1);
+        let uploads_before = renderer.uploads();
+
+        // Same page dimensions/length, rewritten contents + revision.
+        scene.lightmap_pages[0] = solid_lightmap_page(1.0);
+        scene.lightmap_revision += 1;
+        let lit = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("relit lightmap render");
+        assert!(
+            center(&lit).iter().take(3).all(|&v| v > 120),
+            "revision bump must re-upload the white page in place: {:?}",
+            center(&lit)
+        );
+        assert_eq!(
+            renderer.cache_rebuilds(),
+            1,
+            "lightmap content revision must not rebuild the scene cache"
+        );
+        assert_eq!(
+            renderer.geometry_rebuilds(),
+            1,
+            "lightmap content revision must not rebuild geometry"
+        );
+        assert_eq!(
+            renderer.uploads(),
+            uploads_before,
+            "in-place page write must not create new texture uploads"
+        );
+        assert_eq!(
+            scene_signature(&scene),
+            scene_signature(&{
+                let mut other = scene.clone();
+                other.lightmap_revision = 99;
+                other
+            }),
+            "lightmap_revision stays outside the cache signature"
+        );
+    }
+
+    /// CPU (P6): the top-4 dynamic world-light buffer content is part of
+    /// the scene signature (presence and value changes both invalidate so
+    /// the storage buffer rebuilds), unlike lightmap revision.
+    #[test]
+    fn scene_signature_tracks_dynamic_world_lights() {
+        let base = RenderScene {
+            chunks: vec![quad_at(10.0, 5.0, [0.0, 0.0, 0.0], quad_uvs(), Some(0))],
+            textures: vec![solid_color_texture("p6-sig", [255, 255, 255, 255])],
+            ..Default::default()
+        };
+        let base_sig = scene_signature(&base);
+        let point = DynamicLight {
+            position: [5.0, 0.0, 0.0],
+            color: [1.0, 0.0, 0.0],
+            direction: [0.0; 3],
+            attenuation: [0.0, 0.0, 1.0],
+            kind: 1.0,
+            exponent: 1.0,
+            stopdot: 1.0,
+            stopdot2: 0.0,
+        };
+        let mut with_lights = base.clone();
+        with_lights.chunks[0].dynamic_lights = Some(DynamicLights {
+            lights: [
+                point,
+                DynamicLight::default(),
+                DynamicLight::default(),
+                DynamicLight::default(),
+            ],
+        });
+        let lit_sig = scene_signature(&with_lights);
+        assert_ne!(base_sig, lit_sig, "dynamic lights presence must invalidate");
+        let mut changed = with_lights.clone();
+        changed.chunks[0]
+            .dynamic_lights
+            .as_mut()
+            .expect("lights")
+            .lights[0]
+            .color = [0.5, 0.5, 0.0];
+        assert_ne!(
+            lit_sig,
+            scene_signature(&changed),
+            "a dynamic light color change must rebuild the storage buffer"
+        );
+    }
+
+    /// GPU (P6): top-4 dynamic world lights add diffuse lighting to a
+    /// prop-like textured chunk with no lightmap: white albedo, black
+    /// baked vertex light, normal -X facing the camera; a red point light
+    /// at (5,0,0) with intensity 10 and 1/d^2 attenuation yields
+    /// 10/25 = 0.4 linear red at the centre (~171 sRGB), while no lights
+    /// leaves it black.
+    #[test]
+    fn dynamic_world_point_light_lights_unlit_prop_chunk() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let make_scene = |lights: Option<DynamicLights>| {
+            let mut chunk = quad_at(10.0, 5.0, [0.0, 0.0, 0.0], quad_uvs(), Some(0));
+            chunk.normals = vec![[-1.0, 0.0, 0.0]; 4];
+            chunk.vertex_light = vec![[0.0, 0.0, 0.0]; 4];
+            chunk.dynamic_lights = lights;
+            RenderScene {
+                chunks: vec![chunk],
+                textures: vec![solid_color_texture("p6-prop-white", [255, 255, 255, 255])],
+                ..Default::default()
+            }
+        };
+        let dark = renderer
+            .render_rgba(&make_scene(None), &camera, SIZE, SIZE)
+            .expect("no dynamic light render");
+        let dark_px = center(&dark);
+        assert!(
+            dark_px.iter().take(3).all(|&v| v < 20),
+            "zero vertex light + no dynamic lights should render black: {dark_px:?}"
+        );
+
+        let point = DynamicLight {
+            position: [5.0, 0.0, 0.0],
+            color: [10.0, 0.0, 0.0],
+            direction: [0.0; 3],
+            attenuation: [0.0, 0.0, 1.0],
+            kind: 1.0,
+            exponent: 1.0,
+            stopdot: 1.0,
+            stopdot2: 0.0,
+        };
+        let lit_scene = make_scene(Some(DynamicLights {
+            lights: [
+                point,
+                DynamicLight::default(),
+                DynamicLight::default(),
+                DynamicLight::default(),
+            ],
+        }));
+        let lit = renderer
+            .render_rgba(&lit_scene, &camera, SIZE, SIZE)
+            .expect("dynamic point light render");
+        let lit_px = center(&lit);
+        let expected = linear_to_srgb_byte(0.4).round() as u8;
+        println!("P6 dynamic point-light evidence: {lit_px:?} expected R~{expected}");
+        assert_pixel_close(lit_px, [expected, 0, 0], 4, "dynamic point light 10/25");
+    }
+
+    /// GPU (P20): HDR-compressed sky faces are uploaded as linear float
+    /// textures and sampled without the old 1.35 gain; a 0.2 linear face
+    /// renders at sRGB(0.2) ~= 124. Missing faces bind black per-face
+    /// fallback (looking at an unset face renders black, not a crash or
+    /// the other face's colour).
+    #[test]
+    fn hdr_sky_face_renders_without_gain_and_missing_faces_fall_back_black() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let hdr_gray = TextureData {
+            name: "sky-hdr-face".to_string(),
+            width: 1,
+            height: 1,
+            rgba8: vec![255, 255, 255, 255],
+            mips: vec![TextureLevel::rgba32f(1, 1, vec![0.2, 0.2, 0.2, 1.0])],
+        };
+        let scene = RenderScene {
+            textures: vec![hdr_gray],
+            sky: Some(sky_with_faces([Some(0), None, None, None, None, None])),
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&scene, &camera_with(Vec3::X, Vec3::Z), SIZE, SIZE)
+            .expect("HDR sky render");
+        let px = center(&image);
+        let expected = linear_to_srgb_byte(0.2).round() as u8;
+        println!("P20 HDR sky probe: {px:?} expected ~{expected}");
+        assert_pixel_close(px, [expected; 3], 4, "HDR sky face 0.2 linear, no gain");
+
+        // -X (lf) face is unresolved: bind-group per-face black fallback.
+        let missing = renderer
+            .render_rgba(&scene, &camera_with(Vec3::NEG_X, Vec3::Z), SIZE, SIZE)
+            .expect("partial sky render");
+        let missing_px = center(&missing);
+        assert!(
+            missing_px.iter().take(3).all(|&v| v < 10),
+            "missing sky face binds black fallback: {missing_px:?}"
+        );
     }
 }

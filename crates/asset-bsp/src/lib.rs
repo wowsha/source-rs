@@ -125,6 +125,11 @@ pub const LUMP_CUBEMAPS: usize = 42;
 /// their baked cubemap VTFs here, not in the game VPKs. Raw bytes
 /// only; ZIP decoding is the caller's job.
 pub const LUMP_PAKFILE: usize = 40;
+/// Per-leaf water surface data (`dleafwaterdata_t`, 12 bytes; SDK
+/// `bspfile.h` `LUMP_LEAFWATERDATA = 36`): `surfaceZ` f32, `minZ` f32,
+/// `surfaceTexInfoID` u16, 2 pad bytes. Leaves reference these by their
+/// `leaf_water_data_id` (`DLeaf::leaf_water_data_id`, -1 = none).
+pub const LUMP_LEAFWATERDATA: usize = 36;
 
 /// Game-lump sub-lump ids, legacy (HL2) and modern spellings.
 pub const GAME_LUMP_STATIC_PROPS_LEGACY: [u8; 4] = *b"prps";
@@ -540,6 +545,16 @@ impl DLeaf {
     pub fn flags(&self) -> i16 {
         ((self.area_flags >> 9) & 0x007f) as i16
     }
+}
+
+/// One `dleafwaterdata_t` record (lump 36): the water surface height,
+/// water volume floor height, and the texinfo of the surface material.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DLeafWaterData {
+    pub surface_z: f32,
+    pub min_z: f32,
+    pub surface_texinfo: i16,
+    pub pad: i16,
 }
 
 /// `dworldlight_t` emission types (`emittype_t`, SDK `bspfile.h`):
@@ -1676,6 +1691,33 @@ impl<'a> BspFile<'a> {
             });
         }
         Ok(leaves)
+    }
+
+    /// Leaf water data (lump 36, 12-byte `dleafwaterdata_t` records).
+    /// Empty when the map has no water leaf volumes. A length that is not
+    /// a multiple of 12 is a typed [`BspError::InvalidLumpLength`].
+    pub fn leaf_water_data(&self) -> Result<Vec<DLeafWaterData>, BspError> {
+        let bytes = self.lump_bytes(LUMP_LEAFWATERDATA)?;
+        if bytes.len() % 12 != 0 {
+            return Err(BspError::InvalidLumpLength {
+                lump: LUMP_LEAFWATERDATA,
+                length: bytes.len() as u32,
+                record_size: 12,
+            });
+        }
+        let mut out = Vec::with_capacity(bytes.len() / 12);
+        for rec in bytes.chunks_exact(12) {
+            let f32_at = |off: usize| {
+                f32::from_le_bytes([rec[off], rec[off + 1], rec[off + 2], rec[off + 3]])
+            };
+            out.push(DLeafWaterData {
+                surface_z: f32_at(0),
+                min_z: f32_at(4),
+                surface_texinfo: i16::from_le_bytes([rec[8], rec[9]]),
+                pad: i16::from_le_bytes([rec[10], rec[11]]),
+            });
+        }
+        Ok(out)
     }
 
     /// Visibility lump (lump 4): cluster count, PVS/PAS row offsets and
@@ -3807,6 +3849,50 @@ mod tests {
             first_prim_id: 0,
             smoothing_groups: 0,
         }
+    }
+
+    #[test]
+    fn leaf_water_data_round_trip_and_malformed_length() {
+        // Lump 36: 12-byte `dleafwaterdata_t` records (surfaceZ f32,
+        // minZ f32, surfaceTexInfoID u16, pad u16).
+        let mut records = Vec::new();
+        put_f32(&mut records, 12.5);
+        put_f32(&mut records, -40.0);
+        put_u16(&mut records, 7);
+        put_u16(&mut records, 0);
+        put_f32(&mut records, -3.25);
+        put_f32(&mut records, -128.0);
+        put_u16(&mut records, 19);
+        put_u16(&mut records, 0);
+        assert_eq!(records.len(), 24);
+        let bytes = assemble_versioned_lumps(&[(LUMP_LEAFWATERDATA, 0, records)]);
+        let bsp = BspFile::parse(&bytes).expect("synthetic leafwater bsp parses");
+        let data = bsp.leaf_water_data().expect("leaf water data parses");
+        assert_eq!(data.len(), 2);
+        assert_eq!(data[0].surface_z, 12.5);
+        assert_eq!(data[0].min_z, -40.0);
+        assert_eq!(data[0].surface_texinfo, 7);
+        assert_eq!(data[0].pad, 0);
+        assert_eq!(data[1].surface_z, -3.25);
+        assert_eq!(data[1].min_z, -128.0);
+        assert_eq!(data[1].surface_texinfo, 19);
+
+        // Empty lump -> empty vec.
+        let empty = assemble_versioned_lumps(&[(LUMP_LEAFWATERDATA, 0, Vec::new())]);
+        let bsp = BspFile::parse(&empty).expect("empty parses");
+        assert!(bsp.leaf_water_data().expect("empty ok").is_empty());
+
+        // Non-multiple-of-12 length is a typed error naming the lump.
+        let bad = assemble_versioned_lumps(&[(LUMP_LEAFWATERDATA, 0, vec![0u8; 8])]);
+        let bsp = BspFile::parse(&bad).expect("bad-length container parses");
+        assert!(matches!(
+            bsp.leaf_water_data(),
+            Err(BspError::InvalidLumpLength {
+                lump: LUMP_LEAFWATERDATA,
+                length: 8,
+                record_size: 12
+            })
+        ));
     }
 
     #[test]

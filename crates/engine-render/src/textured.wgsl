@@ -133,6 +133,62 @@ struct MaterialExt {
 
 @group(1) @binding(17) var<storage, read> material_ext: array<MaterialExt>;
 
+// P6/P33 top-4 dynamic world lights per prop/entity chunk (matches
+// `DynamicLightsUniform` in `material_fx.rs`, 4 x 4 vec4<f32>).
+struct WorldLight {
+    // xyz = world position, w = type (0 none, 1 point, 2 spot, 3 directional).
+    position_kind: vec4<f32>,
+    // rgb = linear intensity, w = spot exponent.
+    color_exponent: vec4<f32>,
+    // xyz = (constant, linear, quadratic) distance attenuation, w = stopdot.
+    attenuation_stopdot: vec4<f32>,
+    // xyz = direction, w = stopdot2.
+    direction_stopdot2: vec4<f32>,
+};
+
+struct DynamicLightsUniform {
+    lights: array<WorldLight, 4>,
+};
+
+@group(1) @binding(18) var<storage, read> dynamic_lights: array<DynamicLightsUniform>;
+
+fn apply_light_attenuation(coeff: vec3<f32>, dist: f32) -> f32 {
+    return coeff.x + coeff.y * dist + coeff.z * dist * dist;
+}
+
+fn world_light_attenuation(light: WorldLight, world_pos: vec3<f32>) -> f32 {
+    let kind = i32(light.position_kind.w + 0.5);
+    if (kind != 1 && kind != 2) {
+        return 1.0;
+    }
+    let to_light = light.position_kind.xyz - world_pos;
+    let dist = length(to_light);
+    let denom = max(apply_light_attenuation(light.attenuation_stopdot.xyz, dist), 1.0e-6);
+    var attenuation = 1.0 / denom;
+    if (kind == 2) {
+        let light_dir = to_light / max(dist, 1.0e-6);
+        let angle_dot = dot(light.direction_stopdot2.xyz, -light_dir);
+        let stopdot = light.attenuation_stopdot.w;
+        let stopdot2 = light.direction_stopdot2.w;
+        let range = max(stopdot - stopdot2, 1.0e-4);
+        let angle_att = clamp((angle_dot - stopdot2) / range, 0.0, 1.0);
+        attenuation *= clamp(pow(max(angle_att, 0.01), light.color_exponent.w), 0.0, 1.0);
+    }
+    return attenuation;
+}
+
+fn world_light_direction(light: WorldLight, world_pos: vec3<f32>) -> vec3<f32> {
+    if (i32(light.position_kind.w + 0.5) == 3) {
+        return -light.direction_stopdot2.xyz;
+    }
+    let delta = light.position_kind.xyz - world_pos;
+    let len = length(delta);
+    if (len <= 1.0e-6) {
+        return vec3<f32>(0.0, 0.0, 1.0);
+    }
+    return delta / len;
+}
+
 struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) uv: vec2<f32>,
@@ -408,6 +464,9 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let ext_count = arrayLength(&material_ext);
     let ext_slot = min(u32(max(input.fx_index, 0.0) + 0.5), ext_count - 1u);
     let ext = material_ext[ext_slot];
+    let dyn_count = arrayLength(&dynamic_lights);
+    let dyn_slot = min(u32(max(input.fx_index, 0.0) + 0.5), dyn_count - 1u);
+    let chunk_lights = dynamic_lights[dyn_slot];
 
     // Detail texture (P9): sampled before shading so lighting multiplies
     // it; post-light modes add `post_detail` below.
@@ -518,6 +577,35 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     }
     out_linear += post_detail;
 
+    // Dynamic world lights (P6/P33): top-4 point/spot/directional lights
+    // cached at the prop/entity lighting origin. World lightmapped chunks
+    // carry an all-zero disabled buffer, so this is a no-op there.
+    if (!unlit) {
+        var dynamic_diffuse = vec3<f32>(0.0);
+        let dynamic_half_lambert = fx.phong_fresnel.w > 0.5 || fx.flags.y > 0.5;
+        for (var i = 0u; i < 4u; i = i + 1u) {
+            let light = chunk_lights.lights[i];
+            if (light.position_kind.w < 0.5) {
+                continue;
+            }
+            let attenuation = world_light_attenuation(light, input.world_pos);
+            if (attenuation <= 0.0) {
+                continue;
+            }
+            let light_dir = world_light_direction(light, input.world_pos);
+            let ndl = dot(shading_normal, light_dir);
+            var visibility = max(ndl, 0.0);
+            if (dynamic_half_lambert) {
+                visibility = half_lambert_visibility(ndl);
+            }
+            dynamic_diffuse += light.color_exponent.rgb * attenuation * visibility;
+        }
+        if (any(dynamic_diffuse > vec3<f32>(0.0))) {
+            out_linear += raw_albedo * dynamic_diffuse;
+            diffuse_lighting += dynamic_diffuse;
+        }
+    }
+
     let to_eye = normalize(uniforms.camera_eye - input.world_pos);
     let ndv = dot(shading_normal, to_eye);
     var fresnel = fresnel_term2(ndv);
@@ -568,6 +656,26 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
             specular = vec3<f32>(pow(rol, max(exponent, 1e-3)))
                 * nol
                 * uniforms.sun_color
+                * fresnel;
+        }
+        // Dynamic light specular (noclip WorldLightCalcSpecular).
+        let spec_refl = reflection_dir(shading_normal, to_eye);
+        for (var i = 0u; i < 4u; i = i + 1u) {
+            let light = chunk_lights.lights[i];
+            if (light.position_kind.w < 0.5) {
+                continue;
+            }
+            let attenuation = world_light_attenuation(light, input.world_pos);
+            if (attenuation <= 0.0) {
+                continue;
+            }
+            let light_dir = world_light_direction(light, input.world_pos);
+            let nol = clamp(dot(shading_normal, light_dir), 0.0, 1.0);
+            let rol = clamp(dot(spec_refl, light_dir), 0.0, 1.0);
+            specular += vec3<f32>(pow(rol, max(exponent, 1e-3)))
+                * nol
+                * light.color_exponent.rgb
+                * attenuation
                 * fresnel;
         }
         var spec_mask = 1.0;
