@@ -479,6 +479,23 @@ impl PhysicsRuntime {
         }
         self.time += dt;
 
+        // Runtime-spawned template props may extend the interact prop list
+        // after the physics world was built: grow the per-prop side tables.
+        if interact.props.len() > self.prop_bodies.len() {
+            let extra = interact.props.len() - self.prop_bodies.len();
+            self.prop_bodies
+                .resize(self.prop_bodies.len() + extra, None);
+            self.synced_prop_vel
+                .resize(self.synced_prop_vel.len() + extra, Vec3::ZERO);
+            self.synced_prop_ang
+                .resize(self.synced_prop_ang.len() + extra, Vec3::ZERO);
+            self.dormant.resize(self.dormant.len() + extra, false);
+            self.dormant_pose.resize(
+                self.dormant_pose.len() + extra,
+                (Vec3::ZERO, Quat::IDENTITY),
+            );
+        }
+
         // 1) Reconcile interact props with physics bodies + forward external
         // impulses (weapon hits / G-push / interact damage) into Rapier.
         for index in 0..interact.props.len() {

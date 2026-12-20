@@ -20,8 +20,8 @@ use engine_core::collision::{CollisionQuery, Hull, Trace};
 use engine_core::ids::EntityId;
 use engine_core::scene::TextureData;
 use engine_entities::{
-    DoorState, EntityEvent, EntityState, EntitySystem, NpcActor, PLAYER_ENTITY, PlayerActor,
-    TickContext,
+    DoorState, Entity, EntityEvent, EntityState, EntitySystem, NpcActor, PLAYER_ENTITY,
+    PlayerActor, TickContext,
 };
 use engine_interact::{InteractEvent, Vitals};
 use engine_render::{DynamicModel, DynamicModelFrame, DynamicModelInstance, DynamicModelMesh};
@@ -405,6 +405,13 @@ pub struct Gameplay {
     app_story_events: Vec<StoryEvent>,
     story_log_lines: usize,
     story_player_forward: Vec3,
+    /// Dynamic-model palette indices preloaded for template-source entities
+    /// so runtime-spawned clones can render.
+    template_render_models: HashMap<EntityId, u32>,
+    /// NPC model path -> palette index cache (also covers template sources).
+    npc_model_by_path: HashMap<String, u32>,
+    /// Entity ids created by successful runtime template spawns.
+    spawned_template_entities: Vec<EntityId>,
     // Simulated weapon projectile visuals (placeholder dynamic models).
     projectile_model_indices: [u32; 4],
     projectile_instances: Vec<DynamicModelInstance>,
@@ -558,10 +565,10 @@ impl Gameplay {
 
         // Resolve the model for each spawned NPC (real MDL when content is
         // available, else its class placeholder).
-        let mut path_to_index: HashMap<String, u32> = HashMap::new();
+        let mut npc_model_by_path: HashMap<String, u32> = HashMap::new();
         for npc in npc_world.npcs() {
             let key = normalize_model_key(&npc.model);
-            if let Some(&index) = path_to_index.get(&key) {
+            if let Some(&index) = npc_model_by_path.get(&key) {
                 npc_model_indices.push(index);
                 continue;
             }
@@ -570,15 +577,48 @@ impl Gameplay {
                 Some(model) => {
                     let index = model_assets.len() as u32;
                     model_assets.push(model);
-                    path_to_index.insert(key, index);
+                    npc_model_by_path.insert(key, index);
                     loaded_real_models += 1;
                     npc_model_indices.push(index);
                 }
                 None => {
                     let placeholder = placeholder_indices[class_slot(npc.class)];
-                    path_to_index.insert(key, placeholder);
+                    npc_model_by_path.insert(key, placeholder);
                     placeholder_models_used += 1;
                     npc_model_indices.push(placeholder);
+                }
+            }
+        }
+        // Preload models for latent template-source NPCs so runtime clones
+        // can spawn with their real MDL (or class placeholder) immediately.
+        for entity in entities.entities() {
+            let Some(class) = NpcClass::from_classname(&entity.classname) else {
+                continue;
+            };
+            if !entities.is_template_source(entity.id) {
+                continue;
+            }
+            let model = entity
+                .key_str("model")
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| config_for(class).default_model.to_string());
+            let key = normalize_model_key(&model);
+            if npc_model_by_path.contains_key(&key) {
+                continue;
+            }
+            match db.and_then(|db| build_real_model(db, &model)) {
+                Some(real) => {
+                    let index = model_assets.len() as u32;
+                    model_assets.push(real);
+                    npc_model_by_path.insert(key, index);
+                    loaded_real_models += 1;
+                }
+                None => {
+                    let placeholder = placeholder_indices[class_slot(class)];
+                    npc_model_by_path.insert(key, placeholder);
+                    placeholder_models_used += 1;
                 }
             }
         }
@@ -684,6 +724,9 @@ impl Gameplay {
             app_story_events: Vec::new(),
             story_log_lines: 0,
             story_player_forward: Vec3::X,
+            template_render_models: HashMap::new(),
+            npc_model_by_path,
+            spawned_template_entities: Vec::new(),
             projectile_model_indices,
             projectile_instances: Vec::new(),
             physics: None,
@@ -698,6 +741,10 @@ impl Gameplay {
             physgun_viewmodel_index,
             external_instances: Vec::new(),
         };
+        // Preload dynamic brush/prop models (including latent template
+        // sources) before the initial OnNewGame/OnMapSpawn tick can spawn
+        // template clones that need to render.
+        game.build_dynamic_world_assets(map_bytes, db);
         game.collect_story_events();
         // Spawn-time map logic: logic_auto fires OnNewGame/OnMapSpawn on its
         // first think (time 0). Train path initialization and parent
@@ -712,7 +759,6 @@ impl Gameplay {
         // destination inside intro_train_2 and drive the ride through the
         // map's actual logic_relay/path_track/func_door outputs.
         game.setup_train_intro(options.skip_intro);
-        game.build_dynamic_world_assets(map_bytes, db);
         game.rebuild_dynamic_colliders();
 
         eprintln!(
@@ -862,11 +908,12 @@ impl Gameplay {
         map_bytes: &[u8],
         db: Option<&engine_assets::AssetDb>,
     ) {
-        let candidates: Vec<(EntityId, String, Option<String>)> = self
+        let candidates: Vec<(EntityId, String, Option<String>, bool, bool)> = self
             .entities
             .entities()
             .iter()
             .filter_map(|entity| {
+                let is_template = self.entities.is_template_source(entity.id);
                 let is_train = matches!(entity.state, EntityState::TrackTrain(_));
                 let is_hinged = matches!(entity.state, EntityState::HingedBox(_));
                 let has_train_ancestor = self
@@ -876,19 +923,27 @@ impl Gameplay {
                     .model
                     .as_deref()
                     .is_some_and(|m| m.trim().starts_with('*'));
-                let take = is_train
+                let active_render = is_train
                     || is_hinged
                     || (has_train_ancestor && is_model)
                     || (entity.classname == "prop_dynamic" && has_train_ancestor);
-                if !take {
+                let preload_template = is_template
+                    && template_dynamic_renderable(&entity.classname, entity.model.as_deref());
+                if !active_render && !preload_template {
                     return None;
                 }
-                Some((entity.id, entity.classname.clone(), entity.model.clone()))
+                Some((
+                    entity.id,
+                    entity.classname.clone(),
+                    entity.model.clone(),
+                    active_render,
+                    preload_template,
+                ))
             })
             .collect();
         let mut brush_cache: HashMap<usize, Option<u32>> = HashMap::new();
         let mut prop_cache: HashMap<String, Option<u32>> = HashMap::new();
-        for (entity_id, _classname, model) in candidates {
+        for (entity_id, _classname, model, active_render, preload_template) in candidates {
             let Some(model) = model else {
                 continue;
             };
@@ -970,15 +1025,21 @@ impl Gameplay {
                     Some(index)
                 });
                 if let Some(model_asset) = asset {
-                    self.dynamic_render_entities.push(DynamicRenderEntity {
-                        entity: entity_id,
-                        model: model_asset,
-                    });
+                    if preload_template {
+                        self.template_render_models.insert(entity_id, model_asset);
+                    }
+                    if active_render {
+                        self.dynamic_render_entities.push(DynamicRenderEntity {
+                            entity: entity_id,
+                            model: model_asset,
+                        });
+                    }
                 }
             } else if self
                 .entities
                 .entity(entity_id)
                 .is_some_and(|e| e.classname == "prop_dynamic")
+                || preload_template
             {
                 let key = normalize_model_key(model);
                 let asset = *prop_cache.entry(key).or_insert_with(|| {
@@ -999,17 +1060,134 @@ impl Gameplay {
                     }
                 });
                 if let Some(model_asset) = asset {
-                    self.dynamic_render_entities.push(DynamicRenderEntity {
-                        entity: entity_id,
-                        model: model_asset,
-                    });
+                    if preload_template {
+                        self.template_render_models.insert(entity_id, model_asset);
+                    }
+                    if active_render {
+                        self.dynamic_render_entities.push(DynamicRenderEntity {
+                            entity: entity_id,
+                            model: model_asset,
+                        });
+                    }
                 }
             }
         }
     }
 
+    /// Clone entities requested by `point_template` / `env_entity_maker`
+    /// story inputs into the entity world and register them with NPC,
+    /// interactable, dynamic-render and story subsystems.
+    fn apply_template_spawn_requests(&mut self) {
+        let requests = self.story.take_template_spawn_requests();
+        if requests.is_empty() {
+            return;
+        }
+        for request in requests {
+            let Some(template_id) = request.template_entity else {
+                eprintln!(
+                    "[gameplay] template spawn skipped: no point_template for caller #{}",
+                    request.caller.0
+                );
+                continue;
+            };
+            let spawned =
+                self.entities
+                    .spawn_template_from(template_id, request.origin, request.angles);
+            for clone_id in &spawned {
+                self.register_spawned_template_entity(*clone_id);
+            }
+            if !spawned.is_empty() {
+                eprintln!(
+                    "[gameplay] template spawn [{}] -> {} entities at ({:.1},{:.1},{:.1}) from caller #{}",
+                    request.templates.join(","),
+                    spawned.len(),
+                    request.origin.x,
+                    request.origin.y,
+                    request.origin.z,
+                    request.caller.0
+                );
+                self.spawned_template_entities.extend(spawned);
+            }
+        }
+    }
+
+    fn register_spawned_template_entity(&mut self, clone_id: EntityId) {
+        let Some(entity) = self.entities.entity(clone_id).cloned() else {
+            return;
+        };
+        let source_id = self.entities.template_source_of(clone_id);
+        if let Some(source_id) = source_id
+            && let Some(model) = self.template_render_models.get(&source_id).copied()
+            && !self
+                .dynamic_render_entities
+                .iter()
+                .any(|render| render.entity == clone_id)
+        {
+            self.dynamic_render_entities.push(DynamicRenderEntity {
+                entity: clone_id,
+                model,
+            });
+        }
+        if let Some(interact) = self.interact.as_mut() {
+            interact.register_entity(&entity);
+        }
+        if NpcClass::from_classname(&entity.classname).is_some() {
+            self.spawn_npc_from_template_entity(&entity);
+        }
+        self.story.register_entity(&entity);
+    }
+
+    fn spawn_npc_from_template_entity(&mut self, entity: &Entity) -> bool {
+        let Some(class) = NpcClass::from_classname(&entity.classname) else {
+            return false;
+        };
+        if self.npc_world.npc(entity.id).is_some() {
+            return false;
+        }
+        let model = entity
+            .key_str("model")
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| config_for(class).default_model.to_string());
+        if let Some(equipment) = entity
+            .key_str("additionalequipment")
+            .map(str::trim)
+            .filter(|e| !e.is_empty() && *e != "0")
+        {
+            self.npc_equipment
+                .insert(entity.id, equipment.to_ascii_lowercase());
+        }
+        let model_index = self
+            .npc_model_by_path
+            .get(&normalize_model_key(&model))
+            .copied()
+            .unwrap_or(self.placeholder_indices[class_slot(class)]);
+        if self
+            .npc_world
+            .spawn_from_classname(
+                entity.id,
+                &entity.classname,
+                entity.world_origin,
+                entity.angles[1],
+                Some(&model),
+                &entity.targetname,
+            )
+            .is_none()
+        {
+            return false;
+        }
+        self.npc_model_indices.push(model_index);
+        self.animators.push(NpcAnimator::new());
+        true
+    }
     pub fn time(&self) -> f32 {
         self.entities.time()
+    }
+
+    /// Entity ids created by runtime template spawns since map load.
+    pub fn spawned_template_entities(&self) -> &[EntityId] {
+        &self.spawned_template_entities
     }
 
     pub fn entities(&self) -> &EntitySystem {
@@ -1841,6 +2019,9 @@ impl Gameplay {
     /// Forward story outputs back into the entity system and collect story
     /// events for the app/HUD/log.
     fn flush_story(&mut self) {
+        // Spawn template clones before forwarding OnEntitySpawned outputs so
+        // outputs targeting spawned entities resolve to the new live clones.
+        self.apply_template_spawn_requests();
         loop {
             let outputs = self.story.take_outputs();
             if outputs.is_empty() {
@@ -2948,6 +3129,30 @@ fn count_entities(system: &EntitySystem) -> EntityCounts {
 // ---------------------------------------------------------------------------
 // Dynamic NPC model assets
 // ---------------------------------------------------------------------------
+
+fn template_dynamic_renderable(classname: &str, model: Option<&str>) -> bool {
+    let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return false;
+    };
+    if classname == "prop_dynamic" {
+        return true;
+    }
+    if model.starts_with('*') {
+        return matches!(
+            classname,
+            "func_door"
+                | "func_door_rotating"
+                | "func_button"
+                | "func_tracktrain"
+                | "func_physbox"
+                | "func_brush"
+                | "func_wall"
+                | "func_movelinear"
+                | "func_rotating"
+        );
+    }
+    false
+}
 
 fn normalize_model_key(model: &str) -> String {
     model.trim().replace('\\', "/").to_ascii_lowercase()

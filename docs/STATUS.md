@@ -15,7 +15,8 @@
 | UI / shell | main menu over live `background01..07` maps, map select, options, pause, HUD, developer console, M8 frame pacing/vsync/focus pause |
 | Interactables | physics props, auto-collect pickups, hold-E stations, loot crates, breakables with shipped chunk debris, `trigger_changelevel` transitions with landmark landing |
 | Physics / NPCs | `engine-physics` (Rapier 3D, Hammer units): static brush/terrain/prop collision, `.phy` hull world, dynamic props, ragdolls, gravity gun (slot 6); 13-class `engine-ai` roster with allies, turrets, flying manhacks and `NpcAnimator` |
-| Vehicles | `engine-vehicle`: deterministic jeep/airboat simulation (land/slope/water, boost, health, seats); `app/vehicle.rs` spawns map entities, loads shipped buggy/airboat MDLs, enter/exit + chase camera + HUD/F2/F4 + soundscript events, content probes on `d2_coast_01` and `d1_canals_07` (`docs/VEHICLES.md`) |
+| Vehicles | `engine-vehicle`: deterministic jeep/airboat simulation (land/slope/water, boost, health, seats); `app/vehicle.rs` spawns map entities and template-spawned/relocated airboats, loads shipped buggy/airboat MDLs, enter/exit + chase camera + HUD/F2/F4 + soundscript events, content probes on `d2_coast_01` and canal template airboat maps (`docs/VEHICLES.md`) |
+| Templates | `engine-entities`/`engine-story`/app: `point_template` template slots (numbered keys/wildcards), runtime entity cloning with relocated origins/angles, parent/output/AddOutput preservation, `OnEntitySpawned` outputs, `env_entity_maker` `ForceSpawn`/`ForceSpawnAtEntity`/`ForceSpawnAtPosition`; spawned clones register as NPCs, interactables, dynamic/brush renders, story states and vehicles (`docs/TEMPLATES.md`) |
 | Animation / audio | `engine-anim` MDL studio tables + GPU skinning, animated weapon viewmodels with spring sway/bob/inertia, `engine-audio` (cpal/symphonia, 3D mixer, soundscripts/soundscapes, ambient_generic volume/flags) |
 | Story / combat | 10-weapon roster + projectiles/traces/vitals, `engine-story` chapter table, scripted sequences/scenes, dialogue, triggers, logic classes, env effects; turnstile + train arrival intro (`--skip-intro`) |
 
@@ -36,6 +37,7 @@
 | **Campaign / props** | `wave-campaign-props` | `engine-campaign` (chapter flow, save/progress, transition, all-map census), campaign menu + chapter cards, `--campaign`/`--chapter`/`--census`; `engine-props` helpers (MDL skin/LOD/bodygroup metadata, DecalModulate, `.vhv`, broken-model specs); enhanced static props (skin/LOD/`.vhv`/fade rules) with `.phy` hull collision preserved, `prop_dynamic`/detail-prop models, `infodecal` decals, canals AIN/route probes, shipped broken-wood/crate swap recipes with persistent remains; `DecalModulate` shader pass |
 | **Post-processing** | `wave-postfx` | HDR `Rgba16Float` scene target + post pass, GPU luminance-histogram auto-exposure (`TonemapDesc`/`env_tonemap_controller` live limits, percent target, rate; fixed exposure remains deterministic for headless screenshots/tests), HDR-gated quarter-res bloom (`bloom_scale`), Source 32³ RGB888 `.raw` colour-correction LUT decode/weighted apply (identity fallback; static entities + runtime events); UI stays LDR after tonemap |
 | **Vehicles** | `wave-vehicles-w10` | New `engine-vehicle` crate (deterministic jeep/airboat physics: throttle/steer/brake/handbrake, gravity + slope tangent/terrain following via `engine_world::CollisionWorld` sweeps, obstacle/wall collision response, airboat water buoyancy/drag/thrust from water scene chunks, jeep boost meter, health/damage, driver seats, entity parsing, bit-identical replay tests) + `app/vehicle.rs` bridge (content-gated `models/buggy.mdl`/`models/airboat.mdl` models in the shared dynamic palette, proximity `E` prompt enter/exit with safe player restore, chase camera + mouse orbit, HUD status, F2/F4 logs, soundscript events via existing `AudioSystem`); APC-model `prop_vehicle_jeep` entries skipped. See `docs/VEHICLES.md` for controls/limitations. |
+| **Map templates** | `wave-template-spawn` | `point_template` runtime cloning (numbered keys/wildcards, relocated clone ids, parent/output relinking, `AddOutput`, `OnEntitySpawned`, latent template sources) + `env_entity_maker` `ForceSpawn`/`ForceSpawnAtEntity`/`ForceSpawnAtPosition`; app registers spawned NPCs, interactables, dynamic/brush renders, story states and template/relocated airboats (toxic-slime water, embedded-hull fallback relocation, source fallback replacement); content probes on `d1_canals_05`/`d1_canals_06`/`d1_canals_07`. See `docs/TEMPLATES.md`. |
 | **Docs cleanup** | `ca37da7` | Generic documentation without machine-specific paths or operational notes |
 
 **Test/CI:** workspace tests green, `clippy -D warnings` clean, `fmt` clean at every commit.
@@ -96,10 +98,11 @@ brake/handbrake, `Shift` jeep boost, mouse orbits the chase camera. Flags:
    proxy parts rather than skinned MDLs; jeep/airboat vehicles, squads/cover,
    NPC-vs-NPC faction combat, A* follower pathing and simplified boss NPC
    classes (helicopter/gunship/strider/dropship) are landed
-   (`docs/VEHICLES.md`). Remaining: large scripted boss/set-piece parity
-   (spawnflags/leg IK/deployment scripting/passengers), vehicle-vs-prop/NPC
-   collision, APC/crane classes, wheel animation and map-template airboat
-   relocation.
+   (`docs/VEHICLES.md`), and map-template acrobatics/airboat
+   spawning/relocation is landed (`docs/TEMPLATES.md`). Remaining: large
+   scripted boss/set-piece parity (spawnflags/leg IK/deployment
+   scripting/passengers), vehicle-vs-prop/NPC collision, APC/crane classes
+   and wheel animation.
 7. **Campaign / props scope**: campaign flow/chapter cards/menu/census plus
    the full-map chain audit are landed (`engine-campaign` `CampaignAudit`,
    story chapter table aligned with the shipped chapter configs including

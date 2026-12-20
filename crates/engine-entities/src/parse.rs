@@ -1,9 +1,9 @@
 //! Map entity-lump -> runtime entity records.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use asset_bsp::{BspFile, EntityEntry};
-use asset_kv::KvObject;
+use asset_kv::{KvObject, KvValue};
 use engine_core::ids::EntityId;
 use glam::{Mat4, Vec3};
 
@@ -37,7 +37,7 @@ fn parse_spawnflags(fields: &KvObject) -> u32 {
     if raw < 0 { 0 } else { raw as u32 }
 }
 
-fn parse_start_disabled(fields: &KvObject) -> bool {
+pub(crate) fn parse_start_disabled(fields: &KvObject) -> bool {
     match fields.get_bool("StartDisabled") {
         Some(b) => b,
         None => fields.get_i64("StartDisabled").unwrap_or(0) != 0,
@@ -118,6 +118,149 @@ fn seed_rng(id: EntityId) -> u64 {
     (u64::from(id.0) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03
 }
 
+/// Extract the entity names referenced by a `point_template` entity from
+/// numbered `templateNN` / `TemplateNN` keys (zero-padded or bare numbers),
+/// in numeric slot order. Duplicate names are skipped case-insensitively.
+pub fn template_entity_names(entity: &Entity) -> Vec<String> {
+    let mut slots: Vec<(u32, usize, String)> = Vec::new();
+    for (order, (key, value)) in entity.keyvalues.entries.iter().enumerate() {
+        let lower = key.to_ascii_lowercase();
+        let Some(rest) = lower.strip_prefix("template") else {
+            continue;
+        };
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(slot) = rest.parse::<u32>() else {
+            continue;
+        };
+        let Some(raw) = value.as_str() else {
+            continue;
+        };
+        let name = raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        slots.push((slot, order, name.to_string()));
+    }
+    slots.sort_by_key(|(slot, order, _)| (*slot, *order));
+    let mut names: Vec<String> = Vec::new();
+    for (_, _, name) in slots {
+        if !names
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&name))
+        {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// All entities referenced by a `point_template`'s template slots (including
+/// `prefix*` wildcard names), used to mark latent template source entities
+/// at map load.
+pub(crate) fn collect_template_source_ids(entities: &[Entity]) -> HashSet<EntityId> {
+    let mut sources = HashSet::new();
+    for template in entities {
+        if template.classname != "point_template" {
+            continue;
+        }
+        for name in template_entity_names(template) {
+            let lower = name.trim().to_ascii_lowercase();
+            if lower.is_empty() {
+                continue;
+            }
+            for entity in entities {
+                if entity.id == template.id || entity.targetname.is_empty() {
+                    continue;
+                }
+                let target = entity.targetname_lower();
+                let matched = if lower == "*" {
+                    !target.is_empty()
+                } else if let Some(prefix) = lower.strip_suffix('*') {
+                    target.starts_with(prefix)
+                } else {
+                    target == lower
+                };
+                if matched {
+                    sources.insert(entity.id);
+                }
+            }
+        }
+    }
+    sources
+}
+
+fn set_keyvalue(fields: &mut KvObject, key: &str, value: String) {
+    if let Some((_, existing)) = fields
+        .entries
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+    {
+        *existing = KvValue::Str(value);
+    } else {
+        fields.entries.push((key.to_string(), KvValue::Str(value)));
+    }
+}
+
+/// Build a fresh runtime entity record from a latent template source entity,
+/// relocated to `origin` / `angles`. Output state is reset and parent links
+/// are left for the spawner to resolve against the new entity batch.
+pub(crate) fn clone_template_entity(
+    source: &Entity,
+    new_id: EntityId,
+    origin: Vec3,
+    angles: [f32; 3],
+) -> Entity {
+    let mut fields = source.keyvalues.clone();
+    set_keyvalue(
+        &mut fields,
+        "origin",
+        format!("{} {} {}", origin.x, origin.y, origin.z),
+    );
+    set_keyvalue(
+        &mut fields,
+        "angles",
+        format!("{} {} {}", angles[0], angles[1], angles[2]),
+    );
+    let spawn_flags = parse_spawnflags(&fields);
+    let start_disabled = parse_start_disabled(&fields);
+    let base_transform = crate::math::entity_transform(origin.to_array(), angles);
+    let outputs = source
+        .outputs
+        .iter()
+        .map(|output| EntityOutput::new(output.def.clone()))
+        .collect();
+    let state = build_state(
+        new_id,
+        &source.classname,
+        &fields,
+        spawn_flags,
+        start_disabled,
+        source.model_bounds,
+        base_transform,
+    );
+    Entity {
+        id: new_id,
+        classname: source.classname.clone(),
+        targetname: source.targetname.clone(),
+        keyvalues: fields,
+        origin,
+        angles,
+        spawn_flags,
+        model: source.model.clone(),
+        parentname: source.parentname.clone(),
+        parent: None,
+        parent_offset: Vec3::ZERO,
+        base_transform,
+        transform: base_transform,
+        world_origin: origin,
+        model_bounds: source.model_bounds,
+        outputs,
+        state,
+    }
+}
+
 pub(crate) fn parse_map(bsp: &BspFile) -> Result<Vec<Entity>, EntityError> {
     let entries = bsp.entities()?;
     let models = bsp.models().map(|m| m.to_vec()).unwrap_or_default();
@@ -188,7 +331,7 @@ pub(crate) fn parse_entries(entries: &[EntityEntry], models: &[asset_bsp::DModel
     entities
 }
 
-fn build_state(
+pub(crate) fn build_state(
     id: EntityId,
     classname: &str,
     fields: &KvObject,

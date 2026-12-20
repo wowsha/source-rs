@@ -12,8 +12,11 @@
 use std::collections::{HashMap, HashSet};
 
 use engine_assets::AssetDb;
+use engine_core::ids::EntityId;
 use engine_core::scene::{Camera, RenderScene, SurfaceKind};
 use engine_entities::EntitySystem;
+#[cfg(test)]
+use engine_entities::PLAYER_ENTITY;
 use engine_player::PlayerController;
 use engine_render::{DynamicModel, DynamicModelInstance, DynamicModelMesh};
 use engine_vehicle::{
@@ -54,6 +57,9 @@ pub struct VehicleRuntime {
     real_models: usize,
     placeholder_models: usize,
     water_chunks: usize,
+    /// Model key -> local model index (preloaded for every map vehicle
+    /// entity, including latent template sources so runtime clones resolve).
+    model_cache: HashMap<String, u32>,
 }
 
 impl Default for VehicleRuntime {
@@ -76,6 +82,7 @@ impl VehicleRuntime {
             real_models: 0,
             placeholder_models: 0,
             water_chunks: 0,
+            model_cache: HashMap::new(),
         }
     }
 
@@ -84,15 +91,32 @@ impl VehicleRuntime {
     /// them, placeholder hull boxes otherwise). Returns the runtime and the
     /// models to append to the shared gameplay palette; call
     /// [`Self::set_model_base`] with the returned palette index.
+    #[allow(dead_code)]
     pub fn new(
         entities: &EntitySystem,
         db: Option<&AssetDb>,
         scene: &RenderScene,
     ) -> (Self, Vec<DynamicModel>) {
+        Self::new_with_collision(entities, db, scene, None)
+    }
+
+    /// Like [`Self::new`] with an optional collision world used to relocate a
+    /// template-spawned airboat whose authored origin is sealed inside brush
+    /// geometry to the nearest clear playable water surface.
+    pub fn new_with_collision(
+        entities: &EntitySystem,
+        db: Option<&AssetDb>,
+        scene: &RenderScene,
+        collision: Option<&CollisionWorld>,
+    ) -> (Self, Vec<DynamicModel>) {
         let mut water = WaterField::new();
         let mut water_chunks = 0usize;
         for chunk in &scene.chunks {
-            if chunk.surface != SurfaceKind::Water {
+            let slime = chunk
+                .material
+                .as_deref()
+                .is_some_and(is_toxic_slime_material);
+            if chunk.surface != SurfaceKind::Water && !slime {
                 continue;
             }
             let added = water.add_water_mesh(&chunk.positions, &chunk.indices);
@@ -100,58 +124,44 @@ impl VehicleRuntime {
                 water_chunks += 1;
             }
         }
-        let sim = VehicleSystem::from_entities_with_water(entities, water);
 
         let mut models = Vec::new();
         let mut model_cache: HashMap<String, u32> = HashMap::new();
-        let mut model_indices = Vec::with_capacity(sim.vehicles.len());
         let mut real_models = 0usize;
         let mut placeholder_models = 0usize;
-        for vehicle in &sim.vehicles {
-            let key = vehicle.model.trim().replace('\\', "/").to_ascii_lowercase();
-            let local = if let Some(&index) = model_cache.get(&key) {
-                index
-            } else {
-                let real = db.and_then(|db| crate::gameplay::build_real_model(db, &vehicle.model));
-                let model = match real {
-                    Some(model) => {
-                        real_models += 1;
-                        model
-                    }
-                    None => {
-                        placeholder_models += 1;
-                        placeholder_vehicle_model(vehicle)
-                    }
-                };
-                let index = models.len() as u32;
-                models.push(model);
-                model_cache.insert(key, index);
-                index
+        // Preload models for every map vehicle entity, including latent
+        // template sources, so runtime template clones can resolve a palette
+        // index without needing the content DB at spawn time.
+        for entity in entities.entities() {
+            let Some(vehicle) = Vehicle::from_entity(entity) else {
+                continue;
             };
-            model_indices.push(Some(local));
+            let key = vehicle_model_key(&vehicle.model);
+            if model_cache.contains_key(&key) {
+                continue;
+            }
+            let real = db.and_then(|db| crate::gameplay::build_real_model(db, &vehicle.model));
+            let model = match real {
+                Some(model) => {
+                    real_models += 1;
+                    model
+                }
+                None => {
+                    placeholder_models += 1;
+                    placeholder_vehicle_model(&vehicle)
+                }
+            };
+            let index = models.len() as u32;
+            models.push(model);
+            model_cache.insert(key, index);
         }
-        let jeeps = sim
-            .vehicles
-            .iter()
-            .filter(|v| v.kind == VehicleKind::Jeep)
-            .count();
-        let airboats = sim.vehicles.len() - jeeps;
-        if !sim.vehicles.is_empty() {
-            eprintln!(
-                "[gameplay] vehicles: {} (jeep={}, airboat={}), models={} (real={}, placeholder={}), water_chunks={}, water_tris={}",
-                sim.vehicles.len(),
-                jeeps,
-                airboats,
-                models.len(),
-                real_models,
-                placeholder_models,
-                water_chunks,
-                sim.water.triangle_count(),
-            );
-        }
-        let runtime = Self {
-            sim,
-            model_indices,
+
+        let mut runtime = Self {
+            sim: VehicleSystem {
+                vehicles: Vec::new(),
+                water,
+            },
+            model_indices: Vec::new(),
             model_base: 0,
             active: None,
             orbit_yaw_deg: 0.0,
@@ -161,8 +171,130 @@ impl VehicleRuntime {
             real_models,
             placeholder_models,
             water_chunks,
+            model_cache,
         };
+        runtime.rebuild_vehicle_list(entities, collision, true);
+        let jeeps = runtime
+            .sim
+            .vehicles
+            .iter()
+            .filter(|v| v.kind == VehicleKind::Jeep)
+            .count();
+        let airboats = runtime.sim.vehicles.len() - jeeps;
+        if !runtime.sim.vehicles.is_empty() {
+            eprintln!(
+                "[gameplay] vehicles: {} (jeep={}, airboat={}), models={} (real={}, placeholder={}), water_chunks={}, water_tris={}",
+                runtime.sim.vehicles.len(),
+                jeeps,
+                airboats,
+                models.len(),
+                real_models,
+                placeholder_models,
+                water_chunks,
+                runtime.sim.water.triangle_count(),
+            );
+        }
         (runtime, models)
+    }
+
+    /// Reconcile the simulated vehicle list with the entity world so runtime
+    /// template-spawned vehicles enter play (and a materialized fallback
+    /// template source is replaced by its spawned clone).
+    pub fn sync_spawned_from_entities(
+        &mut self,
+        entities: &EntitySystem,
+        collision: Option<&CollisionWorld>,
+    ) -> bool {
+        self.rebuild_vehicle_list(entities, collision, false)
+    }
+
+    fn rebuild_vehicle_list(
+        &mut self,
+        entities: &EntitySystem,
+        collision: Option<&CollisionWorld>,
+        initial: bool,
+    ) -> bool {
+        let old_vehicles = self.sim.vehicles.clone();
+        let old_active_entity = self
+            .active
+            .and_then(|index| self.sim.vehicle(index))
+            .and_then(|vehicle| vehicle.entity);
+        let old_ids: Vec<Option<EntityId>> =
+            old_vehicles.iter().map(|vehicle| vehicle.entity).collect();
+        let mut new_vehicles: Vec<Vehicle> = Vec::new();
+        let mut new_model_indices: Vec<Option<u32>> = Vec::new();
+        let mut new_ids: Vec<Option<EntityId>> = Vec::new();
+        for entity in entities.entities() {
+            if !include_vehicle_entity(entities, entity.id) {
+                continue;
+            }
+            let Some(mut vehicle) = Vehicle::from_entity(entity) else {
+                continue;
+            };
+            let preserved = old_vehicles
+                .iter()
+                .position(|old| old.entity == Some(entity.id))
+                .map(|old_index| {
+                    (
+                        old_vehicles[old_index].clone(),
+                        self.model_indices.get(old_index).copied().flatten(),
+                    )
+                });
+            if let Some((old, old_model)) = preserved {
+                vehicle = old;
+                let key = vehicle_model_key(&vehicle.model);
+                let local = self.model_cache.get(&key).copied().or(old_model);
+                new_vehicles.push(vehicle);
+                new_model_indices.push(local);
+                new_ids.push(Some(entity.id));
+                continue;
+            }
+            if vehicle.kind == VehicleKind::Airboat
+                && is_template_vehicle(entities, entity.id)
+                && let Some(position) =
+                    relocate_embedded_airboat(&vehicle, collision, &self.sim.water)
+            {
+                eprintln!(
+                    "[gameplay] airboat template spawn relocated from ({:.1},{:.1},{:.1}) to playable water ({:.1},{:.1},{:.1})",
+                    vehicle.position.x,
+                    vehicle.position.y,
+                    vehicle.position.z,
+                    position.x,
+                    position.y,
+                    position.z
+                );
+                vehicle.position = position;
+                vehicle.velocity = Vec3::ZERO;
+                if !initial {
+                    self.notices
+                        .push("relocated template airboat to playable water".to_string());
+                }
+            }
+            let key = vehicle_model_key(&vehicle.model);
+            let local = self
+                .model_cache
+                .get(&key)
+                .copied()
+                .or_else(|| self.model_indices.first().copied().flatten());
+            new_vehicles.push(vehicle);
+            new_model_indices.push(local);
+            new_ids.push(Some(entity.id));
+        }
+        if !initial && old_ids == new_ids && old_vehicles.len() == new_vehicles.len() {
+            return false;
+        }
+        self.sim.vehicles = new_vehicles;
+        self.model_indices = new_model_indices;
+        self.active = old_active_entity.and_then(|id| {
+            self.sim
+                .vehicles
+                .iter()
+                .position(|vehicle| vehicle.entity == Some(id))
+        });
+        if self.active.is_none() {
+            self.prior_player = None;
+        }
+        true
     }
 
     pub fn set_model_base(&mut self, base: u32) {
@@ -478,6 +610,85 @@ impl VehicleRuntime {
         ));
         lines
     }
+}
+
+fn vehicle_model_key(model: &str) -> String {
+    model.trim().replace('\\', "/").to_ascii_lowercase()
+}
+
+fn is_toxic_slime_material(material: &str) -> bool {
+    let lower = material.to_ascii_lowercase();
+    lower.contains("toxicslime") || lower.contains("/slime")
+}
+
+/// Whether `id` is a latent template source or a clone spawned from one.
+fn is_template_vehicle(entities: &EntitySystem, id: EntityId) -> bool {
+    entities.is_template_source(id) || entities.template_source_of(id).is_some()
+}
+
+/// Include live vehicles and (only until a spawn clone exists) a latent
+/// template source as a fallback so direct map consumers still see a vehicle
+/// for maps that rely on template spawning without an explicit maker.
+fn include_vehicle_entity(entities: &EntitySystem, id: EntityId) -> bool {
+    !entities.is_template_source(id) || !entities.template_source_has_spawned(id)
+}
+
+/// If an airboat hull is embedded in brush geometry at its template spawn
+/// point, search outward for the nearest clear water surface and return that
+/// position; otherwise return None.
+fn relocate_embedded_airboat(
+    vehicle: &Vehicle,
+    collision: Option<&CollisionWorld>,
+    water: &WaterField,
+) -> Option<Vec3> {
+    use engine_vehicle::WaterQuery;
+    let collision = collision?;
+    let trace = collision.trace_hull(vehicle.hull(), vehicle.position, vehicle.position);
+    if !trace.startsolid && !trace.allsolid {
+        return None;
+    }
+    if water.is_empty() || !vehicle.position.is_finite() {
+        return None;
+    }
+    for radius in [
+        0.0f32, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0,
+    ] {
+        let steps = if radius <= 0.0 {
+            1
+        } else {
+            ((radius * 2.0) / 64.0).ceil() as i32
+        };
+        for gx in 0..=steps {
+            for gy in 0..=steps {
+                if radius > 0.0 && gx != 0 && gy != 0 && gx != steps && gy != steps {
+                    continue;
+                }
+                let x = if radius <= 0.0 {
+                    vehicle.position.x
+                } else {
+                    vehicle.position.x - radius + gx as f32 * (radius * 2.0 / steps as f32)
+                };
+                let y = if radius <= 0.0 {
+                    vehicle.position.y
+                } else {
+                    vehicle.position.y - radius + gy as f32 * (radius * 2.0 / steps as f32)
+                };
+                let probe = Vec3::new(x, y, vehicle.position.z);
+                let Some(surface_z) = water.water_height(probe) else {
+                    continue;
+                };
+                let candidate = Vec3::new(x, y, surface_z - 2.0);
+                if !candidate.is_finite() {
+                    continue;
+                }
+                let trace = collision.trace_hull(vehicle.hull(), candidate, candidate);
+                if !trace.startsolid && !trace.allsolid {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn vehicle_label(vehicle: &Vehicle) -> String {
@@ -1134,5 +1345,355 @@ mod tests {
         );
         assert!(runtime.exit_active(&mut player, &collision));
         assert!(player.state.position.is_finite());
+    }
+
+    #[test]
+    fn synthetic_template_airboat_spawn_relocates_and_replaces_fallback() {
+        let mut entities = EntitySystem::from_entity_lump_text(
+            r#"
+            { "classname" "point_template" "targetname" "boat_tmpl" "origin" "0 0 0"
+              "template01" "boat_src" }
+            { "classname" "prop_vehicle_airboat" "targetname" "boat_src"
+              "model" "models/airboat.mdl" "origin" "100 0 0" "angles" "0 0 0" }
+            "#,
+        )
+        .expect("entity lump");
+        let scene = RenderScene::default();
+        let world = flat_world();
+        let (mut runtime, models) =
+            VehicleRuntime::new_with_collision(&entities, None, &scene, Some(&world));
+        assert_eq!(runtime.len(), 1);
+        assert_eq!(models.len(), 1);
+        let source_id = entities.find_by_name("boat_src")[0];
+        assert!(entities.is_template_source(source_id));
+        assert_eq!(runtime.vehicles()[0].entity, Some(source_id));
+        assert!((runtime.vehicles()[0].position - Vec3::new(100.0, 0.0, 0.0)).length() < 1e-3);
+
+        let tmpl = entities.find_by_name("boat_tmpl")[0];
+        let cloned =
+            entities.spawn_template_from(tmpl, Vec3::new(300.0, 400.0, 0.0), [0.0, 90.0, 0.0]);
+        assert_eq!(cloned.len(), 1);
+        let clone_id = cloned[0];
+        assert_ne!(clone_id, source_id);
+        assert!(!entities.is_template_source(clone_id));
+
+        assert!(runtime.sync_spawned_from_entities(&entities, Some(&world)));
+        assert_eq!(runtime.len(), 1, "fallback source replaced, no duplicate");
+        let boat = &runtime.vehicles()[0];
+        assert_eq!(boat.entity, Some(clone_id));
+        assert!((boat.position - Vec3::new(400.0, 400.0, 0.0)).length() < 1e-3);
+        assert!((boat.yaw_deg - 90.0).abs() < 1e-3);
+
+        // Re-syncing with no new spawns is a no-op (no duplicates).
+        assert!(!runtime.sync_spawned_from_entities(&entities, Some(&world)));
+        assert_eq!(runtime.len(), 1);
+
+        let spawn = runtime.vehicles()[0].position;
+        let mut player = PlayerController::new(spawn + Vec3::new(0.0, 40.0, 8.0));
+        let point = VehicleRuntime::player_point(&player);
+        assert!(runtime.enter_nearest(point, &mut player, &world));
+        for _ in 0..180 {
+            runtime.step_fixed(
+                1.0 / 120.0,
+                VehicleInput {
+                    throttle: 1.0,
+                    ..Default::default()
+                },
+                &world,
+                &mut player,
+            );
+        }
+        let driven = runtime.vehicles()[0].position;
+        assert!(
+            (driven - spawn).length() > 20.0,
+            "spawned template airboat drives: {spawn:?} -> {driven:?}"
+        );
+    }
+
+    fn load_gameplay_fixture(
+        root: &std::path::Path,
+        map: &str,
+    ) -> Option<(
+        Vec<u8>,
+        CollisionWorld,
+        RenderScene,
+        AssetDb,
+        crate::gameplay::Gameplay,
+    )> {
+        let path = root.join("hl2").join("maps").join(format!("{map}.bsp"));
+        let bytes = std::fs::read(&path).ok()?;
+        let collision = CollisionWorld::from_bytes(&bytes).ok()?;
+        let scene = engine_world::build_scene(&bytes).ok()?;
+        let db = AssetDb::open_for_map(root, &path).ok()?;
+        let gameplay = crate::gameplay::Gameplay::new_with_options(
+            &bytes,
+            Some(&db),
+            map,
+            crate::gameplay::GameplayOptions::default(),
+        )
+        .ok()?;
+        Some((bytes, collision, scene, db, gameplay))
+    }
+
+    #[test]
+    fn real_map_canals_06_global_newgame_template_spawns_playable_airboat() {
+        let Some(root) = hl2_root() else {
+            eprintln!("HL2_DIR unset: skipping template airboat canals_06 probe");
+            return;
+        };
+        let Some((_bytes, collision, scene, db, mut gameplay)) =
+            load_gameplay_fixture(&root, "d1_canals_06")
+        else {
+            eprintln!("d1_canals_06 unavailable: skipping template airboat canals_06 probe");
+            return;
+        };
+        assert!(
+            gameplay.entities().is_template_source(
+                gameplay
+                    .entities()
+                    .find_by_name("global_newgame_spawner_airboat")[0]
+            ),
+            "airboat source should be a latent template entity"
+        );
+        let spawned = gameplay.spawned_template_entities().to_vec();
+        let airboat_clone = spawned
+            .iter()
+            .copied()
+            .find(|id| {
+                gameplay
+                    .entities()
+                    .entity(*id)
+                    .is_some_and(|e| e.classname == "prop_vehicle_airboat")
+            })
+            .expect("global_newgame_template OnNewGame spawned airboat clone");
+        let clone_entity = gameplay.entities().entity(airboat_clone).expect("clone");
+        assert_eq!(clone_entity.targetname, "global_newgame_spawner_airboat");
+        assert!(!gameplay.entities().is_template_source(airboat_clone));
+        // Template-spawned pickups enter the interactable world.
+        let pistol_clone = spawned
+            .iter()
+            .copied()
+            .find(|id| {
+                gameplay
+                    .entities()
+                    .entity(*id)
+                    .is_some_and(|e| e.classname == "weapon_pistol")
+            })
+            .expect("weapon_pistol clone spawned");
+        assert!(
+            gameplay
+                .interact()
+                .expect("interact runtime")
+                .world()
+                .pickups
+                .iter()
+                .any(|pickup| pickup.entity == Some(pistol_clone)),
+            "template-spawned pickup registered"
+        );
+        // StoryEvent::TemplateSpawn reflects the spawn request.
+        let events = gameplay.drain_story_events();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            engine_story::StoryEvent::TemplateSpawn { templates, .. }
+                if templates.iter().any(|t| t == "global_newgame_spawner_airboat")
+        )));
+
+        let (mut runtime, _models) = VehicleRuntime::new_with_collision(
+            gameplay.entities(),
+            Some(&db),
+            &scene,
+            Some(&collision),
+        );
+        assert_eq!(runtime.len(), 1, "only the spawned airboat exists");
+        let airboat_index = runtime
+            .vehicles()
+            .iter()
+            .position(|v| v.kind == VehicleKind::Airboat)
+            .expect("spawned airboat in vehicle runtime");
+        assert_eq!(
+            runtime.vehicles()[airboat_index].entity,
+            Some(airboat_clone)
+        );
+        assert!(runtime.real_model_count() >= 1);
+        let spawn = runtime.vehicles()[airboat_index].position;
+        let trace = collision.trace_hull(runtime.vehicles()[airboat_index].hull(), spawn, spawn);
+        assert!(
+            !trace.startsolid,
+            "template airboat spawn is clear of brush geometry (relocated from embedded source): {spawn:?}"
+        );
+        eprintln!("canals_06 template airboat spawn={spawn:?}");
+        let mut player = PlayerController::new(spawn);
+        for _ in 0..240 {
+            runtime.step_fixed(
+                1.0 / 120.0,
+                VehicleInput::default(),
+                &collision,
+                &mut player,
+            );
+        }
+        let settled = runtime.vehicles()[airboat_index].position;
+        let boat = &runtime.vehicles()[airboat_index];
+        eprintln!(
+            "canals_06 template airboat settled={settled:?} in_water={} depth={:.1}",
+            boat.in_water, boat.water_depth
+        );
+        assert!(
+            boat.in_water,
+            "template airboat appears in playable water: {settled:?}"
+        );
+        let mut player = PlayerController::new(settled + Vec3::new(20.0, 20.0, 8.0));
+        let point = VehicleRuntime::player_point(&player);
+        assert!(runtime.enter_nearest(point, &mut player, &collision));
+        for _ in 0..180 {
+            runtime.step_fixed(
+                1.0 / 120.0,
+                VehicleInput {
+                    throttle: 1.0,
+                    ..Default::default()
+                },
+                &collision,
+                &mut player,
+            );
+        }
+        let driven = runtime.vehicles()[airboat_index].position;
+        assert!(
+            (driven - settled).length() > 20.0,
+            "template-spawned airboat drives on canals_06: {settled:?} -> {driven:?}"
+        );
+    }
+
+    #[test]
+    fn real_map_canals_07_env_entity_maker_relocation_and_canals_05_fallback_sync() {
+        let Some(root) = hl2_root() else {
+            eprintln!("HL2_DIR unset: skipping template airboat env_entity_maker probe");
+            return;
+        };
+        // canals_07: global_newgame_entmaker ForceSpawn on OnNewGame relocates
+        // the global_newgame_template group to the maker origin.
+        if let Some((_bytes, collision, scene, db, gameplay)) =
+            load_gameplay_fixture(&root, "d1_canals_07")
+        {
+            let entities = gameplay.entities();
+            let tmpl = entities.find_by_name("global_newgame_template")[0];
+            let maker = entities.find_by_name("global_newgame_entmaker")[0];
+            let template_origin = entities.entity(tmpl).unwrap().world_origin;
+            let maker_origin = entities.entity(maker).unwrap().world_origin;
+            let clone_id = gameplay
+                .spawned_template_entities()
+                .iter()
+                .copied()
+                .find(|id| {
+                    entities
+                        .entity(*id)
+                        .is_some_and(|e| e.classname == "prop_vehicle_airboat")
+                })
+                .expect("env_entity_maker spawned airboat clone");
+            let source_id = entities.template_source_of(clone_id).expect("clone source");
+            let source = entities.entity(source_id).expect("source entity");
+            let clone = entities.entity(clone_id).expect("clone entity");
+            let expected = source.world_origin + (maker_origin - template_origin);
+            assert!(
+                (clone.world_origin - expected).length() < 0.05,
+                "clone relocated to maker anchor: got {:?}, expected {:?}",
+                clone.world_origin,
+                expected
+            );
+            let (runtime, _models) =
+                VehicleRuntime::new_with_collision(entities, Some(&db), &scene, Some(&collision));
+            assert_eq!(runtime.len(), 1);
+            assert_eq!(runtime.vehicles()[0].entity, Some(clone_id));
+            assert!((runtime.vehicles()[0].position - expected).length() < 0.1);
+        } else {
+            eprintln!("d1_canals_07 unavailable: skipping env_entity_maker relocation probe");
+        }
+
+        // canals_05: template_airboat is spawned by a trigger ForceSpawn
+        // output; before that a fallback source vehicle stands in, and the
+        // runtime replaces it with the clone without duplicating.
+        if let Some((_bytes, collision, scene, db, mut gameplay)) =
+            load_gameplay_fixture(&root, "d1_canals_05")
+        {
+            let source_id = gameplay
+                .entities()
+                .entities()
+                .iter()
+                .find(|e| e.classname == "prop_vehicle_airboat")
+                .map(|e| e.id)
+                .expect("canals_05 airboat template source");
+            assert!(gameplay.entities().is_template_source(source_id));
+            let cloned_already = gameplay.spawned_template_entities().iter().any(|id| {
+                gameplay
+                    .entities()
+                    .entity(*id)
+                    .is_some_and(|e| e.classname == "prop_vehicle_airboat")
+            });
+            if !cloned_already {
+                assert!(!gameplay.entities().template_source_has_spawned(source_id));
+                let (mut runtime, _models) = VehicleRuntime::new_with_collision(
+                    gameplay.entities(),
+                    Some(&db),
+                    &scene,
+                    Some(&collision),
+                );
+                assert_eq!(runtime.len(), 1);
+                assert_eq!(runtime.vehicles()[0].entity, Some(source_id));
+                let tmpl = gameplay.entities().find_by_name("template_airboat")[0];
+                gameplay.entities_mut().accept_input(
+                    tmpl,
+                    "ForceSpawn",
+                    "",
+                    PLAYER_ENTITY,
+                    PLAYER_ENTITY,
+                );
+                let view = crate::gameplay::PlayerView {
+                    position: Vec3::new(7097.48, 1586.24, -446.047),
+                    velocity: Vec3::ZERO,
+                    eye: Vec3::new(7097.48, 1586.24, -382.047),
+                    hull: crate::FEET_HULL_STANDING,
+                };
+                gameplay.step(1.0 / 120.0, view, &collision);
+                let boat_clone = gameplay
+                    .spawned_template_entities()
+                    .iter()
+                    .copied()
+                    .find(|id| {
+                        gameplay
+                            .entities()
+                            .entity(*id)
+                            .is_some_and(|e| e.classname == "prop_vehicle_airboat")
+                    })
+                    .expect("point_template ForceSpawn spawned airboat clone");
+                assert!(runtime.sync_spawned_from_entities(gameplay.entities(), Some(&collision)));
+                assert_eq!(runtime.len(), 1);
+                assert_eq!(runtime.vehicles()[0].entity, Some(boat_clone));
+                // The generated mutant template spawns NPCs and registers them.
+                let manhack_tmpl = gameplay.entities().find_by_name("template_manhacks_spiral")[0];
+                gameplay.entities_mut().accept_input(
+                    manhack_tmpl,
+                    "ForceSpawn",
+                    "",
+                    PLAYER_ENTITY,
+                    PLAYER_ENTITY,
+                );
+                gameplay.step(1.0 / 120.0, view, &collision);
+                let manhack_clone = gameplay
+                    .spawned_template_entities()
+                    .iter()
+                    .copied()
+                    .find(|id| {
+                        gameplay
+                            .entities()
+                            .entity(*id)
+                            .is_some_and(|e| e.classname == "npc_manhack")
+                    })
+                    .expect("template manhack spawned");
+                assert!(
+                    gameplay.npc_world().npc(manhack_clone).is_some(),
+                    "spawned template NPC registered in NpcWorld"
+                );
+            }
+        } else {
+            eprintln!("d1_canals_05 unavailable: skipping template fallback probe");
+        }
     }
 }

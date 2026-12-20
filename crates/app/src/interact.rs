@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use engine_assets::AssetDb;
 use engine_combat::{CombatTargets, DamageEvent, DamageResult, TargetHit, TargetId};
 use engine_core::ids::EntityId;
-use engine_entities::{EntitySystem, PLAYER_ENTITY};
+use engine_entities::{Entity, EntitySystem, PLAYER_ENTITY};
 use engine_interact::{DEBRIS_MODEL, InteractEvent, InteractWorld, StationKind};
 use engine_render::{DynamicModel, DynamicModelInstance, DynamicModelMesh};
 use glam::Vec3;
@@ -135,6 +135,15 @@ impl InteractRuntime {
 
     pub fn resolve_pickup(&mut self, pickup_id: u32, accepted: bool) {
         self.world.resolve_pickup(pickup_id, accepted);
+    }
+
+    /// Register a runtime-spawned entity (template clone) into the
+    /// interactable world using the model bounds preloaded at map load.
+    /// Returns true when its class is an interactable this runtime handles.
+    pub fn register_entity(&mut self, entity: &Entity) -> bool {
+        let bounds = self.world.bounds.clone();
+        self.world
+            .spawn_entity(entity, &|model| bounds.get(model).copied())
     }
 
     /// Push/toss the nearest prop in front of `eye` along `forward`.
@@ -1722,5 +1731,60 @@ mod tests {
                 .any(|i| { frame.models[i.model as usize].key == shell_key }),
             "persistent broken crate shell is rendered after break"
         );
+    }
+
+    #[test]
+    fn app_story_events_sync_template_spawned_airboat_into_vehicle_runtime() {
+        let Some(root) = std::env::var_os("HL2_DIR").map(std::path::PathBuf::from) else {
+            eprintln!("HL2_DIR unset: skipping app template vehicle sync test");
+            return;
+        };
+        if !root
+            .join("hl2")
+            .join("maps")
+            .join("d1_canals_05.bsp")
+            .is_file()
+        {
+            eprintln!("d1_canals_05 unavailable: skipping app template vehicle sync test");
+            return;
+        }
+        let mut app = make_test_app("d1_canals_05", Some(root.as_path()));
+        let tmpl = app
+            .gameplay
+            .as_ref()
+            .expect("gameplay")
+            .entities()
+            .find_by_name("template_airboat")[0];
+        let gameplay = app.gameplay.as_mut().expect("gameplay");
+        // Before ForceSpawn, the latent source fallback is visible as one boat.
+        assert_eq!(app.vehicles.len(), 1);
+        gameplay.entities_mut().accept_input(
+            tmpl,
+            "ForceSpawn",
+            "",
+            engine_entities::PLAYER_ENTITY,
+            engine_entities::PLAYER_ENTITY,
+        );
+        let view = gameplay::PlayerView {
+            position: app.player.state.position,
+            velocity: Vec3::ZERO,
+            eye: app.player.state.eye_position(),
+            hull: FEET_HULL,
+        };
+        gameplay.step(1.0 / 120.0, view, &app.collision);
+        let clone_id = gameplay
+            .spawned_template_entities()
+            .iter()
+            .copied()
+            .find(|id| {
+                gameplay
+                    .entities()
+                    .entity(*id)
+                    .is_some_and(|e| e.classname == "prop_vehicle_airboat")
+            })
+            .expect("template_airboat ForceSpawn spawned airboat clone");
+        app.process_story_events(0.0);
+        assert_eq!(app.vehicles.len(), 1, "fallback replaced by spawned clone");
+        assert_eq!(app.vehicles.vehicles()[0].entity, Some(clone_id));
     }
 }

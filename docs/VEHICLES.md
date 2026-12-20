@@ -23,13 +23,18 @@ non-jeep model/script (`models/combine_apc.mdl` / `apc_*.txt`, used by
 Combine APCs in shipped maps, or crane models) are skipped; `prop_vehicle_crane`
 and `prop_vehicle_apc` are out of scope.
 
-Shipped maps use `prop_vehicle_airboat` named
-`global_newgame_spawner_airboat`; the entity is spawned at its authored map
-origin. Maps where that fixture sits inside water (for example
-`d1_canals_07`) float and drive normally. On maps where the authored fixture
-is inside a sealed spawner/template room or outside the water mesh (for
-example `d1_canals_06`), the vehicle remains at that authored origin; map
-logic that would relocate/re-spawn the airboat is not implemented yet.
+Shipped canal maps use `prop_vehicle_airboat` named
+`global_newgame_spawner_airboat` inside a `point_template`; canal maps that
+continue the airboat route also carry a `logic_auto` `OnNewGame` output to
+`global_newgame_entmaker` (`env_entity_maker`), which spawns and relocates
+the template group to the maker pose. The app applies those template spawn
+requests to the entity world, registers the spawned airboat with the vehicle
+runtime, and replaces the latent source-entity fallback without duplicating
+it. `d1_canals_05` keeps the fallback active until its trigger fires
+`template_airboat,ForceSpawn`. Toxic-slime surfaces are included in the
+airboat water field, and a template-spawned airboat whose hull is embedded
+in brush geometry is relocated to the nearest clear water surface. See
+`docs/TEMPLATES.md` for the full template lifecycle and limitations.
 
 ## Controls
 
@@ -125,10 +130,14 @@ reimplementation; see the tuning table in `VehicleConfig::for_kind`.
   state errors and locked/destroyed seats.
 - `crates/app/src/vehicle.rs` tests: synthetic placeholder-model spawn,
   prompt/enter/drive/exit with player sync and collision-free exit, boxed-in
-  exit fallback; HL2_DIR-gated probes on `d2_coast_01` (real `buggy.mdl`
-  model, enter, drive, exit, load_map dynamic-frame instance) and
-  `d1_canals_07` (real `airboat.mdl`, water field from scene water chunks,
-  float, enter, drive, exit).
+  exit fallback, synthetic template airboat relocation/fallback replacement;
+  HL2_DIR-gated probes on `d2_coast_01` (real `buggy.mdl` model, enter,
+  drive, exit, load_map dynamic-frame instance), `d1_canals_07` (real
+  `airboat.mdl`, water field from scene water chunks, float, enter, drive,
+  exit, `env_entity_maker` relocation), `d1_canals_06` (global newgame
+  template airboat spawn in playable water/float/drive) and `d1_canals_05`
+  (trigger-triggered `point_template` ForceSpawn fallback replacement plus
+  template NPC registration).
 
 ## Limitations
 
@@ -143,9 +152,10 @@ reimplementation; see the tuning table in `VehicleConfig::for_kind`.
   fired by entering/driving.
 - No water-exit restrictions, drowning/underwater handling for the player,
   engine loop audio, gear shifts, damage smoke/fire or explosion effects.
-- Some canal maps author the airboat spawner fixture inside a sealed template
-  room/out of water; without map-template relocation logic such vehicles stay
-  at their authored origin and may not be reachable or floating.
+- Map template spawning/relocation is textual/entity-based (see
+  `docs/TEMPLATES.md`); `env_entity_maker` post-spawn direction/speed
+  variance keys are not applied, and only airboat spawns get the
+  embedded-hull nearest-water relocation fallback.
 - Driving uses a third-person chase camera; first-person vehicle viewmodels
   and per-vehicle HUD art are not implemented (HUD shows speed label, health
   stays the player's combat HUD, boost/health appear in F2/F4 logs).

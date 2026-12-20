@@ -1080,3 +1080,96 @@ fn credits_map_sets_credits_state() {
             .any(|e| matches!(e, StoryEvent::CameraOverride { active: true, .. }))
     );
 }
+
+#[test]
+fn template_spawn_requests_capture_maker_relocation_targets_and_register_clones() {
+    let text = r#"
+    { "classname" "point_template" "targetname" "tmpl" "origin" "10 20 30" "angles" "0 0 0"
+      "template01" "prop_a" "template02" "seq_a"
+      "OnEntitySpawned" "relay_spawn,Trigger,,0,-1" }
+    { "classname" "prop_physics" "targetname" "prop_a" "origin" "15 20 30"
+      "model" "models/test.mdl" }
+    { "classname" "scripted_sequence" "targetname" "seq_a" "origin" "20 20 30"
+      "target" "prop_a" }
+    { "classname" "logic_relay" "targetname" "relay_spawn" }
+    { "classname" "env_entity_maker" "targetname" "maker" "origin" "50 60 70"
+      "EntityTemplate" "tmpl" "angles" "0 10 0"
+      "OnEntitySpawned" "relay_spawn,Trigger,,0,-1" }
+    { "classname" "info_target" "targetname" "spawn_at" "origin" "100 200 300"
+      "angles" "0 45 0" }
+    "#;
+    let mut h = Harness::new(text, "background01");
+    let _ = h.story_events();
+    let initial_seq = h.story.class_count("scripted_sequence");
+
+    // Direct point_template ForceSpawn keeps the template's own pose as the
+    // relocation anchor.
+    let _ = h.input("tmpl", "ForceSpawn", "");
+    let requests = h.story.take_template_spawn_requests();
+    assert_eq!(requests.len(), 1);
+    let req = &requests[0];
+    assert_eq!(req.caller, h.id("tmpl"));
+    assert_eq!(req.template_entity, Some(h.id("tmpl")));
+    assert!(!req.by_maker);
+    assert_eq!(req.origin, Vec3::new(10.0, 20.0, 30.0));
+    assert_eq!(h.story.pending_template_spawn_requests(), 0);
+
+    // env_entity_maker ForceSpawn relocates to the maker pose; the template
+    // OnEntitySpawned output now fires through the story output pipeline too.
+    let events = h.input("maker", "ForceSpawn", "");
+    assert!(
+        output_fired(&events, "relay_spawn", "Trigger"),
+        "{events:?}"
+    );
+    let requests = h.story.take_template_spawn_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].by_maker);
+    assert_eq!(requests[0].origin, Vec3::new(50.0, 60.0, 70.0));
+    assert!((requests[0].angles[1] - 10.0).abs() < 1e-4);
+
+    // ForceSpawnAtEntity uses the target entity's origin/angles.
+    let _ = h.input("maker", "ForceSpawnAtEntity", "spawn_at");
+    let requests = h.story.take_template_spawn_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].origin, Vec3::new(100.0, 200.0, 300.0));
+    assert!((requests[0].angles[1] - 45.0).abs() < 1e-4);
+
+    // ForceSpawnAtPosition parses x y z with optional pitch yaw roll.
+    let _ = h.input("maker", "ForceSpawnAtPosition", "400 500 600 0 90 0");
+    let requests = h.story.take_template_spawn_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].origin, Vec3::new(400.0, 500.0, 600.0));
+    assert_eq!(requests[0].angles, [0.0, 90.0, 0.0]);
+
+    // Applying a request clones entities into the entity world; the story
+    // runtime registers story-class clones (e.g. scripted_sequence).
+    let tmpl = h.id("tmpl");
+    let cloned =
+        h.entities
+            .spawn_template_from(tmpl, Vec3::new(400.0, 500.0, 600.0), [0.0, 90.0, 0.0]);
+    assert_eq!(cloned.len(), 2);
+    for id in &cloned {
+        assert!(!h.entities.is_template_source(*id));
+        if let Some(entity) = h.entities.entity(*id).cloned() {
+            h.story.register_entity(&entity);
+        }
+    }
+    assert_eq!(h.story.class_count("scripted_sequence"), initial_seq + 1);
+    let prop_clone = cloned
+        .iter()
+        .copied()
+        .find(|id| {
+            h.entities
+                .entity(*id)
+                .is_some_and(|e| e.targetname == "prop_a")
+        })
+        .expect("prop clone");
+    let ent = h.entities.entity(prop_clone).expect("clone");
+    // Template origin (10,20,30) maps to (400,500,600); prop authored at
+    // (15,20,30) lands 5 units along +X.
+    assert!((ent.world_origin - Vec3::new(405.0, 500.0, 600.0)).length() < 1e-3);
+    assert!(
+        h.entities.template_source_has_spawned(h.id("prop_a")),
+        "spawn recorded"
+    );
+}
