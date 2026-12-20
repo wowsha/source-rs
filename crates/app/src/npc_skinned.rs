@@ -793,6 +793,24 @@ struct NpcSkinState {
     weapon_model: Option<usize>,
 }
 
+/// Per-actor skinned idle state for map `cycler_actor` entities (e.g. the
+/// d1_trainstation_01 G-Man). They are rendered through the world skinned
+/// pass from their entity transform and are not culled by prop/PVS logic.
+struct MapActorSkinState {
+    model_index: usize,
+    skin: u32,
+    bodygroups: Vec<u8>,
+    anim: AnimInstance,
+}
+
+/// World pose sampled for a `cycler_actor` each frame.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MapActorPose {
+    pub id: EntityId,
+    pub position: Vec3,
+    pub yaw: f32,
+}
+
 fn apply_activity_sequence(
     state: &mut NpcSkinState,
     model: &StudioModel,
@@ -1341,6 +1359,7 @@ pub struct NpcSkinnedRuntime {
     /// Per-model ragdoll bone mapping (`None` when the model cannot map).
     ragdoll_mappings: Vec<Option<RagdollBoneMapping>>,
     states: HashMap<EntityId, NpcSkinState>,
+    cycler_states: HashMap<EntityId, MapActorSkinState>,
     /// Per-entity rigid bindings for active ragdolls (cleaned up when the
     /// physics ragdoll record is removed).
     ragdoll_rigs: HashMap<EntityId, RagdollSkinRig>,
@@ -1367,6 +1386,79 @@ impl NpcSkinnedRuntime {
 
     pub fn has_skinned_state(&self, id: EntityId) -> bool {
         self.states.contains_key(&id)
+    }
+
+    /// Number of map `cycler_actor` entities with a skinned idle state.
+    pub fn cycler_actor_count(&self) -> usize {
+        self.cycler_states.len()
+    }
+
+    #[allow(dead_code)] // test/introspection hook
+    pub fn has_cycler_actor(&self, id: EntityId) -> bool {
+        self.cycler_states.contains_key(&id)
+    }
+
+    /// Register a map `cycler_actor` (model must already be cached through
+    /// [`Self::ensure_model_from_db`]) and start its looping idle pose.
+    pub fn register_cycler_actor(
+        &mut self,
+        id: EntityId,
+        model_path: &str,
+        skin: u32,
+        bodygroups: Vec<u8>,
+    ) -> bool {
+        if self.cycler_states.contains_key(&id) {
+            return true;
+        }
+        let key = npc_model_cache_key(model_path);
+        let Some(Some(model_index)) = self.model_indices.get(&key).copied() else {
+            return false;
+        };
+        let Some(studio) = self
+            .studio_models
+            .get(model_index)
+            .and_then(Option::as_ref)
+            .cloned()
+        else {
+            return false;
+        };
+        let mut anim = AnimInstance::new(Arc::clone(&studio));
+        let selected = select_sequence(
+            studio.as_ref(),
+            NpcClass::Citizen,
+            NpcActivity::Idle,
+            NpcState::Idle,
+        )
+        .or_else(|| fallback_sequence(studio.as_ref()));
+        if let Some(seq) = selected {
+            let looping = studio
+                .sequences()
+                .get(seq)
+                .is_some_and(|desc| desc.is_looping());
+            anim.crossfade_to_looping(seq, looping, 0.0);
+        }
+        self.cycler_states.insert(
+            id,
+            MapActorSkinState {
+                model_index,
+                skin,
+                bodygroups,
+                anim,
+            },
+        );
+        true
+    }
+
+    /// Advance all map `cycler_actor` idle animations.
+    pub fn step_cycler_actors(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let dt = dt.min(0.05);
+        for state in self.cycler_states.values_mut() {
+            state.anim.advance(dt);
+            let _ = state.anim.take_events();
+        }
     }
 
     /// Load/cache an NPC model path from the content database. Returns
@@ -1866,12 +1958,47 @@ impl NpcSkinnedRuntime {
     /// Build world-pass skinned draws for all NPCs with cached models, in
     /// deterministic NPC order. Bone matrices and bodygroup slices borrow
     /// from this runtime's stable state storage.
+    #[allow(dead_code)] // preserved standalone helper (tests/introspection)
     pub fn build_draws<'a>(
         &'a self,
         npcs: &[Npc],
         ragdolled: &HashSet<EntityId>,
     ) -> Vec<SkinnedDraw<'a>> {
-        let mut draws = Vec::with_capacity(npcs.len() * 2);
+        self.build_draws_with_actors(npcs, ragdolled, &[])
+    }
+
+    /// Build world-pass skinned draws for NPCs plus map `cycler_actor`
+    /// entities (G-Man etc.), in deterministic order.
+    pub fn build_draws_with_actors<'a>(
+        &'a self,
+        npcs: &[Npc],
+        ragdolled: &HashSet<EntityId>,
+        actors: &[MapActorPose],
+    ) -> Vec<SkinnedDraw<'a>> {
+        let mut draws = Vec::with_capacity(npcs.len() * 2 + actors.len());
+        for actor in actors {
+            let Some(state) = self.cycler_states.get(&actor.id) else {
+                continue;
+            };
+            let Some(gpu) = self.models.get(state.model_index) else {
+                continue;
+            };
+            if gpu.meshes.is_empty() {
+                continue;
+            }
+            draws.push(SkinnedDraw {
+                model: state.model_index,
+                skin: state.skin,
+                bodygroups: state.bodygroups.as_slice(),
+                bone_matrices: state.anim.skinning_matrices(),
+                model_matrix: npc_model_matrix(actor.position, actor.yaw),
+                clip_from_model: None,
+                pass: SkinnedPass::World,
+                tint: NPC_WORLD_TINT,
+                sun_scale: NPC_WORLD_SUN_SCALE,
+                fog: true,
+            });
+        }
         for npc in npcs {
             let Some(state) = self.states.get(&npc.id) else {
                 continue;

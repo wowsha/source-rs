@@ -691,6 +691,16 @@ impl CombatState {
         state
     }
 
+    /// HL2 Chapter 1 (Point Insertion) campaign-start state: no weapons, no
+    /// reserve ammo, no HEV suit/auxiliary power and no armor, while keeping
+    /// full internal health/alive bookkeeping so pickups and scripts work.
+    /// Pickups (`weapon_*`, `item_suit`) grant gear later.
+    pub fn campaign_start(catalog: WeaponCatalog) -> Self {
+        let state = Self::new(catalog);
+        debug_assert!(!state.has_suit());
+        state
+    }
+
     pub fn with_loadout_seed(catalog: WeaponCatalog, seed: u64) -> Self {
         let mut state = Self::with_seed(catalog, seed);
         state.give_all();

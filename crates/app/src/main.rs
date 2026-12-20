@@ -5671,26 +5671,13 @@ impl ApplicationHandler for App {
                 };
                 self.viewmodel
                     .update_with_motion(viewmodel_dt, &combat_snapshot, &motion);
-                self.ui.hud.health = combat_snapshot.health.max(0.0).round() as i32;
-                self.ui.hud.armor = combat_snapshot.armor.max(0.0).round() as i32;
-                self.ui.hud.has_suit = combat_snapshot.has_suit;
-                self.ui.hud.aux_power = combat_snapshot.aux_power;
-                self.ui.hud.flashlight_on = combat_snapshot.flashlight_on;
-                self.ui.hud.sprinting = combat_snapshot.sprinting;
-                self.ui.hud.underwater = combat_snapshot.underwater;
-                self.ui.hud.ammo = combat_snapshot.clip.max(0);
-                self.ui.hud.ammo_reserve = if combat_snapshot.clip >= 0 {
-                    Some(i32::try_from(combat_snapshot.reserve).unwrap_or(i32::MAX))
-                } else {
-                    None
-                };
-                self.ui.hud.weapon = combat_snapshot.weapon_name.clone();
-                self.ui.hud.crosshair = combat_snapshot.alive;
+                self.sync_combat_hud_fields();
                 if let Some(gameplay) = self.gameplay.as_ref()
                     && gameplay.gravity_gun_active()
                 {
                     self.ui.hud.weapon = "GRAVITY GUN".to_string();
                     self.ui.hud.ammo = 0;
+                    self.ui.hud.crosshair = combat_snapshot.alive;
                     let snap = gameplay.gravity_gun_snapshot();
                     self.ui.hud.ammo_reserve = snap.map(|s| {
                         if matches!(s.state, engine_physics::GravityGunState::Holding { .. }) {
@@ -5983,7 +5970,13 @@ fn run_windowed(
         content.as_deref(),
         !args.no_viewmodel,
     );
-    let mut combat = combat::AppCombat::new(weapon_catalog, args.give_all, args.god);
+    let mut combat = if campaign_start == Some(0) {
+        // `--campaign` / `--chapter 1` starts in Point Insertion with HL2's
+        // campaign-start loadout (no weapons, no HEV suit/health HUD).
+        combat::AppCombat::campaign_start(weapon_catalog, args.god)
+    } else {
+        combat::AppCombat::new(weapon_catalog, args.give_all, args.god)
+    };
     combat.set_spawn(player.state.position, player.pitch, player.yaw);
     eprintln!(
         "camera mode: {} (F3 toggles walk/fly); controls: WASD move, Space jump/up, Ctrl crouch/down, Shift sprint (HEV suit + aux), Alt walk (walk mode), F flashlight (HEV suit), mouse look, F1 grab, Esc pause menu, ` / F10 console; combat (walk, grab): LMB fire, RMB alt-fire, R reload, 1-4 weapons, Q last weapon, wheel cycle, E hold use (chargers/ammo crates), G push prop, F2 status, F4 entity/NPC/interactable dump; god={}",
