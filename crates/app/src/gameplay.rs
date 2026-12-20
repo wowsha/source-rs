@@ -24,12 +24,14 @@ use engine_entities::{
     TickContext,
 };
 use engine_interact::{InteractEvent, Vitals};
+use engine_render::skinned::SkinnedFrame;
 use engine_render::{DynamicModel, DynamicModelFrame, DynamicModelInstance, DynamicModelMesh};
 use engine_story::{StoryEvent, StoryNpc, StoryPlayer, StoryRuntime, StoryTickContext};
 use engine_world::CollisionWorld;
 use glam::{Mat4, Vec3};
 
 use crate::interact;
+use crate::npc_skinned::{NpcSkinnedRuntime, parse_bodygroup_selection};
 use crate::physics::{self, PhysicsRuntime, PropAwareCollision};
 
 /// Maximum console `[gameplay] io: ...` lines emitted before suppressing them.
@@ -417,6 +419,12 @@ pub struct Gameplay {
     animators: Vec<NpcAnimator>,
     ragdolled: HashSet<EntityId>,
     npc_equipment: HashMap<EntityId, String>,
+    /// Per-NPC skinned studio-model cache + animation instances (GPU world pass).
+    npc_skinned: NpcSkinnedRuntime,
+    /// Map entity `skin` key per NPC id (default 0).
+    npc_skins: HashMap<EntityId, u32>,
+    /// Map entity `body` bodygroup selection per NPC id (default empty).
+    npc_bodygroups: HashMap<EntityId, Vec<u8>>,
     cube_model_index: u32,
     physgun_viewmodel_index: Option<u32>,
     /// Externally owned dynamic instances (e.g. vehicles app bridge) drawn
@@ -480,6 +488,8 @@ impl Gameplay {
         // Spawn supported NPC entities from the map entity list.
         let mut class_counts: HashMap<NpcClass, usize> = HashMap::new();
         let mut npc_equipment: HashMap<EntityId, String> = HashMap::new();
+        let mut npc_skins: HashMap<EntityId, u32> = HashMap::new();
+        let mut npc_bodygroups: HashMap<EntityId, Vec<u8>> = HashMap::new();
         for entity in entities.entities() {
             let Some(class) = NpcClass::from_classname(&entity.classname) else {
                 continue;
@@ -493,6 +503,15 @@ impl Gameplay {
                 .filter(|e| !e.trim().is_empty() && e.trim() != "0")
             {
                 npc_equipment.insert(entity.id, equipment.trim().to_ascii_lowercase());
+            }
+            if let Some(skin) = entity.key_i64("skin") {
+                npc_skins.insert(entity.id, skin.clamp(0, u32::MAX as i64) as u32);
+            }
+            if let Some(body) = entity.key_str("body") {
+                let parsed = parse_bodygroup_selection(body);
+                if !parsed.is_empty() {
+                    npc_bodygroups.insert(entity.id, parsed);
+                }
             }
             if npc_world
                 .spawn_from_classname(
@@ -586,6 +605,26 @@ impl Gameplay {
             eprintln!(
                 "[gameplay] npc models: {} real MDL model(s) loaded, {} placeholder fallback(s) for {} NPC(s)",
                 loaded_real_models, placeholder_models_used, npc_count
+            );
+        }
+
+        // Per-NPC skinned studio models: load each distinct NPC model path
+        // once and create an animation instance per NPC. Without content (or
+        // for models whose skinned load fails) NPCs stay on the existing
+        // static dynamic-model + procedural NpcAnimator fallback path.
+        let mut npc_skinned = NpcSkinnedRuntime::new();
+        if let Some(db) = db {
+            for npc in npc_world.npcs() {
+                npc_skinned.ensure_model_from_db(db, &npc.model);
+            }
+        }
+        npc_skinned.sync_npcs(npc_world.npcs(), &npc_skins, &npc_bodygroups);
+        if npc_count > 0 {
+            eprintln!(
+                "[gameplay] npc skinned runtime: {} distinct model(s), {}/{} NPC(s) on GPU skinning path",
+                npc_skinned.loaded_model_count(),
+                npc_skinned.skinned_npc_count(),
+                npc_count
             );
         }
 
@@ -694,6 +733,9 @@ impl Gameplay {
             animators,
             ragdolled: HashSet::new(),
             npc_equipment,
+            npc_skinned,
+            npc_skins,
+            npc_bodygroups,
             cube_model_index,
             physgun_viewmodel_index,
             external_instances: Vec::new(),
@@ -1456,11 +1498,25 @@ impl Gameplay {
             collision: &npc_collision,
         };
         self.npc_world.tick(dt, &input);
-        // Sync the procedural/skinned animation bridge with AI activities.
-        for (npc, animator) in self.npc_world.npcs().iter().zip(self.animators.iter_mut()) {
-            if npc.alive {
-                animator.update(npc.activity, npc.activity_time, dt);
+        // Advance skinned NPC animations deterministically in the fixed step;
+        // the procedural NpcAnimator bridge is only used for fallback NPCs
+        // without a cached skinned model.
+        {
+            let Gameplay {
+                npc_world,
+                animators,
+                npc_skinned,
+                npc_skins,
+                npc_bodygroups,
+                ..
+            } = self;
+            npc_skinned.sync_npcs(npc_world.npcs(), npc_skins, npc_bodygroups);
+            for (npc, animator) in npc_world.npcs().iter().zip(animators.iter_mut()) {
+                if npc.alive && !npc_skinned.has_skinned_state(npc.id) {
+                    animator.update(npc.activity, npc.activity_time, dt);
+                }
             }
+            npc_skinned.step(dt, npc_world.npcs());
         }
         self.pump_events(collision);
         self.step_interact(dt, player, collision);
@@ -2106,6 +2162,9 @@ impl Gameplay {
     }
 
     fn handle_npc_event(&mut self, event: NpcEvent) {
+        if let NpcEvent::Damaged { id, .. } = &event {
+            self.npc_skinned.notify_damaged(*id);
+        }
         match event {
             NpcEvent::Spawned { .. } => {}
             NpcEvent::StateChanged { id, state } => {
@@ -2329,11 +2388,13 @@ impl Gameplay {
     /// Build the dynamic model frame for the current NPCs (real MDL meshes
     /// when loaded, placeholder hull boxes otherwise). NPCs get a procedural
     /// activity pose from [`NpcAnimator`] (bob/lean/lunge/turret squash) as a
-    /// fallback until the skinned `engine-anim` renderer lands; dead NPCs
-    /// with a physics ragdoll are rendered as posed proxy boxes (plus the
-    /// gravity-gun hold beam when holding a prop).
+    /// fallback when no skinned model is available; dead NPCs with a physics
+    /// ragdoll are rendered as posed proxy boxes (plus the gravity-gun hold
+    /// beam when holding a prop). This legacy frame keeps every static NPC
+    /// instance; [`Self::with_render_frames`] skips static NPCs whose skinned
+    /// draw is actually supplied.
     pub fn dynamic_frame(&mut self) -> DynamicModelFrame<'_> {
-        self.build_dynamic_instances(false);
+        self.build_dynamic_instances(false, false);
         DynamicModelFrame {
             models: &self.model_assets,
             instances: &self.model_instances,
@@ -2345,7 +2406,7 @@ impl Gameplay {
     /// instances (physics props, pickups, stations, break debris) from the
     /// shared dynamic-model palette. Used by the viewer and screenshots.
     pub fn dynamic_frame_with_interact(&mut self) -> DynamicModelFrame<'_> {
-        self.build_dynamic_instances(true);
+        self.build_dynamic_instances(true, false);
         DynamicModelFrame {
             models: &self.model_assets,
             instances: &self.model_instances,
@@ -2353,11 +2414,54 @@ impl Gameplay {
         }
     }
 
-    fn build_dynamic_instances(&mut self, include_interact: bool) {
+    /// Build both render frames for the live map: the dynamic-model frame
+    /// (skipping static NPC instances whose skinned equivalent is present in
+    /// the skinned frame) and the world NPC skinned frame. The callback runs
+    /// while both borrows are live so hosts can combine the skinned world
+    /// draws with the viewmodel pass and render a single frame.
+    pub fn with_render_frames<R>(
+        &mut self,
+        include_interact: bool,
+        f: impl FnOnce(&DynamicModelFrame<'_>, &SkinnedFrame<'_>) -> R,
+    ) -> R {
+        self.sync_npc_skinned();
+        self.build_dynamic_instances(include_interact, true);
+        let fade = self.intro_fade();
+        let draws = self
+            .npc_skinned
+            .build_draws(self.npc_world.npcs(), &self.ragdolled);
+        let model_frame = DynamicModelFrame {
+            models: &self.model_assets,
+            instances: &self.model_instances,
+            fade,
+        };
+        let skinned_frame = SkinnedFrame {
+            models: self.npc_skinned.models(),
+            draws: &draws,
+        };
+        f(&model_frame, &skinned_frame)
+    }
+
+    fn sync_npc_skinned(&mut self) {
+        let Gameplay {
+            npc_skinned,
+            npc_world,
+            npc_skins,
+            npc_bodygroups,
+            ..
+        } = self;
+        npc_skinned.sync_npcs(npc_world.npcs(), npc_skins, npc_bodygroups);
+    }
+
+    fn build_dynamic_instances(&mut self, include_interact: bool, skip_skinned_npcs: bool) {
         self.model_instances.clear();
         for (index, npc) in self.npc_world.npcs().iter().enumerate() {
             if !npc.alive && self.ragdolled.contains(&npc.id) {
                 // Rendered as a physics ragdoll below instead.
+                continue;
+            }
+            if skip_skinned_npcs && self.npc_skinned.will_draw(npc, &self.ragdolled) {
+                // Drawn through the GPU skinned world pass in this frame.
                 continue;
             }
             let model = self

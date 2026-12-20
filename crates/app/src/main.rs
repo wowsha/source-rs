@@ -53,6 +53,7 @@ mod census;
 mod combat;
 mod gameplay;
 mod interact;
+mod npc_skinned;
 mod physics;
 mod postfx;
 mod prop_detail;
@@ -3761,7 +3762,7 @@ fn run_screenshot(
     // First-person viewmodel: shown in walk-mode screenshots unless
     // `--no-viewmodel` (or `--fly`), using the same sandbox loadout as the
     // windowed game and advancing 0.1s for a deterministic idle pose.
-    let viewmodel = if args.no_viewmodel || mode != CameraMode::Walk {
+    let mut viewmodel = if args.no_viewmodel || mode != CameraMode::Walk {
         viewmodel::ViewmodelController::disabled()
     } else {
         let mut controller =
@@ -3805,10 +3806,6 @@ fn run_screenshot(
         loaded.vehicles.append_instances(&mut vehicle_instances);
         gameplay.set_external_instances(vehicle_instances);
     }
-    let model_frame = loaded
-        .gameplay
-        .as_mut()
-        .map(|gameplay| gameplay.dynamic_frame_with_interact());
     let campaign_card = campaign_screenshot_card(args, &loaded.path);
     let ui_draw = campaign_card.as_ref().map(|card| {
         let mut draw = engine_ui::DrawList::new();
@@ -3816,35 +3813,39 @@ fn run_screenshot(
         draw
     });
     let empty_models = engine_render::DynamicModelFrame::default();
-    let models_ref = model_frame.as_ref().unwrap_or(&empty_models);
-    let rgba = viewmodel
-        .with_skinned(&camera, |skinned_frame| {
+    let empty_skinned = engine_render::skinned::SkinnedFrame::default();
+    let render_result = if let Some(gameplay) = loaded.gameplay.as_mut() {
+        gameplay.with_render_frames(true, |model_frame, world_skinned| {
+            viewmodel.with_combined_world_skinned(&camera, world_skinned, |skinned_frame| {
+                renderer.render_rgba_with_scene_models_culled_ui(
+                    &scene,
+                    &camera,
+                    args.width,
+                    args.height,
+                    &particle_frame,
+                    model_frame,
+                    skinned_frame,
+                    visible,
+                    ui_draw.as_ref(),
+                )
+            })
+        })
+    } else {
+        viewmodel.with_combined_world_skinned(&camera, &empty_skinned, |skinned_frame| {
             renderer.render_rgba_with_scene_models_culled_ui(
                 &scene,
                 &camera,
                 args.width,
                 args.height,
                 &particle_frame,
-                models_ref,
+                &empty_models,
                 skinned_frame,
                 visible,
                 ui_draw.as_ref(),
             )
         })
-        .unwrap_or_else(|| {
-            renderer.render_rgba_with_scene_models_culled_ui(
-                &scene,
-                &camera,
-                args.width,
-                args.height,
-                &particle_frame,
-                models_ref,
-                &engine_render::skinned::SkinnedFrame::default(),
-                visible,
-                ui_draw.as_ref(),
-            )
-        })
-        .map_err(|e| anyhow::anyhow!("headless render failed: {e}"))?;
+    };
+    let rgba = render_result.map_err(|e| anyhow::anyhow!("headless render failed: {e}"))?;
     let frame_stats = renderer.frame_stats();
     eprintln!(
         "{}",
@@ -5469,42 +5470,50 @@ impl ApplicationHandler for App {
                 if let Some(gameplay) = self.gameplay.as_mut() {
                     gameplay.set_external_instances(vehicle_instances);
                 }
-                let model_frame = self
-                    .gameplay
-                    .as_mut()
-                    .map(|gameplay| gameplay.dynamic_frame_with_interact());
                 let empty_models = engine_render::DynamicModelFrame::default();
-                let models_ref = model_frame.as_ref().unwrap_or(&empty_models);
+                let empty_skinned = engine_render::skinned::SkinnedFrame::default();
                 let visible = cull_enabled.then_some(self.visible_mask.as_slice());
                 let scene = &self.scene;
-                let viewmodel = &self.viewmodel;
-                let Some(renderer) = &mut self.renderer else {
+                let viewmodel = &mut self.viewmodel;
+                let Some(renderer) = self.renderer.as_mut() else {
                     return;
                 };
                 renderer.set_frame_dt(dt);
-                let render_result = viewmodel
-                    .with_skinned(&camera, |skinned_frame| {
-                        renderer.render_with_scene_ui_culled_models(
-                            scene,
+                let render_result = if let Some(gameplay) = self.gameplay.as_mut() {
+                    gameplay.with_render_frames(true, |model_frame, world_skinned| {
+                        viewmodel.with_combined_world_skinned(
                             &camera,
-                            &particle_frame,
-                            models_ref,
-                            skinned_frame,
-                            Some(&ui_draw),
-                            visible,
+                            world_skinned,
+                            |skinned_frame| {
+                                renderer.render_with_scene_ui_culled_models(
+                                    scene,
+                                    &camera,
+                                    &particle_frame,
+                                    model_frame,
+                                    skinned_frame,
+                                    Some(&ui_draw),
+                                    visible,
+                                )
+                            },
                         )
                     })
-                    .unwrap_or_else(|| {
-                        renderer.render_with_scene_ui_culled_models(
-                            scene,
-                            &camera,
-                            &particle_frame,
-                            models_ref,
-                            &engine_render::skinned::SkinnedFrame::default(),
-                            Some(&ui_draw),
-                            visible,
-                        )
-                    });
+                } else {
+                    viewmodel.with_combined_world_skinned(
+                        &camera,
+                        &empty_skinned,
+                        |skinned_frame| {
+                            renderer.render_with_scene_ui_culled_models(
+                                scene,
+                                &camera,
+                                &particle_frame,
+                                &empty_models,
+                                skinned_frame,
+                                Some(&ui_draw),
+                                visible,
+                            )
+                        },
+                    )
+                };
                 let draws_stats = renderer.frame_stats();
                 let rendered_at = Instant::now();
                 match render_result {
@@ -9854,20 +9863,41 @@ mod tests {
             zfar: 30000.0,
         };
         let particle_frame = engine_render::particles::ParticleFrame::default();
-        let model_frame = gameplay.dynamic_frame_with_interact();
-        let instances = model_frame.instances.len();
-        let rgba = renderer
-            .render_rgba_with_particles_and_models_culled_ui(
-                &loaded.scene,
-                &camera,
-                640,
-                360,
-                &particle_frame,
-                &model_frame,
-                None,
-                None,
-            )
-            .expect("headless animated NPC render");
+        let ragdoll_parts = gameplay
+            .physics()
+            .map(|physics| physics.ragdoll_render_parts().len())
+            .unwrap_or(0);
+        assert!(
+            ragdoll_parts > 0,
+            "killed zombie should keep ragdoll proxy parts"
+        );
+        let scene = &loaded.scene;
+        let (instances, rgba, skinned_stats) =
+            gameplay.with_render_frames(true, |model_frame, skinned_frame| {
+                let instances = model_frame.instances.len();
+                assert!(
+                    instances >= ragdoll_parts,
+                    "dynamic pass should include ragdoll proxy parts"
+                );
+                let rgba = renderer
+                    .render_rgba_with_scene_models_culled_ui(
+                        scene,
+                        &camera,
+                        640,
+                        360,
+                        &particle_frame,
+                        model_frame,
+                        skinned_frame,
+                        None,
+                        None,
+                    )
+                    .expect("headless animated NPC render");
+                (instances, rgba, renderer.skinned_stats())
+            });
+        assert!(
+            skinned_stats.draws_world > 0,
+            "live town NPCs must render through the world skinned pass"
+        );
         let first = &rgba[0..4];
         assert!(
             rgba.chunks_exact(4).any(|px| px != first),
@@ -9877,9 +9907,10 @@ mod tests {
         let out = std::env::temp_dir().join("source_rs_physics_npc_town01.ppm");
         std::fs::write(&out, &ppm).expect("write evidence screenshot");
         println!(
-            "town_01 animated NPC/ragdoll screenshot: {} ({} instances, {} ragdolls, npcs alive={})",
+            "town_01 animated NPC/ragdoll screenshot: {} ({} dynamic instances, {} skinned world draws, {} ragdolls, npcs alive={})",
             out.display(),
             instances,
+            skinned_stats.draws_world,
             ragdolls,
             gameplay
                 .npc_world()

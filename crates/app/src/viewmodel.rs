@@ -449,6 +449,17 @@ impl ViewmodelMotionState {
     }
 }
 
+/// Cached combined model array for world NPC draws plus the active
+/// viewmodel model. Rebuilt only when the world model slice or the active
+/// viewmodel model changes, so large CPU mesh data is not cloned per frame.
+#[derive(Default)]
+struct CombinedSkinnedCache {
+    models: Vec<SkinnedModelData>,
+    world_ptrs: Vec<usize>,
+    viewmodel_ptr: Option<usize>,
+    viewmodel_generation: u64,
+}
+
 /// Per-app first-person viewmodel controller. Missing content/models or
 /// `--no-viewmodel` degrade to rendering no viewmodel (log once).
 pub struct ViewmodelController {
@@ -466,6 +477,11 @@ pub struct ViewmodelController {
     was_reloading: bool,
     last_shots: u32,
     motion: ViewmodelMotionState,
+    combined: CombinedSkinnedCache,
+    /// Bumped whenever the active weapon model changes so the combined
+    /// world+viewmodel model cache refreshes even if an allocation reuses an
+    /// address.
+    model_generation: u64,
 }
 
 impl ViewmodelController {
@@ -486,6 +502,8 @@ impl ViewmodelController {
             was_reloading: false,
             last_shots: 0,
             motion: ViewmodelMotionState::default(),
+            combined: CombinedSkinnedCache::default(),
+            model_generation: 0,
         }
     }
 
@@ -524,6 +542,8 @@ impl ViewmodelController {
             was_reloading: false,
             last_shots: 0,
             motion: ViewmodelMotionState::default(),
+            combined: CombinedSkinnedCache::default(),
+            model_generation: 0,
         }
     }
 
@@ -751,6 +771,7 @@ impl ViewmodelController {
                     one_shot: None,
                 })
             });
+            self.model_generation = self.model_generation.wrapping_add(1);
             self.last_shots = snapshot.shots_fired;
             self.was_switching = snapshot.switching;
             self.was_reloading = snapshot.reloading;
@@ -847,6 +868,7 @@ impl ViewmodelController {
 
     /// Invoke `f` with a renderer-ready viewmodel frame when the viewmodel
     /// is visible and loaded. Returns `None` when nothing should be drawn.
+    #[allow(dead_code)] // preserved standalone viewmodel helper (tests/introspection)
     pub fn with_skinned<R>(
         &self,
         camera: &Camera,
@@ -878,6 +900,105 @@ impl ViewmodelController {
             draws: &draws,
         };
         Some(f(&frame))
+    }
+
+    /// Build a combined skinned frame from world NPC draws plus the active
+    /// viewmodel draw and pass it to `f`. Always invokes `f`: when the
+    /// viewmodel is hidden the world frame is passed through unchanged.
+    /// The combined model data array is cached across frames and refreshed
+    /// only when the world model list or active weapon model changes.
+    pub fn with_combined_world_skinned<R>(
+        &mut self,
+        camera: &Camera,
+        world: &SkinnedFrame<'_>,
+        f: impl FnOnce(&SkinnedFrame<'_>) -> R,
+    ) -> R {
+        if !self.is_visible() {
+            return f(world);
+        }
+        let Self {
+            active,
+            motion,
+            combined,
+            model_generation,
+            ..
+        } = self;
+        let Some(active) = active.as_ref() else {
+            return f(world);
+        };
+        let generation = *model_generation;
+        let world_model_count = world.models.len();
+        let viewmodel_ptr = (&active.gpu as *const SkinnedModelData) as usize;
+        let world_matches = combined.world_ptrs.len() == world_model_count
+            && combined
+                .world_ptrs
+                .iter()
+                .zip(world.models.iter())
+                .all(|(ptr, model)| *ptr == (model as *const SkinnedModelData) as usize);
+        if !world_matches {
+            // World NPC model set changed (new model path loaded): refresh
+            // the cached clones and invalidate the viewmodel slot.
+            combined.models.clear();
+            combined.models.reserve(world_model_count + 1);
+            combined.models.extend(world.models.iter().cloned());
+            combined.world_ptrs.clear();
+            combined.world_ptrs.extend(
+                world
+                    .models
+                    .iter()
+                    .map(|model| (model as *const SkinnedModelData) as usize),
+            );
+            combined.viewmodel_ptr = None;
+        }
+        let viewmodel_matches = combined.viewmodel_ptr == Some(viewmodel_ptr)
+            && combined.viewmodel_generation == generation
+            && combined.models.len() == world_model_count + 1;
+        if !viewmodel_matches {
+            // Only the active weapon changed: replace the appended viewmodel
+            // model slot; world NPC model data stays cached.
+            if combined.models.len() > world_model_count {
+                combined.models.truncate(world_model_count);
+            }
+            combined.models.push(active.gpu.clone());
+            combined.viewmodel_ptr = Some(viewmodel_ptr);
+            combined.viewmodel_generation = generation;
+        }
+        let local = motion.local_transform();
+        let mut draws: Vec<SkinnedDraw<'_>> = Vec::with_capacity(world.draws.len() + 1);
+        for draw in world.draws {
+            draws.push(SkinnedDraw {
+                model: draw.model,
+                skin: draw.skin,
+                bodygroups: draw.bodygroups,
+                bone_matrices: draw.bone_matrices,
+                model_matrix: draw.model_matrix,
+                clip_from_model: draw.clip_from_model,
+                pass: draw.pass,
+                tint: draw.tint,
+                sun_scale: draw.sun_scale,
+                fog: draw.fog,
+            });
+        }
+        draws.push(SkinnedDraw {
+            model: world_model_count,
+            skin: 0,
+            bodygroups: &[],
+            bone_matrices: active.anim.skinning_matrices(),
+            model_matrix: viewmodel_model_matrix(camera) * local,
+            clip_from_model: Some(
+                viewmodel_clip_from_model(camera, VIEWMODEL_FOV_DEG, VIEWMODEL_NEAR, VIEWMODEL_FAR)
+                    * local,
+            ),
+            pass: SkinnedPass::Viewmodel,
+            tint: VIEWMODEL_TINT,
+            sun_scale: VIEWMODEL_SUN_SCALE,
+            fog: false,
+        });
+        let frame = SkinnedFrame {
+            models: &combined.models,
+            draws: &draws,
+        };
+        f(&frame)
     }
 }
 
@@ -1126,6 +1247,40 @@ mod tests {
             frame.models[0].meshes.len()
         });
         assert_eq!(seen, Some(2), "pistol viewmodel has two meshes");
+
+        // Combined frame carries world NPC draws first and the viewmodel
+        // draw appended at the next model slot.
+        let world_model = SkinnedModelData {
+            name: "synthetic-world".to_string(),
+            ..Default::default()
+        };
+        let world_bones = [glam::Mat4::IDENTITY];
+        let world_draws = [SkinnedDraw {
+            model: 0,
+            skin: 0,
+            bodygroups: &[],
+            bone_matrices: &world_bones,
+            model_matrix: glam::Mat4::IDENTITY,
+            clip_from_model: None,
+            pass: SkinnedPass::World,
+            tint: [1.0, 1.0, 1.0],
+            sun_scale: 0.0,
+            fog: true,
+        }];
+        let world_frame = SkinnedFrame {
+            models: std::slice::from_ref(&world_model),
+            draws: &world_draws,
+        };
+        controller.with_combined_world_skinned(&cam, &world_frame, |frame| {
+            assert_eq!(frame.models.len(), 2);
+            assert_eq!(frame.draws.len(), 2);
+            assert_eq!(frame.draws[0].pass, SkinnedPass::World);
+            assert_eq!(frame.draws[0].model, 0);
+            assert_eq!(frame.draws[1].pass, SkinnedPass::Viewmodel);
+            assert_eq!(frame.draws[1].model, 1);
+            assert_eq!(frame.models[0].name, "synthetic-world");
+            assert_eq!(frame.models[1].meshes.len(), 2);
+        });
 
         // Fire: shots_fired increments -> primary attack one-shot.
         combat.select_slot(1); // back to crowbar first? keep pistol
