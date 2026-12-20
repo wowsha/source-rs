@@ -42,14 +42,16 @@ pub mod dialogue;
 pub mod runtime;
 
 pub use campaign::{
-    CHAPTERS, CREDITS_OBJECTIVE, CREDITS_TITLE, Chapter, chapter_by_index, chapter_for_map,
-    chapter_title_from_message, humanize_message_token, is_credits_map,
+    CHAPTERS, CREDITS_CHAPTER, CREDITS_OBJECTIVE, CREDITS_TITLE, Chapter, chapter_by_id,
+    chapter_by_index, chapter_for_map, chapter_title_from_message, humanize_message_token,
+    is_credits_map,
 };
 pub use dialogue::{
     ActiveDialogue, DEFAULT_DIALOGUE_DURATION, DEFAULT_SENTENCE_DELAY, DialogueLine, DialogueQueue,
     DialogueTick, MAX_DIALOGUE_QUEUE, default_caption, estimate_duration, speaker_label,
 };
 pub use runtime::{
-    CameraOverride, STORY_CLASSES, ScenePhase, SequencePhase, StoryEvent, StoryNpc, StoryOutput,
-    StoryPlayer, StoryRuntime, StoryTickContext, TonemapState, is_story_class,
+    CameraOverride, ENV_CREDITS_ROLL_SECS, STORY_CLASSES, ScenePhase, SequencePhase, StoryEvent,
+    StoryNpc, StoryOutput, StoryPlayer, StoryRuntime, StoryTickContext, TonemapState,
+    is_story_class,
 };

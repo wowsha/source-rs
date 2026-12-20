@@ -253,7 +253,7 @@ fn real_map_story_class_census_across_campaign() {
                 ("func_brush", 20),
                 ("math_remap", 1),
             ],
-            Some(14),
+            Some(12),
         ),
     ];
     for (map, classes, chapter) in expectations {
@@ -645,7 +645,7 @@ fn real_map_coast_town_citadel_and_credits_story_beats() {
         let mut h = MapHarness::new(entities, "d3_citadel_05");
         assert!(h.story_events().iter().any(|e| matches!(
             e,
-            StoryEvent::ChapterTitle { index: 14, title, .. } if title == "Dark Energy"
+            StoryEvent::ChapterTitle { index: 12, title, .. } if title == "Our Benefactors"
         )));
         let fade = h.first_class("env_fade").expect("env_fade");
         let _ = h.input(fade, "Fade", "");
@@ -663,6 +663,23 @@ fn real_map_coast_town_citadel_and_credits_story_beats() {
             .filter(|e| h.story.trigger_bounds(e.id).is_some())
             .count();
         assert!(trap_count >= 1, "physics trap volumes parsed");
+    }
+
+    // ---- env_credits rollout: final map -> logic_lamarr, credits -> menu ----
+    if let Some(entities) = load_map("d3_breen_01") {
+        let mut h = MapHarness::new(entities, "d3_breen_01");
+        let _ = h.story_events();
+        assert_eq!(h.story.class_count("env_credits"), 1);
+        let credits = h.named("credits");
+        h.input(credits, "RollOutroCredits", "");
+        let mut events = Vec::new();
+        for _ in 0..(engine_story::ENV_CREDITS_ROLL_SECS.ceil() as usize + 3) {
+            events.extend(h.step(1.0));
+        }
+        assert!(
+            output_matches(&events, "logic_lamarr", "Trigger").is_some(),
+            "env_credits OnCreditsDone should drive logic_lamarr Trigger: {events:?}"
+        );
     }
 
     // ---- Credits map ----
@@ -697,5 +714,41 @@ fn real_map_coast_town_citadel_and_credits_story_beats() {
             h.entities.entity(menu).map(|e| &e.state),
             Some(EntityState::Inert)
         ));
+
+        // Credits auto-roll -> env_credits OnCreditsDone -> startupmenu.
+        let credits = h.named("credits");
+        h.input(credits, "RollOutroCredits", "");
+        let mut done = Vec::new();
+        for _ in 0..(engine_story::ENV_CREDITS_ROLL_SECS.ceil() as usize + 3) {
+            done.extend(h.step(1.0));
+        }
+        assert_eq!(
+            output_params(&done, "menu", "Command")
+                .last()
+                .map(String::as_str),
+            Some("startupmenu force"),
+            "credits env_credits should return to the menu: {done:?}"
+        );
+        assert!(h.story_events().iter().any(|e| matches!(
+            e,
+            StoryEvent::ClientCommand { command, .. } if command == "startupmenu force"
+        )));
     }
+}
+
+fn output_params(events: &[EntityEvent], target: &str, input: &str) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            EntityEvent::OutputFired {
+                target: t,
+                input: i,
+                param,
+                ..
+            } if t.eq_ignore_ascii_case(target) && i.eq_ignore_ascii_case(input) => {
+                Some(param.clone())
+            }
+            _ => None,
+        })
+        .collect()
 }

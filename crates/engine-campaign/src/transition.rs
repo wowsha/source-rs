@@ -4,7 +4,7 @@
 
 use asset_bsp::BspFile;
 
-use crate::chapter::Campaign;
+use crate::chapter::{Campaign, strip_bsp_suffix};
 
 /// One `trigger_changelevel` entity in a map.
 #[derive(Debug, Clone, PartialEq)]
@@ -28,7 +28,39 @@ pub struct MapFlow {
     pub has_endgame: bool,
     /// Map contains an `info_player_start`.
     pub has_player_start: bool,
+    /// `info_landmark` targetnames present in this map (case preserved).
+    /// A destination `trigger_changelevel`'s `landmark` key resolves against
+    /// this list.
+    pub landmarks: Vec<String>,
+    /// `trigger_transition` brush targetnames present in this map. Optional
+    /// landing volumes that constrain the landmark spawn.
+    pub transition_triggers: Vec<String>,
+    /// `env_message` `message` values that look like chapter title tokens
+    /// (`CHAPTER1_TITLE`, `CHAPTER9A_TITLE`, ...).
+    pub chapter_messages: Vec<String>,
     pub entity_count: usize,
+}
+
+impl MapFlow {
+    /// Whether this map has an `info_landmark` named `name`.
+    pub fn has_landmark(&self, name: &str) -> bool {
+        let want = name.trim();
+        !want.is_empty()
+            && self
+                .landmarks
+                .iter()
+                .any(|landmark| landmark.trim().eq_ignore_ascii_case(want))
+    }
+
+    /// Whether this map has a `trigger_transition` named `name`.
+    pub fn has_transition_trigger(&self, name: &str) -> bool {
+        let want = name.trim();
+        !want.is_empty()
+            && self
+                .transition_triggers
+                .iter()
+                .any(|trigger| trigger.trim().eq_ignore_ascii_case(want))
+    }
 }
 
 /// Parse a map's campaign flow from raw BSP bytes. Never panics; malformed
@@ -54,7 +86,7 @@ pub fn parse_map_flow(bytes: &[u8]) -> Result<MapFlow, String> {
             "trigger_changelevel" => {
                 let target_map = entry
                     .get_str("map")
-                    .map(|s| s.trim().trim_end_matches(".bsp").to_string())
+                    .map(|s| strip_bsp_suffix(s).to_string())
                     .unwrap_or_default();
                 let landmark = entry
                     .get_str("landmark")
@@ -71,6 +103,34 @@ pub fn parse_map_flow(bytes: &[u8]) -> Result<MapFlow, String> {
                     targetname,
                     origin,
                 });
+            }
+            "info_landmark" => {
+                if let Some(name) = entry
+                    .get_str("targetname")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    flow.landmarks.push(name.to_string());
+                }
+            }
+            "trigger_transition" => {
+                if let Some(name) = entry
+                    .get_str("targetname")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    flow.transition_triggers.push(name.to_string());
+                }
+            }
+            "env_message" => {
+                if let Some(message) = entry
+                    .get_str("message")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && message.to_ascii_uppercase().starts_with("CHAPTER")
+                {
+                    flow.chapter_messages.push(message.to_string());
+                }
             }
             "env_credits" => flow.has_env_credits = true,
             "game_end" => flow.has_game_end = true,
@@ -180,6 +240,22 @@ mod tests {
 "classname" "env_credits"
 "targetname" "credits"
 }
+{
+"classname" "info_landmark"
+"targetname" "land_a"
+}
+{
+"classname" "trigger_transition"
+"targetname" "land_a"
+}
+{
+"classname" "env_message"
+"message" "CHAPTER1_TITLE"
+}
+{
+"classname" "env_message"
+"message" "GAMEOVER_OBJECT"
+}
 "#;
         let mut file = vec![0u8; 8 + 64 * 16];
         file[0..4].copy_from_slice(b"VBSP");
@@ -198,6 +274,12 @@ mod tests {
         assert_eq!(flow.transitions[0].landmark, "land_a");
         assert_eq!(flow.transitions[0].origin, Some([10.0, 20.0, 30.0]));
         assert_eq!(flow.transitions[1].target_map, "prev_map");
+        assert_eq!(flow.landmarks, vec!["land_a".to_string()]);
+        assert!(flow.has_landmark("LAND_A"));
+        assert!(!flow.has_landmark("missing"));
+        assert_eq!(flow.transition_triggers, vec!["land_a".to_string()]);
+        assert!(flow.has_transition_trigger("land_a"));
+        assert_eq!(flow.chapter_messages, vec!["CHAPTER1_TITLE".to_string()]);
         assert_eq!(
             parse_map_flow(&[]).unwrap_err(),
             "empty BSP (0 bytes placeholder)"

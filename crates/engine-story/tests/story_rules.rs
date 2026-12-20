@@ -987,6 +987,67 @@ fn func_brush_events_and_disabled_trigger_inputs() {
 }
 
 #[test]
+fn env_credits_rolls_once_and_fires_on_credits_done() {
+    let text = r#"
+    { "classname" "env_credits" "targetname" "credits" "origin" "0 0 0"
+      "OnCreditsDone" "relay_done,Trigger,,0,-1" }
+    { "classname" "logic_relay" "targetname" "relay_done" }
+    "#;
+    let mut h = Harness::new(text, "d3_breen_01");
+    let _ = h.story_events();
+    assert_eq!(h.story.class_count("env_credits"), 1);
+    assert!(engine_story::is_story_class("env_credits"));
+
+    // ShowLogo does not roll or fire OnCreditsDone.
+    let _ = h.input("credits", "ShowLogo", "");
+    let _ = h.step(engine_story::ENV_CREDITS_ROLL_SECS + 1.0);
+    let mut all = Vec::new();
+    for _ in 0..8 {
+        all.extend(h.step(1.0));
+    }
+    assert!(!output_fired(&all, "relay_done", "Trigger"));
+
+    // RollOutroCredits waits for the roll duration then fires once.
+    let _ = h.input("credits", "RollOutroCredits", "");
+    let mut early = Vec::new();
+    for _ in 0..(engine_story::ENV_CREDITS_ROLL_SECS.ceil() as usize - 1) {
+        early.extend(h.step(1.0));
+    }
+    assert!(!output_fired(&early, "relay_done", "Trigger"));
+    let mut done = Vec::new();
+    for _ in 0..3 {
+        done.extend(h.step(1.0));
+    }
+    assert!(output_fired(&done, "relay_done", "Trigger"), "{done:?}");
+    let mut repeat = Vec::new();
+    for _ in 0..8 {
+        repeat.extend(h.step(1.0));
+    }
+    assert_eq!(
+        repeat
+            .iter()
+            .filter(|e| matches!(
+                e,
+                EntityEvent::OutputFired { target, input, .. }
+                    if target.eq_ignore_ascii_case("relay_done") && input.eq_ignore_ascii_case("Trigger")
+            ))
+            .count(),
+        0,
+        "OnCreditsDone must only fire once"
+    );
+
+    // CancelCredits stops an in-flight roll without firing the output.
+    let _ = h.input("credits", "RollCredits", "");
+    let _ = h.step(1.0);
+    let _ = h.input("credits", "CancelCredits", "");
+    let mut cancelled = Vec::new();
+    for _ in 0..8 {
+        cancelled.extend(h.step(1.0));
+    }
+    assert!(!output_fired(&cancelled, "relay_done", "Trigger"));
+}
+
+#[test]
 fn credits_map_sets_credits_state() {
     let text = r#"
     { "classname" "point_clientcommand" "targetname" "menu" }

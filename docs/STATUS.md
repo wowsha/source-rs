@@ -91,10 +91,14 @@ weapons + `6` gravity gun, `Q` last weapon, wheel cycles/rolls held prop,
    (strider/gunship/helicopter) are not spawned; ragdolls render as proxy
    parts rather than skinned MDLs; followers direct-steer rather than A*;
    no vehicles, squads, cover, or NPC-vs-NPC combat.
-7. **Campaign / props scope**: campaign flow/chapter cards/menu/census are
-   landed; remaining work is map-coverage polish, additional interactable
-   coverage and release/M8 sign-off. Keep docs free of machine-specific
-   paths and operational notes.
+7. **Campaign / props scope**: campaign flow/chapter cards/menu/census plus
+   the full-map chain audit are landed (`engine-campaign` `CampaignAudit`,
+   story chapter table aligned with the shipped chapter configs including
+   `9a`, normalized campaign saves, `env_credits` rollout to credits /
+   menu return, and census campaign/entity-class/model/script coverage);
+   remaining work is large scripted set-piece coverage, additional
+   interactable coverage and release/M8 sign-off. Keep docs free of
+   machine-specific paths and operational notes.
 
 ## 4. Next waves (queued)
 

@@ -9,6 +9,22 @@ use glam::Vec3;
 
 use crate::{App, postfx};
 
+/// HUD heading for a story chapter; the shipped `9a` chapter reads
+/// `Chapter 9A` instead of colliding with chapter 9.
+fn chapter_heading(index: u32, title: &str) -> String {
+    if let Some(chapter) = engine_story::CHAPTERS
+        .iter()
+        .find(|chapter| chapter.title.eq_ignore_ascii_case(title))
+    {
+        return if chapter.id == "9a" {
+            "Chapter 9A".to_string()
+        } else {
+            format!("Chapter {}", chapter.index)
+        };
+    }
+    format!("Chapter {index}")
+}
+
 impl App {
     /// Apply an `env_tonemap_controller` runtime state snapshot onto the
     /// scene tonemap descriptor (see [`postfx::apply_tonemap_state`]).
@@ -206,12 +222,13 @@ impl App {
                     title,
                     objective,
                 } => {
+                    let heading = chapter_heading(index, &title);
                     self.ui
                         .hud
-                        .set_objective(Some(&format!("Chapter {index}: {title} — {objective}")));
-                    self.ui.hud.notify(format!("Chapter {index}: {title}"));
+                        .set_objective(Some(&format!("{heading}: {title} — {objective}")));
+                    self.ui.hud.notify(format!("{heading}: {title}"));
                     self.ui
-                        .log_info(format!("chapter {index}: {title} — {objective}"));
+                        .log_info(format!("{heading}: {title} — {objective}"));
                 }
                 StoryEvent::ObjectiveChanged { .. } => {
                     self.sync_story_objective();
@@ -234,6 +251,10 @@ impl App {
                     self.ui.hud.notify("Half-Life 2 complete");
                     self.ui.log_info("game end");
                     eprintln!("[story] game end");
+                    if self.campaign.active && !self.campaign.completed {
+                        self.campaign.completed = true;
+                        let _ = self.campaign.save_progress();
+                    }
                 }
                 StoryEvent::Credits { .. } => {
                     self.ui.log_info("credits");
@@ -275,8 +296,10 @@ impl App {
                 Some("Half-Life 2 — complete".to_string())
             } else if let Some(chapter) = story.chapter() {
                 Some(format!(
-                    "Chapter {}: {} — {}",
-                    chapter.index, chapter.title, chapter.objective
+                    "{}: {} — {}",
+                    chapter_heading(chapter.index, chapter.title),
+                    chapter.title,
+                    chapter.objective
                 ))
             } else {
                 story.objective().map(str::to_string)
@@ -311,6 +334,14 @@ impl App {
             "play" | "playgamesound" => {
                 eprintln!("[story] audio hook (clientcommand): {rest}");
                 self.ui.log_info(format!("clientcommand sound: {rest}"));
+            }
+            "startupmenu" => {
+                // Credits map `env_credits.OnCreditsDone` returns to menu.
+                eprintln!("[story] clientcommand: {trimmed} -> main menu");
+                self.ui.log_info(format!("clientcommand: {trimmed}"));
+                if !self.in_main_menu {
+                    self.enter_main_menu();
+                }
             }
             "game_menu" | "disconnect" | "quit" | "exit" => {
                 eprintln!("[story] clientcommand {verb}: menu/exit hook (ignored in-session)");
