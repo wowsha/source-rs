@@ -79,6 +79,11 @@
 //! [`WorldError::Bsp`] errors from `asset-bsp`. Nothing here
 //! panics on bad input.
 
+#[path = "collision_export.rs"]
+pub mod physics_export;
+
+pub use physics_export::{PhysicsBrushExport, PhysicsCollisionExport, PhysicsObbExport};
+
 use std::collections::{HashMap, HashSet};
 
 use asset_bsp::{BspFile, DFace, EntityEntry};

@@ -21,7 +21,9 @@ pub enum WorldError {
     Geometry(String),
 }
 
-pub use collision::{CollisionStats, CollisionWorld};
+pub use collision::{
+    CollisionStats, CollisionWorld, PhysicsBrushExport, PhysicsCollisionExport, PhysicsObbExport,
+};
 pub use geometry::{
     WorldStats, build_scene, build_scene_with_culling, build_scene_with_stats,
     build_scene_with_stats_and_style_intensities, build_scene_with_style_intensities,
