@@ -10,11 +10,11 @@
 //! real MDL LOD0 static meshes when the content DB is available, otherwise
 //! coloured placeholder boxes derived from each class's collision hull.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use engine_ai::{
-    AiTickInput, AttackKind, DamageInfo, NavGraph, NpcClass, NpcEvent, NpcWorld, PlayerTarget,
-    config_for,
+    AiTickInput, AttackKind, DamageInfo, NavGraph, NpcAnimator, NpcClass, NpcEvent, NpcWorld,
+    PlayerTarget, config_for,
 };
 use engine_core::collision::Hull;
 use engine_core::ids::EntityId;
@@ -28,6 +28,7 @@ use engine_world::CollisionWorld;
 use glam::{Mat4, Vec3};
 
 use crate::interact;
+use crate::physics::{self, PhysicsRuntime, PropAwareCollision};
 
 /// Maximum console `[gameplay] io: ...` lines emitted before suppressing them.
 const MAX_IO_LOG_LINES: usize = 250;
@@ -152,6 +153,12 @@ pub struct GameplaySnapshot {
     pub interact_breakable_brushes: usize,
     pub interact_props_broken: usize,
     pub interact_brushes_broken: usize,
+    pub physics_bodies: usize,
+    pub physics_awake: usize,
+    pub physics_props: usize,
+    pub ragdolls: usize,
+    pub gravity_gun_active: bool,
+    pub gravity_gun_holding: bool,
 }
 
 #[allow(dead_code)]
@@ -167,7 +174,7 @@ pub struct Gameplay {
     ai_graph_nodes: usize,
     // Dynamic-model rendering assets for NPCs.
     model_assets: Vec<DynamicModel>,
-    placeholder_indices: [u32; 4],
+    placeholder_indices: [u32; engine_ai::NpcClass::COUNT],
     npc_model_indices: Vec<u32>,
     model_instances: Vec<DynamicModelInstance>,
     loaded_real_models: usize,
@@ -181,6 +188,17 @@ pub struct Gameplay {
     combat_health: f32,
     combat_armor: f32,
     pending_player_push: Vec3,
+    // Full physics + gravity gun + ragdolls (engine-physics bridge).
+    physics: Option<PhysicsRuntime>,
+    pending_player_support: Option<engine_physics::SupportInfo>,
+    view_forward: Vec3,
+    last_player_feet: Vec3,
+    last_player_eye: Vec3,
+    animators: Vec<NpcAnimator>,
+    ragdolled: HashSet<EntityId>,
+    npc_equipment: HashMap<EntityId, String>,
+    cube_model_index: u32,
+    physgun_viewmodel_index: Option<u32>,
 }
 
 #[allow(dead_code)]
@@ -228,6 +246,7 @@ impl Gameplay {
 
         // Spawn supported NPC entities from the map entity list.
         let mut class_counts: HashMap<NpcClass, usize> = HashMap::new();
+        let mut npc_equipment: HashMap<EntityId, String> = HashMap::new();
         for entity in entities.entities() {
             let Some(class) = NpcClass::from_classname(&entity.classname) else {
                 continue;
@@ -236,6 +255,12 @@ impl Gameplay {
                 .key_str("model")
                 .map(|m| m.trim())
                 .filter(|m| !m.is_empty());
+            if let Some(equipment) = entity
+                .key_str("additionalequipment")
+                .filter(|e| !e.trim().is_empty() && e.trim() != "0")
+            {
+                npc_equipment.insert(entity.id, equipment.trim().to_ascii_lowercase());
+            }
             if npc_world
                 .spawn_from_classname(
                     entity.id,
@@ -252,21 +277,23 @@ impl Gameplay {
         }
         let npc_count = npc_world.npcs().len();
         if npc_count > 0 {
-            let summary: Vec<String> = [
-                NpcClass::Zombie,
-                NpcClass::Combine,
-                NpcClass::Headcrab,
-                NpcClass::Antlion,
-            ]
-            .iter()
-            .filter_map(|c| class_counts.get(c).map(|n| format!("{}={}", c.label(), n)))
-            .collect();
+            let summary: Vec<String> = NpcClass::ALL
+                .iter()
+                .filter_map(|c| class_counts.get(c).map(|n| format!("{}={}", c.label(), n)))
+                .collect();
             eprintln!(
                 "[gameplay] spawned {npc_count} NPC(s): {}",
                 summary.join(", ")
             );
         } else {
-            eprintln!("[gameplay] spawned 0 supported NPCs (zombie/combine_s/headcrab/antlion)");
+            eprintln!(
+                "[gameplay] spawned 0 supported NPCs ({})",
+                NpcClass::ALL
+                    .iter()
+                    .map(|c| c.label())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            );
         }
 
         // Class summary + logic entity counts.
@@ -286,11 +313,11 @@ impl Gameplay {
 
         // Build placeholder models (always available, no content required).
         let mut model_assets: Vec<DynamicModel> = Vec::new();
-        let mut placeholder_indices = [0u32; 4];
+        let mut placeholder_indices = [0u32; NpcClass::COUNT];
         for class in all_classes() {
             let index = model_assets.len() as u32;
             model_assets.push(placeholder_model(class));
-            placeholder_indices[class_slot(class)] = index;
+            placeholder_indices[class.index()] = index;
         }
         let mut npc_model_indices: Vec<u32> = Vec::with_capacity(npc_count);
         let mut loaded_real_models = 0usize;
@@ -332,6 +359,18 @@ impl Gameplay {
         // Spawn interactable map entities and load their dynamic models into
         // the shared palette (after NPC models so existing indices are stable).
         let interact = interact::InteractRuntime::new(&entities, db, &mut model_assets);
+        // Shared unit cube for ragdoll proxy parts and the gravity-gun beam.
+        let cube_model_index = model_assets.len() as u32;
+        model_assets.push(physics_cube_model());
+        // Gravity-gun viewmodel (`v_physcannon.mdl`) when content provides
+        // it; graceful fallback: no viewmodel instance, HUD/log still work.
+        let physgun_viewmodel_index = db.and_then(|db| {
+            let model = build_real_model(db, "models/weapons/v_physcannon.mdl")?;
+            let index = model_assets.len() as u32;
+            model_assets.push(model);
+            Some(index)
+        });
+        let animators = vec![NpcAnimator::new(); npc_count];
         let mut game = Self {
             entities,
             npc_world,
@@ -356,6 +395,16 @@ impl Gameplay {
             combat_health: PLAYER_MAX_HEALTH,
             combat_armor: 0.0,
             pending_player_push: Vec3::ZERO,
+            physics: None,
+            pending_player_support: None,
+            view_forward: Vec3::X,
+            last_player_feet: Vec3::ZERO,
+            last_player_eye: Vec3::new(0.0, 0.0, 64.0),
+            animators,
+            ragdolled: HashSet::new(),
+            npc_equipment,
+            cube_model_index,
+            physgun_viewmodel_index,
         };
         // Spawn-time map logic: logic_auto fires OnNewGame/OnMapSpawn on its
         // first think (time 0).
@@ -416,6 +465,137 @@ impl Gameplay {
     /// Player push-out accumulated by the last [`Self::step`].
     pub fn take_player_push(&mut self) -> Vec3 {
         std::mem::take(&mut self.pending_player_push)
+    }
+
+    /// Dynamic-prop support under the player from the last step (snap feet to
+    /// `top`, zero downward velocity, mark grounded in the caller).
+    pub fn take_player_support(&mut self) -> Option<engine_physics::SupportInfo> {
+        self.pending_player_support.take()
+    }
+
+    /// Build the full physics world (Rapier static colliders from the map +
+    /// dynamic bodies for every `prop_physics`). Safe to call multiple times.
+    pub fn init_physics(&mut self, collision: &CollisionWorld) {
+        self.ensure_physics(collision);
+    }
+
+    fn ensure_physics(&mut self, collision: &CollisionWorld) {
+        if self.physics.is_some() {
+            return;
+        }
+        let runtime = {
+            let Some(interact) = self.interact.as_mut() else {
+                return;
+            };
+            PhysicsRuntime::new(collision, interact.world_mut())
+        };
+        let report = runtime.static_report();
+        eprintln!(
+            "[gameplay] physics: {} (bodies={}, props={}, static brushes={} (+{} fallback), obbs={}, triangles={} in {} collider(s))",
+            runtime.summary_line(),
+            runtime.world.body_count(),
+            runtime.world.collider_count(),
+            report.brushes,
+            report.brush_fallbacks,
+            report.obbs,
+            report.triangles,
+            report.triangle_colliders,
+        );
+        self.physics = Some(runtime);
+    }
+
+    pub fn physics(&self) -> Option<&PhysicsRuntime> {
+        self.physics.as_ref()
+    }
+
+    pub fn physics_mut(&mut self) -> Option<&mut PhysicsRuntime> {
+        self.physics.as_mut()
+    }
+
+    /// View forward used by the gravity-gun hold controller (set by the app
+    /// every frame; headless callers should set it before stepping).
+    pub fn set_view_forward(&mut self, forward: Vec3) {
+        if forward.is_finite() && forward.length_squared() > 1e-6 {
+            self.view_forward = forward.normalize();
+        }
+    }
+
+    pub fn gravity_gun_active(&self) -> bool {
+        self.physics.as_ref().is_some_and(|p| p.gravity_gun_active)
+    }
+
+    /// Toggle the zero-point energy field manipulator (weapon slot 6).
+    pub fn set_gravity_gun_active(&mut self, active: bool) {
+        if let Some(physics) = self.physics.as_mut() {
+            physics.set_gravity_gun_active(active);
+        }
+        self.push_physics_notices();
+    }
+
+    /// LMB while the gravity gun is active: pick up / release a prop.
+    pub fn gravity_gun_primary(
+        &mut self,
+        eye: Vec3,
+        forward: Vec3,
+        player_velocity: Vec3,
+    ) -> Option<engine_physics::GravityGunEvent> {
+        let event = {
+            let physics = self.physics.as_mut()?;
+            if !physics.gravity_gun_active {
+                return None;
+            }
+            physics.gravity_gun_primary(eye, forward, player_velocity)
+        };
+        self.push_physics_notices();
+        Some(event)
+    }
+
+    /// RMB while the gravity gun is active: launch held prop / punch.
+    pub fn gravity_gun_secondary(
+        &mut self,
+        eye: Vec3,
+        forward: Vec3,
+        player_velocity: Vec3,
+    ) -> Option<engine_physics::GravityGunEvent> {
+        let event = {
+            let physics = self.physics.as_mut()?;
+            if !physics.gravity_gun_active {
+                return None;
+            }
+            physics.gravity_gun_secondary(eye, forward, player_velocity)
+        };
+        self.push_physics_notices();
+        Some(event)
+    }
+
+    /// Roll the held prop around the view axis (mouse wheel / Q/E).
+    pub fn gravity_gun_rotate(&mut self, input: f32) {
+        if let Some(physics) = self.physics.as_mut() {
+            physics.add_rotate_input(input);
+        }
+    }
+
+    pub fn gravity_gun_snapshot(&self) -> Option<engine_physics::GravityGunSnapshot> {
+        self.physics.as_ref().map(|p| p.gravity_gun_snapshot())
+    }
+
+    fn push_physics_notices(&mut self) {
+        let notices = self
+            .physics
+            .as_mut()
+            .map(|p| p.take_notices())
+            .unwrap_or_default();
+        for text in notices {
+            eprintln!("[gameplay] {text}");
+            self.push_event(GameplayEvent::Interact { text: text.clone() });
+            if self.app_interact_events.len() >= 1024 {
+                self.app_interact_events.drain(0..256);
+            }
+            self.app_interact_events.push(InteractEvent::Notice {
+                text,
+                position: None,
+            });
+        }
     }
 
     /// Pending `trigger_changelevel` destination `(map, landmark)`.
@@ -482,9 +662,23 @@ impl Gameplay {
             player: Some(player_actor),
             npcs: &npc_actors,
         };
+        self.last_player_feet = player.position;
+        self.last_player_eye = player.eye;
+        self.ensure_physics(collision);
         self.entities.tick(dt, &ctx);
         self.pump_events(collision);
 
+        // NPC movement is blocked by tall dynamic props via the prop-aware
+        // collision query layered over the static world.
+        let prop_boxes = self
+            .physics
+            .as_ref()
+            .map(|physics| physics.prop_boxes())
+            .unwrap_or_default();
+        let npc_collision = PropAwareCollision {
+            world: collision,
+            boxes: &prop_boxes,
+        };
         let input = AiTickInput {
             player: Some(PlayerTarget {
                 position: player.position,
@@ -492,11 +686,51 @@ impl Gameplay {
                 velocity: player.velocity,
                 alive: self.player_health > 0.0,
             }),
-            collision,
+            collision: &npc_collision,
         };
         self.npc_world.tick(dt, &input);
+        // Sync the procedural/skinned animation bridge with AI activities.
+        for (npc, animator) in self.npc_world.npcs().iter().zip(self.animators.iter_mut()) {
+            if npc.alive {
+                animator.update(npc.activity, npc.activity_time, dt);
+            }
+        }
         self.pump_events(collision);
         self.step_interact(dt, player, collision);
+        self.step_physics(dt, player);
+        self.push_physics_notices();
+        // Physics impacts may have damaged NPCs / props: fan those events out.
+        self.pump_events(collision);
+        self.pump_interact_events(player);
+        self.pump_events(collision);
+    }
+
+    /// Step the full rigid-body physics world, sync props/NPC proxies, and
+    /// collect player support/push-out from the result.
+    fn step_physics(&mut self, dt: f32, player: PlayerView) {
+        let pp = physics::PhysicsPlayer {
+            feet: player.position,
+            velocity: player.velocity,
+            eye: player.eye,
+            forward: self.view_forward,
+            hull: player.hull,
+        };
+        let response = {
+            let Gameplay {
+                physics,
+                npc_world,
+                interact,
+                ..
+            } = self;
+            let (Some(physics), Some(interact_rt)) = (physics.as_mut(), interact.as_mut()) else {
+                return;
+            };
+            physics.step(dt, pp, npc_world, interact_rt.world_mut())
+        };
+        if response.push.is_finite() {
+            self.pending_player_push += response.push;
+        }
+        self.pending_player_support = response.support;
     }
 
     /// Advance the interactable world (props/pickups/stations/debris) and
@@ -598,6 +832,37 @@ impl Gameplay {
                     damage,
                     source,
                 } => {
+                    // Ragdolls + props get radial physics impulses from the
+                    // full physics world.
+                    if let Some(physics) = self.physics.as_mut() {
+                        physics.apply_explosion(position, radius, physics::EXPLOSION_STRENGTH);
+                    }
+                    // NPCs in the blast radius take radial damage too.
+                    let victims: Vec<(EntityId, Vec3)> = self
+                        .npc_world
+                        .npcs()
+                        .iter()
+                        .filter(|npc| npc.alive)
+                        .filter_map(|npc| {
+                            let center = npc.position + Vec3::Z * 36.0;
+                            let dist = (center - position).length();
+                            (dist < radius).then_some((npc.id, center - position))
+                        })
+                        .collect();
+                    for (victim, delta) in victims {
+                        let dist = delta.length();
+                        let falloff = (1.0 - dist / radius).clamp(0.0, 1.0);
+                        let amount = damage * falloff.max(0.25);
+                        let dir = delta.normalize_or_zero();
+                        let info = DamageInfo {
+                            amount,
+                            attacker: Some(engine_ai::PLAYER_ID),
+                            attacker_position: Some(position),
+                            damage_type: 0,
+                            direction: dir,
+                        };
+                        let _ = self.npc_world.damage_npc(victim, &info);
+                    }
                     let center = player.position + Vec3::Z * 36.0;
                     let distance = (center - position).length();
                     if distance < radius {
@@ -874,6 +1139,7 @@ impl Gameplay {
                 let kind_label = match kind {
                     AttackKind::Melee => "melee",
                     AttackKind::Hitscan => "hitscan",
+                    AttackKind::Energy => "energy",
                 };
                 eprintln!(
                     "[gameplay] npc {} {} hits player for {} -> health {:.1}",
@@ -925,9 +1191,53 @@ impl Gameplay {
                 self.push_event(GameplayEvent::NpcDied {
                     npc: id,
                     class: class.label().to_string(),
-                    name,
+                    name: name.clone(),
                     position: origin.to_array(),
                     killer,
+                });
+                // Jointed ragdoll for organic/humanoid classes when the
+                // physics world is active.
+                let ragdoll_spawned = match (self.physics.as_mut(), self.npc_world.npc(id).cloned())
+                {
+                    (Some(physics), Some(npc)) => physics.spawn_ragdoll(&npc),
+                    _ => false,
+                };
+                if ragdoll_spawned {
+                    self.ragdolled.insert(id);
+                }
+                // Drop a weapon pickup for armed classes / map equipment.
+                if let Some(kind) = self.weapon_drop_for(id, class)
+                    && let Some(runtime) = self.interact.as_mut()
+                {
+                    let yaw = ((id.0.wrapping_mul(37)) % 360) as f32;
+                    runtime
+                        .world_mut()
+                        .spawn_pickup(kind, origin + Vec3::Z * 8.0, [0.0, yaw, 0.0]);
+                    eprintln!("[gameplay] npc {} dropped {}", name, kind.label());
+                }
+            }
+            NpcEvent::Explosion {
+                id,
+                position,
+                radius,
+                damage,
+            } => {
+                if let Some(physics) = self.physics.as_mut() {
+                    physics.apply_explosion(position, radius, physics::EXPLOSION_STRENGTH);
+                }
+                let center = self.last_player_feet + Vec3::Z * 36.0;
+                let dist = (center - position).length();
+                if dist < radius {
+                    let falloff = (1.0 - dist / radius).clamp(0.0, 1.0);
+                    self.apply_player_damage(damage * falloff.max(0.25));
+                }
+                let name = self.npc_display_name(id);
+                eprintln!(
+                    "[gameplay] npc {} exploded at ({:.1},{:.1},{:.1}) radius={:.0} damage={:.0}",
+                    name, position.x, position.y, position.z, radius, damage
+                );
+                self.push_event(GameplayEvent::Interact {
+                    text: format!("{name} exploded"),
                 });
             }
             NpcEvent::Output {
@@ -950,9 +1260,48 @@ impl Gameplay {
         }
     }
 
+    /// Weapon pickup dropped by a dying NPC based on its map
+    /// `additionalequipment` key or class default.
+    fn weapon_drop_for(
+        &self,
+        id: EntityId,
+        class: NpcClass,
+    ) -> Option<engine_interact::PickupKind> {
+        use engine_combat::WeaponId;
+        use engine_interact::PickupKind;
+        let equipment = self
+            .npc_equipment
+            .get(&id)
+            .map(String::as_str)
+            .unwrap_or("");
+        if equipment.contains("smg1") {
+            return Some(PickupKind::Weapon(WeaponId::Smg1));
+        }
+        if equipment.contains("pistol") {
+            return Some(PickupKind::Weapon(WeaponId::Pistol));
+        }
+        if equipment.contains("shotgun") {
+            return Some(PickupKind::Weapon(WeaponId::Shotgun));
+        }
+        if equipment.contains("crowbar") {
+            return Some(PickupKind::Weapon(WeaponId::Crowbar));
+        }
+        match class {
+            NpcClass::Combine => Some(PickupKind::Weapon(WeaponId::Smg1)),
+            NpcClass::Metropolice => Some(PickupKind::Weapon(WeaponId::Pistol)),
+            NpcClass::Citizen if !equipment.is_empty() => {
+                Some(PickupKind::Weapon(WeaponId::Pistol))
+            }
+            _ => None,
+        }
+    }
+
     /// Build the dynamic model frame for the current NPCs (real MDL meshes
-    /// when loaded, placeholder hull boxes otherwise). Dead NPCs stay as
-    /// darkened bodies; animation is a documented MVP limitation.
+    /// when loaded, placeholder hull boxes otherwise). NPCs get a procedural
+    /// activity pose from [`NpcAnimator`] (bob/lean/lunge/turret squash) as a
+    /// fallback until the skinned `engine-anim` renderer lands; dead NPCs
+    /// with a physics ragdoll are rendered as posed proxy boxes (plus the
+    /// gravity-gun hold beam when holding a prop).
     pub fn dynamic_frame(&mut self) -> DynamicModelFrame<'_> {
         self.build_dynamic_instances(false);
         DynamicModelFrame {
@@ -975,13 +1324,36 @@ impl Gameplay {
     fn build_dynamic_instances(&mut self, include_interact: bool) {
         self.model_instances.clear();
         for (index, npc) in self.npc_world.npcs().iter().enumerate() {
+            if !npc.alive && self.ragdolled.contains(&npc.id) {
+                // Rendered as a physics ragdoll below instead.
+                continue;
+            }
             let model = self
                 .npc_model_indices
                 .get(index)
                 .copied()
-                .unwrap_or_else(|| self.placeholder_indices[class_slot(npc.class)]);
-            let transform =
-                Mat4::from_translation(npc.position) * Mat4::from_rotation_z(npc.yaw.to_radians());
+                .unwrap_or_else(|| self.placeholder_indices[npc.class.index()]);
+            let yaw = npc.yaw.to_radians();
+            let animator = self.animators.get(index);
+            let (bob, lunge) = animator
+                .map(|a| a.procedural_offset())
+                .unwrap_or((0.0, 0.0));
+            let tilt = animator
+                .map(|a| a.procedural_tilt_deg(npc.class))
+                .unwrap_or(0.0);
+            let scale = animator
+                .map(|a| a.procedural_scale(npc.class, npc.deployed))
+                .unwrap_or([1.0, 1.0, 1.0]);
+            let forward = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
+            let transform = if npc.alive {
+                let pos = npc.position + forward * lunge + Vec3::Z * bob;
+                Mat4::from_translation(pos)
+                    * Mat4::from_rotation_z(yaw)
+                    * Mat4::from_rotation_y(-tilt.to_radians())
+                    * Mat4::from_scale(Vec3::from_array(scale))
+            } else {
+                Mat4::from_translation(npc.position) * Mat4::from_rotation_z(yaw)
+            };
             let tint = if npc.alive {
                 [1.0, 1.0, 1.0]
             } else {
@@ -995,6 +1367,63 @@ impl Gameplay {
         }
         if include_interact && let Some(runtime) = &self.interact {
             runtime.append_instances(&mut self.model_instances);
+        }
+        // Gravity-gun viewmodel: place `v_physcannon.mdl` in front of the eye
+        // (Source model axes: +X forward, +Y left, +Z up). Hidden when the
+        // model is missing or the tool is not selected.
+        if let Some(viewmodel) = self.physgun_viewmodel_index
+            && self.gravity_gun_active()
+        {
+            let fwd = self.view_forward.normalize_or_zero();
+            let fwd = if fwd.length_squared() > 0.5 {
+                fwd
+            } else {
+                Vec3::X
+            };
+            let up = Vec3::Z;
+            let left = up.cross(fwd).normalize_or_zero();
+            let pos = self.last_player_eye + fwd * 15.0 - left * 7.0 - up * 7.0;
+            let transform = Mat4::from_cols(
+                fwd.extend(0.0),
+                left.extend(0.0),
+                up.extend(0.0),
+                pos.extend(1.0),
+            );
+            self.model_instances.push(DynamicModelInstance {
+                model: viewmodel,
+                transform,
+                tint: [1.0, 1.0, 1.0],
+            });
+        }
+        if let Some(physics) = &self.physics {
+            let cube = self.cube_model_index;
+            for part in physics.ragdoll_render_parts() {
+                self.model_instances.push(DynamicModelInstance {
+                    model: cube,
+                    transform: part.transform,
+                    tint: class_color(part.class),
+                });
+            }
+            // Gravity-gun hold beam from the eye to the held prop.
+            if let Some(body) = physics.gravity_gun.held_body()
+                && let Some(state) = physics.world.body_state(body)
+            {
+                let eye = self.last_player_eye;
+                let delta = state.position - eye;
+                let len = delta.length();
+                if len > 1.0 {
+                    let dir = delta / len;
+                    let rot = glam::Quat::from_rotation_arc(Vec3::Z, dir);
+                    let transform = Mat4::from_translation(eye + dir * (len * 0.5))
+                        * Mat4::from_quat(rot)
+                        * Mat4::from_scale(Vec3::new(2.2, 2.2, len));
+                    self.model_instances.push(DynamicModelInstance {
+                        model: cube,
+                        transform,
+                        tint: [0.55, 0.8, 1.25],
+                    });
+                }
+            }
         }
     }
 
@@ -1022,6 +1451,24 @@ impl Gameplay {
             .as_ref()
             .map(|runtime| runtime.world().summary())
             .unwrap_or_default();
+        let (
+            physics_bodies,
+            physics_awake,
+            physics_props,
+            ragdolls,
+            gravity_gun_active,
+            gravity_gun_holding,
+        ) = match &self.physics {
+            Some(physics) => (
+                physics.body_count(),
+                physics.awake_count(),
+                physics.live_prop_count(),
+                physics.ragdoll_count(),
+                physics.gravity_gun_active,
+                physics.gravity_gun.is_holding(),
+            ),
+            None => (0, 0, 0, 0, false, false),
+        };
         GameplaySnapshot {
             time: self.entities.time(),
             player_health: self.player_health,
@@ -1051,6 +1498,12 @@ impl Gameplay {
             interact_breakable_brushes: interact_summary.breakable_brushes,
             interact_props_broken: interact_summary.props_broken,
             interact_brushes_broken: interact_summary.breakable_brushes_broken,
+            physics_bodies,
+            physics_awake,
+            physics_props,
+            ragdolls,
+            gravity_gun_active,
+            gravity_gun_holding,
         }
     }
 
@@ -1058,7 +1511,7 @@ impl Gameplay {
     pub fn snapshot_line(&self) -> String {
         let snap = self.snapshot();
         format!(
-            "[gameplay] t={:.2} hp={:.0} alive={} ents={} triggers={} doors={} npcs={}/{} graph_nodes={} map_spawn_outputs={} events={} props={}/{} pickups={} stations={} broken={} objective={:?}",
+            "[gameplay] t={:.2} hp={:.0} alive={} ents={} triggers={} doors={} npcs={}/{} graph_nodes={} map_spawn_outputs={} events={} props={}/{} pickups={} stations={} broken={} physics={}/{} ragdolls={} gun={}{} objective={:?}",
             snap.time,
             snap.player_health,
             snap.player_alive,
@@ -1075,6 +1528,19 @@ impl Gameplay {
             snap.interact_pickups_alive,
             snap.interact_stations,
             snap.interact_props_broken + snap.interact_brushes_broken,
+            snap.physics_awake,
+            snap.physics_bodies,
+            snap.ragdolls,
+            if snap.gravity_gun_active {
+                "active"
+            } else {
+                "off"
+            },
+            if snap.gravity_gun_holding {
+                "/holding"
+            } else {
+                ""
+            },
             snap.objective
         )
     }
@@ -1123,6 +1589,12 @@ impl Gameplay {
                 npc.conditions.iter().map(engine_ai::conditions::condition_name).collect::<Vec<_>>().join("|"),
             ));
         }
+        if let Some(physics) = &self.physics {
+            for line in physics.dump_lines() {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
         if let Some(runtime) = &self.interact {
             for line in runtime.world().dump_lines() {
                 out.push_str(&line);
@@ -1133,21 +1605,29 @@ impl Gameplay {
     }
 }
 
-fn all_classes() -> [NpcClass; 4] {
-    [
-        NpcClass::Zombie,
-        NpcClass::Combine,
-        NpcClass::Headcrab,
-        NpcClass::Antlion,
-    ]
+fn all_classes() -> [NpcClass; NpcClass::COUNT] {
+    NpcClass::ALL
 }
 
 fn class_slot(class: NpcClass) -> usize {
+    class.index()
+}
+
+fn class_color(class: NpcClass) -> [f32; 3] {
     match class {
-        NpcClass::Zombie => 0,
-        NpcClass::Combine => 1,
-        NpcClass::Headcrab => 2,
-        NpcClass::Antlion => 3,
+        NpcClass::Zombie => [0.45, 0.34, 0.24],
+        NpcClass::Combine => [0.25, 0.31, 0.43],
+        NpcClass::Headcrab => [0.52, 0.20, 0.18],
+        NpcClass::Antlion => [0.56, 0.42, 0.18],
+        NpcClass::Metropolice => [0.22, 0.26, 0.36],
+        NpcClass::Citizen => [0.42, 0.44, 0.50],
+        NpcClass::Vortigaunt => [0.32, 0.44, 0.36],
+        NpcClass::TurretFloor => [0.38, 0.40, 0.46],
+        NpcClass::Manhack => [0.50, 0.50, 0.54],
+        NpcClass::FastZombie => [0.50, 0.28, 0.20],
+        NpcClass::PoisonZombie => [0.36, 0.42, 0.22],
+        NpcClass::ZombieTorso => [0.44, 0.30, 0.22],
+        NpcClass::Rollermine => [0.46, 0.48, 0.52],
     }
 }
 
@@ -1243,16 +1723,28 @@ pub(crate) fn build_real_model(db: &engine_assets::AssetDb, model: &str) -> Opti
     })
 }
 
+fn physics_cube_model() -> DynamicModel {
+    let (positions, normals, uv, indices) = box_mesh(Vec3::splat(-0.5), Vec3::splat(0.5));
+    DynamicModel {
+        key: "placeholder:physics_cube".to_string(),
+        revision: 1,
+        meshes: vec![DynamicModelMesh {
+            material: "placeholder/physics_cube".to_string(),
+            positions,
+            normals,
+            uv,
+            indices,
+            texture: None,
+            color: [1.0, 1.0, 1.0],
+        }],
+    }
+}
+
 fn placeholder_model(class: NpcClass) -> DynamicModel {
     let config = config_for(class);
     let mins = config.hull.mins;
     let maxs = config.hull.maxs;
-    let color = match class {
-        NpcClass::Zombie => [0.45, 0.34, 0.24],
-        NpcClass::Combine => [0.25, 0.31, 0.43],
-        NpcClass::Headcrab => [0.52, 0.20, 0.18],
-        NpcClass::Antlion => [0.56, 0.42, 0.18],
-    };
+    let color = class_color(class);
     let (positions, normals, uv, indices) = box_mesh(mins, maxs);
     DynamicModel {
         key: format!("placeholder:{}", class.classname()),
@@ -1415,9 +1907,23 @@ mod tests {
         assert!(snap.door_count >= 1);
         assert!(snap.counter_count >= 1);
         assert!(snap.case_count >= 1);
+        // trainstation_01 spawns the civil-protection / citizen / vortigaunt
+        // roster now supported by the AI slice.
         assert!(
-            snap.npc_total == 0,
-            "trainstation_01 spawns no supported NPC classes"
+            snap.npc_total > 0,
+            "trainstation_01 should spawn supported NPC classes"
+        );
+        assert!(
+            snap.npc_states
+                .iter()
+                .any(|(_, class, _, _, _)| class == "metropolice"),
+            "trainstation_01 should spawn metropolice"
+        );
+        assert!(
+            snap.npc_states
+                .iter()
+                .any(|(_, class, _, _, _)| class == "citizen"),
+            "trainstation_01 should spawn citizens"
         );
 
         // ---- trigger_once fires once when the player enters its volume ----
@@ -1699,6 +2205,54 @@ mod tests {
                     .sum::<usize>()
             );
         }
+    }
+
+    #[test]
+    fn real_map_props_stay_asleep_without_disturbance() {
+        let Some((_path, bytes)) = load_map_bytes("d1_trainstation_01") else {
+            eprintln!("HL2_DIR unset: skipping sleeping-prop physics test");
+            return;
+        };
+        let collision = CollisionWorld::from_bytes(&bytes).expect("collision");
+        let mut gameplay = Gameplay::new(&bytes, None, "d1_trainstation_01").expect("gameplay");
+        gameplay.init_physics(&collision);
+        let far = Vec3::new(100000.0, 100000.0, 100000.0);
+        let pp = physics::PhysicsPlayer {
+            feet: far,
+            velocity: Vec3::ZERO,
+            eye: far + Vec3::Z * 64.0,
+            forward: Vec3::X,
+            hull: FEET_HULL,
+        };
+        let mut empty_npcs = NpcWorld::new();
+        for i in 0..120 {
+            let Gameplay {
+                physics, interact, ..
+            } = &mut gameplay;
+            physics.as_mut().unwrap().step(
+                1.0 / 120.0,
+                pp,
+                &mut empty_npcs,
+                interact.as_mut().unwrap().world_mut(),
+            );
+            if i < 5 || i == 119 {
+                let awake = physics.as_ref().unwrap().world.awake_body_count();
+                let moving = interact
+                    .as_ref()
+                    .unwrap()
+                    .world()
+                    .props
+                    .iter()
+                    .filter(|p| !p.asleep)
+                    .count();
+                eprintln!("step {i}: awake={awake} props_not_asleep={moving}");
+            }
+        }
+        let awake = gameplay.physics.as_ref().unwrap().world.awake_body_count();
+        assert_eq!(
+            awake, 0,
+            "authored props should stay asleep without disturbance"
+        );
     }
 
     #[test]

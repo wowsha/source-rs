@@ -53,7 +53,19 @@ impl InteractRuntime {
         db: Option<&AssetDb>,
         model_assets: &mut Vec<DynamicModel>,
     ) -> Self {
-        let required = engine_interact::required_models(entities);
+        let mut required = engine_interact::required_models(entities);
+        // Weapon drop pickups spawned by dying armed NPCs must have their
+        // world models in the palette even when the map itself has none.
+        for drop_model in [
+            "models/weapons/w_pistol.mdl",
+            "models/weapons/w_smg1.mdl",
+            "models/weapons/w_shotgun.mdl",
+            "models/weapons/w_crowbar.mdl",
+        ] {
+            if !required.iter().any(|p| p == drop_model) {
+                required.push(drop_model.to_string());
+            }
+        }
         let mut model_indices: HashMap<String, u32> = HashMap::new();
         let mut bounds: HashMap<String, (Vec3, Vec3)> = HashMap::new();
         let mut real_models_loaded = 0usize;
@@ -89,7 +101,12 @@ impl InteractRuntime {
             bounds.insert(path.clone(), model_bounds);
         }
         let lookup = |model: &str| bounds.get(model).copied();
-        let world = InteractWorld::new(entities, &lookup);
+        let mut world = InteractWorld::new(entities, &lookup);
+        // Expose every preloaded model's bounds (including shipped broken
+        // chunk models) to debris spawning/physics.
+        for (model, model_bounds) in &bounds {
+            world.bounds.entry(model.clone()).or_insert(*model_bounds);
+        }
         let summary = world.summary();
         eprintln!(
             "[gameplay] interactables: props={} (breakable={}), pickups={}, stations={}, breakable_brushes={}, models={} (real={}, placeholder={})",
@@ -175,8 +192,20 @@ impl InteractRuntime {
                 tint,
             });
         }
-        if let Some(model) = self.model_index(DEBRIS_MODEL) {
-            for debris in &self.world.debris {
+        for debris in &self.world.debris {
+            // Real shipped broken-model chunks (crates/pallets/barrels/wood).
+            if let Some(chunk_model) = &debris.model
+                && let Some(model) = self.model_index(chunk_model)
+            {
+                out.push(DynamicModelInstance {
+                    model,
+                    transform: debris.render_transform(),
+                    tint: [1.0, 1.0, 1.0],
+                });
+                continue;
+            }
+            // Fallback placeholder cube debris for brushes/unknown models.
+            if let Some(model) = self.model_index(DEBRIS_MODEL) {
                 let tint = if debris.material == 1 {
                     [0.55, 0.42, 0.28]
                 } else if debris.material == 2 {
@@ -220,6 +249,12 @@ fn fallback_model_bounds(model: &str) -> (Vec3, Vec3) {
         (Vec3::new(-9.0, -9.0, 0.0), Vec3::new(9.0, 9.0, 20.0))
     } else if lower.ends_with("/hevsuit.mdl") {
         (Vec3::new(-16.0, -16.0, 0.0), Vec3::new(16.0, 16.0, 36.0))
+    } else if lower.contains("chunk")
+        || lower.contains("gib")
+        || lower.contains("splinter")
+        || lower.contains("shard")
+    {
+        (Vec3::new(-8.0, -8.0, -6.0), Vec3::new(8.0, 8.0, 6.0))
     } else if lower.contains("ammocrate") || lower.contains("charger") {
         (Vec3::new(-18.0, -10.0, 0.0), Vec3::new(18.0, 10.0, 44.0))
     } else if lower.contains("/w_crowbar") {
