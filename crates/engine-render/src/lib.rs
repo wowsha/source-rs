@@ -50,11 +50,13 @@ mod billboards;
 mod dynamic;
 mod material_fx;
 pub mod particles;
+mod post;
 pub mod skinned;
 mod sky3d;
 mod water_fx;
 
 pub use dynamic::{DynamicModel, DynamicModelFrame, DynamicModelInstance, DynamicModelMesh};
+pub use post::HISTOGRAM_BUCKETS;
 
 use material_fx::{
     MaterialFxUniform, UploadedCubemap, chunk_vertex_normal, fx_digest, make_cubemap_sampler,
@@ -702,9 +704,7 @@ pub struct Renderer {
     instance: wgpu::Instance,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    /// Target format pipelines were built for (headless: fixed).
-    color_format: wgpu::TextureFormat,
-    /// Pipelines built once per target format; never rebuilt per frame.
+    /// Pipelines built once for the HDR scene target format; never rebuilt per frame.
     pipelines: PipelineCache,
     /// Camera uniform buffer + bind group, created once; contents are
     /// refreshed per frame via `queue.write_buffer`.
@@ -722,6 +722,13 @@ pub struct Renderer {
     /// Dynamic model pass (NPCs / movable meshes); separate from the static
     /// scene cache.
     dynamic: dynamic::DynamicModelRenderer,
+    /// HDR post-processing state (bloom, auto-exposure histogram, 3D LUT).
+    post: post::PostProcessor,
+    /// Opt-in auto-exposure adaptation (default off: fixed deterministic
+    /// exposure for headless screenshots/tests).
+    auto_exposure: bool,
+    /// Frame delta fed to the auto-exposure controller (seconds).
+    frame_dt: f32,
     lightmap_scale: f32,
     lighting_mode: LightingMode,
     /// `min(adapter, device)` limit for texture dimensions, so a request is
@@ -1815,6 +1822,7 @@ fn make_scene_copy_bind_group(
 /// only here: fog values are rewritten per frame via
 /// `queue.write_buffer`, so changing them never enters the scene
 /// signature and never rebuilds textures/geometry.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn uniforms_for(
     camera: &Camera,
@@ -1826,10 +1834,41 @@ fn uniforms_for(
     water_time: f32,
     sky_enabled: f32,
 ) -> Uniforms {
+    uniforms_for_with_exposure(
+        camera,
+        lightmap_scale,
+        lighting_mode,
+        fog,
+        sun,
+        exposure_for(tonemap),
+        water_time,
+        sky_enabled,
+    )
+}
+
+/// Sanitized camera/scene uniform block with an explicit exposure scalar
+/// (fixed exposure from [`exposure_for`], or the auto-exposure controller's
+/// current adapted value).
+#[allow(clippy::too_many_arguments)]
+fn uniforms_for_with_exposure(
+    camera: &Camera,
+    lightmap_scale: f32,
+    lighting_mode: LightingMode,
+    fog: Option<&FogParams>,
+    sun: Option<&SunDesc>,
+    exposure: f32,
+    water_time: f32,
+    sky_enabled: f32,
+) -> Uniforms {
     let fog = fog_uniforms(fog);
     let sun = sun_uniforms(sun);
     let (forward, right, tan_half_fovy, aspect) = camera_basis(camera);
     let sanitize_component = |value: f32| if value.is_finite() { value } else { 0.0 };
+    let exposure = if exposure.is_finite() {
+        exposure.clamp(0.1, 10.0)
+    } else {
+        1.0
+    };
     Uniforms {
         view_proj: camera.view_proj().to_cols_array(),
         lightmap_scale,
@@ -1848,7 +1887,7 @@ fn uniforms_for(
             },
         ],
         exposure_znear_water_time_sun_enabled: [
-            exposure_for(tonemap),
+            exposure,
             if camera.znear.is_finite() && camera.znear > 0.0 {
                 camera.znear
             } else {
@@ -1909,17 +1948,17 @@ impl UniformCache {
         lighting_mode: LightingMode,
         fog: Option<&FogParams>,
         sun: Option<&SunDesc>,
-        tonemap: Option<&TonemapDesc>,
+        exposure: f32,
         water_time: f32,
         sky_enabled: f32,
     ) {
-        let uniforms = uniforms_for(
+        let uniforms = uniforms_for_with_exposure(
             camera,
             lightmap_scale,
             lighting_mode,
             fog,
             sun,
-            tonemap,
+            exposure,
             water_time,
             sky_enabled,
         );
@@ -3818,26 +3857,29 @@ impl Renderer {
         let max_texture_dimension_2d =
             adapter_max_texture_dimension_2d.min(device.limits().max_texture_dimension_2d);
 
-        // Pipelines built once for the headless target format and
-        // cached for the renderer's lifetime (never per frame).
+        // Scene pipelines render linear HDR into `Rgba16Float`; the final
+        // post pass writes LDR (`COLOR_FORMAT`) and UI composites over it.
         let mut pipelines = PipelineCache::default();
-        let built = pipelines.get_or_build(&device, COLOR_FORMAT);
+        let built = pipelines.get_or_build(&device, post::HDR_COLOR_FORMAT);
         let uniform_layout = built.bind_group_layout.clone();
         let sky3d_params_layout = built.sky3d.params_layout.clone();
         let uniforms = UniformCache::new(&device, &uniform_layout);
         let sampler = make_sampler(&device);
         let lightmap_sampler = make_lightmap_sampler(&device);
         let cache = SceneCache::new(&device, &queue, &sky3d_params_layout);
-        let particles = particles::ParticleRenderer::new(&device, COLOR_FORMAT, &uniform_layout);
-        let skinned = skinned::SkinnedRenderer::new(&device, COLOR_FORMAT, &uniform_layout);
+        let particles =
+            particles::ParticleRenderer::new(&device, post::HDR_COLOR_FORMAT, &uniform_layout);
+        let skinned =
+            skinned::SkinnedRenderer::new(&device, post::HDR_COLOR_FORMAT, &uniform_layout);
         let ui = engine_ui::UiRenderer::new(&device, &queue, COLOR_FORMAT);
-        let dynamic = dynamic::DynamicModelRenderer::new(&device, COLOR_FORMAT, &uniform_layout);
+        let dynamic =
+            dynamic::DynamicModelRenderer::new(&device, post::HDR_COLOR_FORMAT, &uniform_layout);
+        let post = post::PostProcessor::new(&device, &queue, COLOR_FORMAT);
 
         Ok(Self {
             instance,
             device,
             queue,
-            color_format: COLOR_FORMAT,
             pipelines,
             uniforms,
             sampler,
@@ -3847,6 +3889,9 @@ impl Renderer {
             skinned,
             ui,
             dynamic,
+            post,
+            auto_exposure: false,
+            frame_dt: 1.0 / 60.0,
             lightmap_scale: DEFAULT_LIGHTMAP_SCALE,
             lighting_mode: DEFAULT_LIGHTING_MODE,
             max_texture_dimension_2d,
@@ -3889,6 +3934,52 @@ impl Renderer {
     /// Uniform-only change: no texture/page re-upload is triggered.
     pub fn set_lighting_mode(&mut self, mode: LightingMode) {
         self.lighting_mode = mode;
+    }
+
+    /// Enable/disable HDR auto-exposure adaptation (P22). Disabled by
+    /// default for deterministic fixed-exposure headless screenshots and
+    /// tests; when enabled, frames with a `RenderScene::tonemap` descriptor
+    /// meter the HDR target with a GPU histogram and adapt exposure over
+    /// time using `percent_target`, `min_log_lum`, `max_log_lum` and `rate`.
+    pub fn set_auto_exposure(&mut self, enabled: bool) {
+        self.auto_exposure = enabled;
+        if !enabled {
+            self.post.reset_exposure_state();
+        }
+    }
+
+    /// Whether HDR auto-exposure adaptation is enabled.
+    pub fn auto_exposure_enabled(&self) -> bool {
+        self.auto_exposure
+    }
+
+    /// Feed a frame delta (seconds) to the auto-exposure controller. The
+    /// fixed-exposure path ignores it. Non-finite/non-positive values hold
+    /// the exposure unchanged.
+    pub fn set_frame_dt(&mut self, dt: f32) {
+        self.frame_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+    }
+
+    /// Current exposure: the fixed exposure, or the adapted controller
+    /// exposure to be used for the next frame while auto-exposure is live.
+    pub fn current_exposure(&self) -> f32 {
+        self.post.effective_exposure()
+    }
+
+    /// Last metered 32-bucket log2-luminance histogram (GPU probe; `None`
+    /// until a metered frame completes).
+    pub fn last_luminance_histogram(&self) -> Option<[u32; HISTOGRAM_BUCKETS]> {
+        self.post.last_histogram()
+    }
+
+    /// Last auto-exposure goal computed from the GPU histogram.
+    pub fn last_auto_exposure_goal(&self) -> Option<f32> {
+        self.post.last_goal_exposure()
+    }
+
+    /// Number of colour-correction LUT texture uploads performed.
+    pub fn lut_upload_count(&self) -> u64 {
+        self.post.lut_upload_count()
     }
 
     /// Upload-cache counters (see [`CacheStats`]).
@@ -3952,14 +4043,14 @@ impl Renderer {
         // clone, never a per-frame rebuild.
         let layout = self
             .pipelines
-            .get(self.color_format)
-            .expect("pipelines for the target format are built at construction")
+            .get(post::HDR_COLOR_FORMAT)
+            .expect("HDR scene pipelines are built at construction")
             .texture_bind_group_layout
             .clone();
         let sky_layout = self
             .pipelines
-            .get(self.color_format)
-            .expect("pipelines for the target format are built at construction")
+            .get(post::HDR_COLOR_FORMAT)
+            .expect("HDR scene pipelines are built at construction")
             .sky_bind_group_layout
             .clone();
         let sampler = self.sampler.clone();
@@ -4194,7 +4285,7 @@ impl Renderer {
         )?;
 
         let color_texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("engine-render:color-target"),
+            label: Some("engine-render:ldr-output"),
             size: wgpu::Extent3d {
                 width,
                 height,
@@ -4209,6 +4300,9 @@ impl Renderer {
             texture_binding_view_dimension: None,
         });
         let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let hdr_texture =
+            post::make_hdr_texture(&self.device, width, height, "engine-render:hdr-target");
+        let hdr_view = hdr_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         let depth_texture = make_depth_texture(&self.device, width, height);
         let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -4224,6 +4318,14 @@ impl Renderer {
         } else {
             0.0
         };
+        let frame_dt = self.frame_dt;
+        let auto_exposure = self.auto_exposure;
+        let exposure = self.post.begin_frame(
+            &self.device,
+            scene.tonemap.as_ref(),
+            auto_exposure,
+            frame_dt,
+        );
         self.uniforms.update(
             &self.queue,
             camera,
@@ -4231,7 +4333,7 @@ impl Renderer {
             self.lighting_mode,
             scene.fog.as_ref(),
             scene.sun.as_ref(),
-            scene.tonemap.as_ref(),
+            exposure,
             self.started.elapsed().as_secs_f32(),
             sky_enabled,
         );
@@ -4261,11 +4363,11 @@ impl Renderer {
             });
         let (copy_color, copy_depth, copy_bind_group) = if has_water {
             let (color, depth) =
-                make_scene_copy_textures(&self.device, width, height, COLOR_FORMAT);
+                make_scene_copy_textures(&self.device, width, height, post::HDR_COLOR_FORMAT);
             let layout = self
                 .pipelines
-                .get(self.color_format)
-                .expect("pipelines for the target format are built at construction")
+                .get(post::HDR_COLOR_FORMAT)
+                .expect("HDR scene pipelines are built at construction")
                 .water_copy_bind_group_layout
                 .clone();
             let bind_group = make_scene_copy_bind_group(
@@ -4297,8 +4399,8 @@ impl Renderer {
             };
             let built_pipelines = self
                 .pipelines
-                .get(self.color_format)
-                .expect("pipelines for the target format are built at construction");
+                .get(post::HDR_COLOR_FORMAT)
+                .expect("HDR scene pipelines are built at construction");
             self.last_frame_stats = encode_scene(
                 &mut encoder,
                 scene,
@@ -4309,14 +4411,29 @@ impl Renderer {
                 &self.particles,
                 &self.dynamic,
                 &self.skinned,
-                &color_texture,
-                &color_view,
+                &hdr_texture,
+                &hdr_view,
                 &depth_texture,
                 &depth_view,
                 scene_copy,
                 visible,
             );
         }
+        let meter = self.post.meter_this_frame();
+        let histogram_readback = self.post.encode_frame(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            post::PostFrame {
+                scene,
+                hdr_view: &hdr_view,
+                output_view: &color_view,
+                width,
+                height,
+                exposure,
+                meter,
+            },
+        );
         if let Some(draw_list) = ui {
             self.ui.encode(
                 &self.device,
@@ -4408,6 +4525,14 @@ impl Renderer {
             }
         }
         readback_buffer.unmap();
+        if let Some(buffer) = histogram_readback {
+            self.post.finish_histogram_blocking(
+                &self.device,
+                buffer,
+                frame_dt,
+                scene.tonemap.as_ref(),
+            );
+        }
 
         Ok(output)
     }
@@ -4451,6 +4576,9 @@ impl Renderer {
             texture_binding_view_dimension: None,
         });
         let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let hdr_texture =
+            post::make_hdr_texture(&self.device, width, height, "engine-render:hdr-target");
+        let hdr_view = hdr_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let depth_texture = make_depth_texture(&self.device, width, height);
         let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -4467,11 +4595,11 @@ impl Renderer {
             });
         let (copy_color, copy_depth, copy_bind_group) = if has_water {
             let (color, depth) =
-                make_scene_copy_textures(&self.device, width, height, COLOR_FORMAT);
+                make_scene_copy_textures(&self.device, width, height, post::HDR_COLOR_FORMAT);
             let layout = self
                 .pipelines
-                .get(self.color_format)
-                .expect("pipelines for the target format are built at construction")
+                .get(post::HDR_COLOR_FORMAT)
+                .expect("HDR scene pipelines are built at construction")
                 .water_copy_bind_group_layout
                 .clone();
             let bind_group = make_scene_copy_bind_group(
@@ -4503,6 +4631,14 @@ impl Renderer {
             } else {
                 0.0
             };
+            let frame_dt = self.frame_dt;
+            let auto_exposure = self.auto_exposure;
+            let exposure = self.post.begin_frame(
+                &self.device,
+                scene.tonemap.as_ref(),
+                auto_exposure,
+                frame_dt,
+            );
             self.uniforms.update(
                 &self.queue,
                 camera,
@@ -4510,7 +4646,7 @@ impl Renderer {
                 self.lighting_mode,
                 scene.fog.as_ref(),
                 scene.sun.as_ref(),
-                scene.tonemap.as_ref(),
+                exposure,
                 self.started.elapsed().as_secs_f32(),
                 sky_enabled,
             );
@@ -4547,8 +4683,8 @@ impl Renderer {
             {
                 let built_pipelines = self
                     .pipelines
-                    .get(self.color_format)
-                    .expect("pipelines for the target format are built at construction");
+                    .get(post::HDR_COLOR_FORMAT)
+                    .expect("HDR scene pipelines are built at construction");
                 last_stats = encode_scene(
                     &mut encoder,
                     scene,
@@ -4559,14 +4695,29 @@ impl Renderer {
                     &self.particles,
                     &self.dynamic,
                     &self.skinned,
-                    &color_texture,
-                    &color_view,
+                    &hdr_texture,
+                    &hdr_view,
                     &depth_texture,
                     &depth_view,
                     scene_copy,
                     visible,
                 );
             }
+            let meter = self.post.meter_this_frame();
+            let histogram_readback = self.post.encode_frame(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                post::PostFrame {
+                    scene,
+                    hdr_view: &hdr_view,
+                    output_view: &color_view,
+                    width,
+                    height,
+                    exposure,
+                    meter,
+                },
+            );
             encoder.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo {
                     texture: &color_texture,
@@ -4589,6 +4740,14 @@ impl Renderer {
                 },
             );
             let _submission_index = self.queue.submit(std::iter::once(encoder.finish()));
+            if let Some(buffer) = histogram_readback {
+                self.post.finish_histogram_blocking(
+                    &self.device,
+                    buffer,
+                    frame_dt,
+                    scene.tonemap.as_ref(),
+                );
+            }
             let (sender, receiver) = mpsc::channel::<Result<(), wgpu::BufferAsyncError>>();
             fence_buffer
                 .slice(0..4)
@@ -4655,9 +4814,7 @@ pub struct WindowRenderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    /// Surface format pipelines were built for (fixed at construction).
-    color_format: wgpu::TextureFormat,
-    /// Pipelines built once per target format; never rebuilt per frame.
+    /// Pipelines built once for the HDR scene target format; never rebuilt per frame.
     pipelines: PipelineCache,
     /// Camera uniform buffer + bind group, created once; contents are
     /// refreshed per frame via `queue.write_buffer`.
@@ -4673,10 +4830,20 @@ pub struct WindowRenderer {
     ui: engine_ui::UiRenderer,
     /// Dynamic model pass (NPCs / movable meshes).
     dynamic: dynamic::DynamicModelRenderer,
+    /// HDR post-processing state (bloom, auto-exposure histogram, 3D LUT).
+    post: post::PostProcessor,
+    /// Opt-in auto-exposure adaptation (the app enables it for live maps
+    /// without an explicit exposure override).
+    auto_exposure: bool,
+    /// Frame delta fed to the auto-exposure controller (seconds).
+    frame_dt: f32,
     lightmap_scale: f32,
     lighting_mode: LightingMode,
     config: wgpu::SurfaceConfiguration,
     depth_texture: Option<wgpu::Texture>,
+    /// Linear HDR scene target at the current surface size.
+    hdr_texture: Option<wgpu::Texture>,
+    hdr_view: Option<wgpu::TextureView>,
     /// M7b water scene copies at the current surface size (created on
     /// first water frame and on resize; `None` otherwise).
     scene_color_texture: Option<wgpu::Texture>,
@@ -4778,28 +4945,34 @@ impl WindowRenderer {
 
         surface.configure(&device, &config);
 
-        // Pipelines built once for the surface format (which may
-        // differ from the headless format) and cached thereafter.
+        // Scene pipelines render linear HDR into `Rgba16Float`; the final
+        // post pass writes the surface format and UI composites over it.
         let mut pipelines = PipelineCache::default();
-        let built = pipelines.get_or_build(&device, format);
+        let built = pipelines.get_or_build(&device, post::HDR_COLOR_FORMAT);
         let uniform_layout = built.bind_group_layout.clone();
         let sky3d_params_layout = built.sky3d.params_layout.clone();
         let uniforms = UniformCache::new(&device, &uniform_layout);
         let sampler = make_sampler(&device);
         let lightmap_sampler = make_lightmap_sampler(&device);
         let cache = SceneCache::new(&device, &queue, &sky3d_params_layout);
-        let particles = particles::ParticleRenderer::new(&device, format, &uniform_layout);
-        let skinned = skinned::SkinnedRenderer::new(&device, format, &uniform_layout);
+        let particles =
+            particles::ParticleRenderer::new(&device, post::HDR_COLOR_FORMAT, &uniform_layout);
+        let skinned =
+            skinned::SkinnedRenderer::new(&device, post::HDR_COLOR_FORMAT, &uniform_layout);
         let ui = engine_ui::UiRenderer::new(&device, &queue, format);
-        let dynamic = dynamic::DynamicModelRenderer::new(&device, format, &uniform_layout);
+        let dynamic =
+            dynamic::DynamicModelRenderer::new(&device, post::HDR_COLOR_FORMAT, &uniform_layout);
+        let post = post::PostProcessor::new(&device, &queue, format);
         let depth_texture = make_depth_texture(&device, width, height);
+        let hdr_texture =
+            post::make_hdr_texture(&device, width, height, "engine-render:hdr-target");
+        let hdr_view = hdr_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         Ok(Self {
             instance,
             surface,
             device,
             queue,
-            color_format: format,
             pipelines,
             uniforms,
             sampler,
@@ -4809,10 +4982,15 @@ impl WindowRenderer {
             skinned,
             ui,
             dynamic,
+            post,
+            auto_exposure: false,
+            frame_dt: 1.0 / 60.0,
             lightmap_scale: DEFAULT_LIGHTMAP_SCALE,
             lighting_mode: DEFAULT_LIGHTING_MODE,
             config,
             depth_texture: Some(depth_texture),
+            hdr_texture: Some(hdr_texture),
+            hdr_view: Some(hdr_view),
             scene_color_texture: None,
             scene_depth_texture: None,
             scene_copy_bind_group: None,
@@ -4871,6 +5049,47 @@ impl WindowRenderer {
         self.lighting_mode = mode;
     }
 
+    /// Enable/disable HDR auto-exposure adaptation (see
+    /// [`Renderer::set_auto_exposure`]).
+    pub fn set_auto_exposure(&mut self, enabled: bool) {
+        self.auto_exposure = enabled;
+        if !enabled {
+            self.post.reset_exposure_state();
+        }
+    }
+
+    /// Whether HDR auto-exposure adaptation is enabled.
+    pub fn auto_exposure_enabled(&self) -> bool {
+        self.auto_exposure
+    }
+
+    /// Feed a frame delta (seconds) to the auto-exposure controller.
+    pub fn set_frame_dt(&mut self, dt: f32) {
+        self.frame_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+    }
+
+    /// Current exposure: the fixed exposure, or the adapted controller
+    /// exposure to be used for the next frame while auto-exposure is live.
+    pub fn current_exposure(&self) -> f32 {
+        self.post.effective_exposure()
+    }
+
+    /// Last metered 32-bucket log2-luminance histogram (`None` until a
+    /// metered frame completes).
+    pub fn last_luminance_histogram(&self) -> Option<[u32; HISTOGRAM_BUCKETS]> {
+        self.post.last_histogram()
+    }
+
+    /// Last auto-exposure goal computed from the GPU histogram.
+    pub fn last_auto_exposure_goal(&self) -> Option<f32> {
+        self.post.last_goal_exposure()
+    }
+
+    /// Number of colour-correction LUT texture uploads performed.
+    pub fn lut_upload_count(&self) -> u64 {
+        self.post.lut_upload_count()
+    }
+
     /// Upload-cache counters (see [`CacheStats`]).
     pub fn cache_stats(&self) -> CacheStats {
         self.cache.stats
@@ -4921,14 +5140,14 @@ impl WindowRenderer {
         // clone, never a per-frame rebuild.
         let layout = self
             .pipelines
-            .get(self.color_format)
-            .expect("pipelines for the target format are built at construction")
+            .get(post::HDR_COLOR_FORMAT)
+            .expect("HDR scene pipelines are built at construction")
             .texture_bind_group_layout
             .clone();
         let sky_layout = self
             .pipelines
-            .get(self.color_format)
-            .expect("pipelines for the target format are built at construction")
+            .get(post::HDR_COLOR_FORMAT)
+            .expect("HDR scene pipelines are built at construction")
             .sky_bind_group_layout
             .clone();
         let sampler = self.sampler.clone();
@@ -4969,6 +5188,7 @@ impl WindowRenderer {
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
         self.depth_texture = Some(make_depth_texture(&self.device, width, height));
+        self.ensure_hdr_target();
         // Scene copies are size-keyed too; recreate them lazily on the
         // next water frame (`ensure_scene_copy_targets`).
         self.scene_color_texture = None;
@@ -4998,12 +5218,12 @@ impl WindowRenderer {
             &self.device,
             self.config.width.max(1),
             self.config.height.max(1),
-            self.color_format,
+            post::HDR_COLOR_FORMAT,
         );
         let layout = self
             .pipelines
-            .get(self.color_format)
-            .expect("pipelines for the target format are built at construction")
+            .get(post::HDR_COLOR_FORMAT)
+            .expect("HDR scene pipelines are built at construction")
             .water_copy_bind_group_layout
             .clone();
         let bind_group = make_scene_copy_bind_group(
@@ -5032,6 +5252,29 @@ impl WindowRenderer {
                 self.config.width.max(1),
                 self.config.height.max(1),
             ));
+        }
+    }
+
+    fn ensure_hdr_target(&mut self) {
+        let stale = match &self.hdr_texture {
+            Some(tex) => {
+                let s = tex.size();
+                s.width != self.config.width
+                    || s.height != self.config.height
+                    || self.hdr_view.is_none()
+            }
+            None => true,
+        };
+        if stale {
+            let tex = post::make_hdr_texture(
+                &self.device,
+                self.config.width.max(1),
+                self.config.height.max(1),
+                "engine-render:hdr-target",
+            );
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.hdr_texture = Some(tex);
+            self.hdr_view = Some(view);
         }
     }
 
@@ -5241,6 +5484,7 @@ impl WindowRenderer {
             )));
         }
         self.ensure_depth_texture();
+        self.ensure_hdr_target();
 
         // wgpu 31: `get_current_texture` returns `CurrentSurfaceTexture`,
         // not `Result<SurfaceTexture, SurfaceError>`.
@@ -5275,6 +5519,13 @@ impl WindowRenderer {
         let color_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let hdr_view = self
+            .hdr_texture
+            .as_ref()
+            .ok_or_else(|| {
+                RenderError::Surface("HDR target missing after resize handling".to_string())
+            })?
+            .create_view(&wgpu::TextureViewDescriptor::default());
         // `ensure_depth_texture` above guarantees this exists; a missing
         // texture here is a surface-size mismatch, reported not panicked.
         let depth_texture = self.depth_texture.as_ref().ok_or_else(|| {
@@ -5291,6 +5542,14 @@ impl WindowRenderer {
         } else {
             0.0
         };
+        let frame_dt = self.frame_dt;
+        let auto_exposure = self.auto_exposure;
+        let exposure = self.post.begin_frame(
+            &self.device,
+            scene.tonemap.as_ref(),
+            auto_exposure,
+            frame_dt,
+        );
         self.uniforms.update(
             &self.queue,
             camera,
@@ -5298,7 +5557,7 @@ impl WindowRenderer {
             self.lighting_mode,
             scene.fog.as_ref(),
             scene.sun.as_ref(),
-            scene.tonemap.as_ref(),
+            exposure,
             self.started.elapsed().as_secs_f32(),
             sky_enabled,
         );
@@ -5351,8 +5610,8 @@ impl WindowRenderer {
             };
             let built_pipelines = self
                 .pipelines
-                .get(self.color_format)
-                .expect("pipelines for the target format are built at construction");
+                .get(post::HDR_COLOR_FORMAT)
+                .expect("HDR scene pipelines are built at construction");
             self.last_frame_stats = encode_scene(
                 &mut encoder,
                 scene,
@@ -5363,8 +5622,8 @@ impl WindowRenderer {
                 &self.particles,
                 &self.dynamic,
                 &self.skinned,
-                &frame.texture,
-                &color_view,
+                self.hdr_texture.as_ref().expect("HDR target ensured above"),
+                &hdr_view,
                 self.depth_texture
                     .as_ref()
                     .expect("depth texture ensured above"),
@@ -5373,19 +5632,39 @@ impl WindowRenderer {
                 visible,
             );
         }
+        let width = self.config.width;
+        let height = self.config.height;
+        let meter = self.post.meter_this_frame();
+        let histogram_readback = self.post.encode_frame(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            post::PostFrame {
+                scene,
+                hdr_view: &hdr_view,
+                output_view: &color_view,
+                width,
+                height,
+                exposure,
+                meter,
+            },
+        );
         if let Some(draw_list) = ui {
             self.ui.encode(
                 &self.device,
                 &self.queue,
                 &mut encoder,
                 &color_view,
-                self.config.width,
-                self.config.height,
+                width,
+                height,
                 draw_list,
             );
         }
 
         let _submission_index = self.queue.submit(std::iter::once(encoder.finish()));
+        if let Some(buffer) = histogram_readback {
+            self.post.submit_histogram_async(&self.device, buffer);
+        }
         // wgpu 31: presenting is `Queue::present(SurfaceTexture)`.
         self.queue.present(frame);
 
@@ -8254,6 +8533,7 @@ mod tests {
             min_log_lum: -2.0,
             max_log_lum: 2.0,
             rate: 1.0,
+            bloom_scale: 1.0,
         };
         assert_eq!(exposure_for(None), 1.0);
         assert_eq!(exposure_for(Some(&tonemap(2.0))), 2.0);
@@ -8432,6 +8712,7 @@ mod tests {
                 min_log_lum: 0.0,
                 max_log_lum: 0.0,
                 rate: 0.0,
+                bloom_scale: 1.0,
             }),
             ..Default::default()
         };
@@ -8471,6 +8752,352 @@ mod tests {
             1,
             "tonemap-only changes must not rebuild geometry"
         );
+    }
+
+    // ---------- W10: auto-exposure (P22) / bloom (P23) / LUT (P24) ----------
+
+    #[test]
+    fn auto_exposure_formula_bounds_percentile_and_adaptation() {
+        let desc = |percent_target: f32, min_log: f32, max_log: f32, rate: f32| TonemapDesc {
+            exposure: 1.0,
+            percent_target,
+            min_log_lum: min_log,
+            max_log_lum: max_log,
+            rate,
+            bloom_scale: 1.0,
+        };
+
+        // Default HL2 band [-8, -1] with percent 0.5 allows exposure 1..10
+        // (upper end clamped by the global 10.0 exposure ceiling).
+        let (lo, hi) = post::exposure_bounds(&desc(0.5, -8.0, -1.0, 1.0));
+        assert!((lo - 1.0).abs() < 1e-5, "lo {lo}");
+        assert!((hi - 10.0).abs() < 1e-5, "hi {hi}");
+
+        // Runtime exposure limits [0.25, 1.5] map into the log-luminance
+        // band [percent/max, percent/min] and recover the same exposure range.
+        let mapped = desc(0.5, (0.5f32 / 1.5).log2(), (0.5f32 / 0.25).log2(), 1.0);
+        let (lo, hi) = post::exposure_bounds(&mapped);
+        assert!((lo - 0.25).abs() < 1e-3, "mapped lo {lo}");
+        assert!((hi - 1.5).abs() < 1e-3, "mapped hi {hi}");
+
+        // Histogram percentile: 4096 samples in the log2(-1.0..-0.9375)
+        // bucket (bucket 112 of 256 over [-8, 8]); the 98th percentile lies
+        // at the bright upper edge of that bucket (2^-0.9375 ≈ 0.5221) and
+        // the median in the same bucket.
+        let mut buckets = [0u32; HISTOGRAM_BUCKETS];
+        buckets[112] = 4096;
+        let p98 = post::percentile_luminance(&buckets, 0.02).expect("percentile");
+        assert!(p98 > 0.5 && p98 <= 2.0f32.powf(-0.9375) + 1e-4, "p98 {p98}");
+        let median = post::percentile_luminance(&buckets, 0.5).expect("median");
+        assert!(median > 0.5 && median <= p98 + 1e-6);
+        assert!(post::percentile_luminance(&[0u32; HISTOGRAM_BUCKETS], 0.5).is_none());
+
+        // Goal: a 0.25-luminance scene with target 0.5 wants ~2x exposure.
+        let goal_desc = desc(0.5, -4.0, 2.0, 1.0);
+        let goal = post::auto_exposure_goal(&goal_desc, 0.25, 0.25);
+        assert!((goal - 2.0).abs() < 1e-4, "goal {goal}");
+        // Clamps: very dark hits upper exposure bound (percent/2^-4 = 8);
+        // very bright hits lower bound (percent/2^2 = 0.125).
+        assert!((post::auto_exposure_goal(&goal_desc, 1e-4, 1e-4) - 8.0).abs() < 1e-4);
+        assert!((post::auto_exposure_goal(&goal_desc, 100.0, 100.0) - 0.125).abs() < 1e-4);
+        // Secondary median floor overrides when the median is very dark.
+        assert!((post::auto_exposure_goal(&goal_desc, 0.5, 0.001) - 8.0).abs() < 1e-4);
+
+        // Adaptation is monotone, holds for rate/dt <= 0, and snaps for a
+        // large time step; sanitizing bounds swaps reversed/NaN inputs.
+        let next = post::adapt_exposure(1.0, 2.0, 1.0, 1.0 / 60.0);
+        assert!(next > 1.0 && next < 2.0, "next {next}");
+        assert_eq!(post::adapt_exposure(1.0, 2.0, 0.0, 1.0), 1.0);
+        assert_eq!(post::adapt_exposure(1.0, 2.0, 1.0, 0.0), 1.0);
+        assert!((post::adapt_exposure(1.0, 2.0, 1.0, 60.0) - 2.0).abs() < 1e-3);
+        assert_eq!(post::sanitize_log_lum_bounds(2.0, -4.0), (-4.0, 2.0));
+        assert_eq!(
+            post::sanitize_log_lum_bounds(f32::NAN, f32::INFINITY),
+            (-8.0, -1.0)
+        );
+        assert_eq!(post::sanitize_percent_target(f32::NAN), 0.5);
+        assert_eq!(post::bloom_scale_for(None), 0.0);
+        assert_eq!(
+            post::bloom_scale_for(Some(&desc(0.5, -8.0, -1.0, 1.3))),
+            1.0
+        );
+    }
+
+    /// GPU: the histogram compute pass meters the linear HDR scene, the
+    /// adaptive exposure brightens a dark scene toward `percent_target`
+    /// over time, clamps at the exposure limit, and disabling auto-exposure
+    /// returns to deterministic fixed exposure.
+    #[test]
+    fn gpu_auto_exposure_adapts_meters_and_clamps() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let full_quad = |color: [f32; 3]| RenderScene {
+            chunks: vec![quad_at(10.0, 9.0, color, Vec::new(), None)],
+            tonemap: Some(TonemapDesc {
+                exposure: 1.0,
+                percent_target: 0.5,
+                min_log_lum: -4.0,
+                max_log_lum: 2.0,
+                rate: 2.0,
+                bloom_scale: 0.0,
+            }),
+            ..Default::default()
+        };
+        let scene = full_quad([0.25, 0.25, 0.25]);
+        renderer.set_auto_exposure(true);
+        renderer.set_frame_dt(0.25);
+
+        let first = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("auto-exposure render");
+        // First frame renders with the seeded fixed exposure (1.0) and then
+        // adapts from the GPU histogram; the meter saw 4096 samples.
+        let histogram = renderer
+            .last_luminance_histogram()
+            .expect("gpu histogram readback");
+        assert_eq!(
+            histogram.iter().sum::<u32>(),
+            post::HISTOGRAM_GRID * post::HISTOGRAM_GRID
+        );
+        let goal = renderer.last_auto_exposure_goal().expect("goal");
+        assert!(goal > 1.85 && goal <= 2.01, "goal {goal}");
+        assert!(
+            (centre_linear(&first) - 0.25).abs() < 0.02,
+            "first frame uses initial exposure 1.0"
+        );
+        let after_first = renderer.current_exposure();
+        assert!(after_first > 1.0 && after_first <= goal + 1e-3);
+
+        let mut last = first;
+        for _ in 0..40 {
+            last = renderer
+                .render_rgba(&scene, &camera, SIZE, SIZE)
+                .expect("adaptive frame");
+        }
+        let settled = renderer.current_exposure();
+        assert!(
+            (settled - goal).abs() < 0.08 * goal,
+            "exposure settles: {settled} vs goal {goal}"
+        );
+        let bright = centre_linear(&last);
+        assert!(
+            (0.42..=0.55).contains(&bright),
+            "settled brightness {bright} near 0.5 target"
+        );
+
+        // Very dark scene drives the goal to the upper bound (percent / 2^-4 = 8)
+        // and the exposure clamps there even with a fast rate.
+        let dark = RenderScene {
+            chunks: vec![quad_at(10.0, 9.0, [0.0005; 3], Vec::new(), None)],
+            tonemap: Some(TonemapDesc {
+                exposure: 1.0,
+                percent_target: 0.5,
+                min_log_lum: -4.0,
+                max_log_lum: 2.0,
+                rate: 50.0,
+                bloom_scale: 0.0,
+            }),
+            ..Default::default()
+        };
+        let _ = renderer
+            .render_rgba(&dark, &camera, SIZE, SIZE)
+            .expect("dark frame");
+        let dark_goal = renderer.last_auto_exposure_goal().expect("dark goal");
+        assert!((dark_goal - 8.0).abs() < 0.01, "dark goal {dark_goal}");
+        for _ in 0..5 {
+            let _ = renderer
+                .render_rgba(&dark, &camera, SIZE, SIZE)
+                .expect("dark adaptive frame");
+        }
+        let clamped = renderer.current_exposure();
+        assert!((clamped - 8.0).abs() < 0.05, "clamped exposure {clamped}");
+
+        // Disabling adaptation restores deterministic fixed exposure.
+        renderer.set_auto_exposure(false);
+        let image_a = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("fixed frame a");
+        let image_b = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("fixed frame b");
+        assert_eq!(image_a, image_b, "fixed exposure renders are deterministic");
+        assert!(
+            (centre_linear(&image_a) - 0.25).abs() < 0.02,
+            "fixed exposure returns to 1.0"
+        );
+        assert!(renderer.last_auto_exposure_goal().is_none());
+    }
+
+    /// GPU: bloom is HDR-gated (dim surfaces are byte-identical with bloom
+    /// on/off), a bright highlight bleeds into neighbouring dark pixels, and
+    /// `bloom_scale` scales the contribution.
+    #[test]
+    fn gpu_bloom_threshold_gates_and_scales_hl2_style() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let scene = |highlight: [f32; 3], bloom_scale: f32| RenderScene {
+            chunks: vec![
+                quad_at(10.0, 9.0, [0.0, 0.0, 0.0], Vec::new(), None),
+                quad_at(5.0, 0.5, highlight, Vec::new(), None),
+            ],
+            tonemap: Some(TonemapDesc {
+                exposure: 1.0,
+                percent_target: 0.5,
+                min_log_lum: -4.0,
+                max_log_lum: 2.0,
+                rate: 1.0,
+                bloom_scale,
+            }),
+            ..Default::default()
+        };
+        let probe = |image: &[u8]| -> [u8; 4] { pixel(image, SIZE / 2, SIZE / 2 - 11) };
+
+        // Below the HDR threshold (linear luminance 0.5 < 1.0): bloom is a
+        // no-op and byte-identical to bloom disabled.
+        let dim_off = renderer
+            .render_rgba(&scene([0.5; 3], 0.0), &camera, SIZE, SIZE)
+            .expect("dim bloom off");
+        let dim_on = renderer
+            .render_rgba(&scene([0.5; 3], 1.0), &camera, SIZE, SIZE)
+            .expect("dim bloom on");
+        assert_eq!(dim_off, dim_on, "dim scene must not bloom");
+
+        let bright_off = renderer
+            .render_rgba(&scene([4.0; 3], 0.0), &camera, SIZE, SIZE)
+            .expect("bright bloom off");
+        let bright_on = renderer
+            .render_rgba(&scene([4.0; 3], 1.0), &camera, SIZE, SIZE)
+            .expect("bright bloom on");
+        let bright_more = renderer
+            .render_rgba(&scene([4.0; 3], 2.0), &camera, SIZE, SIZE)
+            .expect("bright bloom 2x");
+        let off = probe(&bright_off);
+        let on = probe(&bright_on);
+        let more = probe(&bright_more);
+        assert!(
+            off[..3].iter().all(|&v| v <= 2),
+            "dark background without bloom should be near black, got {off:?}"
+        );
+        assert!(
+            on[0] > off[0] + 4,
+            "bright HDR highlight should bloom into dark neighbour: off {off:?} on {on:?}"
+        );
+        assert!(
+            more[0] > on[0] + 2,
+            "bloom_scale 2.0 should add more than 1.0: on {on:?} 2x {more:?}"
+        );
+        assert_eq!(center(&bright_on)[3], 255, "bloom output stays opaque");
+    }
+
+    /// GPU: a synthetic colour-correction LUT applies in display space with
+    /// weight blending, identity fallback when absent/disabled, and the
+    /// texture upload is cached across weight-only changes.
+    #[test]
+    fn gpu_color_correction_lut_applies_weighted_with_identity_fallback() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let base_scene = RenderScene {
+            chunks: vec![quad_at(10.0, 9.0, [0.2, 0.4, 0.8], Vec::new(), None)],
+            ..Default::default()
+        };
+        let base = renderer
+            .render_rgba(&base_scene, &camera, SIZE, SIZE)
+            .expect("no-LUT base");
+        let base_px = center(&base);
+        assert!(
+            base_px[2] > base_px[1] && base_px[1] > base_px[0],
+            "blue-dominant base before LUT: {base_px:?}"
+        );
+
+        // Constant-red 32^3 LUT forces any input to pure red at weight 1.
+        let red_lut = engine_core::scene::ColorCorrectionLut {
+            size: 32,
+            rgba8: [255u8, 0, 0, 255].repeat(32 * 32 * 32),
+        };
+        let lut_scene =
+            |enabled: bool, weight: f32, lut: engine_core::scene::ColorCorrectionLut| RenderScene {
+                color_correction: Some(engine_core::scene::ColorCorrectionDesc {
+                    filename: "materials/correction/test.raw".to_string(),
+                    lut,
+                    enabled,
+                    weight,
+                }),
+                ..base_scene.clone()
+            };
+        let red_full = renderer
+            .render_rgba(&lut_scene(true, 1.0, red_lut.clone()), &camera, SIZE, SIZE)
+            .expect("full red LUT");
+        let red_px = center(&red_full);
+        assert!(
+            red_px[0] >= 250 && red_px[1] <= 3 && red_px[2] <= 3,
+            "weight 1 constant-red LUT should output red, got {red_px:?}"
+        );
+        assert_eq!(red_px[3], 255);
+        assert_eq!(renderer.lut_upload_count(), 1, "LUT uploaded once");
+
+        // Weight 0.5 blends half-way in display/gamma space.
+        let red_half = renderer
+            .render_rgba(&lut_scene(true, 0.5, red_lut.clone()), &camera, SIZE, SIZE)
+            .expect("half red LUT");
+        assert_eq!(renderer.lut_upload_count(), 1, "weight change reuses LUT");
+        let half_px = center(&red_half);
+        for channel in 0..3 {
+            let base_display = f32::from(base_px[channel]);
+            let target = if channel == 0 { 255.0 } else { 0.0 };
+            let expected = (base_display * 0.5 + target * 0.5).round();
+            assert!(
+                (f32::from(half_px[channel]) - expected).abs() <= 3.0,
+                "weight 0.5 channel {channel}: got {} expected ~{expected}",
+                half_px[channel]
+            );
+        }
+
+        // Disabled and absent are exact identity fallbacks.
+        let disabled = renderer
+            .render_rgba(&lut_scene(false, 1.0, red_lut.clone()), &camera, SIZE, SIZE)
+            .expect("disabled LUT");
+        assert_eq!(disabled, base, "disabled LUT must be identity");
+        let absent = renderer
+            .render_rgba(&base_scene, &camera, SIZE, SIZE)
+            .expect("absent LUT");
+        assert_eq!(absent, base, "absent LUT must be identity");
+
+        // Identity LUT at weight 1 matches the base (8-bit quantisation may
+        // shift a channel by 1 between identity texels and the coordinate map).
+        let identity = engine_core::scene::ColorCorrectionLut::identity(32);
+        let identity_img = renderer
+            .render_rgba(&lut_scene(true, 1.0, identity), &camera, SIZE, SIZE)
+            .expect("identity LUT");
+        let identity_px = center(&identity_img);
+        for channel in 0..3 {
+            assert!(
+                (i16::from(identity_px[channel]) - i16::from(base_px[channel])).abs() <= 1,
+                "identity LUT channel {channel}: got {} base {}",
+                identity_px[channel],
+                base_px[channel]
+            );
+        }
+
+        // A different LUT payload re-uploads.
+        let green_lut = engine_core::scene::ColorCorrectionLut {
+            size: 32,
+            rgba8: [0u8, 255, 0, 255].repeat(32 * 32 * 32),
+        };
+        let green = renderer
+            .render_rgba(&lut_scene(true, 1.0, green_lut), &camera, SIZE, SIZE)
+            .expect("green LUT");
+        let green_px = center(&green);
+        assert!(
+            green_px[1] >= 250 && green_px[0] <= 3 && green_px[2] <= 3,
+            "new LUT payload should re-upload and output green, got {green_px:?}"
+        );
+        assert_eq!(renderer.lut_upload_count(), 3);
     }
 
     /// GPU: sky top-edge seam. Camera pitched 45 degrees up from the

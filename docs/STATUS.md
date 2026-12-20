@@ -33,6 +33,7 @@
 | **Physics / NPCs** | `wave-physics-npc` (`1134cae`) | `engine-physics`: Rapier 3D, static brush hulls + trimesh export, dynamic/fixed/kinematic bodies, joints, CCD, explosion, ragdolls, gravity gun, player support/push-out bridge; expanded 13-class NPC roster (metropolice, citizen ally, vortigaunt, floor turret, manhack, fast/poison zombie, torso, rollermine), weapon drops, procedural activity poses; natural shot impulses + shipped broken-model debris, canals route regression probes |
 | **Story runtime** | `wave-story-weapons` | `logic_branch/compare/measure_movement/proximity`, `math_remap`, scene/template/command classes, env hooks, HUD syncing, fade/shake/flash, story triggers; `engine-entities` runtime offset support for moved unparented entities |
 | **Campaign / props** | `wave-campaign-props` | `engine-campaign` (chapter flow, save/progress, transition, all-map census), campaign menu + chapter cards, `--campaign`/`--chapter`/`--census`; `engine-props` helpers (MDL skin/LOD/bodygroup metadata, DecalModulate, `.vhv`, broken-model specs); enhanced static props (skin/LOD/`.vhv`/fade rules) with `.phy` hull collision preserved, `prop_dynamic`/detail-prop models, `infodecal` decals, canals AIN/route probes, shipped broken-wood/crate swap recipes with persistent remains; `DecalModulate` shader pass |
+| **Post-processing** | `wave-postfx` | HDR `Rgba16Float` scene target + post pass, GPU luminance-histogram auto-exposure (`TonemapDesc`/`env_tonemap_controller` live limits, percent target, rate; fixed exposure remains deterministic for headless screenshots/tests), HDR-gated quarter-res bloom (`bloom_scale`), Source 32³ RGB888 `.raw` colour-correction LUT decode/weighted apply (identity fallback; static entities + runtime events); UI stays LDR after tonemap |
 | **Docs cleanup** | `ca37da7` | Generic documentation without machine-specific paths or operational notes |
 
 **Test/CI:** workspace tests green, `clippy -D warnings` clean, `fmt` clean at every commit.
@@ -61,9 +62,13 @@ weapons + `6` gravity gun, `Q` last weapon, wheel cycles/rolls held prop,
 
 ## 3. Known wrong / still missing (ranked)
 
-1. **Post-processing**: fixed exposure only; no auto-exposure adaptation
-   (P22), bloom (P23), colour-correction 3D LUT (P24). HDR-linear interiors
-   read darker than retail until automatic exposure lands.
+1. **Post-processing**: HDR auto-exposure (P22), bloom (P23) and
+   colour-correction 3D LUT (P24) are landed; fixed exposure remains the
+   deterministic default for headless screenshots/tests and the live
+   window adapts from the GPU histogram. The tonemap curve is still
+   gamma + clamp rather than a filmic S-curve, and shipped HL2 content
+   contains no `color_correction` entities/LUTs (synthetic LUT probes
+   pin the decode/apply path).
 2. **Material fidelity**: detail textures (P9), bump/normal/ssbump shading
    (P10), self-illumination (P14), refract glass (P19), envmap masks and
    bump perturbation, phong from world lights beyond `env_sun`.
