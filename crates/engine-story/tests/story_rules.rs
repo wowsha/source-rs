@@ -267,6 +267,125 @@ fn scripted_sequence_timing_outputs_lock_and_cancel() {
 }
 
 #[test]
+fn scripted_sequence_start_on_spawn_class_actor_and_loop_post_idle() {
+    let text = r#"
+    { "classname" "npc_citizen" "targetname" "citizen_a" "origin" "100 0 0" }
+    { "classname" "npc_metropolice" "targetname" "cop_a" "origin" "50 0 0" }
+    { "classname" "scripted_sequence" "targetname" "sitseq"
+      "m_iszEntity" "citizen_a" "m_iszIdle" "d1_t01_TrainRide_Sit_Idle"
+      "m_iszPlay" "sit_action" "m_iszPostIdle" "sit_idle"
+      "spawnflags" "272" "duration" "1.0" "m_fMoveTo" "4"
+      "origin" "120 10 0" "angles" "0 90 0"
+      "OnBeginSequence" "counter,Add,1,0,-1"
+      "OnEndSequence" "counter,Add,10,0,-1"
+      "OnScriptEvent01" "counter,Add,100,0,-1" }
+    { "classname" "scripted_sequence" "targetname" "classseq"
+      "m_iszEntity" "npc_metropolice" "m_iszIdle" "guard_idle"
+      "spawnflags" "16" "m_fMoveTo" "0" "origin" "50 0 0" "angles" "0 180 0" }
+    { "classname" "scripted_sequence" "targetname" "wildseq"
+      "m_iszEntity" "citizen_*" "m_iszIdle" "wild_idle"
+      "spawnflags" "16" "m_fMoveTo" "0" "origin" "100 0 0" "angles" "0 0 0" }
+    { "classname" "math_counter" "targetname" "counter" "max" "1000" }
+    "#;
+    let mut h = Harness::new(text, "background01");
+    let events = h.story_events();
+    let actor = h.id("citizen_a");
+    let cop = h.id("cop_a");
+    // Start-on-spawn claims its actor, emits pre-idle pose/origin/yaw and
+    // does not fire OnBeginSequence before BeginSequence is sent.
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            StoryEvent::NpcSequence {
+                entity,
+                action,
+                idle,
+                waiting: true,
+                post_idle,
+                loop_post_idle: true,
+                origin: Some(_),
+                angles: Some(_),
+                phase: SequencePhase::Start,
+                ..
+            } if *entity == actor && action == "sit_action"
+                && idle.as_deref() == Some("d1_t01_TrainRide_Sit_Idle")
+                && post_idle.as_deref() == Some("sit_idle")
+        )),
+        "{events:?}"
+    );
+    // Classname and wildcard actor matching resolve to nearest matching NPCs.
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StoryEvent::NpcSequence { entity, idle, waiting: true, .. }
+            if *entity == cop && idle.as_deref() == Some("guard_idle")
+    )));
+    assert!(
+        events
+            .iter()
+            .filter(|e| matches!(
+                e,
+                StoryEvent::NpcSequence { entity, idle, waiting: true, .. }
+                    if *entity == actor && idle.as_deref() == Some("wild_idle")
+            ))
+            .count()
+            == 1
+    );
+    let counter = h.id("counter");
+    assert!(matches!(
+        &h.entities.entity(counter).unwrap().state,
+        engine_entities::EntityState::Counter(c) if c.value == 0.0
+    ));
+    // BeginSequence starts the action, fires OnBeginSequence once.
+    let _ = h.input("sitseq", "BeginSequence", "");
+    let counter_value = |h: &Harness| match &h.entities.entity(h.id("counter")).unwrap().state {
+        engine_entities::EntityState::Counter(c) => c.value,
+        _ => panic!("counter"),
+    };
+    assert_eq!(counter_value(&h), 1.0);
+    let _ = h.story_events();
+    h.step(1.1);
+    // End event carries the loop-in-post-idle metadata; OnEndSequence fires.
+    let events = h.story_events();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StoryEvent::NpcSequence {
+            phase: SequencePhase::End,
+            post_idle: Some(post),
+            loop_post_idle: true,
+            ..
+        } if post == "sit_idle"
+    )));
+    assert_eq!(counter_value(&h), 11.0);
+    // Cancelling the looped post-idle releases it with a Cancelled event.
+    let _ = h.input("sitseq", "CancelSequence", "");
+    assert!(h.story_events().iter().any(|e| matches!(
+        e,
+        StoryEvent::NpcSequence {
+            phase: SequencePhase::Cancelled,
+            ..
+        }
+    )));
+    // MoveToPosition emits Move with origin/angles and waiting pre-idle pose.
+    let events = h.input("sitseq", "MoveToPosition", "");
+    assert!(events.is_empty());
+    let events = h.story_events();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StoryEvent::NpcSequence {
+            phase: SequencePhase::Move,
+            waiting: true,
+            origin: Some(_),
+            angles: Some(_),
+            ..
+        }
+    )));
+    // Loop input updates loop metadata and ScriptEvent fires OnScriptEvent01.
+    let _ = h.input("sitseq", "Loop", "");
+    let _ = h.input("sitseq", "ScriptEvent", "1");
+    assert_eq!(counter_value(&h), 111.0);
+}
+
+#[test]
 fn point_viewcontrol_camera_override_lock_and_wait_timeout() {
     let text = r#"
     { "classname" "info_target" "targetname" "gman" "origin" "100 0 64" }

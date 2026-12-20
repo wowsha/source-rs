@@ -33,6 +33,7 @@ pub mod config;
 pub mod graph;
 pub mod memory;
 pub mod schedule;
+pub mod scripted;
 pub mod senses;
 pub mod squad;
 pub mod types;
@@ -53,6 +54,7 @@ pub use memory::EnemyMemory;
 pub use schedule::{
     ScheduleDef, ScheduleId, ScheduleRuntime, TaskDef, TaskId, TaskParam, TaskStatus, schedule_def,
 };
+pub use scripted::{NpcScriptSpec, NpcScriptedState};
 pub use senses::{SightResult, SoundStimulus, gather_sight, line_clear, yaw_forward};
 pub use squad::TacticalKind;
 pub use types::{AttackKind, Faction, NpcActivity, NpcClass, NpcState, Team};
@@ -253,6 +255,10 @@ pub struct Npc {
     /// Set when a squadmate shared a target; consumed as a one-tick
     /// `COND_NEW_ENEMY` / alert edge on the next tick.
     pub pending_alert_edge: bool,
+    /// Active `scripted_sequence` / choreographed-scene lock. When present
+    /// the AI tick is suspended, movement is frozen and the pose request is
+    /// driven by the scripted animation runtime.
+    pub scripted: Option<NpcScriptedState>,
 }
 
 impl Npc {
@@ -270,6 +276,28 @@ impl Npc {
 
     pub fn hull(&self) -> Hull {
         self.config().hull
+    }
+
+    /// True while this NPC is locked by a scripted sequence or scene.
+    pub fn is_scripted(&self) -> bool {
+        self.scripted.is_some()
+    }
+
+    /// Sequence/activity name requested by the active scripted lock.
+    pub fn scripted_pose_request(&self) -> Option<&str> {
+        self.scripted.as_ref().map(NpcScriptedState::pose_request)
+    }
+
+    /// True when the active scripted pose should loop.
+    pub fn scripted_pose_loops(&self) -> bool {
+        self.scripted
+            .as_ref()
+            .is_some_and(NpcScriptedState::pose_loops)
+    }
+
+    /// Entity id of the owning `scripted_sequence` / scene entity.
+    pub fn scripted_sequence_id(&self) -> Option<EntityId> {
+        self.scripted.as_ref().map(|s| s.sequence_entity)
     }
 }
 
@@ -454,10 +482,124 @@ impl NpcWorld {
             tactical_timer: 0.0,
             repath_timer: 0.0,
             pending_alert_edge: false,
+            scripted: None,
         };
         self.events.push(NpcEvent::Spawned { id, class, origin });
         self.npcs.push(npc);
         self.npcs.len() - 1
+    }
+
+    /// Lock an alive NPC into a `scripted_sequence` pose/position. The first
+    /// lock snapshots its AI state (schedule/path/state/activity); later
+    /// updates for the same lock keep that snapshot. Any supplied origin and
+    /// angles move/turn the actor immediately (`MoveToPosition` / `m_fMoveTo`).
+    pub fn begin_scripted_sequence(&mut self, id: EntityId, spec: &NpcScriptSpec) -> bool {
+        let Some(npc) = self.npcs.iter_mut().find(|n| n.id == id) else {
+            return false;
+        };
+        if !npc.alive {
+            return false;
+        }
+        let new_lock = npc.scripted.is_none();
+        let changed_owner = npc
+            .scripted
+            .as_ref()
+            .is_some_and(|s| s.sequence_entity != spec.sequence_entity);
+        if let Some(state) = npc.scripted.as_mut() {
+            state.apply_spec(spec);
+        } else {
+            let saved = scripted::SavedAiState {
+                state: npc.state,
+                activity: npc.activity,
+                activity_time: npc.activity_time,
+                schedule: npc.schedule.clone(),
+                path: npc.path.clone(),
+                path_index: npc.path_index,
+                path_goal: npc.path_goal,
+            };
+            npc.scripted = Some(NpcScriptedState::new(spec, saved));
+        }
+        if let Some(origin) = spec.origin.filter(|p| p.is_finite()) {
+            npc.position = origin;
+            npc.on_ground = true;
+        }
+        if let Some(angles) = spec.angles.filter(|a| a.iter().all(|v| v.is_finite()))
+            && angles[1].is_finite()
+        {
+            npc.yaw = angles[1];
+        }
+        if new_lock || changed_owner {
+            npc.velocity = Vec3::ZERO;
+            npc.desired_velocity = Vec3::ZERO;
+            npc.path.clear();
+            npc.path_index = 0;
+            npc.path_goal = None;
+            npc.tactical_goal = None;
+            npc.tactical_kind = TacticalKind::None;
+            npc.state = NpcState::Idle;
+            npc.activity = NpcActivity::Idle;
+            npc.activity_time = 0.0;
+            npc.attack_cooldown = 0.0;
+            npc.stuck_time = 0.0;
+        }
+        true
+    }
+
+    /// Lock an NPC that is an actor in a `logic_choreographed_scene` when it
+    /// is not already held by a scripted sequence. Keeps its current position
+    /// and plays the idle fallback pose.
+    pub fn begin_scene_script(&mut self, id: EntityId, scene_entity: EntityId) -> bool {
+        if self
+            .npc(id)
+            .is_some_and(|npc| !npc.alive || npc.scripted.is_some())
+        {
+            return false;
+        }
+        let mut spec = NpcScriptSpec::new(scene_entity);
+        spec.waiting = true;
+        spec.scene_actor = true;
+        self.begin_scripted_sequence(id, &spec)
+    }
+
+    /// Release a choreographed-scene actor lock owned by `scene_entity`.
+    pub fn end_scene_script(&mut self, id: EntityId, scene_entity: EntityId) -> bool {
+        let matches = self
+            .npc(id)
+            .and_then(|npc| npc.scripted.as_ref())
+            .is_some_and(|state| state.scene_actor && state.sequence_entity == scene_entity);
+        if !matches {
+            return false;
+        }
+        self.end_scripted_sequence(id, scene_entity)
+    }
+
+    /// Release an NPC's scripted lock and restore the AI state captured when
+    /// it was first locked. Only releases when `sequence_entity` owns the
+    /// active lock (or `sequence_entity` is the NPC itself for legacy events).
+    pub fn end_scripted_sequence(&mut self, id: EntityId, sequence_entity: EntityId) -> bool {
+        let Some(npc) = self.npcs.iter_mut().find(|n| n.id == id) else {
+            return false;
+        };
+        let Some(state) = npc.scripted.as_ref() else {
+            return false;
+        };
+        if state.sequence_entity != sequence_entity {
+            return false;
+        }
+        let saved = state.saved().clone();
+        npc.scripted = None;
+        npc.velocity = Vec3::ZERO;
+        npc.desired_velocity = Vec3::ZERO;
+        if npc.alive {
+            npc.state = saved.state;
+            npc.activity = saved.activity;
+            npc.activity_time = saved.activity_time;
+            npc.schedule = saved.schedule;
+            npc.path = saved.path;
+            npc.path_index = saved.path_index;
+            npc.path_goal = saved.path_goal;
+        }
+        true
     }
 
     /// Add a sound stimulus for the next tick's hearing stub. NPCs hear it
@@ -586,6 +728,12 @@ impl NpcWorld {
             if !npc.alive {
                 continue;
             }
+            if npc.scripted.is_some() {
+                npc.velocity = Vec3::ZERO;
+                npc.desired_velocity = Vec3::ZERO;
+                npc.activity_time += dt;
+                continue;
+            }
             tick_npc(
                 npc,
                 dt,
@@ -676,7 +824,7 @@ fn propagate_squad_alerts(
 ) {
     let mut squad_ids: Vec<u32> = npcs
         .iter()
-        .filter(|npc| npc.alive && npc.squad_id.is_some())
+        .filter(|npc| npc.alive && npc.scripted.is_none() && npc.squad_id.is_some())
         .filter_map(|npc| npc.squad_id)
         .collect();
     squad_ids.sort_unstable();
@@ -687,7 +835,7 @@ fn propagate_squad_alerts(
         let mut shared: Option<(EntityId, Vec3, Vec3, f32)> = None;
         for npc in npcs
             .iter()
-            .filter(|npc| npc.alive && npc.squad_id == Some(squad_id))
+            .filter(|npc| npc.alive && npc.scripted.is_none() && npc.squad_id == Some(squad_id))
         {
             let Some(enemy) = npc.memory.enemy else {
                 continue;
@@ -724,7 +872,7 @@ fn propagate_squad_alerts(
         };
         for npc in npcs
             .iter_mut()
-            .filter(|npc| npc.alive && npc.squad_id == Some(squad_id))
+            .filter(|npc| npc.alive && npc.scripted.is_none() && npc.squad_id == Some(squad_id))
         {
             if npc.memory.enemy == Some(enemy) {
                 if npc.memory.last_known_pos.is_none() {
@@ -4130,5 +4278,129 @@ mod tests {
                 length
             );
         }
+    }
+
+    #[test]
+    fn scripted_sequence_locks_actor_holds_pose_and_restores_ai_state() {
+        let mut world = NpcWorld::new();
+        let id = EntityId(42);
+        world.spawn_npc(
+            id,
+            NpcClass::Citizen,
+            Vec3::new(0.0, 0.0, 0.0),
+            15.0,
+            None,
+            "actor",
+        );
+        {
+            let npc = world.npcs.iter_mut().find(|n| n.id == id).expect("npc");
+            npc.state = NpcState::Chase;
+            npc.activity = NpcActivity::Run;
+            npc.schedule.schedule = Some(ScheduleId::ChaseEnemy);
+            npc.schedule.task_index = 2;
+            npc.path = vec![Vec3::new(200.0, 0.0, 0.0)];
+            npc.path_index = 1;
+            npc.path_goal = Some(Vec3::new(200.0, 0.0, 0.0));
+            npc.memory.enemy = Some(PLAYER_ID);
+            npc.memory.last_known_pos = Some(Vec3::new(200.0, 0.0, 0.0));
+        }
+        let seq_id = EntityId(900);
+        let mut spec = NpcScriptSpec::new(seq_id);
+        spec.action = "d1_t01_TrainRide_Sit_Idle".to_string();
+        spec.move_to = 4;
+        spec.origin = Some(Vec3::new(100.0, 200.0, 16.0));
+        spec.angles = Some([0.0, 90.0, 0.0]);
+        spec.loop_post_idle = true;
+        assert!(world.begin_scripted_sequence(id, &spec));
+        let npc = world.npc(id).expect("npc");
+        assert!(npc.is_scripted());
+        assert_eq!(npc.scripted_sequence_id(), Some(seq_id));
+        assert_eq!(
+            npc.scripted_pose_request(),
+            Some("d1_t01_TrainRide_Sit_Idle")
+        );
+        assert!((npc.position - Vec3::new(100.0, 200.0, 16.0)).length() < 1e-4);
+        assert!((npc.yaw - 90.0).abs() < 1e-4);
+        assert_eq!(npc.state, NpcState::Idle);
+        assert_eq!(npc.activity, NpcActivity::Idle);
+
+        // Player proximity and many ticks must not move or retarget the actor.
+        let world_collision = FlatWorld::floor();
+        let input = AiTickInput {
+            player: Some(PlayerTarget::from_feet(Vec3::new(104.0, 200.0, 16.0))),
+            collision: &world_collision,
+        };
+        for _ in 0..120 {
+            world.tick(1.0 / 60.0, &input);
+        }
+        let npc = world.npc(id).expect("npc");
+        assert!(
+            (npc.position - Vec3::new(100.0, 200.0, 16.0)).length() < 1e-4,
+            "scripted actor must hold position despite player proximity"
+        );
+        assert_eq!(npc.velocity, Vec3::ZERO);
+        assert!(npc.is_scripted());
+
+        // A scene cannot override an active sequence actor, and ending the
+        // sequence restores the snapshotted AI state/path/schedule.
+        assert!(!world.begin_scene_script(id, EntityId(901)));
+        assert!(world.end_scripted_sequence(id, seq_id));
+        let npc = world.npc(id).expect("npc");
+        assert!(!npc.is_scripted());
+        assert_eq!(npc.state, NpcState::Chase);
+        assert_eq!(npc.activity, NpcActivity::Run);
+        assert_eq!(npc.schedule.schedule, Some(ScheduleId::ChaseEnemy));
+        assert_eq!(npc.schedule.task_index, 2);
+        assert_eq!(npc.path, vec![Vec3::new(200.0, 0.0, 0.0)]);
+        assert_eq!(npc.path_index, 1);
+        assert_eq!(npc.path_goal, Some(Vec3::new(200.0, 0.0, 0.0)));
+        // Releasing AI resumes normal movement (position changes on tick).
+        for _ in 0..20 {
+            world.tick(1.0 / 60.0, &input);
+        }
+        assert_ne!(
+            world.npc(id).expect("npc").position,
+            Vec3::new(100.0, 200.0, 16.0)
+        );
+    }
+
+    #[test]
+    fn scripted_post_idle_waiting_and_scene_pose_requests() {
+        let mut spec = NpcScriptSpec::new(EntityId(1));
+        spec.action = "sweep_idle".to_string();
+        spec.idle = Some("pre_idle".to_string());
+        spec.post_idle = Some("post_idle".to_string());
+        spec.waiting = true;
+        let mut state = scripted::NpcScriptedState::new(
+            &spec,
+            scripted::SavedAiState {
+                state: NpcState::Idle,
+                activity: NpcActivity::Idle,
+                activity_time: 0.0,
+                schedule: ScheduleRuntime::default(),
+                path: Vec::new(),
+                path_index: 0,
+                path_goal: None,
+            },
+        );
+        assert_eq!(state.pose_request(), "pre_idle");
+        assert!(state.pose_loops());
+        spec.waiting = false;
+        state.apply_spec(&spec);
+        assert_eq!(state.pose_request(), "sweep_idle");
+        assert!(!state.pose_loops());
+        spec.post_idle_active = true;
+        spec.loop_post_idle = true;
+        state.apply_spec(&spec);
+        assert_eq!(state.pose_request(), "post_idle");
+        assert!(state.pose_loops());
+        spec.scene_actor = true;
+        spec.action.clear();
+        spec.idle = None;
+        spec.post_idle = None;
+        spec.post_idle_active = false;
+        spec.waiting = true;
+        state.apply_spec(&spec);
+        assert_eq!(state.pose_request(), "ACT_IDLE");
     }
 }
