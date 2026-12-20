@@ -1,7 +1,7 @@
-# STATUS — autonomous session summary
+# STATUS - autonomous session summary
 
 **Status:** living document
-**Last updated:** 2026-12-16 (W2/W3/W3b/W4 visual wave merged)
+**Last updated:** 2026-12-20 (gameplay physics/NPC wave merged)
 **Purpose:** what changed, what it measures, what is still wrong.
 
 ---
@@ -10,84 +10,109 @@
 
 | Area | State |
 |---|---|
-| Phase 1 viewer (M0–M7) | done, committed, CI green on Win/Linux/macOS |
-| M7b fidelity | W1 lighting, sun/tonemap, water, overlays, collision, **W2** HDR lightmaps/fog, **W3** envmaps/phong, **W3b** 3D skybox, **W4** particles/sprites done |
-| Phase 2 (playable HL2) | planned only (`ROADMAP_PHASE2.md`, `PHASE2_AI_ANIM.md`); no code |
+| Phase 1 viewer (M0-M7) | done, committed, CI green on Win/Linux/macOS |
+| M7b fidelity | W1 lighting, sun/tonemap, overlays, collision, **W2** HDR lightmaps/fog, **W3** envmaps/phong, **W3b** 3D skybox, **W4** particles/sprites done |
+| UI / shell | main menu over live `background01..07` maps, map select, options, pause, HUD, developer console, M8 frame pacing/vsync/focus pause |
+| Interactables | physics props, auto-collect pickups, hold-E stations, loot crates, breakables with shipped chunk debris, `trigger_changelevel` transitions with landmark landing |
+| Physics / NPCs | `engine-physics` (Rapier 3D, Hammer units): static brush/terrain/prop collision, `.phy` hull world, dynamic props, ragdolls, gravity gun (slot 6); 13-class `engine-ai` roster with allies, turrets, flying manhacks and `NpcAnimator` |
+| Animation / audio | `engine-anim` MDL studio tables + GPU skinning, animated weapon viewmodels with spring sway/bob/inertia, `engine-audio` (cpal/symphonia, 3D mixer, soundscripts/soundscapes, ambient_generic volume/flags) |
+| Story / combat | 10-weapon roster + projectiles/traces/vitals, `engine-story` chapter table, scripted sequences/scenes, dialogue, triggers, logic classes, env effects; turnstile + train arrival intro (`--skip-intro`) |
 
-### 2026-12-16 visual wave (W2/W3/W3b/W4)
+### Landed waves (2026-12-16 to 2026-12-20)
 
 | Wave | Landed | Notes / remaining |
 |---|---|---|
-| **W2** (`4fbcc71`) | HDR LIGHTING_HDR lump preferred (RGBM ×6, all styles × intensities), default `LightingMode::Linear` and `DEFAULT_LIGHTMAP_SCALE = 1.0`, no upper light clamps; unified P7 fog (`scene_common.wgsl`: squared factor, linear mix, `$nofog`, additive-black) | Runtime lightstyle animation loop and bumped 4-slice shading still missing; default HDR-linear is darker indoors until auto-exposure (P22) |
-| **W3** (`c0d6b96`) | BSP-pakfile cubemaps → cube textures (`engine-assets/cubemap.rs`), `$envmap*` grading/masks/fresnel, `$phong*` specular, half-Lambert; props use normal·sun and ambient-cube-only vertex light (`06d6504`) | Pakfile ZIP reader supports stored entries (all shipped HL2 maps); `.hdr` cubemaps fall back to 8-bit; envmap mask transforms and bump perturbation missing; phong uses env_sun only |
-| **W3b** (`d516bf6`) | `sky_camera` extraction via leaf area/LEAFFACES, world geometry moved into `SkyDesc.chunks`, scaled-camera 3D sky prepass with 2D fallback, sky fog (`d540c79`) | 3D-sky static props/brush entities/detail sprites not extracted; sky shader has no envmap/phong path; `sky_camera` own fog keys/`fogcolor2` unused |
-| **W4** (`7049b64`) | `engine-particles`: PCF/DMX parser, deterministic sim, VTF sheet frames; dynamic sprite-card renderer pass; app spawns `info_particle_system`, `env_steam`/`env_smoke`/`env_smokestack`/`env_fire`/`env_spark`, `env_sprite`/`env_glow`; CLI `--no-particles`, `--no-sprites`, `--particle-time` (`c106e5b`) | Pakfile PCFs not searched; no entity I/O triggering (only start-active); `.spr` without VMT skipped; sprites frame 0 only; rare PCF modules and parented transforms ignored |
+| **UI** | `wave-ui` | Menus/HUD/console; pointer capture/cursor sync; live background map camera |
+| **M8 perf** | `wave-m8` | PVS+frustum culling, frame pacing, vsync/focus throttling, benchmark/output guards |
+| **Combat / story weapons** | `wave-combat`, `wave-story-weapons` | Full HL2 weapon roster + viewmodel fallbacks; script parsing/traces; chapter/objective runtime |
+| **Interactables** | `wave-interact` | Props, pickups, stations, crates, breakables, changelevel fade/landing, combat carry |
+| **Plants** | `wave-plants` | Billboard detail sprites, base-HL2 grass atlas mount fix |
+| **Animation** | `wave-anim`, `6b0c759` | Studio MDL/VVD/VTX animation runtime, CPU skeleton/attachments, GPU skinned world + viewmodel passes, camera-local viewmodel + procedural spring sway/bob/inertia/landing dip |
+| **Audio** | `wave-audio`, `6b0c759` | WAV/MP3/OGG decode, deterministic mixer, soundscript + soundscape parsing, 3D event mapping, console audio commands; SDK ambient_generic spawnflags (16 start-silent / 32 not-looped) + `health` volume and chopper loudness scale |
+| **World** | `wave-world` | `.phy` VPHY convex-hull prop collision (coast/station doorways/arch/ship/crane), VMT-driven water (normals/flow/refraction/reflection/fog/fresnel/sun glint) |
+| **Physics / NPCs** | `wave-physics-npc` (`1134cae`) | `engine-physics`: Rapier 3D, static brush hulls + trimesh export, dynamic/fixed/kinematic bodies, joints, CCD, explosion, ragdolls, gravity gun, player support/push-out bridge; expanded 13-class NPC roster (metropolice, citizen ally, vortigaunt, floor turret, manhack, fast/poison zombie, torso, rollermine), weapon drops, procedural activity poses; natural shot impulses + shipped broken-model debris, canals route regression probes |
+| **Story runtime** | `wave-story-weapons` | `logic_branch/compare/measure_movement/proximity`, `math_remap`, scene/template/command classes, env hooks, HUD syncing, fade/shake/flash, story triggers; `engine-entities` runtime offset support for moved unparented entities |
+| **Docs cleanup** | `ca37da7` | Generic documentation without machine-specific paths or operational notes |
 
 **Test/CI:** workspace tests green, `clippy -D warnings` clean, `fmt` clean at every commit.
 GPU tests are serialized by a global guard (parallel device creation livelocks).
 
-## 2. What landed in this session (M7b)
+## 2. Verification on return
 
-| Change | Evidence |
-|---|---|
-| **W1 lighting**: `AmbientCube::directional` with `n_i^2` weights; per-vertex prop light from rotated MDL normals | coast 134,861 verts / 198 chunks lit; station 354,449 / 368; tint luminance coast 0.169 vs station 0.0385 (4.4×) |
-| **Tint contract**: `MeshChunk.tint` + `vertex_light`; renderer multiplies texel by vertex light | GPU: light 0.2 → output 0.202; per-vertex 0.5 vs 1.0 → 0.52/0.98 |
-| **Diffuse curve plateau removed** | GammaSpace L=0.5/scale2 renders byte 187 (was 128); L=1.0 → 254 |
-| **Sun disc** (`env_sun`) | coast direction (0.520,0.742,0.423), colour (0.5,0.478,0.418); size is a sprite scale → 1.2° disc |
-| **Exposure/tonemap** | `env_tonemap_controller` params; exposure clamped 0.1–10 before encode |
-| **Water P18** | 3-wave procedural normals, sky-cube reflection + Schlick fresnel, height fog, distance LOD; steep R0.85/G0.11 vs grazing R0.34/G0.65 |
-| **Sky seam fixed** | up/dn face bases were transposed; half-texel inset; labelled-cube tests |
-| **Terrain blend** | 19 coast chunks / 7,515 verts from paint alpha; 8 `WorldVertexTransition` materials resolve `$basetexture2` |
-| **Prop collision** | 181 convex OBBs (was 106k triangles); 4.9 µs/sweep; ship deck 1041–1047; wedge position free 8/8 |
-| **Tool/overlay filtering** | trigger/invisible/clip faces and overlays on them are skipped |
-| **Sprite audit** | mapping/UV/units were correct; flowers are real redgrass seed-heads on unblended sand; rect bounds hardened |
-| **Cubemap data** | lump 42 + names + pakfile access; **all cubemaps live in the BSP PAKFILE** (79/70 per map), 0 in VPKs |
-| **Gap inventory** | `FEATURE_GAP.md`: 40 missing/partial items, 4 waves, ~48 plan-days |
-| **Harness v2** | PNG views, diff heatmap, region metrics, batch mode, manifest, pose exposure/sky options |
+```powershell
+$env:HL2_DIR = "<path to Half-Life 2>"
+cargo fmt --all -- --check
+cargo clippy -q --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo run -q -p source-rs -- --width 1600 --height 900            # main menu
+cargo run -q -p source-rs -- --map d1_trainstation_01             # direct map
+cargo run -q -p source-rs -- --map d1_trainstation_01 --skip-intro
+cargo x golden run --poses poses --goldens goldens                # local goldens only
+```
+
+Walk-mode controls: `WASD` move, `Space` jump, `Shift` sprint, mouse look,
+`LMB` fire/use gravity gun, `RMB` alt-fire/launch, `R` reload, `1-5`
+weapons + `6` gravity gun, `Q` last weapon, wheel cycles/rolls held prop,
+`E` hold to interact (stations/chargers/crates), `G` push prop, `F2` status,
+`F4` entity/NPC/physics/interactable dump, `F3` walk/fly, `Esc` pause menu,
+`` ` ``/`F10` console. Flags: `--no-audio`, `--no-viewmodel`,
+`--no-particles`, `--no-sprites`, `--no-entities`, `--no-cull`.
 
 ## 3. Known wrong / still missing (ranked)
 
-1. **Tonemap / post**: fixed exposure only; no auto-adaptation/histogram (P22), bloom (P23), colour-correction LUT (P24). New HDR-linear default reads darker indoors until P22.
-2. **Detail textures (P9), bump normals / ssbump (P10), self-illum (P14)** — large remaining material-fidelity gaps.
-3. **Refract materials (P19)** (`$refract` glass) and **HDR sky** `$hdrcompressedtexture` (P20).
-4. **3D-sky static props / brush entities** not extracted; **skybox shader** lacks envmap/phong parity.
-5. **Prop LOD0 only**; `.phy` hulls not used (OBB trade-off: ship interiors solid); `.vhv` baked prop lighting (P5) and dynamic world lights (P6) missing.
-6. **Camera-facing grass** (P29) — detail sprites still static upright quads; tint discarded.
-7. **Water**: no planar reflection RT, no normal map, no flowmap.
-8. **Sun**: no bloom/halo; disc is a soft dot.
-9. **Sprites/particles**: no entity I/O triggering, `.spr` frame animation, pakfile PCF lookup, parented control points.
-10. **Detail sprite density/scale** may still differ from retail; requires pose comparison.
-11. **Viewer starves the desktop while open (perf/power TODO, reported 2026-12-16):** with the viewer running, the
-    user's machine felt sluggish — Steam downloads dropped to ~2 MB/s and agent shell commands slowed; closing the
-    viewer restored normal behaviour. Suspect an unthrottled redraw/render loop (continuous `request_redraw`,
-    present mode / vsync, per-frame CPU work, or GPU contention). M8 item: measure idle/active CPU+GPU usage and
-    fps, cap frame rate (including when unfocused/minimized), verify vsync/present mode, avoid busy-waiting, and
-    make the viewer polite to the rest of the desktop. Visuals still take priority; investigate before public
-    release / M8 sign-off.
-
-## 3b. Old note (resolved by 2026-12-16 wave)
-
-Envmap reflections (P11/P12), 3D skybox world geometry (P21), particles/sprites (P17/P31/P32) and HDR lightmaps (P1) landed - see §1 table.
+1. **Post-processing**: fixed exposure only; no auto-exposure adaptation
+   (P22), bloom (P23), colour-correction 3D LUT (P24). HDR-linear interiors
+   read darker than retail until automatic exposure lands.
+2. **Material fidelity**: detail textures (P9), bump/normal/ssbump shading
+   (P10), self-illumination (P14), refract glass (P19), envmap masks and
+   bump perturbation, phong from world lights beyond `env_sun`.
+3. **Texture pipeline**: mip0-only upload, f32/HDR VTF values clamped to
+   8-bit (P37), animated VMT frames/proxies (P35), `.spr` frame animation,
+   pakfile PCF lookup, parented particle control points.
+4. **Sky / water**: `$hdrcompressedtexture` HDR sky (P20), 3D-sky static
+   props/brush entities, water planar reflection RT and flowmap alignment.
+5. **Props / lighting**: prop LOD0 only, `.vhv` baked prop vertex lighting
+   (P5), dynamic top-4 world lights (P6), decals (`infodecal`) and
+   DecalModulate blend (P40), specialty shaders (P15).
+6. **Physics / NPC scope**: brush `func_breakable` debris still uses
+   placeholder cubes and its collision is not removed; large scripted bosses
+   (strider/gunship/helicopter) are not spawned; ragdolls render as proxy
+   parts rather than skinned MDLs; followers direct-steer rather than A*;
+   no vehicles, squads, cover, or NPC-vs-NPC combat.
+7. **Campaign completeness**: `engine-campaign`/prop-detail census work is
+   tracked in the active campaign wave; keep docs free of machine-specific
+   paths and operational notes.
 
 ## 4. Next waves (queued)
 
 | Wave | Items | Crates |
 |---|---|---|
-| W5 | Auto-exposure (P22) + bloom (P23) + colour-correction LUT (P24) | engine-render, engine-assets, app |
-| W6 | Detail textures (P9) + bump normals/ssbump (P10) + self-illum (P14) | asset-vmt, engine-core, engine-world, engine-render |
-| W7 | Refract (P19), HDR sky (P20), 3D-sky props, camera-facing grass (P29), water planar reflection | engine-render, engine-world, app |
-| W8 | Prop `.vhv` (P5), dynamic world lights (P6), skins (P25), movers (P30) as needed | engine-assets, asset-mdl, engine-world, app |
-| W9 (landed 2026-12-16) | **Audio:** `engine-audio` (cpal + symphonia; WAV/MP3/OGG decode, deterministic mixer, soundscript + soundscape parse); app audio director maps combat/impact/NPC/doors/ambient/pickup/G-Man events to HL2 sounds; console `volume`/`snd_mute`/`snd_restart`/`play`/`voice`/`gman`, `--no-audio` | new audio crate + engine-assets + app |
-| W10 (later) | **Post-processing + materials wave (after current gameplay agents):** auto-exposure, bloom, colour-correction LUT; detail textures, bump/normal/ssbump, self-illum, refract; texture pipeline (mips/HDR), sprite/decal completeness | engine-render, engine-assets, engine-world, app |
+| W10 | Auto-exposure (P22) + bloom (P23) + colour-correction LUT (P24); detail textures (P9), bump/ssbump (P10), self-illum (P14), refract (P19); texture mips/HDR preservation (P37); decals/sprite completeness | engine-render, engine-assets, engine-world, asset-vmt, app |
+| W11 | HDR sky (P20), 3D-sky props, water planar reflection/flowmap, prop LOD / `.vhv` / dynamic world lights, lightstyle animation | engine-assets, engine-world, engine-render, app |
+| Later | Campaign/menu polish, remaining interactable/level coverage, release/M8 sign-off | all |
 
-## 5. How to verify on return
+## 5. Historical wave evidence (2026-12-16 visual wave)
 
-```powershell
-$env:HL2_DIR="<path to Half-Life 2>"
-cargo run -p source-rs -- --map d2_coast_01
-cargo run -p source-rs -- --map d1_trainstation_01
-cargo x golden run --poses poses --goldens goldens   # goldens local only
-```
-
-Record goldens with `cargo x golden record --pose poses/coast_bridge.pose --out goldens`
-and run the printed command; `golden view` writes PNGs + diff heatmap + region report.
+- **W1 lighting**: `AmbientCube::directional` with `n_i^2` weights; per-vertex
+  prop light from rotated MDL normals; coast 134,861 verts / 198 chunks lit;
+  station 354,449 / 368; tint luminance coast 0.169 vs station 0.0385 (4.4x).
+- **Tint contract**: `MeshChunk.tint` + `vertex_light`; renderer multiplies
+  texel by vertex light.
+- **Diffuse curve plateau removed**: GammaSpace L=0.5/scale2 renders byte 187;
+  L=1.0 -> 254.
+- **Sun disc** (`env_sun`): coast direction (0.520,0.742,0.423), colour
+  (0.5,0.478,0.418).
+- **Exposure/tonemap**: `env_tonemap_controller` params; exposure clamped
+  0.1-10 before encode.
+- **Water P18 base**: 3-wave procedural normals, sky-cube reflection + Schlick
+  fresnel, height fog, distance LOD (later extended by VMT-driven water).
+- **Sky seam fixed**: up/dn face bases transposed; half-texel inset; labelled
+  cube tests.
+- **Terrain blend**: 19 coast chunks / 7,515 verts from paint alpha; 8
+  `WorldVertexTransition` materials resolve `$basetexture2`.
+- **Prop collision**: 181 static-prop OBBs then `.phy` convex hulls (W-world);
+  ship deck 1041-1047.
+- **Cubemap data**: lump 42 + names + pakfile access; cubemaps live in the
+  BSP pakfile (79/70 per map), 0 in VPKs.
+- **Harness v2**: PNG views, diff heatmap, region metrics, batch mode,
+  manifest, pose exposure/sky options.
