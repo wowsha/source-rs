@@ -227,3 +227,37 @@ brake/handbrake, `Shift` jeep boost, mouse orbits the chase camera. Flags:
   ambient cube, surface lights map to an omni point); planar reflections
   omit 3D-sky/dynamic-model content; flowmap uses blend exponent 1.0; 3D-sky
   material coverage remains the existing textured/flat pipeline subset.
+
+## 7. NPC scripted sequences and held weapon attachments
+
+- **Scripted sequences**: `engine-story` `scripted_sequence` now parses the
+  Source keyvalues/flags (`m_iszEntity`, `m_iszIdle`, `m_iszPlay`,
+  `m_iszPostIdle`, `m_fMoveTo`, `m_flRadius`, start-on-spawn, loop-in-post-idle,
+  loop-action), matches actors by targetname/classname/wildcard/nearest, and
+  emits start/move/end/cancel events with waiting/idle/post-idle/loop metadata
+  plus `OnBeginSequence`/`OnEndSequence`/`OnScriptEventNN` outputs.
+- **NPC lock/pose**: `engine-ai` adds an additive per-NPC scripted lock that
+  freezes AI/movement, snapshots and restores the prior AI state/schedule/path,
+  teleports/turns actors for `MoveToPosition`/`m_fMoveTo`, and exposes a
+  scripted pose request. `logic_choreographed_scene` actor events use the same
+  lock (`ACT_IDLE` fallback). The app chooses exact model sequence labels,
+  activity names, token/sit fallbacks, or nearest idle, so sitting/standing
+  trainstation actors hold their poses despite player proximity.
+- **Held weapons**: armed Combine/Metropolice/citizens with
+  `additionalequipment` (and class defaults when the key is absent) render
+  shipped world models attached through the animated hand attachment
+  (`anim_attachment_RH`/`RHand`, with hand-bone fallback): stunstick carriers
+  use `models/weapons/w_stunbaton.mdl`, plus `w_pistol`, `w_smg1`,
+  `w_shotgun`, `w_crowbar`, `w_irifle`, `w_crossbow`, `w_rocket_launcher`.
+  Weapon models are cached once per path, follow scripted/death/live body and
+  scale transforms, and fall back gracefully when missing. Explicit `"0"`
+  equipment means no held weapon and drops nothing; stunstick carriers do not
+  drop a phantom pistol (other weapons drop matching pickups).
+- **Evidence/limits**: synthetic story→gameplay lock/pose/output and weapon
+  attachment-matrix/cache tests; content-gated `d1_trainstation_01` probe
+  checks start-on-spawn sit/stand actors hold position under proximity, scene
+  lock/release, `ss_luggageShove` MoveToPosition/BeginSequence, held stunbatons
+  and pistols in skinned draws, and two cached weapon models. VCD scene files
+  are not parsed: choreographed scenes lock actors to an idle pose rather than
+  per-scene animation; ragdoll bodies use physics proxy parts, so attached
+  weapons are hidden once ragdolled (pickup drop remains).
