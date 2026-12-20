@@ -470,44 +470,7 @@ impl InteractWorld {
     ) -> Self {
         let mut world = Self::default();
         for entity in entities.entities() {
-            let class = entity.classname.as_str();
-            match class {
-                "prop_physics" | "prop_physics_multiplayer" => {
-                    world.spawn_physics_entity(entity, bounds_lookup);
-                }
-                "item_item_crate" => world.spawn_item_crate(entity, bounds_lookup),
-                "func_breakable" | "func_breakable_surf" => world.spawn_breakable_brush(entity),
-                _ => {
-                    if let Some(kind) = StationKind::from_classname(class) {
-                        world.spawn_station(entity, kind, bounds_lookup);
-                    } else if class != "item_dynamic_resupply"
-                        && let Some(kind) = PickupKind::from_classname(class)
-                    {
-                        let model = kind.model().to_string();
-                        let bounds = lookup_bounds(bounds_lookup, &model)
-                            .unwrap_or_else(|| kind.fallback_bounds());
-                        let rotation = entity_rotation(entity.angles);
-                        let origin = entity.world_origin;
-                        world.bounds.insert(model.clone(), bounds);
-                        let id = world.next_pickup_id;
-                        world.next_pickup_id += 1;
-                        world.pickups.push(Pickup {
-                            id,
-                            entity: Some(entity.id),
-                            kind,
-                            model,
-                            origin,
-                            rotation,
-                            local_mins: bounds.0,
-                            local_maxs: bounds.1,
-                            alive: true,
-                            request_pending: false,
-                            cooldown: 0.0,
-                        });
-                        world.pickups_spawned += 1;
-                    }
-                }
-            }
+            world.spawn_entity(entity, bounds_lookup);
         }
         // Ensure loot pickup models have bounds entries for later spawning.
         let loot_kinds: Vec<PickupKind> = world
@@ -526,6 +489,69 @@ impl InteractWorld {
                 });
         }
         world
+    }
+
+    /// Spawn one map or runtime-spawned entity into the interactable world.
+    /// Returns true when its class is handled here (physics prop, item crate,
+    /// breakable brush, pickup or wall station).
+    pub fn spawn_entity(
+        &mut self,
+        entity: &Entity,
+        bounds_lookup: &dyn Fn(&str) -> Option<(Vec3, Vec3)>,
+    ) -> bool {
+        let class = entity.classname.as_str();
+        match class {
+            "prop_physics" | "prop_physics_multiplayer" => {
+                self.spawn_physics_entity(entity, bounds_lookup);
+                true
+            }
+            "item_item_crate" => {
+                self.spawn_item_crate(entity, bounds_lookup);
+                true
+            }
+            "func_breakable" | "func_breakable_surf" => {
+                if entity.model_bounds.is_some() {
+                    self.spawn_breakable_brush(entity);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => {
+                if let Some(kind) = StationKind::from_classname(class) {
+                    self.spawn_station(entity, kind, bounds_lookup);
+                    true
+                } else if class != "item_dynamic_resupply"
+                    && let Some(kind) = PickupKind::from_classname(class)
+                {
+                    let model = kind.model().to_string();
+                    let bounds = lookup_bounds(bounds_lookup, &model)
+                        .unwrap_or_else(|| kind.fallback_bounds());
+                    let rotation = entity_rotation(entity.angles);
+                    let origin = entity.world_origin;
+                    self.bounds.insert(model.clone(), bounds);
+                    let id = self.next_pickup_id;
+                    self.next_pickup_id += 1;
+                    self.pickups.push(Pickup {
+                        id,
+                        entity: Some(entity.id),
+                        kind,
+                        model,
+                        origin,
+                        rotation,
+                        local_mins: bounds.0,
+                        local_maxs: bounds.1,
+                        alive: true,
+                        request_pending: false,
+                        cooldown: 0.0,
+                    });
+                    self.pickups_spawned += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
     }
 
     fn spawn_physics_entity(
