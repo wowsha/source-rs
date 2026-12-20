@@ -1,8 +1,8 @@
 use engine_core::collision::Hull;
 use engine_entities::EntitySystem;
 use engine_vehicle::{
-    NoWater, Vehicle, VehicleEvent, VehicleInput, VehicleKind, VehicleSystem, WaterField,
-    WaterQuery,
+    DynamicObstacle, DynamicObstacleKind, DynamicObstacleQuery, NoWater, Vehicle, VehicleEvent,
+    VehicleInput, VehicleKind, VehicleSystem, WaterField, WaterQuery,
 };
 use engine_world::CollisionWorld;
 use engine_world::collision::CollisionSource;
@@ -605,6 +605,521 @@ fn zero_dt_nan_inputs_and_negative_damage_are_safe() {
     assert!(system.vehicles[0].velocity.is_finite());
     assert_eq!(system.vehicles[0].apply_damage(f32::NAN), 0.0);
     assert_eq!(system.vehicles[0].apply_damage(-5.0), 0.0);
+}
+
+struct StaticObstacles {
+    obstacles: Vec<DynamicObstacle>,
+}
+
+impl DynamicObstacleQuery for StaticObstacles {
+    fn obstacles_in_aabb(&self, mins: Vec3, maxs: Vec3, out: &mut Vec<DynamicObstacle>) {
+        for obstacle in &self.obstacles {
+            let overlap = obstacle.mins.x <= maxs.x
+                && obstacle.maxs.x >= mins.x
+                && obstacle.mins.y <= maxs.y
+                && obstacle.maxs.y >= mins.y
+                && obstacle.mins.z <= maxs.z
+                && obstacle.maxs.z >= mins.z;
+            if overlap {
+                out.push(*obstacle);
+            }
+        }
+    }
+}
+
+fn prop_obstacle(id: u64, center: Vec3, half: Vec3, mass: f32) -> DynamicObstacle {
+    DynamicObstacle {
+        id,
+        kind: DynamicObstacleKind::Prop,
+        mins: center - half,
+        maxs: center + half,
+        velocity: Vec3::ZERO,
+        mass,
+    }
+}
+
+fn npc_obstacle(id: u64, center: Vec3, half: Vec3) -> DynamicObstacle {
+    DynamicObstacle {
+        id,
+        kind: DynamicObstacleKind::Npc,
+        mins: center - half,
+        maxs: center + half,
+        velocity: Vec3::ZERO,
+        mass: 80.0,
+    }
+}
+
+#[test]
+fn jeep_prop_collision_emits_impulse_and_stops_at_contact() {
+    let world = flat_world();
+    let mut system = one_vehicle_system(VehicleKind::Jeep, Vec3::ZERO, 0.0);
+    step_for(&mut system, &world, VehicleInput::default(), 10);
+    // Obstacle front face at x=264; the jeep front is at origin.x + 52, so
+    // contact happens at origin.x = 212.
+    let obstacles = StaticObstacles {
+        obstacles: vec![prop_obstacle(
+            7,
+            Vec3::new(280.0, 0.0, 16.0),
+            Vec3::new(16.0, 16.0, 16.0),
+            25.0,
+        )],
+    };
+    let mut events = Vec::new();
+    let mut previous_speed = 0.0f32;
+    for _ in 0..240 {
+        let before = system.vehicles[0].velocity;
+        let step_events = system.step_all_with_obstacles(
+            &[VehicleInput {
+                throttle: 1.0,
+                ..Default::default()
+            }],
+            DT,
+            &world,
+            &obstacles,
+        );
+        previous_speed = before.x;
+        if step_events
+            .iter()
+            .any(|e| matches!(e, VehicleEvent::DynamicImpact { .. }))
+        {
+            events.extend(step_events);
+            break;
+        }
+        events.extend(step_events);
+    }
+    let impact = events
+        .iter()
+        .find_map(|e| match e {
+            VehicleEvent::DynamicImpact {
+                obstacle,
+                kind,
+                speed,
+                position,
+                normal,
+                impulse,
+                ..
+            } => Some((*obstacle, *kind, *speed, *position, *normal, *impulse)),
+            _ => None,
+        })
+        .expect("jeep must hit the prop via swept AABB contact");
+    let (obstacle_id, kind, speed, position, normal, impulse) = impact;
+    assert_eq!(obstacle_id, 7);
+    assert_eq!(kind, DynamicObstacleKind::Prop);
+    assert!(speed > 100.0, "closing speed {speed}");
+    assert!(normal.x < -0.9, "contact normal faces the jeep: {normal:?}");
+    assert!(impulse.x > 0.0, "impulse pushes prop +X: {impulse:?}");
+    assert!(
+        (position.x - 264.0).abs() < 1.0,
+        "contact point on prop front face: {position:?}"
+    );
+    let jeep = &system.vehicles[0];
+    assert_eq!(jeep.dynamic_hits, 1);
+    assert!(
+        jeep.position.x <= 212.5,
+        "jeep stops at contact instead of tunneling: x={}",
+        jeep.position.x
+    );
+    assert!(
+        jeep.velocity.x <= previous_speed,
+        "momentum exchange slows the jeep: {} -> {}",
+        previous_speed,
+        jeep.velocity.x
+    );
+    assert!(jeep.position.x > 180.0, "reaches the prop face");
+}
+
+#[test]
+fn heavy_prop_damps_vehicle_more_than_light_prop() {
+    let world = flat_world();
+    let run = |mass: f32| {
+        let mut system = one_vehicle_system(VehicleKind::Jeep, Vec3::ZERO, 0.0);
+        step_for(&mut system, &world, VehicleInput::default(), 10);
+        system.vehicles[0].velocity = Vec3::new(600.0, 0.0, 0.0);
+        let obstacles = StaticObstacles {
+            obstacles: vec![prop_obstacle(
+                1,
+                Vec3::new(70.0, 0.0, 16.0),
+                Vec3::new(16.0, 16.0, 16.0),
+                mass,
+            )],
+        };
+        let events =
+            system.step_all_with_obstacles(&[VehicleInput::default()], DT, &world, &obstacles);
+        let speed_after = system.vehicles[0].velocity.x;
+        (
+            events
+                .iter()
+                .filter(|e| matches!(e, VehicleEvent::DynamicImpact { .. }))
+                .count(),
+            speed_after,
+        )
+    };
+    let (light_hits, light_speed) = run(20.0);
+    let (heavy_hits, heavy_speed) = run(800.0);
+    assert_eq!(light_hits, 1);
+    assert_eq!(heavy_hits, 1);
+    assert!(
+        light_speed > 500.0,
+        "light prop barely slows the jeep: {light_speed}"
+    );
+    assert!(
+        heavy_speed < light_speed - 200.0,
+        "heavy prop slows the jeep more: light={light_speed} heavy={heavy_speed}"
+    );
+}
+
+#[test]
+fn npc_hit_plows_through_with_cooldown_and_no_duplicate_hits() {
+    let world = flat_world();
+    let mut system = one_vehicle_system(VehicleKind::Jeep, Vec3::ZERO, 0.0);
+    step_for(&mut system, &world, VehicleInput::default(), 10);
+    system.vehicles[0].velocity = Vec3::new(500.0, 0.0, 0.0);
+    let start_x = system.vehicles[0].position.x;
+    let obstacles = StaticObstacles {
+        obstacles: vec![npc_obstacle(
+            42,
+            Vec3::new(70.0, 0.0, 36.0),
+            Vec3::new(16.0, 16.0, 36.0),
+        )],
+    };
+    let mut total_hits = 0usize;
+    let mut hit_speed = 0.0f32;
+    let mut hit_impulse = Vec3::ZERO;
+    for _ in 0..8 {
+        for event in
+            system.step_all_with_obstacles(&[VehicleInput::default()], DT, &world, &obstacles)
+        {
+            if let VehicleEvent::DynamicImpact {
+                kind,
+                obstacle,
+                speed,
+                impulse,
+                ..
+            } = event
+            {
+                assert_eq!(kind, DynamicObstacleKind::Npc);
+                assert_eq!(obstacle, 42);
+                total_hits += 1;
+                hit_speed = speed;
+                hit_impulse = impulse;
+            }
+        }
+    }
+    assert_eq!(total_hits, 1, "NPC hit cooldown suppresses duplicates");
+    assert!(hit_speed > 400.0, "hit speed {hit_speed}");
+    assert!(hit_impulse.x > 0.0, "impulse pushes NPC: {hit_impulse:?}");
+    let jeep = &system.vehicles[0];
+    assert!(
+        jeep.position.x > start_x + 10.0,
+        "NPC does not hard-stop the jeep (plows through): x={}",
+        jeep.position.x
+    );
+    assert!(
+        jeep.velocity.x < 500.0 && jeep.velocity.x > 400.0,
+        "momentum exchange slows but does not stop jeep: {}",
+        jeep.velocity.x
+    );
+}
+
+#[test]
+fn high_speed_thin_prop_does_not_tunnel() {
+    // Airborne at max speed (2400 u/s) with dt=0.05 the jeep moves 120 u in
+    // one step: starting 1 u in front of a 2-u-thick prop, end-hull overlap
+    // alone would miss it completely ([68,172] vs [53,55]), while the swept
+    // obstacle test must still register contact at origin ~1.
+    let world = flat_world();
+    let mut system = one_vehicle_system(VehicleKind::Jeep, Vec3::new(0.0, 0.0, 400.0), 0.0);
+    system.vehicles[0].velocity = Vec3::new(2400.0, 0.0, 0.0);
+    let obstacles = StaticObstacles {
+        obstacles: vec![prop_obstacle(
+            5,
+            Vec3::new(54.0, 0.0, 420.0),
+            Vec3::new(1.0, 16.0, 20.0),
+            15.0,
+        )],
+    };
+    let events =
+        system.step_all_with_obstacles(&[VehicleInput::default()], 0.05, &world, &obstacles);
+    let impact = events
+        .iter()
+        .find_map(|event| match event {
+            VehicleEvent::DynamicImpact {
+                speed, position, ..
+            } => Some((*speed, *position)),
+            _ => None,
+        })
+        .expect("swept obstacle query catches a thin prop at max speed");
+    assert!(impact.0 > 2000.0, "high-speed closing speed {}", impact.0);
+    assert!(
+        (impact.1.x - 53.0).abs() < 1.0,
+        "contact on prop front face: {:?}",
+        impact.1
+    );
+    let jeep = &system.vehicles[0];
+    assert!(
+        jeep.position.x <= 1.5,
+        "jeep stops at the thin prop contact (origin ~1): {}",
+        jeep.position.x
+    );
+    assert_eq!(jeep.dynamic_hits, 1);
+}
+
+#[test]
+fn dynamic_collision_sequence_is_deterministic() {
+    let world = flat_world();
+    let run = || {
+        let mut system = one_vehicle_system(VehicleKind::Jeep, Vec3::ZERO, 0.0);
+        let obstacles = StaticObstacles {
+            obstacles: vec![
+                prop_obstacle(
+                    2,
+                    Vec3::new(700.0, 0.0, 16.0),
+                    Vec3::new(16.0, 16.0, 16.0),
+                    30.0,
+                ),
+                npc_obstacle(1, Vec3::new(320.0, 0.0, 36.0), Vec3::new(16.0, 16.0, 36.0)),
+            ],
+        };
+        let mut event_count = 0usize;
+        for _ in 0..240 {
+            event_count += system
+                .step_all_with_obstacles(
+                    &[VehicleInput {
+                        throttle: 1.0,
+                        ..Default::default()
+                    }],
+                    DT,
+                    &world,
+                    &obstacles,
+                )
+                .len();
+        }
+        let v = &system.vehicles[0];
+        (
+            event_count,
+            v.position.x.to_bits(),
+            v.position.y.to_bits(),
+            v.velocity.x.to_bits(),
+            v.health.to_bits(),
+            v.suspension_pitch_deg.to_bits(),
+            v.suspension_roll_deg.to_bits(),
+            v.suspension_heave.to_bits(),
+            v.dynamic_hits,
+        )
+    };
+    assert_eq!(
+        run(),
+        run(),
+        "dynamic obstacle replay must be bit-identical"
+    );
+}
+
+#[test]
+fn jeep_suspension_visual_tilt_and_transform() {
+    let world = flat_world();
+    let mut system = one_vehicle_system(VehicleKind::Jeep, Vec3::ZERO, 0.0);
+    step_for(&mut system, &world, VehicleInput::default(), 30);
+    assert!(system.vehicles[0].suspension_pitch_deg.abs() < 0.05);
+    // Accelerating forward pitches the nose up (negative pitch).
+    step_for(
+        &mut system,
+        &world,
+        VehicleInput {
+            throttle: 1.0,
+            ..Default::default()
+        },
+        30,
+    );
+    let v = &system.vehicles[0];
+    assert!(
+        v.longitudinal_accel > 100.0,
+        "forward acceleration {}",
+        v.longitudinal_accel
+    );
+    assert!(
+        v.suspension_pitch_deg < -0.15,
+        "accelerating nose-up pitch {}",
+        v.suspension_pitch_deg
+    );
+    let render = v.render_transform();
+    let logical = v.orientation();
+    let logical_fwd = logical.x_axis;
+    let render_fwd = render.x_axis.truncate().normalize();
+    assert!(
+        logical_fwd.dot(render_fwd) < 0.9999,
+        "render transform includes visual tilt relative to logical orientation"
+    );
+    // Braking dives the nose (positive pitch) and steering rolls outward.
+    step_for(
+        &mut system,
+        &world,
+        VehicleInput {
+            brake: true,
+            ..Default::default()
+        },
+        20,
+    );
+    let v = &system.vehicles[0];
+    assert!(
+        v.suspension_pitch_deg > 0.05,
+        "braking nose-down pitch {}",
+        v.suspension_pitch_deg
+    );
+    let _ = &mut system;
+    // Re-accelerate then steer left at speed: body leans right (positive roll).
+    let mut steering = one_vehicle_system(VehicleKind::Jeep, Vec3::ZERO, 0.0);
+    step_for(
+        &mut steering,
+        &world,
+        VehicleInput {
+            throttle: 1.0,
+            ..Default::default()
+        },
+        240,
+    );
+    step_for(
+        &mut steering,
+        &world,
+        VehicleInput {
+            throttle: 1.0,
+            steer: 1.0,
+            ..Default::default()
+        },
+        40,
+    );
+    let v = &steering.vehicles[0];
+    assert!(
+        v.lateral_accel > 100.0,
+        "left turn lateral acceleration {}",
+        v.lateral_accel
+    );
+    assert!(
+        v.suspension_roll_deg > 0.05,
+        "left turn leans outward/right: roll {}",
+        v.suspension_roll_deg
+    );
+    assert!(
+        v.wheel_spin_deg.is_finite() && v.wheel_spin_deg >= 0.0 && v.wheel_spin_deg < 360.0,
+        "wheel spin accumulator {}",
+        v.wheel_spin_deg
+    );
+}
+
+#[test]
+fn airboat_water_hover_visual_bob_and_tilt() {
+    let world = flat_world();
+    let mut water = WaterField::new();
+    let positions = [
+        [-1000.0, -1000.0, 30.0],
+        [1000.0, -1000.0, 30.0],
+        [1000.0, 1000.0, 30.0],
+        [-1000.0, 1000.0, 30.0],
+    ];
+    let indices = [0, 1, 2, 0, 2, 3];
+    assert_eq!(water.add_water_mesh(&positions, &indices), 2);
+    let mut system = VehicleSystem {
+        vehicles: vec![Vehicle::new(VehicleKind::Airboat, Vec3::ZERO, 0.0)],
+        water,
+    };
+    for _ in 0..600 {
+        system.step_all(&[VehicleInput::default()], DT, &world);
+    }
+    assert!(system.vehicles[0].in_water);
+    let mut min_heave = f32::INFINITY;
+    let mut max_heave = f32::MIN;
+    let mut max_pitch = 0.0f32;
+    let mut max_roll = 0.0f32;
+    let mut render_offset = 0.0f32;
+    for _ in 0..120 {
+        system.step_all(&[VehicleInput::default()], DT, &world);
+        let v = &system.vehicles[0];
+        min_heave = min_heave.min(v.suspension_heave);
+        max_heave = max_heave.max(v.suspension_heave);
+        max_pitch = max_pitch.max(v.suspension_pitch_deg.abs());
+        max_roll = max_roll.max(v.suspension_roll_deg.abs());
+        let render = v.render_transform();
+        render_offset = render_offset.max((render.w_axis.z - v.position.z).abs());
+    }
+    assert!(
+        max_heave - min_heave > 0.5,
+        "airboat hover bob heave range {}..{}",
+        min_heave,
+        max_heave
+    );
+    assert!(max_pitch > 0.1, "hover pitch tilt {max_pitch}");
+    assert!(max_roll > 0.1, "hover roll tilt {max_roll}");
+    assert!(
+        render_offset > 0.05,
+        "render transform applies heave offset {render_offset}"
+    );
+}
+
+#[test]
+fn dynamic_impact_can_destroy_vehicle_and_emits_events() {
+    let world = flat_world();
+    let mut system = one_vehicle_system(VehicleKind::Jeep, Vec3::ZERO, 0.0);
+    step_for(&mut system, &world, VehicleInput::default(), 10);
+    system.vehicles[0].health = 1.0;
+    system.vehicles[0].velocity = Vec3::new(900.0, 0.0, 0.0);
+    let obstacles = StaticObstacles {
+        obstacles: vec![prop_obstacle(
+            3,
+            Vec3::new(90.0, 0.0, 20.0),
+            Vec3::new(20.0, 20.0, 20.0),
+            600.0,
+        )],
+    };
+    let mut events = Vec::new();
+    for _ in 0..10 {
+        events.extend(system.step_all_with_obstacles(
+            &[VehicleInput::default()],
+            DT,
+            &world,
+            &obstacles,
+        ));
+        if system.vehicles[0].destroyed {
+            break;
+        }
+    }
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, VehicleEvent::DynamicImpact { speed, .. } if *speed > 800.0))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, VehicleEvent::Damaged { health, .. } if *health <= 0.0))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, VehicleEvent::Destroyed { vehicle } if *vehicle == 0))
+    );
+    assert!(system.vehicles[0].destroyed);
+    assert_eq!(system.vehicles[0].health, 0.0);
+}
+
+#[test]
+fn adopt_new_entities_adds_only_unseen_vehicles() {
+    let one = EntitySystem::from_entity_lump_text(
+        r#"{ "classname" "prop_vehicle_jeep" "targetname" "a" "origin" "0 0 0" }"#,
+    )
+    .unwrap();
+    let two = EntitySystem::from_entity_lump_text(
+        r#"
+        { "classname" "prop_vehicle_jeep" "targetname" "a" "origin" "0 0 0" }
+        { "classname" "prop_vehicle_airboat" "targetname" "b" "origin" "100 0 0" }
+        "#,
+    )
+    .unwrap();
+    let mut system = VehicleSystem::from_entities(&one);
+    assert_eq!(system.vehicles.len(), 1);
+    assert!(system.adopt_new_entities(&one).is_empty());
+    assert_eq!(system.adopt_new_entities(&two), vec![1]);
+    assert_eq!(system.vehicles.len(), 2);
+    assert_eq!(system.vehicles[1].targetname, "b");
+    assert_eq!(system.vehicles[1].kind, VehicleKind::Airboat);
 }
 
 #[test]

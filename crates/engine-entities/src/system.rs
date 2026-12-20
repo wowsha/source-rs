@@ -1,6 +1,6 @@
 //! Entity runtime: map spawn, fixed-step think, I/O routing and state machines.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use asset_bsp::BspFile;
 use engine_core::ids::EntityId;
@@ -10,8 +10,9 @@ use crate::EntityError;
 use crate::parse;
 use crate::types::{
     ButtonStateData, CaseState, CounterState, DoorState, DoorStateData, Entity, EntityEvent,
-    EntitySnapshot, HingedBoxSnapshot, HingedBoxState, MoverSnapshot, PLAYER_ENTITY, PlayerActor,
-    TickContext, TrackTrainSnapshot, TrackTrainState, TriggerKind, is_player,
+    EntityOutput, EntitySnapshot, HingedBoxSnapshot, HingedBoxState, MoverSnapshot, OutputDef,
+    PLAYER_ENTITY, PlayerActor, TickContext, TrackTrainSnapshot, TrackTrainState, TriggerKind,
+    is_player,
 };
 
 /// Hard cap on output actions executed in one tick (guards output loops).
@@ -68,6 +69,12 @@ pub struct EntitySystem {
     initialized: bool,
     in_pump: bool,
     outputs_fired: u64,
+    /// Entities referenced by any `point_template` slot; latent until spawned.
+    template_sources: HashSet<EntityId>,
+    /// Template source entities that have produced at least one clone.
+    spawned_template_sources: HashSet<EntityId>,
+    /// Clone entity id -> originating template source entity id.
+    template_spawn_sources: HashMap<EntityId, EntityId>,
 }
 
 impl EntitySystem {
@@ -82,6 +89,7 @@ impl EntitySystem {
         let mut entities = parse::parse_map(bsp)?;
         let by_name = parse::index_entities(&mut entities);
         parse::resolve_hinged_boxes(&mut entities);
+        let template_sources = parse::collect_template_source_ids(&entities);
         Ok(Self {
             entities,
             by_name,
@@ -92,6 +100,9 @@ impl EntitySystem {
             initialized: false,
             in_pump: false,
             outputs_fired: 0,
+            template_sources,
+            spawned_template_sources: HashSet::new(),
+            template_spawn_sources: HashMap::new(),
         })
     }
 
@@ -113,6 +124,7 @@ impl EntitySystem {
         let mut entities = parse::parse_entries(&entries, &[]);
         let by_name = parse::index_entities(&mut entities);
         parse::resolve_hinged_boxes(&mut entities);
+        let template_sources = parse::collect_template_source_ids(&entities);
         Ok(Self {
             entities,
             by_name,
@@ -123,6 +135,9 @@ impl EntitySystem {
             initialized: false,
             in_pump: false,
             outputs_fired: 0,
+            template_sources,
+            spawned_template_sources: HashSet::new(),
+            template_spawn_sources: HashMap::new(),
         })
     }
 
@@ -146,6 +161,201 @@ impl EntitySystem {
 
     pub fn entity_mut(&mut self, id: EntityId) -> Option<&mut Entity> {
         self.entities.get_mut(id.0 as usize)
+    }
+
+    /// Whether `id` is a latent template source entity referenced by a
+    /// `point_template` and not part of the live map world until spawned.
+    pub fn is_template_source(&self, id: EntityId) -> bool {
+        self.template_sources.contains(&id)
+    }
+
+    /// All latent template source entity ids.
+    pub fn template_source_ids(&self) -> &HashSet<EntityId> {
+        &self.template_sources
+    }
+
+    /// Whether `id` has produced at least one spawned clone.
+    pub fn template_source_has_spawned(&self, id: EntityId) -> bool {
+        self.spawned_template_sources.contains(&id)
+    }
+
+    /// For a runtime-spawned clone, the template source entity it was cloned
+    /// from (if any).
+    pub fn template_source_of(&self, clone_id: EntityId) -> Option<EntityId> {
+        self.template_spawn_sources.get(&clone_id).copied()
+    }
+
+    /// Resolve the latent source entities referenced by `template_id`
+    /// (a `point_template`), including wildcard names, preserving template
+    /// slot order and source entity order.
+    pub fn template_entity_ids(&self, template_id: EntityId) -> Vec<EntityId> {
+        let Some(template) = self.entity(template_id) else {
+            return Vec::new();
+        };
+        if !template.classname.eq_ignore_ascii_case("point_template") {
+            return Vec::new();
+        }
+        let names = parse::template_entity_names(template);
+        let mut out = Vec::new();
+        for name in names {
+            let lower = name.trim().to_ascii_lowercase();
+            if lower.is_empty() {
+                continue;
+            }
+            for entity in &self.entities {
+                if !self.template_sources.contains(&entity.id)
+                    || entity.targetname.is_empty()
+                    || out.contains(&entity.id)
+                {
+                    continue;
+                }
+                let target = entity.targetname_lower();
+                let matched = if lower == "*" {
+                    !target.is_empty()
+                } else if let Some(prefix) = lower.strip_suffix('*') {
+                    target.starts_with(prefix)
+                } else {
+                    target == lower
+                };
+                if matched {
+                    out.push(entity.id);
+                }
+            }
+        }
+        out
+    }
+
+    /// Clone the entities referenced by `template_id` into the runtime world.
+    ///
+    /// Source semantics: template entities keep their offsets relative to the
+    /// `point_template` origin/angles, relocated so the template origin lands
+    /// on `target_origin` / `target_angles`. Passing the template's own pose
+    /// spawns at the authored map positions; passing an `env_entity_maker`
+    /// pose relocates the group to the maker, and target-entity/position
+    /// inputs relocate to that anchor. New `EntityId`s are allocated
+    /// sequentially, outputs are reset, and `parentname` links among spawned
+    /// clones resolve to the matching clones. Returns the new entity ids.
+    pub fn spawn_template_from(
+        &mut self,
+        template_id: EntityId,
+        target_origin: Vec3,
+        target_angles: [f32; 3],
+    ) -> Vec<EntityId> {
+        let Some(template) = self.entity(template_id).cloned() else {
+            return Vec::new();
+        };
+        if !template.classname.eq_ignore_ascii_case("point_template") {
+            return Vec::new();
+        }
+        let source_ids = self.template_entity_ids(template_id);
+        if source_ids.is_empty() {
+            return Vec::new();
+        }
+        let template_origin = template.world_origin;
+        let template_angles = template.angles;
+        let target_origin = if target_origin.is_finite() {
+            target_origin
+        } else {
+            template_origin
+        };
+        let target_angles = if target_angles.iter().all(|a| a.is_finite()) {
+            target_angles
+        } else {
+            template_angles
+        };
+        let delta_origin = target_origin - template_origin;
+        let mut pending: Vec<Entity> = Vec::with_capacity(source_ids.len());
+        let mut source_to_clone: HashMap<EntityId, EntityId> = HashMap::new();
+        let mut clone_sources: HashMap<EntityId, EntityId> = HashMap::new();
+        let mut name_to_clone: HashMap<String, EntityId> = HashMap::new();
+        for source_id in source_ids {
+            let Some(source) = self.entity(source_id).cloned() else {
+                continue;
+            };
+            let origin = source.world_origin + delta_origin;
+            let mut angles = source.angles;
+            for (axis, angle) in angles.iter_mut().enumerate() {
+                let delta = target_angles[axis] - template_angles[axis];
+                if angle.is_finite() && delta.is_finite() {
+                    *angle += delta;
+                }
+            }
+            if !origin.is_finite() {
+                continue;
+            }
+            let new_id = EntityId(self.entities.len() as u32 + pending.len() as u32);
+            let clone = parse::clone_template_entity(&source, new_id, origin, angles);
+            source_to_clone.insert(source_id, new_id);
+            clone_sources.insert(new_id, source_id);
+            if !clone.targetname.is_empty() {
+                name_to_clone
+                    .entry(clone.targetname_lower())
+                    .or_insert(new_id);
+            }
+            pending.push(clone);
+        }
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        let new_ids: Vec<EntityId> = pending.iter().map(|entity| entity.id).collect();
+        for source_id in source_to_clone.keys() {
+            self.spawned_template_sources.insert(*source_id);
+        }
+        for (clone_id, source_id) in &clone_sources {
+            self.template_spawn_sources.insert(*clone_id, *source_id);
+        }
+        for entity in pending {
+            if !entity.targetname.is_empty() {
+                self.by_name
+                    .entry(entity.targetname_lower())
+                    .or_default()
+                    .push(entity.id);
+            }
+            self.entities.push(entity);
+        }
+        // Resolve parentname links: prefer clones in this batch, then live
+        // (non-template-source) entities in the world.
+        let mut links: Vec<(EntityId, EntityId)> = Vec::new();
+        for (clone_id, source_id) in &clone_sources {
+            let Some(source) = self.entity(*source_id) else {
+                continue;
+            };
+            let parent_from_source = source
+                .parent
+                .and_then(|parent_source| source_to_clone.get(&parent_source).copied());
+            let parent_from_name = source.parentname.as_ref().and_then(|name| {
+                let lower = name.trim().to_ascii_lowercase();
+                if lower.is_empty() {
+                    return None;
+                }
+                if let Some(clone) = name_to_clone.get(&lower)
+                    && clone != clone_id
+                {
+                    return Some(*clone);
+                }
+                let ids = self.by_name.get(&lower)?;
+                ids.iter()
+                    .copied()
+                    .find(|id| *id != *clone_id && !self.template_sources.contains(id))
+                    .or_else(|| ids.iter().copied().find(|id| *id != *clone_id))
+            });
+            if let Some(parent_id) = parent_from_source.or(parent_from_name)
+                && parent_id != *clone_id
+            {
+                links.push((*clone_id, parent_id));
+            }
+        }
+        for (child_id, parent_id) in links {
+            let Some(parent_origin) = self.entity(parent_id).map(|parent| parent.world_origin)
+            else {
+                continue;
+            };
+            if let Some(child) = self.entity_mut(child_id) {
+                child.parent = Some(parent_id);
+                child.parent_offset = child.origin - parent_origin;
+            }
+        }
+        new_ids
     }
 
     /// All entities whose `targetname` matches `name` case-insensitively.
@@ -325,7 +535,7 @@ impl EntitySystem {
             let mut ids: Vec<EntityId> = self
                 .entities
                 .iter()
-                .filter(|e| !e.targetname.is_empty())
+                .filter(|e| !e.targetname.is_empty() && !self.template_sources.contains(&e.id))
                 .map(|e| e.id)
                 .collect();
             ids.sort_by_key(|id| id.0);
@@ -336,13 +546,20 @@ impl EntitySystem {
             let mut ids = Vec::new();
             for (name, list) in &self.by_name {
                 if name.starts_with(&prefix) {
-                    ids.extend(list.iter().copied());
+                    ids.extend(
+                        list.iter()
+                            .copied()
+                            .filter(|id| !self.template_sources.contains(id)),
+                    );
                 }
             }
             ids.sort_by_key(|id| id.0);
             return ids;
         }
         self.find_by_name(target)
+            .into_iter()
+            .filter(|id| !self.template_sources.contains(id))
+            .collect()
     }
 
     /// Fire all output connections named `output_name` on `caller`. Used by
@@ -537,6 +754,15 @@ impl EntitySystem {
         else {
             return;
         };
+        if input.trim().eq_ignore_ascii_case("addoutput") {
+            if let Some(def) = parse_add_output_param(param) {
+                self.entities[index].outputs.push(EntityOutput::new(def));
+            }
+            if !self.in_pump {
+                self.pump_pending();
+            }
+            return;
+        }
         let classname = self.entities[index].classname.clone();
         if classname.starts_with("npc_") {
             self.events.push(EntityEvent::NpcInput {
@@ -1797,6 +2023,53 @@ fn update_counter_outputs(counter: &mut CounterState, fires: &mut Vec<(String, O
     }
     let formatted = format_counter_value(counter.value);
     fires.push(("OutValue".to_string(), Some(formatted)));
+}
+
+/// Parse an `AddOutput` input parameter in Source's native
+/// `"<output> <target>:<input>:<param>:<delay>:<times>"` form (or the
+/// comma-separated `target,input,param,delay,times` variant).
+fn parse_add_output_param(param: &str) -> Option<OutputDef> {
+    let trimmed = param.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let split_at = trimmed.find(char::is_whitespace)?;
+    let output_name = trimmed[..split_at].trim();
+    let rest = trimmed[split_at..].trim();
+    if output_name.is_empty() || rest.is_empty() {
+        return None;
+    }
+    let def = if rest.contains(':') {
+        let mut fields = rest.splitn(5, ':');
+        let target = fields.next().unwrap_or("").trim().to_string();
+        let input = fields.next().unwrap_or("").trim().to_string();
+        let value = fields.next().unwrap_or("").trim().to_string();
+        let delay = fields
+            .next()
+            .map(str::trim)
+            .and_then(|raw| raw.parse::<f32>().ok())
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or(0.0);
+        let times = fields
+            .next()
+            .map(str::trim)
+            .and_then(|raw| raw.parse::<i32>().ok())
+            .unwrap_or(-1);
+        OutputDef {
+            name: output_name.to_string(),
+            target,
+            input,
+            param: value,
+            delay,
+            times_to_fire: times,
+        }
+    } else {
+        OutputDef::parse(output_name, rest)?
+    };
+    if def.target.trim().is_empty() || def.input.trim().is_empty() {
+        return None;
+    }
+    Some(def)
 }
 
 fn next_random(state: &mut u64) -> u64 {

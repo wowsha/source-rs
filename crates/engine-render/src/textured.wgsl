@@ -79,6 +79,11 @@ struct Uniforms {
     _sky_pad1: f32,
     _sky_pad2: f32,
     _sky_pad3: f32,
+    // Player HEV flashlight spot light (all-zero w = disabled).
+    flashlight_pos_intensity: vec4<f32>,
+    flashlight_dir_range: vec4<f32>,
+    flashlight_color_spot: vec4<f32>,
+    flashlight_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -610,6 +615,17 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         if (any(dynamic_diffuse > vec3<f32>(0.0))) {
             out_linear += raw_albedo * dynamic_diffuse;
             diffuse_lighting += dynamic_diffuse;
+        }
+    }
+
+    // Player HEV flashlight (uniform-only dynamic spot): lights world
+    // lightmapped walls and vertex-lit props regardless of baked lightmaps or
+    // the per-prop top-4 dynamic-light cache. Exact no-op when intensity is 0.
+    if (!unlit) {
+        let flashlight = flashlight_incident(input.world_pos, shading_normal);
+        if (any(flashlight > vec3<f32>(0.0))) {
+            out_linear += raw_albedo * flashlight;
+            diffuse_lighting += flashlight;
         }
     }
 

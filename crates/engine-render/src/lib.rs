@@ -285,7 +285,7 @@ fn fog_mode_code(mode: FogMode) -> f32 {
     }
 }
 
-/// `std140`-style uniform block (208 bytes, 16-byte aligned): a
+/// `std140`-style uniform block (272 bytes, 16-byte aligned): a
 /// `mat4x4<f32>`, the lightmap overbright scale and lighting-mode code,
 /// linear-fog parameters (M7), the camera eye / far plane, and the M7b
 /// additions (exposure, `znear`, water time, the sun disc, and the
@@ -307,7 +307,8 @@ fn fog_mode_code(mode: FogMode) -> f32 {
 /// cosine at 140, `vec3` sun colour at 144 with the inner-disc cosine
 /// at 156, `vec3` camera forward at 160 with `tan(fov_y/2)` at 172,
 /// `vec3` camera right at 176 with aspect at 188, and the P18
-/// `sky_enabled` block at 192..208.
+/// `sky_enabled` block at 192..208, and the trailing player-flashlight spot
+/// light extension at 208..272 (`flashlight_*`, all-zero = disabled).
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct Uniforms {
@@ -341,6 +342,118 @@ struct Uniforms {
     /// P18 `sky_enabled` in `x` (1.0 when a usable 2D sky cube backs
     /// the water reflection sample, else 0.0); `yzw` reserved zero.
     sky_enabled_pad: [f32; 4],
+    /// Player HEV flashlight spot (uniform-only dynamic light): xyz world
+    /// position, w intensity (`0` disables the light exactly).
+    flashlight_pos_intensity: [f32; 4],
+    /// xyz unit beam direction, w range in Hammer units.
+    flashlight_dir_range: [f32; 4],
+    /// rgb linear light colour, w outer cone cosine.
+    flashlight_color_spot: [f32; 4],
+    /// x inner cone cosine (smooth penumbra), yzw reserved zero.
+    flashlight_params: [f32; 4],
+}
+
+/// Default player flashlight range in Hammer units (~30 m).
+pub const FLASHLIGHT_RANGE_UNITS: f32 = 1200.0;
+/// Default linear flashlight intensity (bright enough to read dark surfaces
+/// without blowing out already-lit areas).
+pub const FLASHLIGHT_INTENSITY: f32 = 3.0;
+/// Warm-white linear flashlight colour.
+pub const FLASHLIGHT_COLOR: [f32; 3] = [1.0, 0.96, 0.86];
+/// Outer cone cosine (~44 degrees half-angle).
+pub const FLASHLIGHT_OUTER_COS: f32 = 0.72;
+/// Inner cone cosine (~23 degrees half-angle, soft penumbra to outer).
+pub const FLASHLIGHT_INNER_COS: f32 = 0.92;
+
+/// Player HEV flashlight parameters consumed by the forward shader's dynamic
+/// spot-light term (uniform-only: toggling it never rebuilds scene caches).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlashlightDesc {
+    pub position: [f32; 3],
+    pub direction: [f32; 3],
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub range: f32,
+    pub inner_cos: f32,
+    pub outer_cos: f32,
+}
+
+impl Default for FlashlightDesc {
+    fn default() -> Self {
+        Self::spot([0.0; 3], [1.0, 0.0, 0.0])
+    }
+}
+
+impl FlashlightDesc {
+    /// Warm-white flashlight spot aimed from `position` along `direction`
+    /// with the default range/cone/intensity tuning.
+    pub fn spot(position: [f32; 3], direction: [f32; 3]) -> Self {
+        Self {
+            position,
+            direction,
+            color: FLASHLIGHT_COLOR,
+            intensity: FLASHLIGHT_INTENSITY,
+            range: FLASHLIGHT_RANGE_UNITS,
+            inner_cos: FLASHLIGHT_INNER_COS,
+            outer_cos: FLASHLIGHT_OUTER_COS,
+        }
+    }
+}
+
+/// Sanitized flashlight values packed for the camera uniform.
+struct FlashlightUniforms {
+    pos_intensity: [f32; 4],
+    dir_range: [f32; 4],
+    color_spot: [f32; 4],
+    params: [f32; 4],
+}
+
+impl FlashlightUniforms {
+    fn disabled() -> Self {
+        Self {
+            pos_intensity: [0.0; 4],
+            dir_range: [0.0; 4],
+            color_spot: [0.0; 4],
+            params: [0.0; 4],
+        }
+    }
+}
+
+fn flashlight_uniforms(flashlight: Option<&FlashlightDesc>) -> FlashlightUniforms {
+    let Some(desc) = flashlight else {
+        return FlashlightUniforms::disabled();
+    };
+    let sanitize = |value: f32, fallback: f32| if value.is_finite() { value } else { fallback };
+    if !desc.intensity.is_finite() || desc.intensity <= 0.0 {
+        return FlashlightUniforms::disabled();
+    }
+    if !desc.range.is_finite() || desc.range <= 0.0 {
+        return FlashlightUniforms::disabled();
+    }
+    let direction = glam::Vec3::new(desc.direction[0], desc.direction[1], desc.direction[2]);
+    let length = direction.length();
+    if !length.is_finite() || length <= 1e-6 {
+        return FlashlightUniforms::disabled();
+    }
+    let direction = direction / length;
+    let outer = sanitize(desc.outer_cos, FLASHLIGHT_OUTER_COS).clamp(-1.0, 0.999);
+    let inner = sanitize(desc.inner_cos, FLASHLIGHT_INNER_COS).clamp(outer + 1e-4, 1.0);
+    FlashlightUniforms {
+        pos_intensity: [
+            sanitize(desc.position[0], 0.0),
+            sanitize(desc.position[1], 0.0),
+            sanitize(desc.position[2], 0.0),
+            desc.intensity,
+        ],
+        dir_range: [direction.x, direction.y, direction.z, desc.range],
+        color_spot: [
+            sanitize(desc.color[0], 0.0).max(0.0),
+            sanitize(desc.color[1], 0.0).max(0.0),
+            sanitize(desc.color[2], 0.0).max(0.0),
+            outer,
+        ],
+        params: [inner, 0.0, 0.0, 0.0],
+    }
 }
 
 /// Sky/fog colour used for the water fresnel mix when no fog is
@@ -815,6 +928,8 @@ pub struct Renderer {
     /// Optional static-scene epoch (see [`Renderer::set_scene_epoch`]).
     scene_epoch: Option<u64>,
     validated_epoch: Option<u64>,
+    /// Player HEV flashlight spot for the next frame (uniform-only).
+    flashlight: Option<FlashlightDesc>,
 }
 
 /// Validate a requested readback size without touching the GPU.
@@ -2208,6 +2323,7 @@ fn uniforms_for(
         exposure_for(tonemap),
         water_time,
         sky_enabled,
+        None,
     )
 }
 
@@ -2224,9 +2340,11 @@ fn uniforms_for_with_exposure(
     exposure: f32,
     water_time: f32,
     sky_enabled: f32,
+    flashlight: Option<&FlashlightDesc>,
 ) -> Uniforms {
     let fog = fog_uniforms(fog);
     let sun = sun_uniforms(sun);
+    let flashlight = flashlight_uniforms(flashlight);
     let (forward, right, tan_half_fovy, aspect) = camera_basis(camera);
     let sanitize_component = |value: f32| if value.is_finite() { value } else { 0.0 };
     let exposure = if exposure.is_finite() {
@@ -2270,6 +2388,10 @@ fn uniforms_for_with_exposure(
         camera_forward_tan_half_fovy: [forward.x, forward.y, forward.z, tan_half_fovy],
         camera_right_aspect: [right.x, right.y, right.z, aspect],
         sky_enabled_pad: [sanitize_unit(sky_enabled), 0.0, 0.0, 0.0],
+        flashlight_pos_intensity: flashlight.pos_intensity,
+        flashlight_dir_range: flashlight.dir_range,
+        flashlight_color_spot: flashlight.color_spot,
+        flashlight_params: flashlight.params,
     }
 }
 
@@ -2300,6 +2422,7 @@ impl UniformCache {
         exposure: f32,
         water_time: f32,
         sky_enabled: f32,
+        flashlight: Option<&FlashlightDesc>,
     ) {
         let mirrored = mirrored_reflection_camera(camera, plane_z);
         let mut uniforms = uniforms_for_with_exposure(
@@ -2311,6 +2434,7 @@ impl UniformCache {
             exposure,
             water_time,
             sky_enabled,
+            flashlight,
         );
         uniforms.view_proj = reflection_view_proj(camera, plane_z).to_cols_array();
         queue.write_buffer(
@@ -2352,6 +2476,7 @@ impl UniformCache {
         exposure: f32,
         water_time: f32,
         sky_enabled: f32,
+        flashlight: Option<&FlashlightDesc>,
     ) {
         let uniforms = uniforms_for_with_exposure(
             camera,
@@ -2362,6 +2487,7 @@ impl UniformCache {
             exposure,
             water_time,
             sky_enabled,
+            flashlight,
         );
         queue.write_buffer(
             &self.buffer,
@@ -5110,7 +5236,19 @@ impl Renderer {
             last_frame_stats: FrameStats::default(),
             scene_epoch: None,
             validated_epoch: None,
+            flashlight: None,
         })
+    }
+
+    /// Set the player HEV flashlight spot for subsequent frames (`None`
+    /// disables it). Uniform-only: toggling never rebuilds scene caches.
+    pub fn set_flashlight(&mut self, flashlight: Option<FlashlightDesc>) {
+        self.flashlight = flashlight;
+    }
+
+    /// Current player HEV flashlight parameters for the next frame.
+    pub fn flashlight(&self) -> Option<FlashlightDesc> {
+        self.flashlight
     }
 
     /// Declare a static scene epoch; repeated renders with the same
@@ -5556,6 +5694,7 @@ impl Renderer {
             exposure,
             self.started.elapsed().as_secs_f32(),
             sky_enabled,
+            self.flashlight.as_ref(),
         );
         self.cache.update_sky3d_params(&self.queue, camera, scene);
         {
@@ -5651,6 +5790,7 @@ impl Renderer {
                 exposure,
                 self.started.elapsed().as_secs_f32(),
                 sky_enabled,
+                self.flashlight.as_ref(),
             );
         }
 
@@ -5971,6 +6111,7 @@ impl Renderer {
                 exposure,
                 self.started.elapsed().as_secs_f32(),
                 sky_enabled,
+                self.flashlight.as_ref(),
             );
             self.cache.update_sky3d_params(&self.queue, camera, scene);
             if let Some(plane_z) = planar_plane {
@@ -5985,6 +6126,7 @@ impl Renderer {
                     exposure,
                     self.started.elapsed().as_secs_f32(),
                     sky_enabled,
+                    self.flashlight.as_ref(),
                 );
             }
             {
@@ -6216,6 +6358,8 @@ pub struct WindowRenderer {
     validated_epoch: Option<u64>,
     /// Draw counters from the last submitted frame.
     last_frame_stats: FrameStats,
+    /// Player HEV flashlight spot for the next frame (uniform-only).
+    flashlight: Option<FlashlightDesc>,
 }
 
 impl WindowRenderer {
@@ -6367,7 +6511,19 @@ impl WindowRenderer {
             scene_epoch: None,
             validated_epoch: None,
             last_frame_stats: FrameStats::default(),
+            flashlight: None,
         })
+    }
+
+    /// Set the player HEV flashlight spot for subsequent frames (`None`
+    /// disables it). Uniform-only: toggling never rebuilds scene caches.
+    pub fn set_flashlight(&mut self, flashlight: Option<FlashlightDesc>) {
+        self.flashlight = flashlight;
+    }
+
+    /// Current player HEV flashlight parameters for the next frame.
+    pub fn flashlight(&self) -> Option<FlashlightDesc> {
+        self.flashlight
     }
 
     /// Declare the caller's static scene epoch. When set, repeated
@@ -6983,6 +7139,7 @@ impl WindowRenderer {
             exposure,
             self.started.elapsed().as_secs_f32(),
             sky_enabled,
+            self.flashlight.as_ref(),
         );
         self.cache.update_sky3d_params(&self.queue, camera, scene);
 
@@ -7031,6 +7188,7 @@ impl WindowRenderer {
                 exposure,
                 self.started.elapsed().as_secs_f32(),
                 sky_enabled,
+                self.flashlight.as_ref(),
             );
         }
         let reflection_color_view = self
@@ -9169,7 +9327,7 @@ mod tests {
             "degenerate range, at end"
         );
 
-        assert_eq!(size_of::<Uniforms>(), 208, "WGSL uniform struct size");
+        assert_eq!(size_of::<Uniforms>(), 272, "WGSL uniform struct size");
 
         let camera = camera_looking_plus_x();
         let disabled = uniforms_for(
@@ -13977,6 +14135,131 @@ mod tests {
         assert!(
             missing_px.iter().take(3).all(|&v| v < 10),
             "missing sky face binds black fallback: {missing_px:?}"
+        );
+    }
+
+    /// CPU: flashlight uniform sanitization (disabled is all-zero; default
+    /// spot carries normalised direction and clamped cone cosines).
+    #[test]
+    fn flashlight_uniform_sanitizes_and_disables_cleanly() {
+        let disabled = flashlight_uniforms(None);
+        assert_eq!(disabled.pos_intensity, [0.0; 4]);
+        assert_eq!(disabled.dir_range, [0.0; 4]);
+        assert_eq!(disabled.color_spot, [0.0; 4]);
+        assert_eq!(disabled.params, [0.0; 4]);
+        // Zero/negative intensity or zero direction disables exactly.
+        let mut desc = FlashlightDesc::spot([1.0, 2.0, 3.0], [2.0, 0.0, 0.0]);
+        desc.intensity = 0.0;
+        assert_eq!(flashlight_uniforms(Some(&desc)).pos_intensity, [0.0; 4]);
+        let mut bad_dir = FlashlightDesc::spot([0.0; 3], [0.0; 3]);
+        bad_dir.intensity = 1.0;
+        assert_eq!(flashlight_uniforms(Some(&bad_dir)).pos_intensity, [0.0; 4]);
+        // Valid spot: direction normalised, inner > outer, colour clamped.
+        let mut valid = FlashlightDesc::spot([4.0, 5.0, 6.0], [0.0, 3.0, 0.0]);
+        valid.intensity = 2.0;
+        valid.range = 100.0;
+        valid.color = [-1.0, 0.5, 2.0];
+        valid.outer_cos = 0.7;
+        valid.inner_cos = 0.9;
+        let packed = flashlight_uniforms(Some(&valid));
+        assert_eq!(packed.pos_intensity, [4.0, 5.0, 6.0, 2.0]);
+        assert_eq!(packed.dir_range, [0.0, 1.0, 0.0, 100.0]);
+        assert_eq!(packed.color_spot, [0.0, 0.5, 2.0, 0.7]);
+        assert_eq!(packed.params, [0.9, 0.0, 0.0, 0.0]);
+    }
+
+    /// GPU probe: the player HEV flashlight lights a dark textured chunk in
+    /// its cone with the analytic spot falloff, contributes nothing off-cone
+    /// or when disabled, and toggling it never rebuilds scene caches.
+    /// White albedo, zero baked vertex light, no lightmap; camera at origin
+    /// looking +X at a quad at x=10 with normal -X. Flashlight at the eye:
+    /// intensity 1, range 100 -> (1 - 10/100)^2 = 0.81 linear (~232 sRGB).
+    #[test]
+    fn flashlight_lights_dark_chunk_in_cone_and_is_uniform_only() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let make_scene = || {
+            let mut chunk = quad_at(10.0, 5.0, [0.0, 0.0, 0.0], quad_uvs(), Some(0));
+            chunk.normals = vec![[-1.0, 0.0, 0.0]; 4];
+            chunk.vertex_light = vec![[0.0, 0.0, 0.0]; 4];
+            RenderScene {
+                chunks: vec![chunk],
+                textures: vec![solid_color_texture(
+                    "flashlight-probe",
+                    [255, 255, 255, 255],
+                )],
+                ..Default::default()
+            }
+        };
+        let scene = make_scene();
+
+        // Baseline: no flashlight -> black.
+        renderer.set_flashlight(None);
+        let dark = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("baseline render");
+        let dark_px = center(&dark);
+        assert!(
+            dark_px.iter().take(3).all(|&v| v < 20),
+            "no flashlight should render black: {dark_px:?}"
+        );
+        let cache_before = renderer.cache_rebuilds();
+        let geometry_before = renderer.geometry_rebuilds();
+
+        // In-cone flashlight: 0.81 linear white at the centre.
+        let desc = FlashlightDesc {
+            position: [0.0, 0.0, 0.0],
+            direction: [1.0, 0.0, 0.0],
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            range: 100.0,
+            inner_cos: 0.9,
+            outer_cos: 0.7,
+        };
+        renderer.set_flashlight(Some(desc));
+        let lit = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("flashlight render");
+        let lit_px = center(&lit);
+        let expected = linear_to_srgb_byte(0.81).round() as u8;
+        println!("flashlight GPU probe: {lit_px:?} expected ~{expected}");
+        assert_pixel_close(lit_px, [expected; 3], 4, "flashlight 0.81 linear");
+
+        // Off-cone (beam points away from quad): no contribution -> black.
+        renderer.set_flashlight(Some(FlashlightDesc {
+            direction: [-1.0, 0.0, 0.0],
+            ..desc
+        }));
+        let off_cone = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("off-cone render");
+        let off_px = center(&off_cone);
+        assert!(
+            off_px.iter().take(3).all(|&v| v < 20),
+            "off-cone flashlight must not light the quad: {off_px:?}"
+        );
+
+        // Toggling back off restores the dark baseline; no cache rebuilds.
+        renderer.set_flashlight(None);
+        let dark_again = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("disabled render");
+        let again_px = center(&dark_again);
+        assert!(
+            again_px.iter().take(3).all(|&v| v < 20),
+            "flashlight off restores dark rendering: {again_px:?}"
+        );
+        assert_eq!(
+            renderer.cache_rebuilds(),
+            cache_before,
+            "flashlight toggles are uniform-only (no scene cache rebuild)"
+        );
+        assert_eq!(
+            renderer.geometry_rebuilds(),
+            geometry_before,
+            "flashlight toggles are uniform-only (no geometry rebuild)"
         );
     }
 }

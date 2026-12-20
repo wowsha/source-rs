@@ -208,6 +208,7 @@ impl App {
         if events.is_empty() {
             return;
         }
+        let mut template_spawned = false;
         for event in events {
             match event {
                 StoryEvent::Dialogue { speaker, text, .. } => {
@@ -309,6 +310,9 @@ impl App {
                     self.color_correction_runtime = true;
                     self.sync_color_correction();
                 }
+                StoryEvent::TemplateSpawn { .. } => {
+                    template_spawned = true;
+                }
                 StoryEvent::Fade { .. }
                 | StoryEvent::FadeAlpha { .. }
                 | StoryEvent::Shake { .. }
@@ -319,12 +323,18 @@ impl App {
                 | StoryEvent::MoveEntity { .. }
                 | StoryEvent::AiGoal { .. }
                 | StoryEvent::PlayMovie { .. }
-                | StoryEvent::TemplateSpawn { .. }
                 | StoryEvent::Gravity { .. }
                 | StoryEvent::PhysicsTrap { .. }
                 | StoryEvent::RemoveEntities { .. }
                 | StoryEvent::BrushState { .. }
                 | StoryEvent::Proximity { .. } => {}
+            }
+        }
+        if template_spawned {
+            // Runtime template spawns may have introduced vehicle entities.
+            if let Some(gameplay) = self.gameplay.as_ref() {
+                self.vehicles
+                    .sync_spawned_from_entities(gameplay.entities(), Some(&self.collision));
             }
         }
         self.sync_story_hud();
