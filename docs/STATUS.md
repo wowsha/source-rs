@@ -1,7 +1,7 @@
 # STATUS - autonomous session summary
 
 **Status:** living document
-**Last updated:** 2026-12-20 (campaign/props wave merged)
+**Last updated:** 2026-12-20 (vehicles slice landed)
 **Purpose:** what changed, what it measures, what is still wrong.
 
 ---
@@ -15,6 +15,7 @@
 | UI / shell | main menu over live `background01..07` maps, map select, options, pause, HUD, developer console, M8 frame pacing/vsync/focus pause |
 | Interactables | physics props, auto-collect pickups, hold-E stations, loot crates, breakables with shipped chunk debris, `trigger_changelevel` transitions with landmark landing |
 | Physics / NPCs | `engine-physics` (Rapier 3D, Hammer units): static brush/terrain/prop collision, `.phy` hull world, dynamic props, ragdolls, gravity gun (slot 6); 13-class `engine-ai` roster with allies, turrets, flying manhacks and `NpcAnimator` |
+| Vehicles | `engine-vehicle`: deterministic jeep/airboat simulation (land/slope/water, boost, health, seats); `app/vehicle.rs` spawns map entities, loads shipped buggy/airboat MDLs, enter/exit + chase camera + HUD/F2/F4 + soundscript events, content probes on `d2_coast_01` and `d1_canals_07` (`docs/VEHICLES.md`) |
 | Animation / audio | `engine-anim` MDL studio tables + GPU skinning, animated weapon viewmodels with spring sway/bob/inertia, `engine-audio` (cpal/symphonia, 3D mixer, soundscripts/soundscapes, ambient_generic volume/flags) |
 | Story / combat | 10-weapon roster + projectiles/traces/vitals, `engine-story` chapter table, scripted sequences/scenes, dialogue, triggers, logic classes, env effects; turnstile + train arrival intro (`--skip-intro`) |
 
@@ -34,6 +35,7 @@
 | **Story runtime** | `wave-story-weapons` | `logic_branch/compare/measure_movement/proximity`, `math_remap`, scene/template/command classes, env hooks, HUD syncing, fade/shake/flash, story triggers; `engine-entities` runtime offset support for moved unparented entities |
 | **Campaign / props** | `wave-campaign-props` | `engine-campaign` (chapter flow, save/progress, transition, all-map census), campaign menu + chapter cards, `--campaign`/`--chapter`/`--census`; `engine-props` helpers (MDL skin/LOD/bodygroup metadata, DecalModulate, `.vhv`, broken-model specs); enhanced static props (skin/LOD/`.vhv`/fade rules) with `.phy` hull collision preserved, `prop_dynamic`/detail-prop models, `infodecal` decals, canals AIN/route probes, shipped broken-wood/crate swap recipes with persistent remains; `DecalModulate` shader pass |
 | **Post-processing** | `wave-postfx` | HDR `Rgba16Float` scene target + post pass, GPU luminance-histogram auto-exposure (`TonemapDesc`/`env_tonemap_controller` live limits, percent target, rate; fixed exposure remains deterministic for headless screenshots/tests), HDR-gated quarter-res bloom (`bloom_scale`), Source 32³ RGB888 `.raw` colour-correction LUT decode/weighted apply (identity fallback; static entities + runtime events); UI stays LDR after tonemap |
+| **Vehicles** | `wave-vehicles-w10` | New `engine-vehicle` crate (deterministic jeep/airboat physics: throttle/steer/brake/handbrake, gravity + slope tangent/terrain following via `engine_world::CollisionWorld` sweeps, obstacle/wall collision response, airboat water buoyancy/drag/thrust from water scene chunks, jeep boost meter, health/damage, driver seats, entity parsing, bit-identical replay tests) + `app/vehicle.rs` bridge (content-gated `models/buggy.mdl`/`models/airboat.mdl` models in the shared dynamic palette, proximity `E` prompt enter/exit with safe player restore, chase camera + mouse orbit, HUD status, F2/F4 logs, soundscript events via existing `AudioSystem`); APC-model `prop_vehicle_jeep` entries skipped. See `docs/VEHICLES.md` for controls/limitations. |
 | **Docs cleanup** | `ca37da7` | Generic documentation without machine-specific paths or operational notes |
 
 **Test/CI:** workspace tests green, `clippy -D warnings` clean, `fmt` clean at every commit.
@@ -56,9 +58,12 @@ Walk-mode controls: `WASD` move, `Space` jump, `Shift` sprint, mouse look,
 `LMB` fire/use gravity gun, `RMB` alt-fire/launch, `R` reload, `1-5`
 weapons + `6` gravity gun, `Q` last weapon, wheel cycles/rolls held prop,
 `E` hold to interact (stations/chargers/crates), `G` push prop, `F2` status,
-`F4` entity/NPC/physics/interactable dump, `F3` walk/fly, `Esc` pause menu,
-`` ` ``/`F10` console. Flags: `--no-audio`, `--no-viewmodel`,
-`--no-particles`, `--no-sprites`, `--no-entities`, `--no-cull`.
+`F4` entity/NPC/physics/interactable/vehicle dump, `F3` walk/fly, `Esc` pause
+menu, `` ` ``/`F10` console. Vehicles: `E` enter/exit when near a
+jeep/airboat (or driving), `W/S` throttle/reverse, `A/D` steer, `Space`
+brake/handbrake, `Shift` jeep boost, mouse orbits the chase camera. Flags:
+`--no-audio`, `--no-viewmodel`, `--no-particles`, `--no-sprites`,
+`--no-entities`, `--no-cull`.
 
 ## 3. Known wrong / still missing (ranked)
 
@@ -90,7 +95,9 @@ weapons + `6` gravity gun, `Q` last weapon, wheel cycles/rolls held prop,
    placeholder cubes and its collision is not removed; large scripted bosses
    (strider/gunship/helicopter) are not spawned; ragdolls render as proxy
    parts rather than skinned MDLs; followers direct-steer rather than A*;
-   no vehicles, squads, cover, or NPC-vs-NPC combat.
+   jeep/airboat vehicles are landed (`docs/VEHICLES.md`) but APCs/cranes,
+   vehicle-vs-prop/NPC collision, wheel animation and map-template airboat
+   relocation are not; no squads, cover, or NPC-vs-NPC combat.
 7. **Campaign / props scope**: campaign flow/chapter cards/menu/census are
    landed; remaining work is map-coverage polish, additional interactable
    coverage and release/M8 sign-off. Keep docs free of machine-specific

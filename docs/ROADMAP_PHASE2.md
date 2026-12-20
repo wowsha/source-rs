@@ -89,6 +89,8 @@ Effort is sequential plan units (reality compresses with parallel agents; see Ph
 - **Exit:** zombies chase and attack; combine shoot from cover points (simplified).
 
 ### P5 — Vehicles + gravity gun (10)
+
+> **Vehicle slice landed 2026-12-20 (`wave-vehicles-w10`):** `engine-vehicle` + app bridge: `prop_vehicle_jeep`/`prop_vehicle_airboat` spawn, deterministic land/slope/water physics with sweeps, airboat buoyancy/thrust, jeep boost, health/damage, enter/exit, chase camera, shipped MDL rendering, HUD/F2/F4, soundscript events (`docs/VEHICLES.md`). Still deferred: vehicle-vs-dynamic prop/NPC collision, wheel/suspension animation, APC/crane/other vehicle classes, map-template airboat relocation.
 - `prop_vehicle_jeep`/airboat physics, enter/exit, camera, damage.
 - Gravity gun: pick up/hold/launch props, NPC interaction.
 - **Exit:** drive the buggy on coast; gravity-gun a barrel into a zombie.

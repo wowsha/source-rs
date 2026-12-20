@@ -921,6 +921,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-vehicle"
+version = "0.1.0"
+dependencies = [
+ "asset-bsp",
+ "engine-core",
+ "engine-entities",
+ "engine-world",
+ "glam 0.34.3",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "engine-world"
 version = "0.1.0"
 dependencies = [
@@ -2716,6 +2728,7 @@ dependencies = [
  "engine-render",
  "engine-story",
  "engine-ui",
+ "engine-vehicle",
  "engine-world",
  "glam 0.34.3",
  "pollster",
