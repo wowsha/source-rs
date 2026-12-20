@@ -55,6 +55,7 @@ mod environment;
 mod gameplay;
 mod interact;
 mod lighting_runtime;
+mod loading;
 mod npc_skinned;
 mod physics;
 mod postfx;
@@ -228,6 +229,13 @@ struct Args {
     /// (no window is opened).
     #[arg(long, value_name = "N", default_value_t = 0)]
     benchmark_frames: u32,
+
+    /// Headless simulation-loop benchmark: load the map and run N 60 Hz
+    /// frames (2 fixed 120 Hz gameplay steps each) with forward movement,
+    /// printing average ms/frame for player movement, gameplay/physics,
+    /// render-frame construction, lighting/FX and UI. No GPU/window needed.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    benchmark_sim_frames: u32,
 
     /// Disable the gameplay entity/trigger/mover/NPC runtime (map logic and
     /// NPC rendering); useful for regression screenshots of the static map.
@@ -3367,7 +3375,47 @@ fn load_map_with_entities(
     no_entities: bool,
     skip_intro: bool,
 ) -> anyhow::Result<LoadedMap> {
+    let mut progress = |_progress: loading::LoadProgress| {};
+    load_map_with_entities_progress(
+        path,
+        content,
+        no_textures,
+        no_sky,
+        no_fog,
+        no_particles,
+        no_sprites,
+        detailed_stats,
+        enable_cull,
+        no_entities,
+        skip_intro,
+        &mut progress,
+    )
+}
+
+/// Shared map loader with coarse phase progress callbacks (used by the
+/// windowed background loader to drive the loading overlay). Headless
+/// screenshot/benchmark paths still call the wrapper above synchronously.
+#[allow(clippy::too_many_arguments)]
+fn load_map_with_entities_progress(
+    path: &Path,
+    content: Option<&Path>,
+    no_textures: bool,
+    no_sky: bool,
+    no_fog: bool,
+    no_particles: bool,
+    no_sprites: bool,
+    detailed_stats: bool,
+    enable_cull: bool,
+    no_entities: bool,
+    skip_intro: bool,
+    progress: &mut dyn FnMut(loading::LoadProgress),
+) -> anyhow::Result<LoadedMap> {
+    use loading::{LoadProgress, LoadStage};
+    let report = |progress: &mut dyn FnMut(LoadProgress), stage: LoadStage, fraction: f32| {
+        progress(LoadProgress::new(stage, fraction));
+    };
     let load_start = Instant::now();
+    report(progress, LoadStage::Read, 0.02);
     let bytes =
         std::fs::read(path).with_context(|| format!("failed to read map {}", path.display()))?;
     if bytes.is_empty() {
@@ -3418,6 +3466,7 @@ fn load_map_with_entities(
             "[gameplay] breakable brush visuals: {breakable_chunks} scene chunk(s) tagged for runtime hiding"
         );
     }
+    report(progress, LoadStage::Geometry, 0.12);
     let elapsed = start.elapsed();
 
     // Open the content database once: it serves prop model bytes below
@@ -3479,6 +3528,7 @@ fn load_map_with_entities(
             CollisionWorld::empty()
         }
     };
+    report(progress, LoadStage::Collision, 0.19);
 
     // Baked static props (`prps`) go in as their own chunks *before*
     // texture wiring, so their materials resolve like world chunks.
@@ -3499,6 +3549,7 @@ fn load_map_with_entities(
         &mut detail_report,
     );
     eprintln!("{}", prop_stats.log_line(props_start.elapsed()));
+    report(progress, LoadStage::StaticProps, 0.33);
     // Prop/detail entities: prop_dynamic*, prpd detail-prop models and
     // infodecal decals go in before texture wiring so their materials resolve
     // through the normal material pipeline.
@@ -3522,6 +3573,7 @@ fn load_map_with_entities(
         chunk_owners.truncate(scene.chunks.len());
     }
     eprintln!("{}", detail_report.log_line(detail_start.elapsed()));
+    report(progress, LoadStage::MapDetails, 0.42);
 
     // Build the spatial grids once, now that terrain, prop hulls and
     // fallback colliders are in.
@@ -3536,6 +3588,7 @@ fn load_map_with_entities(
         grid_cells,
         grid_start.elapsed().as_secs_f64() * 1000.0,
     );
+    report(progress, LoadStage::CollisionGrid, 0.46);
 
     eprintln!(
         "loaded {}: BSP version {}, {} triangles ({} prop triangles), {} chunks, {} faces ({} skipped), {} props spawned in {:.1}ms",
@@ -3562,13 +3615,17 @@ fn load_map_with_entities(
         let cubemap_stats = load_map_cubemaps(&mut scene, &bytes, path, db.as_ref());
         eprintln!("{}", cubemap_stats.log_line());
     }
+    report(progress, LoadStage::Cubemaps, 0.50);
 
     // Resolve each distinct material at most once (AssetDb caches too,
     // but we also dedupe the calls and the resulting textures by name in
     // `wire_textures`), prop chunks included.
+    report(progress, LoadStage::Materials, 0.55);
     let mut material_stats = wire_textures(&mut scene, db.as_ref(), no_textures);
     material_stats.props_spawned = prop_stats.spawned;
+    report(progress, LoadStage::Materials, 0.66);
     environment::wire_underwater_fog(&mut scene, db.as_ref());
+    report(progress, LoadStage::Environment, 0.70);
     if let Ok(bsp) = BspFile::parse(&bytes) {
         let lit_chunks = engine_world::lighting::apply_dynamic_world_lights(&bsp, &mut scene);
         if lit_chunks > 0 {
@@ -3578,6 +3635,7 @@ fn load_map_with_entities(
             );
         }
     }
+    report(progress, LoadStage::Lights, 0.74);
     eprintln!("{}", material_stats.log_line(load_start.elapsed()));
 
     // Sky faces resolve after wiring (which rebuilds `scene.textures`),
@@ -3614,8 +3672,10 @@ fn load_map_with_entities(
         );
     }
 
+    report(progress, LoadStage::Sky, 0.77);
     let fx = world_fx::WorldFx::load(db.as_ref(), &bytes, no_particles, no_sprites, no_textures);
     eprintln!("{}", fx.log_line(no_particles, no_sprites, no_textures));
+    report(progress, LoadStage::Effects, 0.81);
 
     let cull_mismatch = cull
         .as_ref()
@@ -3645,6 +3705,7 @@ fn load_map_with_entities(
             cull.chunks.len().saturating_sub(with_clusters),
         );
     }
+    report(progress, LoadStage::Gameplay, 0.83);
     // Gameplay slice: entity runtime + map logic + NPCs (absent with
     // `--no-entities`; init failures degrade gracefully to the static viewer).
     let mut gameplay = if no_entities {
@@ -3672,10 +3733,12 @@ fn load_map_with_entities(
             }
         }
     };
+    report(progress, LoadStage::Physics, 0.93);
     // Vehicles: spawn map `prop_vehicle_jeep`/`prop_vehicle_airboat`
     // entities and append their dynamic models to the shared gameplay
     // palette so they render through the normal dynamic model pass.
     let mut vehicles = vehicle::VehicleRuntime::empty();
+    report(progress, LoadStage::Vehicles, 0.96);
     if let Some(gameplay) = gameplay.as_mut() {
         let (mut runtime, models) =
             vehicle::VehicleRuntime::new(gameplay.entities(), db.as_ref(), &scene);
@@ -3683,6 +3746,7 @@ fn load_map_with_entities(
         runtime.set_model_base(base);
         vehicles = runtime;
     }
+    report(progress, LoadStage::Lighting, 0.98);
     let lighting = lighting_runtime::LightingRuntime::new(&bytes, lightmap_animator);
     if lighting.animated_face_count() > 0 {
         eprintln!(
@@ -3695,6 +3759,7 @@ fn load_map_with_entities(
         Some(mb) => eprintln!("load complete: {load_ms:.1}ms, peak memory {mb:.1} MB"),
         None => eprintln!("load complete: {load_ms:.1}ms (peak memory unavailable on this OS)"),
     }
+    report(progress, LoadStage::Done, 1.0);
 
     Ok(LoadedMap {
         path: path.to_path_buf(),
@@ -4212,6 +4277,134 @@ fn run_benchmark(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyho
     Ok(())
 }
 
+/// Headless CPU loop benchmark: mirrors the windowed frame orchestration
+/// (two fixed 120 Hz player/gameplay steps at 60 Hz, dynamic+skinned frame
+/// construction, lighting/FX and UI draw) without a GPU/window. Prints a
+/// per-phase millisecond breakdown for profile-guided optimization.
+fn run_sim_benchmark(args: &Args, loaded: &mut LoadedMap, frames: u32) -> anyhow::Result<()> {
+    let frames = frames.max(1);
+    let spawn = resolve_player_spawn(
+        &loaded.scene,
+        &loaded.bytes,
+        Some(&loaded.collision),
+        None,
+        None,
+    );
+    let mut player = player_from_spawn(&spawn);
+    player.pitch = 0.0;
+    let forward = Vec3::new(
+        player.yaw.to_radians().cos(),
+        player.yaw.to_radians().sin(),
+        0.0,
+    );
+    let input = MoveInput {
+        forward: 1.0,
+        ..Default::default()
+    };
+    let mut ui = ui_host::UiHost::default();
+    ui.set_map_list(Vec::new());
+    let mut lighting_time = args.particle_time;
+
+    #[derive(Default)]
+    struct PhaseAcc {
+        player: f64,
+        gameplay: f64,
+        render_build: f64,
+        lighting_fx: f64,
+        ui: f64,
+    }
+    let mut run_frames = |player: &mut PlayerController,
+                          loaded: &mut LoadedMap,
+                          ui: &mut ui_host::UiHost,
+                          frames: u32,
+                          acc: &mut PhaseAcc|
+     -> (usize, usize, f64) {
+        let wall_start = Instant::now();
+        let mut last_instances = 0usize;
+        let mut last_draws = 0usize;
+        for _ in 0..frames {
+            // Two fixed 120 Hz gameplay steps per 60 Hz render frame.
+            for _ in 0..2 {
+                let start = Instant::now();
+                if let Some(gameplay) = loaded.gameplay.as_mut() {
+                    let world = gameplay::GameplayCollision::new(
+                        &loaded.collision,
+                        gameplay.dynamic_colliders(),
+                    );
+                    player.step(&input, STEP_DT, &world);
+                } else {
+                    player.step(&input, STEP_DT, &loaded.collision);
+                }
+                acc.player += start.elapsed().as_secs_f64() * 1000.0;
+
+                if let Some(gameplay) = loaded.gameplay.as_mut() {
+                    gameplay.set_view_forward(forward);
+                    let view = gameplay_player_from_controller(player);
+                    let start = Instant::now();
+                    gameplay.step(STEP_DT, view, &loaded.collision);
+                    acc.gameplay += start.elapsed().as_secs_f64() * 1000.0;
+                }
+            }
+            let start = Instant::now();
+            if let Some(gameplay) = loaded.gameplay.as_mut() {
+                gameplay.set_view_forward(forward);
+                let counts = gameplay.with_render_frames(true, |model_frame, skinned_frame| {
+                    (model_frame.instances.len(), skinned_frame.draws.len())
+                });
+                last_instances = counts.0;
+                last_draws = counts.1;
+            }
+            acc.render_build += start.elapsed().as_secs_f64() * 1000.0;
+
+            let start = Instant::now();
+            loaded.lighting.apply_time(&mut loaded.scene, lighting_time);
+            lighting_time += 1.0 / 60.0;
+            loaded.fx.advance_sim(1.0 / 60.0);
+            let _ = loaded.fx.frame(player.state.eye_position());
+            acc.lighting_fx += start.elapsed().as_secs_f64() * 1000.0;
+
+            let start = Instant::now();
+            let _ = ui.draw(args.width, args.height, true);
+            acc.ui += start.elapsed().as_secs_f64() * 1000.0;
+        }
+        (
+            last_instances,
+            last_draws,
+            wall_start.elapsed().as_secs_f64() * 1000.0 / f64::from(frames.max(1)),
+        )
+    };
+
+    // Warm-up frames populate skinned/rig caches and build render buffers.
+    let warm_frames = frames.clamp(1, 10);
+    let mut warm = PhaseAcc::default();
+    let _ = run_frames(&mut player, loaded, &mut ui, warm_frames, &mut warm);
+    let mut acc = PhaseAcc::default();
+    let (instances, skinned_draws, wall_ms) =
+        run_frames(&mut player, loaded, &mut ui, frames, &mut acc);
+    let n = f64::from(frames);
+    let physics_line = loaded
+        .gameplay
+        .as_ref()
+        .and_then(|gameplay| gameplay.physics())
+        .map(|physics| physics.summary_line())
+        .unwrap_or_else(|| "physics: none".to_string());
+    println!(
+        "sim-benchmark: frames {} avg {:.3} ms ({:.1} fps) | player {:.3} ms, gameplay {:.3} ms, render-build {:.3} ms, lighting-fx {:.3} ms, ui {:.3} ms | instances {} skinned-draws {} | {}",
+        frames,
+        wall_ms,
+        1000.0 / wall_ms.max(1e-6),
+        acc.player / n,
+        acc.gameplay / n,
+        acc.render_build / n,
+        acc.lighting_fx / n,
+        acc.ui / n,
+        instances,
+        skinned_draws,
+        physics_line,
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Windowed mode (winit 0.30 ApplicationHandler, free-fly)
 // ---------------------------------------------------------------------------
@@ -4240,13 +4433,19 @@ struct MenuBackground {
     camera: ui_host::BackgroundCamera,
 }
 
-/// How the windowed app starts: straight into gameplay (`--map`) or in the
-/// main menu over a live background map.
-enum WindowStartup {
-    Game,
+/// How the windowed app boots: straight into a gameplay map (`--map` /
+/// campaign) or in the main menu over a live background map. The map itself
+/// is loaded asynchronously after the window/renderer exists so the loading
+/// overlay can draw while it loads.
+enum WindowBoot {
+    Game {
+        map_path: PathBuf,
+        map_label: String,
+        skip_intro: bool,
+        campaign_start: Option<usize>,
+    },
     Menu {
         background_names: Vec<String>,
-        background_index: usize,
     },
 }
 
@@ -4326,8 +4525,13 @@ struct App {
     last_cull: CullFrameStats,
     /// Active `trigger_changelevel` fade transition (destination + phase).
     transition: Option<interact::TransitionFade>,
+    /// Background map load in flight (startup, changelevel, menu/map switch).
+    loading: Option<loading::ActiveLoad>,
     /// Campaign chapter/map progression, title card and save state.
     campaign: campaign::CampaignState,
+    /// Last UI settings pushed into renderer/FX/audio (avoids per-frame
+    /// redundant setter/mixer work when Options/console values are unchanged).
+    applied_settings: Option<ui_host::Settings>,
     /// Periodic perf log window (fps/frame time/CPU/draws).
     perf_window_start: Instant,
     perf_frames: u32,
@@ -4702,14 +4906,17 @@ impl App {
     /// the live FX flags and the scene tonemap override.
     fn apply_ui_settings(&mut self) {
         let settings = self.ui.settings;
-        if let Some(renderer) = &mut self.renderer {
-            renderer.set_lightmap_scale(settings.lightmap_scale);
-            renderer.set_lighting_mode(settings.lighting_mode());
+        if self.applied_settings != Some(settings) {
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_lightmap_scale(settings.lightmap_scale);
+                renderer.set_lighting_mode(settings.lighting_mode());
+            }
+            self.fx.set_particles_enabled(settings.particles);
+            self.fx.set_sprites_enabled(settings.sprites);
+            self.audio.set_volume(settings.volume);
+            self.audio.set_muted(settings.audio_muted);
+            self.applied_settings = Some(settings);
         }
-        self.fx.set_particles_enabled(settings.particles);
-        self.fx.set_sprites_enabled(settings.sprites);
-        self.audio.set_volume(settings.volume);
-        self.audio.set_muted(settings.audio_muted);
         self.scene.tonemap = match (self.base_tonemap, settings.exposure_override) {
             (base, None) => base,
             (Some(mut tonemap), Some(exposure)) => {
@@ -4752,30 +4959,381 @@ impl App {
         }
     }
 
-    /// Load a map by name/path at runtime (menu PLAY / map select / console
-    /// `map`), replacing the live scene, collision, FX and spawn state.
-    fn load_runtime_map(&mut self, name: &str) -> Result<(), String> {
+    fn load_flags(&self) -> loading::MapLoadFlags {
+        let cfg = &self.load_cfg;
+        loading::MapLoadFlags {
+            content: cfg.content.clone(),
+            no_textures: cfg.no_textures,
+            no_sky: cfg.no_sky,
+            no_fog: cfg.no_fog,
+            no_particles: !self.ui.settings.particles,
+            no_sprites: !self.ui.settings.sprites,
+            detailed_stats: cfg.detailed_stats,
+            enable_cull: !cfg.no_cull,
+        }
+    }
+
+    /// Start an asynchronous runtime map load (menu PLAY / map select /
+    /// console `map` / campaign start). Resolution errors return immediately;
+    /// load completion is handled in [`Self::poll_map_load`].
+    fn start_runtime_map_load(&mut self, name: &str, campaign_start: bool) -> Result<(), String> {
         let path = resolve_map(self.load_cfg.content.as_deref(), name)?;
-        let loaded = load_map_with_entities(
-            &path,
-            self.load_cfg.content.as_deref(),
-            self.load_cfg.no_textures,
-            self.load_cfg.no_sky,
-            self.load_cfg.no_fog,
-            !self.ui.settings.particles,
-            !self.ui.settings.sprites,
-            self.load_cfg.detailed_stats,
-            !self.load_cfg.no_cull,
-            self.load_cfg.no_entities,
-            false,
-        )
-        .map_err(|e| format!("failed to load map `{name}`: {e:#}"))?;
         let map_label = path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| name.to_string());
-        self.apply_loaded_map(loaded, &map_label);
+        let request = loading::MapLoadRequest::new(path, map_label, self.load_flags())
+            .with_no_entities(self.load_cfg.no_entities);
+        let active = loading::spawn_map_load(
+            request,
+            loading::LoadKind::RuntimeMap { campaign_start },
+            true,
+        )?;
+        self.loading = Some(active);
         Ok(())
+    }
+
+    fn start_changelevel_load(&mut self, map: &str, landmark: &str) -> Result<(), String> {
+        let from_label = self.ui.menu.map_name.clone().unwrap_or_default();
+        let old_yaw = self.player.yaw;
+        let old_pitch = self.player.pitch;
+        let carry = self.combat.export_carry();
+        let path = resolve_map(self.load_cfg.content.as_deref(), map)?;
+        let map_label = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| map.to_string());
+        let request = loading::MapLoadRequest::new(path, map_label, self.load_flags())
+            .with_no_entities(self.load_cfg.no_entities);
+        let active = loading::spawn_map_load(
+            request,
+            loading::LoadKind::ChangeLevel {
+                map: map.to_string(),
+                landmark: landmark.to_string(),
+                carry,
+                old_yaw,
+                old_pitch,
+                from_label,
+            },
+            true,
+        )?;
+        self.loading = Some(active);
+        Ok(())
+    }
+
+    fn start_menu_background_load(
+        &mut self,
+        names: Vec<String>,
+        start_index: usize,
+        enter_menu: bool,
+        show_overlay: bool,
+    ) {
+        let flags = self.load_flags();
+        match loading::spawn_menu_background_load(
+            flags,
+            names,
+            start_index,
+            loading::LoadKind::MenuBackground { enter_menu },
+            show_overlay,
+        ) {
+            Ok(active) => self.loading = Some(active),
+            Err(e) => {
+                eprintln!("error: {e}");
+                self.ui.log_error(e.clone());
+                self.ui.set_error_banner(e);
+            }
+        }
+    }
+
+    fn install_menu_background(&mut self, result: loading::BackgroundLoadResult) {
+        let loading::BackgroundLoadResult {
+            name,
+            mut loaded,
+            names: cycle_names,
+            cycle_index,
+            ..
+        } = result;
+        loaded.fx.advance_to(self.load_cfg.particle_time);
+        let camera = ui_host::background_camera(&loaded.scene, &loaded.bytes, self.fov_y_deg);
+        self.base_tonemap = loaded.scene.tonemap;
+        self.color_correction_runtime = false;
+        self.scene = loaded.scene;
+        self.lighting = loaded.lighting;
+        self.lighting_time = self.load_cfg.particle_time;
+        self.collision = loaded.collision;
+        self.fx = loaded.fx;
+        self.cull = loaded.cull;
+        self.chunk_owners = loaded.chunk_owners;
+        self.chunk_rules = loaded.chunk_rules;
+        self.visible_mask.clear();
+        self.last_cull = CullFrameStats::default();
+        self.bump_scene_epoch();
+        self.gameplay = loaded.gameplay;
+        self.vehicles = loaded.vehicles;
+        self.audio.start_map(self.gameplay.as_ref(), camera.eye);
+        self.stepper.reset();
+        self.held.clear();
+        self.menu_bg = Some(MenuBackground {
+            names: cycle_names,
+            index: cycle_index,
+            elapsed: 0.0,
+            clock: 0.0,
+            camera,
+        });
+        eprintln!("menu background: {name}");
+        self.ui.log_info(format!("menu background: {name}"));
+        self.apply_ui_settings();
+    }
+
+    fn install_startup_game(
+        &mut self,
+        mut loaded: LoadedMap,
+        map_label: &str,
+        campaign_start_chapter: Option<usize>,
+        fly_start: bool,
+        position: Option<[f32; 3]>,
+        angles: Option<[f32; 2]>,
+    ) {
+        loaded.fx.advance_to(self.load_cfg.particle_time);
+        let map_flow = engine_campaign::parse_map_flow(&loaded.bytes).unwrap_or_default();
+        let aspect = self.aspect;
+        let mode = initial_camera_mode(fly_start);
+        let mut fly = initial_fly_camera(
+            &loaded.scene,
+            &loaded.bytes,
+            position,
+            angles,
+            self.fov_y_deg,
+            aspect,
+        );
+        let player = match mode {
+            CameraMode::Walk => {
+                let spawn = loaded
+                    .gameplay
+                    .as_ref()
+                    .and_then(gameplay_intro_spawn)
+                    .unwrap_or_else(|| {
+                        resolve_player_spawn(
+                            &loaded.scene,
+                            &loaded.bytes,
+                            Some(&loaded.collision),
+                            position,
+                            angles,
+                        )
+                    });
+                eprintln!("{}", player_spawn_log_line(mode, &spawn));
+                if loaded
+                    .gameplay
+                    .as_ref()
+                    .is_some_and(gameplay::Gameplay::intro_active)
+                {
+                    eprintln!(
+                        "[gameplay] intro active: spawn attached to intro_train_2; controls locked until train doors open (--skip-intro to bypass)"
+                    );
+                }
+                let player = player_from_spawn(&spawn);
+                sync_fly_from_player(&mut fly, &player);
+                player
+            }
+            CameraMode::Fly => {
+                let mut player = PlayerController::new(fly.eye - Vec3::Z * EYE_HEIGHT);
+                sync_player_from_fly(&mut player, &fly);
+                player
+            }
+        };
+        self.combat
+            .set_spawn(player.state.position, player.pitch, player.yaw);
+        self.combat.clear_inputs();
+        self.base_tonemap = loaded.scene.tonemap;
+        self.color_correction_runtime = false;
+        self.scene = loaded.scene;
+        self.lighting = loaded.lighting;
+        self.lighting_time = self.load_cfg.particle_time;
+        self.collision = loaded.collision;
+        self.fx = loaded.fx;
+        self.cull = loaded.cull;
+        self.chunk_owners = loaded.chunk_owners;
+        self.chunk_rules = loaded.chunk_rules;
+        self.visible_mask.clear();
+        self.last_cull = CullFrameStats::default();
+        self.bump_scene_epoch();
+        self.gameplay = loaded.gameplay;
+        self.vehicles = loaded.vehicles;
+        self.mode = mode;
+        self.fly = fly;
+        self.player = player;
+        self.stepper.reset();
+        self.held.clear();
+        self.last_frame = Instant::now();
+        self.in_main_menu = false;
+        self.ui.in_main_menu = false;
+        self.ui.menu.close();
+        self.ui.hud.visible = true;
+        self.ui.error_banner = None;
+        self.title = format!("source-rs viewer - {map_label}.bsp");
+        if let Some(window) = &self.window {
+            window.set_title(&self.title);
+        }
+        self.ui.set_map_name(Some(map_label.to_string()));
+        let tris = self.scene.triangle_count();
+        self.ui
+            .log_info(format!("loaded {map_label} ({tris} triangles)"));
+        eprintln!(
+            "camera mode: {} (F3 toggles walk/fly); controls: WASD move, Space jump/up, Ctrl crouch/down, Shift sprint/fast, Alt walk (walk mode), mouse look, F1 grab, Esc pause menu, ` / F10 console; combat (walk, grab): LMB fire, RMB alt-fire, R reload, 1-4 weapons, Q last weapon, wheel cycle, E hold use (chargers/ammo crates), G push prop, F2 status, F4 entity/NPC/interactable dump; god={}",
+            mode.label(),
+            self.ui.god
+        );
+        self.audio
+            .start_map(self.gameplay.as_ref(), self.player.state.eye_position());
+        self.apply_ui_settings();
+        if let Some(chapter_hint) = campaign_start_chapter {
+            self.begin_initial_campaign(map_label, Some(chapter_hint), &map_flow);
+        }
+    }
+
+    fn poll_map_load(&mut self, dt: f32) {
+        let Some(mut active) = self.loading.take() else {
+            return;
+        };
+        if let Some(completion) = active.poll(dt) {
+            self.handle_load_completion(active.kind, completion);
+        } else {
+            self.loading = Some(active);
+        }
+    }
+
+    fn handle_load_completion(
+        &mut self,
+        kind: loading::LoadKind,
+        completion: loading::LoadCompletion,
+    ) {
+        match (kind, completion) {
+            (
+                loading::LoadKind::StartupGame {
+                    campaign_start_chapter,
+                    fly,
+                    position,
+                    angles,
+                },
+                loading::LoadCompletion::Map(result),
+            ) => match result {
+                Ok(result) => {
+                    self.install_startup_game(
+                        result.loaded,
+                        &result.label,
+                        campaign_start_chapter,
+                        fly,
+                        position,
+                        angles,
+                    );
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    self.ui.log_error(e.clone());
+                    self.ui.set_error_banner(e.clone());
+                    self.fatal = Some(e);
+                }
+            },
+            (loading::LoadKind::StartupMenu, loading::LoadCompletion::Background(result)) => {
+                match result {
+                    Ok(result) => {
+                        self.install_menu_background(result);
+                        self.in_main_menu = true;
+                        self.ui.in_main_menu = true;
+                        self.ui.menu.open_main();
+                        self.ui.set_map_name(None);
+                        self.title = "source-rs viewer - main menu".to_string();
+                        if let Some(window) = &self.window {
+                            window.set_title(&self.title);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        self.ui.log_error(e.clone());
+                        self.ui.set_error_banner(e.clone());
+                        self.fatal = Some(e);
+                    }
+                }
+            }
+            (
+                loading::LoadKind::RuntimeMap { campaign_start },
+                loading::LoadCompletion::Map(result),
+            ) => match result {
+                Ok(result) => {
+                    self.apply_loaded_map(result.loaded, &result.label);
+                    self.in_main_menu = false;
+                    self.ui.in_main_menu = false;
+                    self.ui.menu.close();
+                    self.ui.hud.visible = true;
+                    self.ui.clear_error_banner();
+                }
+                Err(e) => {
+                    if campaign_start {
+                        self.campaign.pending = None;
+                    }
+                    eprintln!("error: {e}");
+                    self.ui.log_error(e.clone());
+                    self.ui.set_error_banner(e);
+                    if self.ui.menu.active {
+                        self.ui.open_console();
+                    }
+                }
+            },
+            (
+                loading::LoadKind::ChangeLevel {
+                    map,
+                    landmark,
+                    carry,
+                    old_yaw,
+                    old_pitch,
+                    from_label,
+                },
+                loading::LoadCompletion::Map(result),
+            ) => match result {
+                Ok(result) => {
+                    self.apply_changelevel_loaded(
+                        result.loaded,
+                        &result.label,
+                        &map,
+                        &landmark,
+                        &carry,
+                        old_yaw,
+                        old_pitch,
+                        &from_label,
+                    );
+                    if let Some(transition) = self.transition.as_mut() {
+                        transition.finish_load();
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[gameplay] changelevel failed: {e}");
+                    self.ui.log_error(format!("changelevel failed: {e}"));
+                    self.transition = None;
+                }
+            },
+            (
+                loading::LoadKind::MenuBackground { enter_menu },
+                loading::LoadCompletion::Background(result),
+            ) => match result {
+                Ok(result) => self.install_menu_background(result),
+                Err(e) => {
+                    eprintln!("error: no menu background map could be loaded ({e})");
+                    self.ui.log_error(e.clone());
+                    if enter_menu {
+                        self.ui.set_error_banner(e);
+                    }
+                    if let Some(bg) = &mut self.menu_bg {
+                        bg.elapsed = 0.0;
+                    }
+                }
+            },
+            (_, completion) => {
+                if let Some(message) = completion.error_message().map(str::to_string) {
+                    eprintln!("error: {message}");
+                    self.ui.log_error(message);
+                }
+            }
+        }
     }
 
     /// Install a freshly loaded map as the live gameplay map and reset the
@@ -4856,92 +5414,6 @@ impl App {
         self.campaign_on_map_loaded(map_label, &map_flow);
     }
 
-    /// Load a menu background map from `names` starting at `start_index`
-    /// (rotating through the list and finally `d2_coast_01` on failures).
-    fn load_menu_background(&mut self, names: Vec<String>, start_index: usize) {
-        let content = self.load_cfg.content.clone();
-        let mut candidates = names.clone();
-        if !candidates
-            .iter()
-            .any(|n| n == ui_host::BACKGROUND_FALLBACK_MAP)
-        {
-            candidates.push(ui_host::BACKGROUND_FALLBACK_MAP.to_string());
-        }
-        let count = candidates.len();
-        for offset in 0..count {
-            let idx = (start_index + offset) % count;
-            let name = candidates[idx].clone();
-            let path = match resolve_map(content.as_deref(), &name) {
-                Ok(path) => path,
-                Err(e) => {
-                    eprintln!("warning: menu background {name}: {e}");
-                    continue;
-                }
-            };
-            match load_map_with_entities(
-                &path,
-                content.as_deref(),
-                self.load_cfg.no_textures,
-                self.load_cfg.no_sky,
-                self.load_cfg.no_fog,
-                !self.ui.settings.particles,
-                !self.ui.settings.sprites,
-                false,
-                !self.load_cfg.no_cull,
-                true,
-                true,
-            ) {
-                Ok(mut loaded) => {
-                    loaded.fx.advance_to(self.load_cfg.particle_time);
-                    let camera =
-                        ui_host::background_camera(&loaded.scene, &loaded.bytes, self.fov_y_deg);
-                    self.base_tonemap = loaded.scene.tonemap;
-                    self.color_correction_runtime = false;
-                    self.scene = loaded.scene;
-                    self.lighting = loaded.lighting;
-                    self.lighting_time = self.load_cfg.particle_time;
-                    self.collision = loaded.collision;
-                    self.fx = loaded.fx;
-                    self.cull = loaded.cull;
-                    self.chunk_owners = loaded.chunk_owners;
-                    self.chunk_rules = loaded.chunk_rules;
-                    self.visible_mask.clear();
-                    self.last_cull = CullFrameStats::default();
-                    self.bump_scene_epoch();
-                    self.gameplay = loaded.gameplay;
-                    self.vehicles = loaded.vehicles;
-                    self.audio.start_map(self.gameplay.as_ref(), camera.eye);
-                    self.stepper.reset();
-                    self.held.clear();
-                    let (cycle_names, cycle_index) = if idx < names.len() {
-                        (names.clone(), idx)
-                    } else {
-                        (vec![candidates[idx].clone()], 0)
-                    };
-                    self.menu_bg = Some(MenuBackground {
-                        names: cycle_names,
-                        index: cycle_index,
-                        elapsed: 0.0,
-                        clock: 0.0,
-                        camera,
-                    });
-                    eprintln!("menu background: {name}");
-                    self.ui.log_info(format!("menu background: {name}"));
-                    self.apply_ui_settings();
-                    return;
-                }
-                Err(e) => {
-                    eprintln!("warning: failed to load menu background {name}: {e:#}");
-                }
-            }
-        }
-        eprintln!("error: no menu background map could be loaded");
-        self.ui.log_error("no menu background map could be loaded");
-        if let Some(bg) = &mut self.menu_bg {
-            bg.elapsed = 0.0;
-        }
-    }
-
     /// Advance the menu background clock and cycle to the next background
     /// map every [`ui_host::BACKGROUND_CYCLE_SECS`] seconds.
     fn advance_menu_background(&mut self, dt: f32) {
@@ -4950,7 +5422,11 @@ impl App {
             Some(bg) => {
                 bg.clock += dt;
                 bg.elapsed += dt;
-                if bg.elapsed >= ui_host::BACKGROUND_CYCLE_SECS && bg.names.len() > 1 {
+                if self.loading.is_none()
+                    && bg.elapsed >= ui_host::BACKGROUND_CYCLE_SECS
+                    && bg.names.len() > 1
+                {
+                    bg.elapsed = 0.0;
                     Some((bg.names.clone(), (bg.index + 1) % bg.names.len()))
                 } else {
                     None
@@ -4959,7 +5435,9 @@ impl App {
             None => None,
         };
         if let Some((names, next)) = cycle {
-            self.load_menu_background(names, next);
+            // Periodic menu backdrop cycling loads asynchronously without
+            // interrupting the live menu; the finished scene swaps in later.
+            self.start_menu_background_load(names, next, false, false);
         }
     }
 
@@ -4975,7 +5453,7 @@ impl App {
         self.held.clear();
         self.stepper.reset();
         let names = ui_host::background_map_candidates(self.load_cfg.content.as_deref());
-        self.load_menu_background(names, 0);
+        self.start_menu_background_load(names, 0, true, true);
         self.title = "source-rs viewer - main menu".to_string();
         if let Some(window) = &self.window {
             window.set_title(&self.title);
@@ -4991,21 +5469,13 @@ impl App {
                 ui_host::UiAction::LoadMap(name) => {
                     self.campaign.pending = None;
                     self.campaign.on_enter_menu();
-                    match self.load_runtime_map(&name) {
-                        Ok(()) => {
-                            self.in_main_menu = false;
-                            self.ui.in_main_menu = false;
-                            self.ui.menu.close();
-                            self.ui.hud.visible = true;
-                        }
-                        Err(e) => {
-                            eprintln!("error: {e}");
-                            self.ui.log_error(e.clone());
-                            self.ui.set_error_banner(e);
-                            if self.ui.menu.active {
-                                // Surface load errors immediately from the menu.
-                                self.ui.open_console();
-                            }
+                    if let Err(e) = self.start_runtime_map_load(&name, false) {
+                        eprintln!("error: {e}");
+                        self.ui.log_error(e.clone());
+                        self.ui.set_error_banner(e);
+                        if self.ui.menu.active {
+                            // Surface load errors immediately from the menu.
+                            self.ui.open_console();
                         }
                     }
                 }
@@ -5155,6 +5625,22 @@ impl ApplicationHandler for App {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        // While the loading overlay is up, input is latched off (except
+        // window-management/redraw events). Non-blocking periodic menu
+        // background cycling keeps the live menu interactive.
+        if self.loading.as_ref().is_some_and(|load| load.show_overlay) {
+            let allowed = matches!(
+                &event,
+                WindowEvent::CloseRequested
+                    | WindowEvent::Focused(_)
+                    | WindowEvent::Occluded(_)
+                    | WindowEvent::Resized(_)
+                    | WindowEvent::RedrawRequested
+            );
+            if !allowed {
+                return;
+            }
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Focused(focused) => {
@@ -5270,18 +5756,47 @@ impl ApplicationHandler for App {
                                 }
                                 KeyCode::F2 => {
                                     let s = &self.player.state;
+                                    let eye = s.eye_position();
+                                    let hull = if s.ducked {
+                                        FEET_HULL_DUCKED
+                                    } else {
+                                        FEET_HULL_STANDING
+                                    };
+                                    let startsolid = self
+                                        .collision
+                                        .sweep(hull, s.position, s.position)
+                                        .startsolid;
+                                    let mode_label = if self.vehicles.is_driving() {
+                                        "drive"
+                                    } else {
+                                        self.mode.label()
+                                    };
+                                    let map_name =
+                                        self.ui.menu.map_name.clone().unwrap_or_default();
+                                    let dynamic_boxes = self
+                                        .gameplay
+                                        .as_ref()
+                                        .map(|gameplay| gameplay.dynamic_colliders().len())
+                                        .unwrap_or(0);
                                     tracing::info!(
-                                        "player pos=({:.2},{:.2},{:.2}) vel=({:.2},{:.2},{:.2}) on_ground={} ducked={} yaw={:.1} pitch={:.1}",
+                                        "player map={} mode={} pos=({:.2},{:.2},{:.2}) eye=({:.2},{:.2},{:.2}) vel=({:.2},{:.2},{:.2}) on_ground={} ducked={} yaw={:.1} pitch={:.1} startsolid={} dynamic_colliders={}",
+                                        if map_name.is_empty() { "-" } else { &map_name },
+                                        mode_label,
                                         s.position.x,
                                         s.position.y,
                                         s.position.z,
+                                        eye.x,
+                                        eye.y,
+                                        eye.z,
                                         s.velocity.x,
                                         s.velocity.y,
                                         s.velocity.z,
                                         s.on_ground,
                                         s.ducked,
                                         self.player.yaw,
-                                        self.player.pitch
+                                        self.player.pitch,
+                                        startsolid,
+                                        dynamic_boxes
                                     );
                                     tracing::info!("{}", self.combat.log_line());
                                     if let Some(gameplay) = &self.gameplay {
@@ -5469,6 +5984,14 @@ impl ApplicationHandler for App {
                 self.last_frame = frame_start;
                 self.campaign_tick(dt);
                 self.ui.drain_captured_logs();
+                self.poll_map_load(dt);
+                if let Some(message) = self.fatal.as_ref() {
+                    if self.loading.is_none() && self.window.is_none() {
+                        eprintln!("error: {message}");
+                    }
+                    event_loop.exit();
+                    return;
+                }
                 if !self.should_render() {
                     return;
                 }
@@ -5486,6 +6009,68 @@ impl ApplicationHandler for App {
                     } else {
                         self.fps_smoothed * 0.9 + inst * 0.1
                     };
+                }
+
+                // Loading overlay: while a blocking map load is in flight keep
+                // drawing/animating the overlay (on a clear scene) so the
+                // window never freezes on fade/black; the worker thread swaps
+                // the map in via `poll_map_load` above when complete.
+                let loading_draw =
+                    self.loading
+                        .as_ref()
+                        .filter(|load| load.show_overlay)
+                        .map(|load| {
+                            let mut draw = engine_ui::DrawList::new();
+                            load.state.draw(&mut draw, w, h);
+                            draw
+                        });
+                if let Some(draw) = loading_draw {
+                    let camera = Camera {
+                        eye: Vec3::ZERO,
+                        forward: Vec3::X,
+                        up: Vec3::Z,
+                        fov_y_deg: self.fov_y_deg,
+                        aspect: self.aspect.max(0.0001),
+                        znear: 1.0,
+                        zfar: 30000.0,
+                    };
+                    let empty_scene = RenderScene::default();
+                    let empty_particles = engine_render::particles::ParticleFrame {
+                        materials: &[],
+                        draws: &[],
+                    };
+                    let empty_models = engine_render::DynamicModelFrame::default();
+                    let empty_skinned = engine_render::skinned::SkinnedFrame::default();
+                    let render_result = {
+                        let Some(renderer) = self.renderer.as_mut() else {
+                            return;
+                        };
+                        renderer.set_frame_dt(0.0);
+                        let result = renderer.render_with_scene_ui_culled_models(
+                            &empty_scene,
+                            &camera,
+                            &empty_particles,
+                            &empty_models,
+                            &empty_skinned,
+                            Some(&draw),
+                            None,
+                        );
+                        (result, renderer.frame_stats())
+                    };
+                    let (render_result, draws_stats) = render_result;
+                    let rendered_at = Instant::now();
+                    match render_result {
+                        Ok(()) => {}
+                        Err(e) => {
+                            self.fatal = Some(format!("render failed: {e}"));
+                            event_loop.exit();
+                            return;
+                        }
+                    }
+                    let app_work = app_start.elapsed();
+                    self.pacer.frame_rendered(rendered_at);
+                    self.log_perf_if_due(dt, app_work, draws_stats, rendered_at);
+                    return;
                 }
 
                 let camera;
@@ -5832,71 +6417,14 @@ impl ApplicationHandler for App {
 
 fn run_windowed(
     args: &Args,
-    mut loaded: LoadedMap,
     content: Option<PathBuf>,
-    startup: WindowStartup,
+    boot: WindowBoot,
     weapon_catalog: engine_combat::WeaponCatalog,
-    campaign_start: Option<usize>,
 ) -> anyhow::Result<()> {
-    loaded.fx.advance_to(args.particle_time);
     let aspect = args.width as f32 / args.height as f32;
     let mode = initial_camera_mode(args.fly);
-    let mut fly = initial_fly_camera(
-        &loaded.scene,
-        &loaded.bytes,
-        args.position,
-        args.angles,
-        args.fov,
-        aspect,
-    );
-    // Seed the inactive camera from the active one so an F3 toggle
-    // preserves the eye: walk starts at the resolved player spawn,
-    // fly starts at the fly camera (player derived from its eye).
-    let player = match mode {
-        CameraMode::Walk => {
-            let spawn = loaded
-                .gameplay
-                .as_ref()
-                .and_then(gameplay_intro_spawn)
-                .unwrap_or_else(|| {
-                    resolve_player_spawn(
-                        &loaded.scene,
-                        &loaded.bytes,
-                        Some(&loaded.collision),
-                        args.position,
-                        args.angles,
-                    )
-                });
-            eprintln!("{}", player_spawn_log_line(mode, &spawn));
-            if let Some(gameplay) = loaded.gameplay.as_ref() {
-                if gameplay.intro_active() {
-                    eprintln!(
-                        "[gameplay] intro active: spawn attached to intro_train_2; controls locked until train doors open (--skip-intro to bypass)"
-                    );
-                }
-            }
-            let player = player_from_spawn(&spawn);
-            sync_fly_from_player(&mut fly, &player);
-            player
-        }
-        CameraMode::Fly => {
-            let mut player = PlayerController::new(fly.eye - Vec3::Z * EYE_HEIGHT);
-            sync_player_from_fly(&mut player, &fly);
-            player
-        }
-    };
-    let viewmodel = viewmodel::ViewmodelController::from_catalog(
-        &weapon_catalog,
-        content.as_deref(),
-        !args.no_viewmodel,
-    );
-    let mut combat = combat::AppCombat::new(weapon_catalog, args.give_all, args.god);
-    combat.set_spawn(player.state.position, player.pitch, player.yaw);
-    eprintln!(
-        "camera mode: {} (F3 toggles walk/fly); controls: WASD move, Space jump/up, Ctrl crouch/down, Shift sprint/fast, Alt walk (walk mode), mouse look, F1 grab, Esc pause menu, ` / F10 console; combat (walk, grab): LMB fire, RMB alt-fire, R reload, 1-4 weapons, Q last weapon, wheel cycle, E hold use (chargers/ammo crates), G push prop, F2 status, F4 entity/NPC/interactable dump; god={}",
-        mode.label(),
-        args.god
-    );
+    let fly = FlyCamera::new(Vec3::new(0.0, 0.0, EYE_HEIGHT), 0.0, 0.0, args.fov, aspect);
+    let player = PlayerController::new(Vec3::ZERO);
 
     // UI settings seeded from the existing renderer CLI flags.
     let mut settings = ui_host::Settings {
@@ -5916,6 +6444,12 @@ fn run_windowed(
             other => bail!("unknown --lighting-mode {other:?} (gamma|linear|gamma-lm)"),
         };
     }
+    let viewmodel = viewmodel::ViewmodelController::from_catalog(
+        &weapon_catalog,
+        content.as_deref(),
+        !args.no_viewmodel,
+    );
+    let combat = combat::AppCombat::new(weapon_catalog, args.give_all, args.god);
     let mut ui = ui_host::UiHost::new(settings);
     ui.god = args.god;
     ui.set_map_list(ui_host::discover_maps(content.as_deref()));
@@ -5934,57 +6468,69 @@ fn run_windowed(
     audio.set_muted(settings.audio_muted);
     ui.log_info(audio.log_line());
 
-    let initial_flow = engine_campaign::parse_map_flow(&loaded.bytes).unwrap_or_default();
-    let base_tonemap = loaded.scene.tonemap;
-    let map_label = loaded
-        .path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| loaded.path.display().to_string());
-    ui.log_info(format!(
-        "loaded {} ({} triangles, {} textured chunks, {} props)",
-        map_label,
-        loaded.scene.triangle_count(),
-        loaded.material_stats.textured_chunks,
-        loaded.prop_stats.spawned
-    ));
-    let (in_main_menu, menu_bg, title) = match startup {
-        WindowStartup::Game => {
-            ui.set_map_name(Some(map_label.clone()));
-            let title = format!(
-                "source-rs viewer - {}",
-                loaded
-                    .path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| loaded.path.display().to_string())
-            );
-            (false, None, title)
-        }
-        WindowStartup::Menu {
-            background_names,
-            background_index,
+    let load_cfg = LoadConfig {
+        content,
+        no_textures: args.no_textures,
+        no_sky: args.no_sky,
+        no_fog: args.no_fog,
+        no_cull: args.no_cull,
+        no_entities: args.no_entities,
+        detailed_stats: args.stats,
+        particle_time: args.particle_time,
+    };
+    let load_flags = loading::MapLoadFlags {
+        content: load_cfg.content.clone(),
+        no_textures: load_cfg.no_textures,
+        no_sky: load_cfg.no_sky,
+        no_fog: load_cfg.no_fog,
+        no_particles: !settings.particles,
+        no_sprites: !settings.sprites,
+        detailed_stats: load_cfg.detailed_stats,
+        enable_cull: !load_cfg.no_cull,
+    };
+
+    let (in_main_menu, title, active_load) = match boot {
+        WindowBoot::Game {
+            map_path,
+            map_label,
+            skip_intro,
+            campaign_start,
         } => {
-            let camera = ui_host::background_camera(&loaded.scene, &loaded.bytes, args.fov);
-            let name = background_names
-                .get(background_index)
-                .cloned()
-                .unwrap_or_default();
+            ui.set_map_name(Some(map_label.clone()));
+            let display = map_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| map_path.display().to_string());
+            let title = format!("source-rs viewer - {display}");
+            let request = loading::MapLoadRequest::new(map_path, map_label, load_flags)
+                .with_no_entities(load_cfg.no_entities)
+                .with_skip_intro(skip_intro);
+            let active = loading::spawn_map_load(
+                request,
+                loading::LoadKind::StartupGame {
+                    campaign_start_chapter: campaign_start,
+                    fly: args.fly,
+                    position: args.position,
+                    angles: args.angles,
+                },
+                true,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            (false, title, active)
+        }
+        WindowBoot::Menu { background_names } => {
             ui.menu.open_main();
             ui.in_main_menu = true;
             ui.set_map_name(None);
-            ui.log_info(format!("menu background: {name}"));
-            (
+            let active = loading::spawn_menu_background_load(
+                load_flags,
+                background_names,
+                0,
+                loading::LoadKind::StartupMenu,
                 true,
-                Some(MenuBackground {
-                    names: background_names,
-                    index: background_index,
-                    elapsed: 0.0,
-                    clock: 0.0,
-                    camera,
-                }),
-                "source-rs viewer - main menu".to_string(),
             )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            (true, "source-rs viewer - main menu".to_string(), active)
         }
     };
     let ui_blocked_prev = in_main_menu;
@@ -5993,8 +6539,8 @@ fn run_windowed(
         title,
         width: args.width,
         height: args.height,
-        scene: loaded.scene,
-        collision: loaded.collision,
+        scene: RenderScene::default(),
+        collision: CollisionWorld::empty(),
         mode,
         fly,
         player,
@@ -6007,12 +6553,12 @@ fn run_windowed(
         cursor_grabbed: false,
         last_frame: now,
         last_frame_dt: 0.0,
-        fx: loaded.fx,
-        lighting: loaded.lighting,
+        fx: world_fx::WorldFx::empty(),
+        lighting: lighting_runtime::LightingRuntime::empty(),
         lighting_time: args.particle_time,
         combat,
-        gameplay: loaded.gameplay,
-        vehicles: loaded.vehicles,
+        gameplay: None,
+        vehicles: vehicle::VehicleRuntime::empty(),
         viewmodel,
         viewmodel_look_yaw_delta: 0.0,
         viewmodel_look_pitch_delta: 0.0,
@@ -6020,19 +6566,10 @@ fn run_windowed(
         fatal: None,
         ui,
         in_main_menu,
-        load_cfg: LoadConfig {
-            content,
-            no_textures: args.no_textures,
-            no_sky: args.no_sky,
-            no_fog: args.no_fog,
-            no_cull: args.no_cull,
-            no_entities: args.no_entities,
-            detailed_stats: args.stats,
-            particle_time: args.particle_time,
-        },
-        base_tonemap,
+        load_cfg,
+        base_tonemap: None,
         color_correction_runtime: false,
-        menu_bg,
+        menu_bg: None,
         cursor_pos: (0.0, 0.0),
         ui_blocked_prev,
         fps_smoothed: 0.0,
@@ -6043,13 +6580,15 @@ fn run_windowed(
         minimized: args.width == 0 || args.height == 0,
         redraw_pending: false,
         scene_epoch: 1,
-        cull: loaded.cull,
-        chunk_owners: loaded.chunk_owners,
-        chunk_rules: loaded.chunk_rules,
+        cull: None,
+        chunk_owners: Vec::new(),
+        chunk_rules: Vec::new(),
         visible_mask: Vec::new(),
         last_cull: CullFrameStats::default(),
         transition: None,
+        loading: Some(active_load),
         campaign: campaign_state,
+        applied_settings: None,
         perf_window_start: now,
         perf_frames: 0,
         perf_frame_ms_sum: 0.0,
@@ -6057,21 +6596,9 @@ fn run_windowed(
         perf_app_ms_sum: 0.0,
         perf_cpu_start: process_cpu_seconds(),
     };
-    if let Some(chapter_hint) = campaign_start {
-        app.begin_initial_campaign(&map_label, Some(chapter_hint), &initial_flow);
+    if in_main_menu {
+        app.set_grab(false);
     }
-    // Initial map (or menu background): register ambient_generic loops,
-    // env_soundscape beds, G-Man watchers and mover baselines before the
-    // first frame.
-    let initial_eye = if app.in_main_menu {
-        app.menu_bg
-            .as_ref()
-            .map(|bg| bg.camera.camera_at(0.0, app.aspect).eye)
-            .unwrap_or_else(|| app.player.state.eye_position())
-    } else {
-        app.player.state.eye_position()
-    };
-    app.audio.start_map(app.gameplay.as_ref(), initial_eye);
 
     let event_loop = EventLoop::new().context("failed to create event loop")?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -6250,75 +6777,61 @@ fn run() -> anyhow::Result<()> {
     let campaign_requested = args.campaign || args.chapter.is_some();
     if args.menu || (args.map.is_none() && !campaign_requested) {
         let background_names = ui_host::background_map_candidates(content.as_deref());
-        let mut attempt_names = background_names.clone();
-        if !attempt_names
-            .iter()
-            .any(|n| n == ui_host::BACKGROUND_FALLBACK_MAP)
-        {
-            attempt_names.push(ui_host::BACKGROUND_FALLBACK_MAP.to_string());
-        }
-        let mut loaded: Option<LoadedMap> = None;
-        let mut cycle_names = background_names.clone();
-        let mut cycle_index = 0usize;
-        let mut loaded_name = String::new();
-        for (index, name) in attempt_names.iter().enumerate() {
-            let path = match resolve_map(content.as_deref(), name) {
-                Ok(path) => path,
-                Err(e) => {
-                    eprintln!("warning: menu background {name}: {e}");
-                    continue;
-                }
-            };
-            match load_map_with_entities(
-                &path,
-                content.as_deref(),
-                args.no_textures,
-                args.no_sky,
-                args.no_fog,
-                args.no_particles,
-                args.no_sprites,
-                args.stats,
-                !args.no_cull,
-                true,
-                true,
-            ) {
-                Ok(map) => {
-                    eprintln!("menu background: {name} ({})", path.display());
-                    if index < background_names.len() {
-                        cycle_index = index;
-                        cycle_names = background_names.clone();
-                    } else {
-                        cycle_index = 0;
-                        cycle_names = vec![attempt_names[index].clone()];
+        if args.screenshot.is_some() {
+            let mut attempt_names = background_names.clone();
+            if !attempt_names
+                .iter()
+                .any(|n| n == ui_host::BACKGROUND_FALLBACK_MAP)
+            {
+                attempt_names.push(ui_host::BACKGROUND_FALLBACK_MAP.to_string());
+            }
+            let mut loaded: Option<LoadedMap> = None;
+            let mut loaded_name = String::new();
+            for name in &attempt_names {
+                let path = match resolve_map(content.as_deref(), name) {
+                    Ok(path) => path,
+                    Err(e) => {
+                        eprintln!("warning: menu background {name}: {e}");
+                        continue;
                     }
-                    loaded_name = name.clone();
-                    loaded = Some(map);
-                    break;
-                }
-                Err(e) => {
-                    eprintln!("warning: failed to load menu background {name}: {e:#}");
+                };
+                match load_map_with_entities(
+                    &path,
+                    content.as_deref(),
+                    args.no_textures,
+                    args.no_sky,
+                    args.no_fog,
+                    args.no_particles,
+                    args.no_sprites,
+                    args.stats,
+                    !args.no_cull,
+                    true,
+                    true,
+                ) {
+                    Ok(map) => {
+                        eprintln!("menu background: {name} ({})", path.display());
+                        loaded_name = name.clone();
+                        loaded = Some(map);
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("warning: failed to load menu background {name}: {e:#}");
+                    }
                 }
             }
-        }
-        let Some(mut loaded) = loaded else {
-            bail!(
-                "failed to load any menu background map; tried: {}",
-                attempt_names.join(", ")
-            );
-        };
-        if args.screenshot.is_some() {
+            let Some(mut loaded) = loaded else {
+                bail!(
+                    "failed to load any menu background map; tried: {}",
+                    attempt_names.join(", ")
+                );
+            };
             return run_menu_screenshot(&args, &mut loaded, content.as_deref(), &loaded_name);
         }
         return run_windowed(
             &args,
-            loaded,
             content,
-            WindowStartup::Menu {
-                background_names: cycle_names,
-                background_index: cycle_index,
-            },
+            WindowBoot::Menu { background_names },
             weapon_catalog,
-            None,
         );
     }
 
@@ -6369,41 +6882,56 @@ fn run() -> anyhow::Result<()> {
         (args.map.as_deref().unwrap_or("").to_string(), None)
     };
     let map_path = resolve_map(content.as_deref(), &map_name).map_err(|e| anyhow::anyhow!(e))?;
-    let mut loaded = load_map_with_entities(
-        &map_path,
-        content.as_deref(),
-        args.no_textures,
-        args.no_sky,
-        args.no_fog,
-        args.no_particles,
-        args.no_sprites,
-        args.stats,
-        !args.no_cull,
-        args.no_entities,
-        args.skip_intro || args.fly || args.position.is_some() || args.angles.is_some(),
-    )?;
-    let triangles = loaded.scene.triangle_count();
-
-    if args.screenshot.is_some() {
-        run_screenshot(
-            &args,
-            &mut loaded,
-            triangles,
-            &weapon_catalog,
+    if args.screenshot.is_some() || args.benchmark_frames > 0 || args.benchmark_sim_frames > 0 {
+        let mut loaded = load_map_with_entities(
+            &map_path,
             content.as_deref(),
-        )
-    } else if args.benchmark_frames > 0 {
-        run_benchmark(&args, &mut loaded, triangles)
-    } else {
-        run_windowed(
-            &args,
-            loaded,
-            content,
-            WindowStartup::Game,
-            weapon_catalog,
-            campaign_start_chapter,
-        )
+            args.no_textures,
+            args.no_sky,
+            args.no_fog,
+            args.no_particles,
+            args.no_sprites,
+            args.stats,
+            !args.no_cull,
+            args.no_entities,
+            args.skip_intro
+                || args.fly
+                || args.position.is_some()
+                || args.angles.is_some()
+                || args.benchmark_sim_frames > 0,
+        )?;
+        let triangles = loaded.scene.triangle_count();
+        if args.screenshot.is_some() {
+            return run_screenshot(
+                &args,
+                &mut loaded,
+                triangles,
+                &weapon_catalog,
+                content.as_deref(),
+            );
+        }
+        if args.benchmark_frames > 0 {
+            return run_benchmark(&args, &mut loaded, triangles);
+        }
+        return run_sim_benchmark(&args, &mut loaded, args.benchmark_sim_frames);
     }
+    let map_label = map_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| map_name.clone());
+    let skip_intro =
+        args.skip_intro || args.fly || args.position.is_some() || args.angles.is_some();
+    run_windowed(
+        &args,
+        content,
+        WindowBoot::Game {
+            map_path,
+            map_label,
+            skip_intro,
+            campaign_start: campaign_start_chapter,
+        },
+        weapon_catalog,
+    )
 }
 
 fn main() {

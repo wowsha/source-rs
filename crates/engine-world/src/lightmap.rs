@@ -507,6 +507,11 @@ pub struct LightmapStyleAnimator {
 }
 
 impl LightmapStyleAnimator {
+    /// Empty animator for a placeholder (boot/loading) scene with no map yet.
+    pub fn empty() -> Self {
+        Self::new(Vec::new(), Vec::new(), default_style_intensities())
+    }
+
     pub(crate) fn new(
         lighting: Vec<u8>,
         faces: Vec<AnimatedLightmapFace>,

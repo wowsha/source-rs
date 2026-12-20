@@ -42,6 +42,7 @@ pub struct AnimInstance {
     fade: Option<FadeLayer>,
     pose_params: Vec<f32>,
     local: Vec<BoneTransform>,
+    scratch: Vec<BoneTransform>,
     world: Vec<Mat4>,
     skinning: Vec<Mat4>,
     pending_events: Vec<AnimEvent>,
@@ -61,11 +62,12 @@ impl AnimInstance {
             finished: false,
             fade: None,
             local: Vec::new(),
+            scratch: Vec::new(),
             world: Vec::new(),
             skinning: Vec::new(),
             pending_events: Vec::new(),
         };
-        instance.local = instance.model.bind_pose();
+        instance.model.bind_pose_into(&mut instance.local);
         instance.recompute_matrices();
         instance
     }
@@ -360,32 +362,51 @@ impl AnimInstance {
     }
 
     /// Re-evaluate the pose for the current sequence/cycle/pose params.
+    /// Reuses the instance's local/scratch buffers (no per-advance Vec
+    /// allocations in steady state).
     pub fn evaluate(&mut self) {
         let num_bones = self.model.bones().len();
-        let mut current: Vec<BoneTransform> = Vec::with_capacity(num_bones);
-        match self.seq {
-            Some(seq) => {
-                self.model
-                    .sample_sequence(seq, self.cycle, &self.pose_params, &mut current);
+        {
+            let Self {
+                model,
+                seq,
+                cycle,
+                pose_params,
+                local,
+                scratch,
+                fade,
+                ..
+            } = self;
+            match *seq {
+                Some(seq_idx) => {
+                    model.sample_sequence_with_scratch(
+                        seq_idx,
+                        *cycle,
+                        pose_params,
+                        local,
+                        scratch,
+                    );
+                }
+                None => {
+                    model.bind_pose_into(local);
+                }
             }
-            None => {
-                current = self.model.bind_pose();
+            if local.len() < num_bones {
+                local.resize(num_bones, BoneTransform::IDENTITY);
             }
-        }
-        current.resize(num_bones, BoneTransform::IDENTITY);
-        if let Some(fade) = &self.fade {
-            let t = if fade.duration > 0.0 {
-                (fade.elapsed / fade.duration).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            for (i, dst) in current.iter_mut().enumerate() {
-                if let Some(old) = fade.pose.get(i) {
-                    *dst = old.blend(*dst, t);
+            if let Some(fade) = fade.as_ref() {
+                let t = if fade.duration > 0.0 {
+                    (fade.elapsed / fade.duration).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                for (i, dst) in local.iter_mut().enumerate() {
+                    if let Some(old) = fade.pose.get(i) {
+                        *dst = old.blend(*dst, t);
+                    }
                 }
             }
         }
-        self.local = current;
         self.recompute_matrices();
     }
 

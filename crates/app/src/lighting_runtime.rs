@@ -17,6 +17,14 @@ pub struct LightingRuntime {
 }
 
 impl LightingRuntime {
+    /// Placeholder runtime for the boot/loading scene before a map is loaded.
+    pub fn empty() -> Self {
+        Self {
+            styles: LightStyleState::default(),
+            animator: LightmapStyleAnimator::empty(),
+        }
+    }
+
     /// Build from map entity overrides (`light*` style >= 32 patterns)
     /// and the animator produced by the world geometry build.
     pub fn new(bytes: &[u8], animator: LightmapStyleAnimator) -> Self {

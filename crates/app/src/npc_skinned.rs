@@ -591,6 +591,9 @@ pub struct NpcSkinnedRuntime {
     models: Vec<SkinnedModelData>,
     studio_models: Vec<Option<Arc<StudioModel>>>,
     states: HashMap<EntityId, NpcSkinState>,
+    /// NPCs whose corpse/ragdoll was despawned; never recreate skin state or
+    /// emit skinned draws for them again.
+    hidden: HashSet<EntityId>,
 }
 
 impl NpcSkinnedRuntime {
@@ -612,6 +615,13 @@ impl NpcSkinnedRuntime {
 
     pub fn has_skinned_state(&self, id: EntityId) -> bool {
         self.states.contains_key(&id)
+    }
+
+    /// Drop the per-NPC skinned animation state/rig and suppress recreating it
+    /// when its ragdoll/corpse despawns.
+    pub fn despawn_npc(&mut self, id: EntityId) {
+        self.hidden.insert(id);
+        self.states.remove(&id);
     }
 
     /// Load/cache an NPC model path from the content database. Returns
@@ -670,7 +680,7 @@ impl NpcSkinnedRuntime {
         bodygroups: &HashMap<EntityId, Vec<u8>>,
     ) {
         for npc in npcs {
-            if self.states.contains_key(&npc.id) {
+            if self.hidden.contains(&npc.id) || self.states.contains_key(&npc.id) {
                 continue;
             }
             let key = npc_model_cache_key(&npc.model);
@@ -774,7 +784,9 @@ impl NpcSkinnedRuntime {
     /// its static dynamic-model instance may therefore be skipped). Dead
     /// ragdolled NPCs continue to render through the physics ragdoll proxies.
     pub fn will_draw(&self, npc: &Npc, ragdolled: &HashSet<EntityId>) -> bool {
-        self.states.contains_key(&npc.id) && !(!npc.alive && ragdolled.contains(&npc.id))
+        !self.hidden.contains(&npc.id)
+            && self.states.contains_key(&npc.id)
+            && !(!npc.alive && ragdolled.contains(&npc.id))
     }
 
     /// Build world-pass skinned draws for all NPCs with cached models, in
@@ -787,6 +799,9 @@ impl NpcSkinnedRuntime {
     ) -> Vec<SkinnedDraw<'a>> {
         let mut draws = Vec::with_capacity(npcs.len());
         for npc in npcs {
+            if self.hidden.contains(&npc.id) {
+                continue;
+            }
             let Some(state) = self.states.get(&npc.id) else {
                 continue;
             };

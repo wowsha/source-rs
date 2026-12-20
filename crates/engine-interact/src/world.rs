@@ -20,6 +20,7 @@ use engine_props::{BrokenModelSpec, WOOD_GIB_MODELS, broken_model_spec};
 use engine_world::CollisionWorld;
 use glam::{Mat3, Mat4, Quat, Vec3};
 
+use crate::despawn::{DespawnPolicy, DespawnTracker, ViewCull};
 use crate::pickups::{
     AMMO_CRATE_COOLDOWN, CHARGER_DEFAULT_SUPPLY, CHARGER_RATE_PER_SEC, LootSpec, PickupKind,
     StationKind, ammo_crate_profile,
@@ -313,6 +314,8 @@ pub struct Debris {
     pub model: Option<String>,
     /// Local-space bounds centre of `model` (subtracted before rendering).
     pub local_center: Vec3,
+    /// Age + look-away despawn timer (deterministic).
+    pub tracker: DespawnTracker,
 }
 
 impl Debris {
@@ -340,14 +343,16 @@ impl Debris {
     }
 }
 
-/// A persistent swapped broken-model remain (e.g. `wood_crate001a_damagedmax`
-/// for a destroyed wooden crate). Rendered in place of the vanished prop and
-/// kept until the map changes; it is not simulated.
+/// A swapped broken-model remain (e.g. `wood_crate001a_damagedmax` for a
+/// destroyed wooden crate). Rendered in place of the vanished prop; not
+/// simulated, and despawned after its lifetime / once the player looks away.
 #[derive(Debug, Clone)]
 pub struct BrokenRemain {
     pub model: String,
     pub position: Vec3,
     pub rotation: Quat,
+    /// Age + look-away despawn timer (deterministic).
+    pub tracker: DespawnTracker,
 }
 
 impl BrokenRemain {
@@ -420,7 +425,8 @@ pub struct InteractSummary {
     pub breakable_brushes_broken: usize,
     pub props_broken: usize,
     pub debris_alive: usize,
-    /// Persistent broken-model remains left by destroyed breakable props.
+    /// Swapped broken-model remains currently present from destroyed
+    /// breakable props (lifetime/look-away despawned).
     pub broken_remains: usize,
 }
 
@@ -895,6 +901,23 @@ impl InteractWorld {
         use_held: bool,
         vitals: &mut Vitals,
     ) -> Vec3 {
+        self.step_with_view(dt, player, collision, use_held, vitals, None)
+    }
+
+    /// Like [`Self::step`] with an explicit player view frustum so broken
+    /// debris and remains can despawn once out of view (in addition to their
+    /// deterministic lifetime timers). `view = None` keeps timer-only
+    /// cleanup for headless callers/tests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_view(
+        &mut self,
+        dt: f32,
+        player: Option<PlayerContact>,
+        collision: &CollisionWorld,
+        use_held: bool,
+        vitals: &mut Vitals,
+        view: Option<&ViewCull>,
+    ) -> Vec3 {
         if !dt.is_finite() || dt <= 0.0 {
             return Vec3::ZERO;
         }
@@ -905,7 +928,8 @@ impl InteractWorld {
         } else {
             self.step_props(dt, player, collision)
         };
-        self.step_debris(dt, collision);
+        self.step_debris(dt, collision, view);
+        self.step_remains(dt, view);
         if player.is_some() {
             self.step_pickups(dt, player);
             self.step_stations(dt, player, use_held, vitals);
@@ -1076,11 +1100,29 @@ impl InteractWorld {
         player_push
     }
 
-    fn step_debris(&mut self, dt: f32, collision: &CollisionWorld) {
+    fn step_remains(&mut self, dt: f32, view: Option<&ViewCull>) {
+        if self.remains.is_empty() {
+            return;
+        }
+        self.remains.retain_mut(|remain| {
+            !remain
+                .tracker
+                .tick(dt, view, remain.position, 36.0, DespawnPolicy::REMAIN)
+        });
+    }
+
+    fn step_debris(&mut self, dt: f32, collision: &CollisionWorld, view: Option<&ViewCull>) {
         let mut kept: Vec<Debris> = Vec::with_capacity(self.debris.len());
         for mut debris in self.debris.drain(..) {
             debris.life -= dt;
             if debris.life <= 0.0 {
+                continue;
+            }
+            let radius = debris.half_extents.length().max(4.0);
+            if debris
+                .tracker
+                .tick(dt, view, debris.position, radius, DespawnPolicy::DEBRIS)
+            {
                 continue;
             }
             debris.velocity.z -= GRAVITY * dt;
@@ -1564,12 +1606,13 @@ impl InteractWorld {
         self.props_broken += 1;
         if let Some(spec) = broken_model_spec(&model) {
             // Swap to shipped broken-model assets: real chunk debris plus a
-            // persistent broken shell/remain where one ships.
+            // temporary broken shell/remain where one ships.
             if let Some(replacement) = spec.replacement {
                 self.remains.push(BrokenRemain {
                     model: replacement.to_string(),
                     position: origin_now,
                     rotation,
+                    tracker: DespawnTracker::new(),
                 });
             }
             self.spawn_chunk_debris(center, rotation, &spec, material, seed);
@@ -1634,6 +1677,7 @@ impl InteractWorld {
                 material,
                 model: None,
                 local_center: Vec3::ZERO,
+                tracker: DespawnTracker::new(),
             });
         }
     }
@@ -1683,6 +1727,7 @@ impl InteractWorld {
                 material,
                 model: Some(chunk_model.to_string()),
                 local_center,
+                tracker: DespawnTracker::new(),
             });
         }
     }
@@ -1720,6 +1765,7 @@ impl InteractWorld {
                 material,
                 model: Some((*model).to_string()),
                 local_center: Vec3::ZERO,
+                tracker: DespawnTracker::new(),
             });
         }
     }
@@ -1772,6 +1818,7 @@ impl InteractWorld {
                 material,
                 model: Some(chunk_model),
                 local_center,
+                tracker: DespawnTracker::new(),
             });
         }
         let _ = count;

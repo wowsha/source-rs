@@ -15,11 +15,22 @@ Requires a stable Rust toolchain (1.85+) and a GPU with a working Vulkan, DX12
 or Metal driver.
 
 ```sh
-cargo run -p source-rs                 # viewer (stub until M1)
+cargo run-release -- --map d1_trainstation_01   # optimized play/benchmark launch
+cargo run -p source-rs                          # debug build (much slower; dev only)
 cargo x bsp-info <map.bsp>             # dump a map's lump table and census
 cargo x vpk-list <pack>_dir.vpk        # list archive contents
 cargo test --workspace                 # content-gated tests skip cleanly
 ```
+
+Play and performance tests should use the optimized release launch. The default
+`cargo run -p source-rs` compiles the workspace without optimizations, so map
+loading, gameplay steps and rendering are dramatically slower there. Vsync is
+on by default; `--fps-cap 0` disables the extra 60 fps cap. Headless profiling
+options include `--benchmark-frames N` (GPU/render frame statistics) and
+`--benchmark-sim-frames N` (CPU 60 Hz loop breakdown: player movement,
+gameplay/physics, render-frame build, lighting/FX and UI), neither of which
+needs a window. `--map ... --no-textures --no-audio` is a fast way to isolate
+gameplay-loop cost from asset loading.
 
 Examples in the docs use `$env:HL2_DIR` (PowerShell) as a placeholder for your
 own install; on Linux/macOS use `$HL2_DIR`.

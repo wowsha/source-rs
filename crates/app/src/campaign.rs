@@ -474,15 +474,8 @@ impl crate::App {
             show_card,
             visited_seed,
         });
-        match self.load_runtime_map(&map) {
-            Ok(()) => {
-                self.in_main_menu = false;
-                self.ui.in_main_menu = false;
-                self.ui.menu.close();
-                self.ui.hud.visible = true;
-                self.ui.error_banner = None;
-                Ok(())
-            }
+        match self.start_runtime_map_load(&map, true) {
+            Ok(()) => Ok(()),
             Err(e) => {
                 self.campaign.pending = None;
                 Err(e)

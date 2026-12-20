@@ -192,8 +192,8 @@ impl InteractRuntime {
                 tint,
             });
         }
-        // Persistent swapped broken models (e.g. wood_crate001a_damagedmax
-        // left where a destroyed crate stood).
+        // Swapped broken models (e.g. wood_crate001a_damagedmax left where a
+        // destroyed crate stood) until their lifetime/look-away despawn.
         for remain in &self.world.remains {
             let Some(model) = self.model_index(&remain.model) else {
                 continue;
@@ -763,27 +763,41 @@ impl App {
         self.transition.as_ref().map(TransitionFade::alpha)
     }
 
-    /// Advance the fade; loads the destination map when fade-out completes
-    /// and clears the transition once fade-in finishes.
+    /// Advance the fade; starts the asynchronous destination load when
+    /// fade-out completes and clears the transition once fade-in finishes.
+    /// Polling the in-flight load here as well keeps headless test loops that
+    /// only drive `advance_transition` working without a window/renderer.
     pub fn advance_transition(&mut self, dt: f32) {
+        self.poll_map_load(dt);
         let Some(transition) = self.transition.as_mut() else {
             return;
         };
         let ready = transition.advance(dt);
         if ready {
+            if self.loading.is_some() {
+                return;
+            }
             let map = transition.map.clone();
             let landmark = transition.landmark.clone();
-            match self.perform_changelevel(&map, &landmark) {
-                Ok(()) => {
-                    if let Some(transition) = self.transition.as_mut() {
-                        transition.finish_load();
+            if self.renderer.is_none() {
+                // Headless callers (tests/screenshots without a renderer)
+                // keep the deterministic synchronous destination load.
+                match self.perform_changelevel(&map, &landmark) {
+                    Ok(()) => {
+                        if let Some(transition) = self.transition.as_mut() {
+                            transition.finish_load();
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[gameplay] changelevel failed: {e}");
+                        self.ui.log_error(format!("changelevel failed: {e}"));
+                        self.transition = None;
                     }
                 }
-                Err(e) => {
-                    eprintln!("[gameplay] changelevel failed: {e}");
-                    self.ui.log_error(format!("changelevel failed: {e}"));
-                    self.transition = None;
-                }
+            } else if let Err(e) = self.start_changelevel_load(&map, &landmark) {
+                eprintln!("[gameplay] changelevel failed: {e}");
+                self.ui.log_error(format!("changelevel failed: {e}"));
+                self.transition = None;
             }
             return;
         }
@@ -792,36 +806,23 @@ impl App {
         }
     }
 
-    /// Runtime map load for a changelevel: replaces scene/collision/FX/
-    /// culling/gameplay, preserves combat carry and places the player at the
-    /// destination landmark/trigger_transition volume.
-    pub fn perform_changelevel(&mut self, map: &str, landmark: &str) -> Result<(), String> {
-        let from_label = self.ui.menu.map_name.clone().unwrap_or_default();
-        let old_yaw = self.player.yaw;
-        let old_pitch = self.player.pitch;
-        let carry = self.combat.export_carry();
-        let content = self.load_cfg.content.clone();
-        let path = crate::resolve_map(content.as_deref(), map)?;
-        let loaded = crate::load_map_with_entities(
-            &path,
-            content.as_deref(),
-            self.load_cfg.no_textures,
-            self.load_cfg.no_sky,
-            self.load_cfg.no_fog,
-            !self.ui.settings.particles,
-            !self.ui.settings.sprites,
-            self.load_cfg.detailed_stats,
-            !self.load_cfg.no_cull,
-            self.load_cfg.no_entities,
-            false,
-        )
-        .map_err(|e| format!("failed to load map `{map}`: {e:#}"))?;
-        let map_label = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| map.to_string());
-        self.apply_loaded_map(loaded, &map_label);
-        self.combat.apply_carry(&carry);
+    /// Apply an asynchronously loaded destination map for a changelevel:
+    /// preserves combat carry, places the player at the landmark and logs the
+    /// transition summary. The caller finishes the fade-in afterwards.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_changelevel_loaded(
+        &mut self,
+        loaded: crate::LoadedMap,
+        map_label: &str,
+        map: &str,
+        landmark: &str,
+        carry: &engine_combat::CombatCarry,
+        old_yaw: f32,
+        old_pitch: f32,
+        from_label: &str,
+    ) {
+        self.apply_loaded_map(loaded, map_label);
+        self.combat.apply_carry(carry);
         self.ui.hud.set_objective(None);
         // Re-resolve landmark spawn against the freshly installed map.
         let spawn = self.gameplay.as_ref().and_then(|gameplay| {
@@ -862,7 +863,7 @@ impl App {
             if from_label.is_empty() {
                 "?"
             } else {
-                &from_label
+                from_label
             },
             map_label,
             if landmark.is_empty() { "-" } else { landmark },
@@ -875,6 +876,48 @@ impl App {
         self.ui.log_info(format!(
             "changelevel {from_label} -> {map_label} (landmark {landmark})"
         ));
+        let _ = map;
+    }
+
+    /// Runtime map load for a changelevel: replaces scene/collision/FX/
+    /// culling/gameplay, preserves combat carry and places the player at the
+    /// destination landmark/trigger_transition volume.
+    #[allow(dead_code)]
+    pub fn perform_changelevel(&mut self, map: &str, landmark: &str) -> Result<(), String> {
+        let from_label = self.ui.menu.map_name.clone().unwrap_or_default();
+        let old_yaw = self.player.yaw;
+        let old_pitch = self.player.pitch;
+        let carry = self.combat.export_carry();
+        let content = self.load_cfg.content.clone();
+        let path = crate::resolve_map(content.as_deref(), map)?;
+        let loaded = crate::load_map_with_entities(
+            &path,
+            content.as_deref(),
+            self.load_cfg.no_textures,
+            self.load_cfg.no_sky,
+            self.load_cfg.no_fog,
+            !self.ui.settings.particles,
+            !self.ui.settings.sprites,
+            self.load_cfg.detailed_stats,
+            !self.load_cfg.no_cull,
+            self.load_cfg.no_entities,
+            false,
+        )
+        .map_err(|e| format!("failed to load map `{map}`: {e:#}"))?;
+        let map_label = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| map.to_string());
+        self.apply_changelevel_loaded(
+            loaded,
+            &map_label,
+            map,
+            landmark,
+            &carry,
+            old_yaw,
+            old_pitch,
+            &from_label,
+        );
         Ok(())
     }
 }
@@ -1405,7 +1448,9 @@ mod tests {
             visible_mask: Vec::new(),
             last_cull: engine_world::CullFrameStats::default(),
             transition: None,
+            loading: None,
             campaign: crate::campaign::CampaignState::offline(),
+            applied_settings: None,
             perf_window_start: now,
             perf_frames: 0,
             perf_frame_ms_sum: 0.0,
@@ -1516,6 +1561,301 @@ mod tests {
             healed.health
         );
         assert!(app.ui.hud.toast.is_some(), "pickup toast shown on HUD");
+    }
+
+    #[test]
+    fn async_map_load_reports_progress_and_app_swaps_map_safely() {
+        let Some(root) = std::env::var_os("HL2_DIR").map(std::path::PathBuf::from) else {
+            eprintln!("HL2_DIR unset: skipping async map load orchestration test");
+            return;
+        };
+        let Some(path) = crate::resolve_map(Some(&root), "d1_trainstation_02").ok() else {
+            eprintln!("d1_trainstation_02 missing: skipping async map load test");
+            return;
+        };
+        let flags = crate::loading::MapLoadFlags {
+            content: Some(root.clone()),
+            no_textures: true,
+            no_sky: true,
+            no_fog: true,
+            no_particles: true,
+            no_sprites: true,
+            detailed_stats: false,
+            enable_cull: false,
+        };
+        let request =
+            crate::loading::MapLoadRequest::new(path, "d1_trainstation_02".to_string(), flags)
+                .with_no_entities(true);
+        let mut active = crate::loading::spawn_map_load(
+            request,
+            crate::loading::LoadKind::StartupGame {
+                campaign_start_chapter: None,
+                fly: false,
+                position: None,
+                angles: None,
+            },
+            true,
+        )
+        .expect("spawn loader");
+        let mut max_progress = 0.0f32;
+        let mut saw_partial = false;
+        let mut completion = None;
+        let deadline = Instant::now() + std::time::Duration::from_secs(120);
+        while Instant::now() < deadline {
+            if let Some(done) = active.poll(1.0 / 60.0) {
+                // Progress messages (including the final Done=1.0) are
+                // drained before Finished; the overlay state must be complete.
+                assert!(
+                    active.state.is_complete(),
+                    "overlay target did not reach completion before finish: {}",
+                    active.state.target_progress()
+                );
+                max_progress = max_progress.max(active.state.target_progress());
+                completion = Some(done);
+                break;
+            }
+            let progress = active.state.target_progress();
+            assert!(
+                progress >= max_progress - 1e-4,
+                "loading progress must be monotonic: {max_progress} -> {progress}"
+            );
+            max_progress = progress;
+            saw_partial |= progress > 0.0 && progress < 1.0;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let completion = completion.expect("async load timed out");
+        assert!(
+            saw_partial,
+            "loader should report intermediate progress stages, max={max_progress}"
+        );
+        assert_eq!(max_progress, 1.0, "progress reaches completion");
+        match completion {
+            crate::loading::LoadCompletion::Map(Ok(result)) => {
+                assert_eq!(result.label, "d1_trainstation_02");
+                assert!(
+                    !result.loaded.scene.chunks.is_empty(),
+                    "loaded map has scene chunks"
+                );
+            }
+            crate::loading::LoadCompletion::Map(Err(e)) => panic!("async load failed: {e}"),
+            _ => panic!("unexpected load completion kind"),
+        }
+
+        // App-level swap through the async runtime-map path (headless app:
+        // no renderer/window) completes with the destination map installed.
+        let mut app = make_test_app("d1_trainstation_01", Some(root.as_path()));
+        let epoch_before = app.scene_epoch;
+        app.start_runtime_map_load("d1_trainstation_02", false)
+            .expect("start async runtime map load");
+        let deadline = Instant::now() + std::time::Duration::from_secs(120);
+        while app.loading.is_some() && Instant::now() < deadline {
+            app.poll_map_load(1.0 / 60.0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(app.loading.is_none(), "runtime map load timed out");
+        assert_eq!(app.ui.menu.map_name.as_deref(), Some("d1_trainstation_02"));
+        assert!(
+            app.title.contains("d1_trainstation_02.bsp"),
+            "{}",
+            app.title
+        );
+        assert!(app.scene_epoch > epoch_before, "scene cache epoch bumped");
+        assert!(app.collision.brush_count() > 0);
+        assert!(app.ui.error_banner.is_none());
+    }
+
+    #[test]
+    fn trainstation_01_ragdoll_and_breakable_despawn_with_view_and_physics_cleanup() {
+        use crate::gameplay::GameplayOptions;
+        let Some(bytes) = load_map_bytes("d1_trainstation_01") else {
+            eprintln!("HL2_DIR unset: skipping trainstation despawn probe");
+            return;
+        };
+        let db = open_db();
+        let collision = CollisionWorld::from_bytes(&bytes).expect("collision");
+        let mut gameplay = Gameplay::new_with_options(
+            &bytes,
+            db.as_ref(),
+            "d1_trainstation_01",
+            GameplayOptions { skip_intro: true },
+        )
+        .expect("gameplay");
+        gameplay.init_physics(&collision);
+
+        // ---- Ragdoll: kill an NPC, keep it in view, then look away/back.
+        let victim = gameplay
+            .npc_world()
+            .npcs()
+            .iter()
+            .find(|n| n.alive && engine_ai::config_for(n.class).ragdoll)
+            .cloned()
+            .expect("trainstation_01 usable NPC");
+        let victim_pos = victim.position;
+        let view_at_victim = gameplay::PlayerView {
+            position: victim_pos + Vec3::new(-80.0, 0.0, 0.0),
+            velocity: Vec3::ZERO,
+            eye: victim_pos + Vec3::new(-80.0, 0.0, 64.0),
+            hull: crate::FEET_HULL_STANDING,
+        };
+        gameplay.set_view_forward(Vec3::X);
+        let _ = gameplay.npc_world_mut().damage_npc(
+            victim.id,
+            &engine_ai::DamageInfo {
+                amount: 500.0,
+                attacker: Some(engine_ai::PLAYER_ID),
+                attacker_position: Some(victim_pos + Vec3::new(120.0, 0.0, 40.0)),
+                damage_type: 0,
+                direction: Vec3::NEG_X,
+            },
+        );
+        for _ in 0..4 {
+            gameplay.step(0.1, view_at_victim, &collision);
+        }
+        assert!(
+            gameplay
+                .physics()
+                .is_some_and(|physics| physics.ragdoll_count() >= 1),
+            "killing an NPC spawns a physics ragdoll"
+        );
+        let bodies_with = gameplay.physics().unwrap().world.body_count();
+        let colliders_with = gameplay.physics().unwrap().world.collider_count();
+        // Visible for > min lifetime: ragdoll remains.
+        for _ in 0..55 {
+            gameplay.set_view_forward(Vec3::X);
+            gameplay.step(0.1, view_at_victim, &collision);
+        }
+        assert!(
+            !gameplay.is_npc_despawned(victim.id),
+            "visible ragdoll must not despawn"
+        );
+        // Look away briefly, then back: unseen timer resets.
+        for _ in 0..3 {
+            gameplay.set_view_forward(Vec3::NEG_X);
+            gameplay.step(0.1, view_at_victim, &collision);
+        }
+        gameplay.set_view_forward(Vec3::X);
+        gameplay.step(0.1, view_at_victim, &collision);
+        for _ in 0..8 {
+            gameplay.set_view_forward(Vec3::NEG_X);
+            gameplay.step(0.1, view_at_victim, &collision);
+        }
+        assert!(
+            !gameplay.is_npc_despawned(victim.id),
+            "brief look-away resets unseen grace"
+        );
+        // Continuous unseen time despawns ragdoll + frees physics/skinned state.
+        for _ in 0..20 {
+            gameplay.set_view_forward(Vec3::NEG_X);
+            gameplay.step(0.1, view_at_victim, &collision);
+        }
+        assert!(
+            gameplay.is_npc_despawned(victim.id),
+            "ragdoll should despawn after unseen grace"
+        );
+        assert!(
+            !gameplay.has_skinned_npc_state(victim.id),
+            "skinned rig state removed on ragdoll despawn"
+        );
+        assert!(
+            gameplay.physics().unwrap().world.body_count() < bodies_with,
+            "ragdoll bodies freed"
+        );
+        assert!(
+            gameplay.physics().unwrap().world.collider_count() < colliders_with,
+            "ragdoll colliders freed"
+        );
+
+        // ---- Breakable crate: remains + debris persist in view then despawn
+        // after look-away; persistent map props/stations stay intact.
+        let (crate_index, crate_center, crate_model) = gameplay
+            .interact()
+            .unwrap()
+            .world()
+            .props
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.alive && p.breakable.is_some() && p.model.contains("wood_crate001a"))
+            .map(|(i, p)| (i, p.center, p.model.clone()))
+            .expect("breakable wood crate on trainstation_01");
+        let alive_before = gameplay
+            .interact()
+            .unwrap()
+            .world()
+            .props
+            .iter()
+            .filter(|p| p.alive)
+            .count();
+        let stations_before = gameplay.interact().unwrap().world().stations.len();
+        let lethal = DamageEvent {
+            target: engine_interact::interact_target_id(
+                engine_interact::TargetCategory::Prop,
+                crate_index,
+            ),
+            attacker_weapon: WeaponId::Shotgun,
+            damage_type: DamageType::Buckshot,
+            damage: 1000.0,
+            position: crate_center,
+            direction: Vec3::X,
+            normal: Vec3::ZERO,
+            distance: 80.0,
+            secondary: false,
+            explosive: false,
+        };
+        gameplay
+            .interact_mut()
+            .unwrap()
+            .world_mut()
+            .apply_target_damage(&lethal);
+        assert!(
+            !gameplay.interact().unwrap().world().remains.is_empty(),
+            "broken {crate_model} leaves a broken remain"
+        );
+        assert!(
+            !gameplay.interact().unwrap().world().debris.is_empty(),
+            "broken {crate_model} spawns debris chunks"
+        );
+        let break_view = gameplay::PlayerView {
+            position: crate_center + Vec3::new(-100.0, 0.0, -20.0),
+            velocity: Vec3::ZERO,
+            eye: crate_center + Vec3::new(-100.0, 0.0, 40.0),
+            hull: crate::FEET_HULL_STANDING,
+        };
+        for _ in 0..2 {
+            gameplay.set_view_forward(Vec3::X);
+            gameplay.step(0.1, break_view, &collision);
+        }
+        assert!(
+            gameplay.physics().unwrap().prop_body(crate_index).is_none(),
+            "broken prop physics body removed"
+        );
+        assert!(
+            !gameplay.interact().unwrap().world().remains.is_empty()
+                && !gameplay.interact().unwrap().world().debris.is_empty(),
+            "remains/debris remain while in view"
+        );
+        for _ in 0..55 {
+            gameplay.set_view_forward(Vec3::NEG_X);
+            gameplay.step(0.1, break_view, &collision);
+        }
+        let world = gameplay.interact().unwrap().world();
+        assert!(
+            world.remains.is_empty(),
+            "remains despawn after look-away lifetime"
+        );
+        assert!(
+            world.debris.is_empty(),
+            "debris despawn after look-away lifetime"
+        );
+        let alive_after = world.props.iter().filter(|p| p.alive).count();
+        assert_eq!(
+            world.stations.len(),
+            stations_before,
+            "persistent map stations intact"
+        );
+        assert!(
+            alive_after >= alive_before.saturating_sub(2) && alive_after > 100,
+            "persistent map props intact ({alive_before} -> {alive_after})"
+        );
     }
 
     #[test]
@@ -1727,7 +2067,7 @@ mod tests {
                 .instances
                 .iter()
                 .any(|i| { frame.models[i.model as usize].key == shell_key }),
-            "persistent broken crate shell is rendered after break"
+            "broken crate shell is rendered after break"
         );
     }
 

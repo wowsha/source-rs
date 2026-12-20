@@ -791,10 +791,18 @@ impl PhysicsWorld {
     /// frozen at their spawn pose until something disturbs them).
     pub fn freeze_body(&mut self, handle: BodyHandle, position: Vec3, rotation: Quat) {
         if let Some(body) = self.inner.bodies.get_mut(handle.0) {
-            body.set_position(
-                Pose::from_parts(vec_to(position), quat_to(rotation.normalize())),
-                false,
-            );
+            let rotation = rotation.normalize();
+            // Already frozen at this pose: avoid redundant pose/velocity
+            // setters in the fixed-step hot path.
+            if body.is_sleeping()
+                && vec_from(body.translation()).distance_squared(position) < 1e-8
+                && quat_from(*body.rotation()).dot(rotation).abs() >= 0.99995
+                && vec_from(body.linvel()).length_squared() < 1e-8
+                && vec_from(body.angvel()).length_squared() < 1e-8
+            {
+                return;
+            }
+            body.set_position(Pose::from_parts(vec_to(position), quat_to(rotation)), false);
             body.set_linvel(Vector::ZERO, false);
             body.set_angvel(Vector::ZERO, false);
             body.sleep();
