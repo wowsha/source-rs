@@ -7,15 +7,15 @@
 //! call the public [`AudioSystem::play_sound_event`],
 //! [`AudioSystem::play_voice`] and [`AudioSystem::play_sound`] API directly.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use engine_ai::{AttackKind, NpcClass};
 use engine_audio::{
-    AudioLibrary, AudioOutput, BackendStatus, DEFAULT_REF_DISTANCE, FalloffMode, Listener, Mixer,
-    PlayRequest, ResolvedSound, SoundChannel, VoiceId, gman_alias_wave, gman_cycle_alias,
-    is_gman_voice, start_output,
+    AudioLibrary, AudioOutput, BackendStatus, DEFAULT_REF_DISTANCE, DspPreset, FalloffMode,
+    Listener, Mixer, PlayRequest, ResolvedSound, SoundChannel, SoundscapeLoop, VoiceId,
+    gman_alias_wave, gman_cycle_alias, is_gman_voice, start_output,
 };
 use engine_combat::{CombatEvent, SurfaceKind, WeaponCatalog, WeaponId};
 use engine_core::ids::EntityId;
@@ -26,6 +26,19 @@ use crate::combat::AppCombat;
 use crate::gameplay::{Gameplay, GameplayEvent};
 
 const MAX_SCHEDULE_LOG: usize = 256;
+/// Nearby duplicate NPC voice moments in the same window are folded so the
+/// dedicated event handlers and `GameplayEvent::Voice` never double-play.
+const NPC_VOICE_DEDUP_SECS: f32 = 0.35;
+/// Master bed attenuation for soundscape `playlooping` layers.
+const SOUNDSCAPE_BED_GAIN: f32 = 0.35;
+/// Crossfade duration when the active env_soundscape changes.
+const SOUNDSCAPE_FADE_SECS: f32 = 0.75;
+/// Smooth DSP preset/dsp_volume transition duration (seconds).
+const SOUNDSCAPE_DSP_FADE_SECS: f32 = 0.75;
+/// Ramp time for ambient_generic `Volume` input changes.
+const AMBIENT_VOLUME_RAMP_SECS: f32 = 0.2;
+/// Fallback duration for ambient_generic `FadeOut`/`FadeIn` inputs.
+const AMBIENT_DEFAULT_FADE_SECS: f32 = 1.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioOptions {
@@ -145,6 +158,8 @@ pub struct ScheduledSound {
     pub position: Option<Vec3>,
     pub looping: bool,
     pub volume: f32,
+    /// Pitch ratio actually selected from the soundscript range (or override).
+    pub pitch: f32,
     pub played: bool,
 }
 
@@ -189,6 +204,17 @@ struct MoverTrack {
     moving: bool,
 }
 
+/// NPC voice-concept moments emitted by `engine-ai` (`NpcEvent::Voice`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum NpcVoiceMoment {
+    Alert,
+    Attack,
+    Pain,
+    Death,
+    Deploy,
+    Retract,
+}
+
 pub struct AudioSystem {
     no_audio: bool,
     /// Whether `restart_device` may open a real output device (false in
@@ -205,6 +231,8 @@ pub struct AudioSystem {
     // Per-map state.
     sound_entities: HashMap<String, SoundEntity>,
     ambient_voices: HashMap<String, VoiceId>,
+    speaker_voices: HashMap<String, VoiceId>,
+    npc_voice_times: HashMap<(EntityId, NpcVoiceMoment), f32>,
     gman_watchers: Vec<GmanWatcher>,
     choreo_gman: HashMap<String, Vec3>,
     soundscape_entities: Vec<SoundscapeEntity>,
@@ -237,6 +265,8 @@ impl AudioSystem {
                 rng: 0x1234_5678,
                 sound_entities: HashMap::new(),
                 ambient_voices: HashMap::new(),
+                speaker_voices: HashMap::new(),
+                npc_voice_times: HashMap::new(),
                 gman_watchers: Vec::new(),
                 choreo_gman: HashMap::new(),
                 soundscape_entities: Vec::new(),
@@ -290,6 +320,8 @@ impl AudioSystem {
             rng: 0x1234_5678,
             sound_entities: HashMap::new(),
             ambient_voices: HashMap::new(),
+            speaker_voices: HashMap::new(),
+            npc_voice_times: HashMap::new(),
             gman_watchers: Vec::new(),
             choreo_gman: HashMap::new(),
             soundscape_entities: Vec::new(),
@@ -453,11 +485,17 @@ impl AudioSystem {
             eprintln!("[audio] snd_restart: audio disabled (--no-audio)");
             return;
         }
-        self.mixer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .stop_all();
+        {
+            let mut mixer = self
+                .mixer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            mixer.stop_all();
+            mixer.reset_dsp();
+        }
         self.ambient_voices.clear();
+        self.speaker_voices.clear();
+        self.npc_voice_times.clear();
         self.soundscape_loops.clear();
         self.active_soundscape = None;
         self.output = None;
@@ -492,7 +530,7 @@ impl AudioSystem {
             .map(|(key, _)| key.clone())
             .collect();
         for key in names {
-            self.trigger_sound_entity(&key);
+            let _ = self.trigger_sound_entity(&key);
         }
     }
 
@@ -500,6 +538,8 @@ impl AudioSystem {
     pub fn start_map(&mut self, gameplay: Option<&Gameplay>, listener_eye: Vec3) {
         self.sound_entities.clear();
         self.ambient_voices.clear();
+        self.speaker_voices.clear();
+        self.npc_voice_times.clear();
         self.gman_watchers.clear();
         self.choreo_gman.clear();
         self.soundscape_entities.clear();
@@ -511,14 +551,15 @@ impl AudioSystem {
         if self.no_audio {
             return;
         }
-        self.mixer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .stop_all();
-        self.mixer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .set_listener(Listener::from_eye(listener_eye, Vec3::X));
+        {
+            let mut mixer = self
+                .mixer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            mixer.stop_all();
+            mixer.reset_dsp();
+            mixer.set_listener(Listener::from_eye(listener_eye, Vec3::X));
+        }
         let Some(gameplay) = gameplay else {
             return;
         };
@@ -609,6 +650,7 @@ impl AudioSystem {
                     }
                     let message = entity
                         .key_str("message")
+                        .or_else(|| entity.key_str("sound"))
                         .map(str::trim)
                         .unwrap_or("")
                         .to_string();
@@ -696,7 +738,7 @@ impl AudioSystem {
             }
         }
         for key in ambient_to_start {
-            self.trigger_sound_entity(&key);
+            let _ = self.trigger_sound_entity(&key);
         }
         eprintln!(
             "[audio] map: sound_entities={} ambient_loops={} gman_watchers={} gman_choreos={} soundscapes={}",
@@ -740,8 +782,31 @@ impl AudioSystem {
             let events: Vec<GameplayEvent> =
                 gameplay.event_log()[self.gameplay_event_cursor..].to_vec();
             self.gameplay_event_cursor = log_len;
+            // Dedicated NPC event handlers own alert/attack/pain/death
+            // sounds; if one fires in the same batch, skip the matching
+            // `GameplayEvent::Voice` concept so a moment is never doubled.
+            let mut dedicated_moments: HashSet<(EntityId, NpcVoiceMoment)> = HashSet::new();
             for event in &events {
-                self.handle_gameplay_event(event, gameplay);
+                match event {
+                    GameplayEvent::NpcAttack { npc, .. } => {
+                        dedicated_moments.insert((*npc, NpcVoiceMoment::Attack));
+                    }
+                    GameplayEvent::NpcDamaged { npc, .. } => {
+                        dedicated_moments.insert((*npc, NpcVoiceMoment::Pain));
+                    }
+                    GameplayEvent::NpcDied { npc, .. } => {
+                        dedicated_moments.insert((*npc, NpcVoiceMoment::Death));
+                    }
+                    GameplayEvent::NpcState { npc, state, .. }
+                        if state.eq_ignore_ascii_case("alert") =>
+                    {
+                        dedicated_moments.insert((*npc, NpcVoiceMoment::Alert));
+                    }
+                    _ => {}
+                }
+            }
+            for event in &events {
+                self.handle_gameplay_event_inner(event, gameplay, Some(&dedicated_moments));
             }
             self.poll_movers(gameplay);
             self.update_soundscape(listener, gameplay);
@@ -834,6 +899,7 @@ impl AudioSystem {
                     position,
                     looping,
                     volume,
+                    pitch,
                     played: false,
                 });
                 return None;
@@ -858,6 +924,7 @@ impl AudioSystem {
             position,
             looping,
             volume,
+            pitch,
             played: voice.is_some(),
         });
         if reason.starts_with("gman") || reason.starts_with("voice") {
@@ -903,6 +970,10 @@ impl AudioSystem {
                 event.reason,
             ),
             None => {
+                let pitch = event
+                    .pitch
+                    .filter(|pitch| pitch.is_finite() && *pitch > 0.0)
+                    .unwrap_or(1.0);
                 self.record_schedule(ScheduledSound {
                     reason: event.reason,
                     requested: event.name.clone(),
@@ -910,6 +981,7 @@ impl AudioSystem {
                     position: event.position,
                     looping: event.looping,
                     volume: event.volume,
+                    pitch,
                     played: false,
                 });
                 None
@@ -966,68 +1038,129 @@ impl AudioSystem {
 
     #[allow(dead_code)] // public audio API hook for map transitions/intro
     pub fn stop_all(&mut self) {
-        self.mixer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .stop_all();
+        {
+            let mut mixer = self
+                .mixer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            mixer.stop_all();
+            mixer.reset_dsp();
+        }
         self.ambient_voices.clear();
+        self.speaker_voices.clear();
+        self.npc_voice_times.clear();
         self.soundscape_loops.clear();
         self.active_soundscape = None;
     }
 
     // ---- gameplay helpers ------------------------------------------------
 
-    fn trigger_sound_entity(&mut self, key: &str) {
-        let Some(entity) = self.sound_entities.get(key).cloned() else {
-            return;
-        };
-        if entity.classname == "ambient_generic" {
-            if !entity.message.is_empty() {
-                let looping = !entity.not_looped;
-                let position = if entity.play_everywhere {
-                    None
-                } else {
-                    Some(entity.origin)
-                };
-                let mut event = SoundEvent::new(entity.message.clone())
-                    .at_opt(position)
-                    .looping(looping)
-                    .volume(entity.volume * ambient_volume_scale(&entity.message))
-                    .reason("world.ambient");
-                if entity.radius > 0.0 {
-                    event = event.max_distance(entity.radius);
-                }
-                if let Some(pitch) = entity.pitch {
-                    event = event.pitch(pitch);
-                }
-                if looping {
-                    // Restarting/re-triggering an ambient_generic loop must
-                    // not leave the previous voice untracked and overlapping.
-                    if let Some(old) = self.ambient_voices.remove(key) {
-                        self.mixer
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .stop(old);
-                    }
-                }
-                let voice = self.play_sound_event(&event);
-                if looping {
-                    if let Some(id) = voice {
-                        self.ambient_voices.insert(key.to_string(), id);
-                    }
-                }
-            }
-        } else if !entity.sentence.is_empty() {
-            self.play_voice(&entity.sentence, Some(entity.origin));
-        } else if !entity.message.is_empty() {
-            let position = Some(entity.origin);
-            self.play_sound_event(
-                &SoundEvent::new(entity.message.clone())
-                    .at_opt(position)
-                    .channel(SoundChannel::Voice)
-                    .reason("world.speaker"),
-            );
+    fn record_npc_voice(&mut self, npc: EntityId, moment: NpcVoiceMoment) {
+        let now = self.map_time;
+        if self.npc_voice_times.len() > 512 {
+            self.npc_voice_times.retain(|_, time| now - *time < 5.0);
         }
+        self.npc_voice_times.insert((npc, moment), now);
+    }
+
+    /// Claim an NPC voice moment: returns false when the same moment was
+    /// already played for this NPC within [`NPC_VOICE_DEDUP_SECS`].
+    fn npc_voice_claim(&mut self, npc: EntityId, moment: NpcVoiceMoment) -> bool {
+        let now = self.map_time;
+        if let Some(time) = self.npc_voice_times.get(&(npc, moment)) {
+            let age = now - *time;
+            if (0.0..NPC_VOICE_DEDUP_SECS).contains(&age) {
+                return false;
+            }
+        }
+        self.record_npc_voice(npc, moment);
+        true
+    }
+
+    fn trigger_sound_entity(&mut self, key: &str) -> Option<VoiceId> {
+        let entity = self.sound_entities.get(key).cloned()?;
+        if entity.classname != "ambient_generic" {
+            return self.trigger_speaker_entity(key);
+        }
+        if entity.message.is_empty() {
+            return None;
+        }
+        let looping = !entity.not_looped;
+        let position = if entity.play_everywhere {
+            None
+        } else {
+            Some(entity.origin)
+        };
+        let mut event = SoundEvent::new(entity.message.clone())
+            .at_opt(position)
+            .looping(looping)
+            .volume(entity.volume * ambient_volume_scale(&entity.message))
+            .reason("world.ambient");
+        if entity.radius > 0.0 {
+            event = event.max_distance(entity.radius);
+        }
+        if let Some(pitch) = entity.pitch {
+            event = event.pitch(pitch);
+        }
+        // Restarting/re-triggering an ambient_generic must not leave the
+        // previous voice untracked and overlapping.
+        if let Some(old) = self.ambient_voices.remove(key) {
+            self.mixer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .stop(old);
+        }
+        let voice = self.play_sound_event(&event);
+        if let Some(id) = voice {
+            self.ambient_voices.insert(key.to_string(), id);
+        }
+        voice
+    }
+
+    fn trigger_speaker_entity(&mut self, key: &str) -> Option<VoiceId> {
+        let entity = self.sound_entities.get(key).cloned()?;
+        if entity.classname == "ambient_generic" {
+            return None;
+        }
+        let candidates = speaker_sound_candidates(&entity);
+        if candidates.is_empty() {
+            return None;
+        }
+        let chosen = candidates
+            .iter()
+            .copied()
+            .find(|name| {
+                gman_alias_wave(name).is_some()
+                    || self
+                        .library
+                        .as_ref()
+                        .is_some_and(|library| library.resolve(name).is_some())
+            })
+            .unwrap_or(candidates[0]);
+        if let Some(old) = self.speaker_voices.remove(key) {
+            self.mixer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .stop(old);
+        }
+        let reason = if entity.classname == "scripted_sentence" {
+            "world.scripted_sentence"
+        } else {
+            "world.speaker"
+        };
+        let mut event = SoundEvent::new(chosen)
+            .at(entity.origin)
+            .channel(SoundChannel::Voice)
+            .volume(entity.volume)
+            .reason(reason);
+        if let Some(pitch) = entity.pitch {
+            event = event.pitch(pitch);
+        }
+        let voice = self.play_sound_event(&event);
+        if let Some(id) = voice {
+            self.speaker_voices.insert(key.to_string(), id);
+        }
+        voice
     }
 
     fn stop_entity_sound(&mut self, key: &str) {
@@ -1036,6 +1169,216 @@ impl AudioSystem {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .stop(id);
+        }
+    }
+
+    fn stop_speaker_entity(&mut self, key: &str) {
+        if let Some(id) = self.speaker_voices.remove(key) {
+            self.mixer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .stop(id);
+        }
+    }
+
+    fn handle_sound_entity_input(&mut self, key: &str, input: &str, param: &str) {
+        let Some(classname) = self
+            .sound_entities
+            .get(key)
+            .map(|entity| entity.classname.clone())
+        else {
+            return;
+        };
+        let input = input.trim().to_ascii_lowercase();
+        if classname == "ambient_generic" {
+            self.handle_ambient_generic_input(key, &input, param);
+        } else {
+            self.handle_speaker_entity_input(key, &input, param);
+        }
+    }
+
+    fn handle_ambient_generic_input(&mut self, key: &str, input: &str, param: &str) {
+        match input {
+            "volume" => {
+                let Some(value) = parse_input_f32(param) else {
+                    return;
+                };
+                let volume = value.clamp(0.0, 1.0);
+                let Some(message) = self.sound_entities.get_mut(key).map(|entity| {
+                    entity.volume = volume;
+                    entity.message.clone()
+                }) else {
+                    return;
+                };
+                let Some(id) = self.ambient_voices.get(key).copied() else {
+                    return;
+                };
+                let target = volume * ambient_volume_scale(&message);
+                let active = {
+                    let mut mixer = self
+                        .mixer
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    mixer.fade_voice(id, target, AMBIENT_VOLUME_RAMP_SECS)
+                };
+                if !active {
+                    self.ambient_voices.remove(key);
+                }
+            }
+            "pitch" => {
+                let Some(value) = parse_input_f32(param) else {
+                    return;
+                };
+                let ratio = (value / 100.0).clamp(0.01, 4.0);
+                if let Some(entity) = self.sound_entities.get_mut(key) {
+                    entity.pitch = Some(ratio);
+                }
+                if let Some(id) = self.ambient_voices.get(key).copied() {
+                    let active = {
+                        let mut mixer = self
+                            .mixer
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        mixer.set_voice_pitch(id, ratio)
+                    };
+                    if !active {
+                        self.ambient_voices.remove(key);
+                    }
+                }
+            }
+            "fadeout" => {
+                let duration = parse_input_f32(param)
+                    .filter(|value| *value > 0.0)
+                    .unwrap_or(AMBIENT_DEFAULT_FADE_SECS)
+                    .clamp(0.01, 30.0);
+                if let Some(id) = self.ambient_voices.remove(key) {
+                    self.mixer
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .fade_voice_and_stop(id, 0.0, duration);
+                }
+            }
+            "fadein" => {
+                let duration = parse_input_f32(param)
+                    .filter(|value| *value > 0.0)
+                    .unwrap_or(AMBIENT_DEFAULT_FADE_SECS)
+                    .clamp(0.01, 30.0);
+                if let Some(id) = self.ambient_voices.get(key).copied() {
+                    let active = {
+                        let mut mixer = self
+                            .mixer
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(target) = mixer.voice_gain(id) {
+                            mixer.fade_voice(id, target, duration)
+                        } else {
+                            false
+                        }
+                    };
+                    if active {
+                        return;
+                    }
+                    self.ambient_voices.remove(key);
+                }
+                if let Some(id) = self.trigger_sound_entity(key) {
+                    let mut mixer = self
+                        .mixer
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let target = mixer.voice_gain(id).unwrap_or(1.0);
+                    mixer.set_voice_gain(id, 0.0001);
+                    mixer.fade_voice(id, target, duration);
+                }
+            }
+            "togglesound" | "toggle" => {
+                let active = self.ambient_voices.get(key).copied().is_some_and(|id| {
+                    self.mixer
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .voice_active(id)
+                });
+                if active {
+                    self.stop_entity_sound(key);
+                } else {
+                    let _ = self.trigger_sound_entity(key);
+                }
+            }
+            "playsound" | "startsound" | "play" | "trigger" | "enable" => {
+                let _ = self.trigger_sound_entity(key);
+            }
+            "stopsound" | "stop" | "kill" => {
+                self.stop_entity_sound(key);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_speaker_entity_input(&mut self, key: &str, input: &str, param: &str) {
+        match input {
+            "togglesound" | "toggle" => {
+                let active = self.speaker_voices.get(key).copied().is_some_and(|id| {
+                    self.mixer
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .voice_active(id)
+                });
+                if active {
+                    self.stop_speaker_entity(key);
+                } else {
+                    let _ = self.trigger_speaker_entity(key);
+                }
+            }
+            "volume" => {
+                let Some(value) = parse_input_f32(param) else {
+                    return;
+                };
+                let volume = value.clamp(0.0, 1.0);
+                if let Some(entity) = self.sound_entities.get_mut(key) {
+                    entity.volume = volume;
+                }
+                if let Some(id) = self.speaker_voices.get(key).copied() {
+                    let active = {
+                        let mut mixer = self
+                            .mixer
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        mixer.fade_voice(id, volume, AMBIENT_VOLUME_RAMP_SECS)
+                    };
+                    if !active {
+                        self.speaker_voices.remove(key);
+                    }
+                }
+            }
+            "pitch" => {
+                let Some(value) = parse_input_f32(param) else {
+                    return;
+                };
+                let ratio = (value / 100.0).clamp(0.01, 4.0);
+                if let Some(entity) = self.sound_entities.get_mut(key) {
+                    entity.pitch = Some(ratio);
+                }
+                if let Some(id) = self.speaker_voices.get(key).copied() {
+                    let active = {
+                        let mut mixer = self
+                            .mixer
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        mixer.set_voice_pitch(id, ratio)
+                    };
+                    if !active {
+                        self.speaker_voices.remove(key);
+                    }
+                }
+            }
+            "turnoff" | "disable" | "stop" | "stopsound" | "cancelsequence" | "cancel" | "kill"
+            | "stopspeakersound" | "stopspakersound" => {
+                self.stop_speaker_entity(key);
+            }
+            "turnon" | "enable" | "start" | "playsound" | "startsound" | "play" | "speak"
+            | "beginsequence" | "trigger" | "startspakersound" | "startspeakersound" => {
+                let _ = self.trigger_speaker_entity(key);
+            }
+            _ => {}
         }
     }
 
@@ -1227,16 +1570,27 @@ impl AudioSystem {
         }
     }
 
+    #[allow(dead_code)] // direct/test hook; update() feeds event-batch dedup hints
     fn handle_gameplay_event(&mut self, event: &GameplayEvent, gameplay: &Gameplay) {
+        self.handle_gameplay_event_inner(event, gameplay, None);
+    }
+
+    fn handle_gameplay_event_inner(
+        &mut self,
+        event: &GameplayEvent,
+        gameplay: &Gameplay,
+        dedicated_moments: Option<&HashSet<(EntityId, NpcVoiceMoment)>>,
+    ) {
         match event {
             GameplayEvent::EntityOutput {
                 caller,
                 output,
                 target,
                 input,
+                param,
                 ..
             } => {
-                self.handle_entity_output(*caller, output, target, input, gameplay);
+                self.handle_entity_output(*caller, output, target, input, param, gameplay);
             }
             GameplayEvent::PlayerHurt { health_after, .. } => {
                 if *health_after <= 0.0 {
@@ -1255,24 +1609,12 @@ impl AudioSystem {
                 let Some(info) = npc_info(gameplay, *npc) else {
                     return;
                 };
-                let name = match (info.class, kind) {
-                    (NpcClass::Zombie | NpcClass::FastZombie | NpcClass::ZombieTorso, _) => {
-                        "Zombie.AttackHit"
-                    }
-                    (NpcClass::Combine | NpcClass::Metropolice, AttackKind::Hitscan) => {
-                        "Weapon_SMG1.NPC_Single"
-                    }
-                    (NpcClass::Combine | NpcClass::Metropolice, _) => "NPC_Combine.WeaponBash",
-                    (NpcClass::Headcrab, _) => "NPC_HeadCrab.Bite",
-                    (NpcClass::Antlion, _) => "NPC_Antlion.MeleeAttackSingle",
-                    (NpcClass::PoisonZombie | NpcClass::Vortigaunt, _) => "NPC_Vortigaunt.Zap",
-                    (NpcClass::TurretFloor, _) => "Weapon_SMG1.NPC_Single",
-                    (NpcClass::Manhack | NpcClass::Rollermine, _) => "NPC_Manhack.Charge",
-                    (NpcClass::Citizen, _) => "NPC_Citizen.Alert",
-                };
+                let name = npc_attack_sound(info.class, *kind);
                 self.play_world_sound(name, Some(info.position), "gameplay.npc_attack", 1.0);
+                self.record_npc_voice(*npc, NpcVoiceMoment::Attack);
             }
             GameplayEvent::NpcDamaged { npc, health, .. } => {
+                self.record_npc_voice(*npc, NpcVoiceMoment::Pain);
                 if *health <= 0.0 {
                     return;
                 }
@@ -1287,8 +1629,12 @@ impl AudioSystem {
                 );
             }
             GameplayEvent::NpcDied {
-                class, position, ..
+                npc,
+                class,
+                position,
+                ..
             } => {
+                self.record_npc_voice(*npc, NpcVoiceMoment::Death);
                 let Some(class) = npc_class_from_label(class) else {
                     return;
                 };
@@ -1302,6 +1648,9 @@ impl AudioSystem {
                 let Some(info) = npc_info(gameplay, *npc) else {
                     return;
                 };
+                if !self.npc_voice_claim(*npc, NpcVoiceMoment::Alert) {
+                    return;
+                }
                 self.play_world_sound(
                     npc_alert_sound(info.class),
                     Some(info.position),
@@ -1310,27 +1659,21 @@ impl AudioSystem {
                 );
             }
             GameplayEvent::Voice { npc, concept, .. } => {
-                if !concept.eq_ignore_ascii_case("attack") {
+                let Some(moment) = npc_voice_moment_from_concept(concept) else {
+                    return;
+                };
+                if dedicated_moments.is_some_and(|hints| hints.contains(&(*npc, moment))) {
                     return;
                 }
                 let Some(info) = npc_info(gameplay, *npc) else {
                     return;
                 };
-                let name = match info.class {
-                    NpcClass::Zombie
-                    | NpcClass::FastZombie
-                    | NpcClass::PoisonZombie
-                    | NpcClass::ZombieTorso => "Zombie.Attack",
-                    NpcClass::Combine | NpcClass::Metropolice | NpcClass::TurretFloor => {
-                        "NPC_MetroPolice.Alert"
-                    }
-                    NpcClass::Headcrab => "NPC_Headcrab.Attack",
-                    NpcClass::Antlion => "NPC_Antlion.MeleeAttack",
-                    NpcClass::Citizen => "NPC_Citizen.Alert",
-                    NpcClass::Vortigaunt => "NPC_Vortigaunt.Alert",
-                    NpcClass::Manhack => "NPC_Manhack.Charge",
-                    NpcClass::Rollermine => "NPC_RollerMine.Hurt",
+                let Some(name) = npc_voice_concept_sound(info.class, moment) else {
+                    return;
                 };
+                if !self.npc_voice_claim(*npc, moment) {
+                    return;
+                }
                 self.play_world_sound(name, Some(info.position), "gameplay.npc_voice", 1.0);
             }
             GameplayEvent::ChangeLevel { .. }
@@ -1348,6 +1691,7 @@ impl AudioSystem {
         output: &str,
         target: &str,
         input: &str,
+        param: &str,
         gameplay: &Gameplay,
     ) {
         let target_lower = target.trim().to_ascii_lowercase();
@@ -1369,21 +1713,10 @@ impl AudioSystem {
             }
         }
 
-        // Sound entity targeted by an input (ambient_generic PlaySound/StopSound/...).
+        // Sound entity targeted by an input: ambient_generic playback/fade/
+        // volume ramps or speaker / scripted_sentence voice routing.
         if self.sound_entities.contains_key(&target_lower) {
-            if input_lower.contains("stop") {
-                self.stop_entity_sound(&target_lower);
-            } else if matches!(
-                input_lower.as_str(),
-                "playsound" | "startsound" | "play" | "togglesound" | "enable" | "trigger"
-            ) && input_lower != "kill"
-            {
-                if input_lower == "togglesound" && self.ambient_voices.contains_key(&target_lower) {
-                    self.stop_entity_sound(&target_lower);
-                } else {
-                    self.trigger_sound_entity(&target_lower);
-                }
-            }
+            self.handle_sound_entity_input(&target_lower, &input_lower, param);
             return;
         }
 
@@ -1551,31 +1884,67 @@ impl AudioSystem {
         if new_id == self.active_soundscape {
             return;
         }
-        for id in self.soundscape_loops.drain(..) {
-            self.mixer
+        let had_active = self.active_soundscape.is_some();
+        if !self.soundscape_loops.is_empty() {
+            let mut mixer = self
+                .mixer
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .stop(id);
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for id in self.soundscape_loops.drain(..) {
+                mixer.fade_voice_and_stop(id, 0.0, SOUNDSCAPE_FADE_SECS);
+            }
         }
         self.active_soundscape = new_id;
-        let Some((_, name, _)) = best else {
+        let (preset, wet_volume, loops, name) = match best {
+            Some((_, name, _)) => {
+                let resolved = self
+                    .library
+                    .as_ref()
+                    .map(|lib| lib.soundscapes().resolve(&name))
+                    .unwrap_or_default();
+                let preset = soundscape_dsp_preset(resolved.dsp);
+                let wet_volume = if resolved.dsp_volume.is_finite() {
+                    resolved.dsp_volume.clamp(0.0, 2.0)
+                } else {
+                    1.0
+                };
+                (preset, wet_volume, resolved.loops, Some(name))
+            }
+            None => (DspPreset::Off, 1.0, Vec::new(), None),
+        };
+        {
+            let mut mixer = self
+                .mixer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            mixer.set_dsp_preset_with_volume(preset, wet_volume, SOUNDSCAPE_DSP_FADE_SECS);
+        }
+        let Some(name) = name else {
+            if had_active {
+                eprintln!("[audio] soundscape: none (dsp off)");
+            }
             return;
         };
-        let loops = self
-            .library
-            .as_ref()
-            .map(|lib| lib.soundscapes().loops_for(&name))
-            .unwrap_or_default();
+        let total_layers = loops.len();
         if loops.is_empty() {
+            eprintln!(
+                "[audio] soundscape: {name} dsp={} dsp_volume={wet_volume:.2} (0/0 loops playing)",
+                preset.label()
+            );
             return;
         }
+        let crossfade_in = had_active;
         let mut started = 0usize;
         for looping in loops {
+            let target_gain = soundscape_layer_gain(&looping);
+            if !target_gain.is_finite() || target_gain <= 0.0 {
+                continue;
+            }
             let resolved = ResolvedSound::from_wave("soundscape", looping.wave.clone());
             let voice = self.play_resolved(
                 resolved,
                 None,
-                looping.volume * 0.35,
+                target_gain,
                 true,
                 Some(SoundChannel::Static),
                 Some(looping.pitch / 100.0),
@@ -1583,13 +1952,21 @@ impl AudioSystem {
                 "ambient.soundscape",
             );
             if let Some(id) = voice {
+                if crossfade_in {
+                    let mut mixer = self
+                        .mixer
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    mixer.set_voice_gain(id, 0.0001);
+                    mixer.fade_voice(id, target_gain, SOUNDSCAPE_FADE_SECS);
+                }
                 self.soundscape_loops.push(id);
                 started += 1;
             }
         }
         eprintln!(
-            "[audio] soundscape: {name} ({started}/{} loops playing)",
-            self.soundscape_loops.len()
+            "[audio] soundscape: {name} dsp={} dsp_volume={wet_volume:.2} ({started}/{total_layers} loops playing)",
+            preset.label()
         );
     }
 
@@ -1649,54 +2026,185 @@ fn npc_class_from_label(label: &str) -> Option<NpcClass> {
     }
 }
 
-fn npc_pain_sound(class: NpcClass) -> &'static str {
-    match class {
-        NpcClass::Zombie
-        | NpcClass::FastZombie
-        | NpcClass::PoisonZombie
-        | NpcClass::ZombieTorso => "Zombie.Pain",
-        NpcClass::Combine | NpcClass::Metropolice | NpcClass::TurretFloor => "NPC_MetroPolice.Pain",
-        NpcClass::Headcrab => "NPC_HeadCrab.Pain",
-        NpcClass::Antlion => "NPC_Antlion.Pain",
-        NpcClass::Citizen => "NPC_Citizen.Pain",
-        NpcClass::Vortigaunt => "NPC_Vortigaunt.Pain",
-        NpcClass::Manhack => "NPC_Manhack.Pain",
-        NpcClass::Rollermine => "NPC_RollerMine.Pain",
+fn npc_voice_moment_from_concept(concept: &str) -> Option<NpcVoiceMoment> {
+    let trimmed = concept.trim();
+    let suffix = trimmed
+        .rsplit_once('.')
+        .map_or(trimmed, |(_, suffix)| suffix)
+        .to_ascii_lowercase();
+    match suffix.as_str() {
+        "alert" => Some(NpcVoiceMoment::Alert),
+        "attack" => Some(NpcVoiceMoment::Attack),
+        "pain" => Some(NpcVoiceMoment::Pain),
+        "death" | "die" => Some(NpcVoiceMoment::Death),
+        "deploy" => Some(NpcVoiceMoment::Deploy),
+        "retract" | "retire" => Some(NpcVoiceMoment::Retract),
+        _ => None,
     }
+}
+
+/// Map `engine-ai` voice concepts (`zombie.alert`, `turret.deploy`, ...) to
+/// shipped HL2 soundscripts. Deploy/retract only exist for mechanical NPCs;
+/// other classes return `None` for those moments instead of reusing alert.
+fn npc_voice_concept_sound(class: NpcClass, moment: NpcVoiceMoment) -> Option<&'static str> {
+    match class {
+        NpcClass::Zombie | NpcClass::ZombieTorso => match moment {
+            NpcVoiceMoment::Alert => Some("Zombie.Alert"),
+            NpcVoiceMoment::Attack => Some("Zombie.Attack"),
+            NpcVoiceMoment::Pain => Some("Zombie.Pain"),
+            NpcVoiceMoment::Death => Some("Zombie.Die"),
+            NpcVoiceMoment::Deploy | NpcVoiceMoment::Retract => None,
+        },
+        NpcClass::FastZombie => match moment {
+            NpcVoiceMoment::Alert => Some("NPC_FastZombie.AlertNear"),
+            NpcVoiceMoment::Attack => Some("NPC_FastZombie.Attack"),
+            NpcVoiceMoment::Pain => Some("NPC_FastZombie.Pain"),
+            NpcVoiceMoment::Death => Some("NPC_FastZombie.Die"),
+            NpcVoiceMoment::Deploy | NpcVoiceMoment::Retract => None,
+        },
+        NpcClass::PoisonZombie => match moment {
+            NpcVoiceMoment::Alert => Some("NPC_PoisonZombie.Alert"),
+            NpcVoiceMoment::Attack => Some("NPC_PoisonZombie.Attack"),
+            NpcVoiceMoment::Pain => Some("NPC_PoisonZombie.Pain"),
+            NpcVoiceMoment::Death => Some("NPC_PoisonZombie.Die"),
+            NpcVoiceMoment::Deploy | NpcVoiceMoment::Retract => None,
+        },
+        NpcClass::Combine | NpcClass::Metropolice => match moment {
+            NpcVoiceMoment::Alert => Some("NPC_MetroPolice.Alert"),
+            NpcVoiceMoment::Attack => Some("NPC_MetroPolice.Warn"),
+            NpcVoiceMoment::Pain => Some("NPC_MetroPolice.Pain"),
+            NpcVoiceMoment::Death => Some("NPC_MetroPolice.Die"),
+            NpcVoiceMoment::Deploy | NpcVoiceMoment::Retract => None,
+        },
+        NpcClass::Headcrab => match moment {
+            NpcVoiceMoment::Alert => Some("NPC_HeadCrab.Alert"),
+            NpcVoiceMoment::Attack => Some("NPC_Headcrab.Attack"),
+            NpcVoiceMoment::Pain => Some("NPC_HeadCrab.Pain"),
+            NpcVoiceMoment::Death => Some("NPC_HeadCrab.Die"),
+            NpcVoiceMoment::Deploy | NpcVoiceMoment::Retract => None,
+        },
+        NpcClass::Antlion => match moment {
+            NpcVoiceMoment::Alert => Some("NPC_Antlion.Idle"),
+            NpcVoiceMoment::Attack => Some("NPC_Antlion.MeleeAttack"),
+            NpcVoiceMoment::Pain | NpcVoiceMoment::Death => Some("NPC_Antlion.Pain"),
+            NpcVoiceMoment::Deploy | NpcVoiceMoment::Retract => None,
+        },
+        NpcClass::Citizen => match moment {
+            NpcVoiceMoment::Alert => Some("npc_citizen.startle01"),
+            NpcVoiceMoment::Attack => Some("npc_citizen.help01"),
+            NpcVoiceMoment::Pain => Some("npc_citizen.pain01"),
+            NpcVoiceMoment::Death => Some("npc_citizen.die"),
+            NpcVoiceMoment::Deploy | NpcVoiceMoment::Retract => None,
+        },
+        NpcClass::Vortigaunt => match moment {
+            NpcVoiceMoment::Alert => Some("npc_vortigaunt.vortigese02"),
+            NpcVoiceMoment::Attack => Some("npc_vortigaunt.vortigese05"),
+            NpcVoiceMoment::Pain => Some("npc_vortigaunt.vortigese03"),
+            NpcVoiceMoment::Death => Some("npc_vortigaunt.vortigese07"),
+            NpcVoiceMoment::Deploy | NpcVoiceMoment::Retract => None,
+        },
+        NpcClass::TurretFloor => match moment {
+            NpcVoiceMoment::Alert => Some("NPC_FloorTurret.Alert"),
+            NpcVoiceMoment::Attack | NpcVoiceMoment::Pain => Some("NPC_FloorTurret.Ping"),
+            NpcVoiceMoment::Death => Some("NPC_FloorTurret.Die"),
+            NpcVoiceMoment::Deploy => Some("NPC_FloorTurret.Deploy"),
+            NpcVoiceMoment::Retract => Some("NPC_FloorTurret.Retract"),
+        },
+        NpcClass::Manhack => match moment {
+            NpcVoiceMoment::Alert => Some("NPC_Manhack.ChargeAnnounce"),
+            NpcVoiceMoment::Attack => Some("NPC_Manhack.Slice"),
+            NpcVoiceMoment::Pain => Some("NPC_Manhack.Stunned"),
+            NpcVoiceMoment::Death => Some("NPC_Manhack.Die"),
+            NpcVoiceMoment::Deploy => Some("NPC_Manhack.Unpack"),
+            NpcVoiceMoment::Retract => Some("NPC_Manhack.ChargeEnd"),
+        },
+        NpcClass::Rollermine => match moment {
+            NpcVoiceMoment::Alert | NpcVoiceMoment::Attack => Some("NPC_RollerMine.Taunt"),
+            NpcVoiceMoment::Pain => Some("NPC_RollerMine.Hurt"),
+            NpcVoiceMoment::Death => Some("NPC_RollerMine.ExplodeChirp"),
+            NpcVoiceMoment::Deploy => Some("NPC_RollerMine.OpenSpikes"),
+            NpcVoiceMoment::Retract => Some("NPC_RollerMine.CloseSpikes"),
+        },
+    }
+}
+
+fn npc_attack_sound(class: NpcClass, kind: AttackKind) -> &'static str {
+    match class {
+        NpcClass::Zombie | NpcClass::ZombieTorso => "Zombie.AttackHit",
+        NpcClass::FastZombie => "NPC_FastZombie.AttackHit",
+        NpcClass::PoisonZombie => "NPC_PoisonZombie.Throw",
+        NpcClass::Combine | NpcClass::Metropolice => match kind {
+            AttackKind::Hitscan => "Weapon_SMG1.NPC_Single",
+            AttackKind::Melee | AttackKind::Energy => "NPC_Combine.WeaponBash",
+        },
+        NpcClass::Headcrab => "NPC_HeadCrab.Bite",
+        NpcClass::Antlion => "NPC_Antlion.MeleeAttackSingle",
+        NpcClass::Vortigaunt => match kind {
+            AttackKind::Energy => "NPC_Vortigaunt.ClawBeam",
+            AttackKind::Melee | AttackKind::Hitscan => "NPC_Vortigaunt.Claw",
+        },
+        NpcClass::TurretFloor => "NPC_FloorTurret.Shoot",
+        NpcClass::Manhack => "NPC_Manhack.Slice",
+        NpcClass::Rollermine => "NPC_RollerMine.Shock",
+        NpcClass::Citizen => "npc_citizen.startle01",
+    }
+}
+
+fn npc_pain_sound(class: NpcClass) -> &'static str {
+    npc_voice_concept_sound(class, NpcVoiceMoment::Pain).unwrap_or("Zombie.Pain")
 }
 
 fn npc_die_sound(class: NpcClass) -> &'static str {
-    match class {
-        NpcClass::Zombie
-        | NpcClass::FastZombie
-        | NpcClass::PoisonZombie
-        | NpcClass::ZombieTorso => "Zombie.Die",
-        NpcClass::Combine | NpcClass::Metropolice | NpcClass::TurretFloor => "NPC_MetroPolice.Die",
-        NpcClass::Headcrab => "NPC_HeadCrab.Die",
-        NpcClass::Antlion => "NPC_Antlion.Pain",
-        NpcClass::Citizen => "NPC_Citizen.Die",
-        NpcClass::Vortigaunt => "NPC_Vortigaunt.Die",
-        NpcClass::Manhack => "NPC_Manhack.Die",
-        NpcClass::Rollermine => "NPC_RollerMine.Die",
-    }
+    npc_voice_concept_sound(class, NpcVoiceMoment::Death).unwrap_or("Zombie.Die")
 }
 
 fn npc_alert_sound(class: NpcClass) -> &'static str {
-    match class {
-        NpcClass::Zombie
-        | NpcClass::FastZombie
-        | NpcClass::PoisonZombie
-        | NpcClass::ZombieTorso => "Zombie.Alert",
-        NpcClass::Combine | NpcClass::Metropolice | NpcClass::TurretFloor => {
-            "NPC_MetroPolice.Alert"
+    npc_voice_concept_sound(class, NpcVoiceMoment::Alert).unwrap_or("Zombie.Alert")
+}
+
+fn parse_input_f32(param: &str) -> Option<f32> {
+    param
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|value| value.is_finite())
+}
+
+fn speaker_sound_candidates(entity: &SoundEntity) -> Vec<&str> {
+    let mut out = Vec::new();
+    for value in [
+        entity.sentence.as_str(),
+        entity.message.as_str(),
+        entity.concept.as_str(),
+    ] {
+        let value = value.trim();
+        if !value.is_empty() && !out.contains(&value) {
+            out.push(value);
         }
-        NpcClass::Headcrab => "NPC_HeadCrab.Alert",
-        NpcClass::Antlion => "NPC_Antlion.Idle",
-        NpcClass::Citizen => "NPC_Citizen.Alert",
-        NpcClass::Vortigaunt => "NPC_Vortigaunt.Alert",
-        NpcClass::Manhack => "NPC_Manhack.Charge",
-        NpcClass::Rollermine => "NPC_RollerMine.Hurt",
     }
+    out
+}
+
+/// Map a soundscape `dsp` room id to an internal reverb preset approximation.
+/// `None`/non-positive = off; out-of-range positive ids fall back to Generic.
+fn soundscape_dsp_preset(dsp: Option<i32>) -> DspPreset {
+    match dsp {
+        Some(id) if id <= 0 => DspPreset::Off,
+        Some(id) => DspPreset::from_source_id(id).unwrap_or(DspPreset::Generic),
+        None => DspPreset::Off,
+    }
+}
+
+/// Effective linear gain of a 2D soundscape bed layer. Source `attenuation`
+/// is normalized around `ATTN_NORM = 0.8` and capped so near/normal loops do
+/// not get louder than authored; `ATTN_IDLE = 2.0` plays at 0.4x.
+fn soundscape_layer_gain(looping: &SoundscapeLoop) -> f32 {
+    let attenuation_gain = if looping.attenuation > 0.0 {
+        (0.8 / looping.attenuation).clamp(0.35, 1.0)
+    } else {
+        1.0
+    };
+    looping.volume.max(0.0) * attenuation_gain * SOUNDSCAPE_BED_GAIN
 }
 
 /// Per-wave loudness correction for ambient beams (helicopter/chopper rotor
@@ -2715,5 +3223,706 @@ mod tests {
         let mut combat = AppCombat::new(WeaponCatalog::builtin(), true, true);
         let mut targets = NoTargets;
         combat.update(1.0 / 120.0, Vec3::ZERO, Vec3::X, &NoWorld, &mut targets);
+    }
+
+    fn test_sound_entity(classname: &str, message: &str) -> SoundEntity {
+        SoundEntity {
+            id: EntityId(4242),
+            name: "test_entity".to_string(),
+            classname: classname.to_string(),
+            message: message.to_string(),
+            sentence: String::new(),
+            concept: String::new(),
+            origin: Vec3::new(10.0, 20.0, 30.0),
+            radius: 1250.0,
+            play_everywhere: true,
+            not_looped: false,
+            starts_active: false,
+            volume: 1.0,
+            pitch: None,
+        }
+    }
+
+    #[test]
+    fn voice_concepts_map_all_classes_moments_and_attack_sounds() {
+        for class in NpcClass::ALL {
+            for moment in [
+                NpcVoiceMoment::Alert,
+                NpcVoiceMoment::Attack,
+                NpcVoiceMoment::Pain,
+                NpcVoiceMoment::Death,
+            ] {
+                let name = npc_voice_concept_sound(class, moment)
+                    .unwrap_or_else(|| panic!("{class:?} {moment:?} has a voice sound"));
+                assert!(!name.is_empty(), "{class:?} {moment:?}");
+            }
+            for kind in [AttackKind::Melee, AttackKind::Hitscan, AttackKind::Energy] {
+                assert!(!npc_attack_sound(class, kind).is_empty());
+            }
+        }
+        assert_eq!(
+            npc_voice_concept_sound(NpcClass::TurretFloor, NpcVoiceMoment::Deploy),
+            Some("NPC_FloorTurret.Deploy")
+        );
+        assert_eq!(
+            npc_voice_concept_sound(NpcClass::TurretFloor, NpcVoiceMoment::Retract),
+            Some("NPC_FloorTurret.Retract")
+        );
+        assert_eq!(
+            npc_voice_concept_sound(NpcClass::Zombie, NpcVoiceMoment::Deploy),
+            None,
+            "non-mechanical classes should not reuse alert for deploy"
+        );
+        assert_eq!(
+            npc_voice_concept_sound(NpcClass::Citizen, NpcVoiceMoment::Pain),
+            Some("npc_citizen.pain01")
+        );
+        assert_eq!(
+            npc_voice_concept_sound(NpcClass::Vortigaunt, NpcVoiceMoment::Death),
+            Some("npc_vortigaunt.vortigese07")
+        );
+        assert_eq!(
+            npc_voice_concept_sound(NpcClass::FastZombie, NpcVoiceMoment::Pain),
+            Some("NPC_FastZombie.Pain")
+        );
+        assert_eq!(
+            npc_attack_sound(NpcClass::Vortigaunt, AttackKind::Energy),
+            "NPC_Vortigaunt.ClawBeam"
+        );
+        assert_eq!(
+            npc_attack_sound(NpcClass::TurretFloor, AttackKind::Hitscan),
+            "NPC_FloorTurret.Shoot"
+        );
+        assert_eq!(
+            npc_attack_sound(NpcClass::PoisonZombie, AttackKind::Energy),
+            "NPC_PoisonZombie.Throw"
+        );
+        assert_eq!(
+            npc_attack_sound(NpcClass::Manhack, AttackKind::Melee),
+            "NPC_Manhack.Slice"
+        );
+        assert_eq!(npc_pain_sound(NpcClass::Zombie), "Zombie.Pain");
+        assert_eq!(npc_die_sound(NpcClass::Combine), "NPC_MetroPolice.Die");
+        assert_eq!(npc_alert_sound(NpcClass::Zombie), "Zombie.Alert");
+
+        assert_eq!(
+            npc_voice_moment_from_concept("metropolice.alert"),
+            Some(NpcVoiceMoment::Alert)
+        );
+        assert_eq!(
+            npc_voice_moment_from_concept("combine.attack"),
+            Some(NpcVoiceMoment::Attack)
+        );
+        assert_eq!(
+            npc_voice_moment_from_concept("zombie.pain"),
+            Some(NpcVoiceMoment::Pain)
+        );
+        assert_eq!(
+            npc_voice_moment_from_concept("zombie.death"),
+            Some(NpcVoiceMoment::Death)
+        );
+        assert_eq!(
+            npc_voice_moment_from_concept("turret.deploy"),
+            Some(NpcVoiceMoment::Deploy)
+        );
+        assert_eq!(
+            npc_voice_moment_from_concept("turret.retract"),
+            Some(NpcVoiceMoment::Retract)
+        );
+        assert_eq!(npc_voice_moment_from_concept("turret.wave"), None);
+    }
+
+    #[test]
+    fn npc_voice_moment_claims_dedup_within_window_and_reset_after() {
+        let mut audio = AudioSystem::new(None, AudioOptions::offline());
+        let npc = EntityId(77);
+        assert!(audio.npc_voice_claim(npc, NpcVoiceMoment::Pain));
+        assert!(!audio.npc_voice_claim(npc, NpcVoiceMoment::Pain));
+        assert!(audio.npc_voice_claim(npc, NpcVoiceMoment::Attack));
+        assert!(audio.npc_voice_claim(EntityId(78), NpcVoiceMoment::Pain));
+        audio.map_time = NPC_VOICE_DEDUP_SECS + 0.01;
+        assert!(audio.npc_voice_claim(npc, NpcVoiceMoment::Pain));
+    }
+
+    #[test]
+    fn soundscape_dsp_ids_and_layer_gains_are_documented_approximations() {
+        assert_eq!(soundscape_dsp_preset(None), DspPreset::Off);
+        assert_eq!(soundscape_dsp_preset(Some(0)), DspPreset::Off);
+        assert_eq!(soundscape_dsp_preset(Some(-3)), DspPreset::Off);
+        assert_eq!(soundscape_dsp_preset(Some(1)), DspPreset::Generic);
+        assert_eq!(soundscape_dsp_preset(Some(19)), DspPreset::ConcreteLarge);
+        assert_eq!(soundscape_dsp_preset(Some(25)), DspPreset::CavernLarge);
+        assert_eq!(soundscape_dsp_preset(Some(999)), DspPreset::Generic);
+
+        let base = SoundscapeLoop {
+            wave: "sound/test.wav".to_string(),
+            volume: 0.8,
+            pitch: 100.0,
+            attenuation: 0.0,
+            position: 0,
+        };
+        let expected = 0.8 * SOUNDSCAPE_BED_GAIN;
+        assert!((soundscape_layer_gain(&base) - expected).abs() < 1e-6);
+        let normal = SoundscapeLoop {
+            attenuation: 0.8,
+            ..base.clone()
+        };
+        assert!((soundscape_layer_gain(&normal) - expected).abs() < 1e-6);
+        let idle = SoundscapeLoop {
+            attenuation: 2.0,
+            ..base.clone()
+        };
+        assert!((soundscape_layer_gain(&idle) - expected * 0.4).abs() < 1e-6);
+        let silent = SoundscapeLoop {
+            volume: 0.0,
+            ..base.clone()
+        };
+        assert_eq!(soundscape_layer_gain(&silent), 0.0);
+    }
+
+    #[test]
+    fn speaker_candidates_and_missing_content_schedule_expected_reasons() {
+        let mut entity = test_sound_entity("scripted_sentence", "");
+        entity.sentence = "GMan_Exit01".to_string();
+        entity.message = "HealthKit.Touch".to_string();
+        entity.concept = "BGetOutNag".to_string();
+        assert_eq!(
+            speaker_sound_candidates(&entity),
+            vec!["GMan_Exit01", "HealthKit.Touch", "BGetOutNag"]
+        );
+        entity.sentence.clear();
+        entity.message.clear();
+        assert_eq!(speaker_sound_candidates(&entity), vec!["BGetOutNag"]);
+        assert!(speaker_sound_candidates(&test_sound_entity("env_speaker", "")).is_empty());
+
+        // Missing content still logs the chosen speaker/scripted_sentence
+        // candidate with the dedicated reason (offline null backend).
+        let mut audio = AudioSystem::new(None, AudioOptions::offline());
+        let mut speaker = test_sound_entity("env_speaker", "");
+        speaker.concept = "BGetOutNag".to_string();
+        audio.sound_entities.insert("spk".to_string(), speaker);
+        audio.clear_schedule_log();
+        audio.handle_sound_entity_input("spk", "TurnOn", "");
+        let entry = audio.schedule_log().last().expect("speaker schedule");
+        assert_eq!(entry.reason, "world.speaker");
+        assert_eq!(entry.requested, "BGetOutNag");
+        assert!(!entry.played);
+
+        let mut sentence = test_sound_entity("scripted_sentence", "");
+        sentence.sentence = "GMan_Exit01".to_string();
+        audio.sound_entities.insert("sen".to_string(), sentence);
+        audio.clear_schedule_log();
+        audio.handle_sound_entity_input("sen", "BeginSequence", "");
+        let entry = audio.schedule_log().last().expect("sentence schedule");
+        assert_eq!(entry.reason, "world.scripted_sentence");
+        assert_eq!(entry.requested, "GMan_Exit01");
+        assert_eq!(entry.wave, None);
+
+        // Ambient volume/pitch inputs update stored state even offline.
+        let ambient = test_sound_entity("ambient_generic", "ambient/atmosphere/indoor2.wav");
+        audio.sound_entities.insert("amb".to_string(), ambient);
+        audio.handle_sound_entity_input("amb", "Volume", "0.25");
+        assert!((audio.sound_entities["amb"].volume - 0.25).abs() < 1e-6);
+        audio.handle_sound_entity_input("amb", "Pitch", "125");
+        assert!((audio.sound_entities["amb"].pitch.unwrap() - 1.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn content_gated_soundscape_dsp_volume_loops_and_crossfade() {
+        let Some(root) = content_root() else {
+            return;
+        };
+        let map_path = root.join("hl2").join("maps").join("d1_canals_01.bsp");
+        let bytes = std::fs::read(&map_path).expect("read d1_canals_01.bsp");
+        let gameplay = Gameplay::new(&bytes, None, "d1_canals_01").expect("gameplay");
+        let mut audio = AudioSystem::new(Some(&root), AudioOptions::offline());
+        let listener = Listener::from_eye(Vec3::ZERO, Vec3::X);
+
+        // Shipped soundscapes exercise parsed dsp ids and dsp_volume.
+        audio.soundscape_entities = vec![SoundscapeEntity {
+            id: EntityId(1),
+            name: "automatic_dialog".to_string(),
+            origin: Vec3::ZERO,
+            radius: 512.0,
+        }];
+        audio.update_soundscape(listener, &gameplay);
+        assert_eq!(audio.active_soundscape, Some(EntityId(1)));
+        {
+            let mixer = audio.mixer.lock().unwrap();
+            assert_eq!(mixer.dsp_preset(), DspPreset::Generic);
+            assert!((mixer.dsp_wet_scale() - 0.5).abs() < 1e-6);
+        }
+
+        audio.soundscape_entities = vec![SoundscapeEntity {
+            id: EntityId(2),
+            name: "automatic".to_string(),
+            origin: Vec3::ZERO,
+            radius: 512.0,
+        }];
+        audio.update_soundscape(listener, &gameplay);
+        assert_eq!(audio.active_soundscape, Some(EntityId(2)));
+        {
+            let mixer = audio.mixer.lock().unwrap();
+            assert_eq!(mixer.dsp_preset(), DspPreset::Generic);
+            assert!((mixer.dsp_wet_scale() - 1.0).abs() < 1e-6);
+        }
+
+        // GenericIndoor has a real looping bed; switch to GenericOutdoor
+        // (dsp 19 ConcreteLarge) and verify old layers fade while new ones
+        // ramp in from silence with the target DSP applied smoothly.
+        audio.soundscape_entities = vec![SoundscapeEntity {
+            id: EntityId(3),
+            name: "GenericIndoor".to_string(),
+            origin: Vec3::ZERO,
+            radius: 512.0,
+        }];
+        audio.clear_schedule_log();
+        audio.update_soundscape(listener, &gameplay);
+        assert_eq!(audio.active_soundscape, Some(EntityId(3)));
+        assert_eq!(audio.mixer.lock().unwrap().dsp_preset(), DspPreset::Generic);
+        assert!(
+            !audio.soundscape_loops.is_empty(),
+            "GenericIndoor must start its looping bed"
+        );
+        assert!(
+            audio
+                .schedule_log()
+                .iter()
+                .any(|entry| entry.reason == "ambient.soundscape" && entry.played),
+            "soundscape loop decoded: {:?}",
+            audio.schedule_log()
+        );
+        let old_layers = audio.soundscape_loops.clone();
+        assert!(
+            old_layers
+                .iter()
+                .all(|id| audio.mixer.lock().unwrap().voice_active(*id))
+        );
+
+        let outdoor_eye = Vec3::new(2000.0, 0.0, 0.0);
+        audio.soundscape_entities = vec![SoundscapeEntity {
+            id: EntityId(4),
+            name: "GenericOutdoor".to_string(),
+            origin: outdoor_eye,
+            radius: 512.0,
+        }];
+        audio.clear_schedule_log();
+        let outdoor_listener = Listener::from_eye(outdoor_eye, Vec3::X);
+        audio.update_soundscape(outdoor_listener, &gameplay);
+        assert_eq!(audio.active_soundscape, Some(EntityId(4)));
+        assert_eq!(
+            audio.mixer.lock().unwrap().dsp_preset(),
+            DspPreset::ConcreteLarge
+        );
+        assert!(
+            !audio.soundscape_loops.is_empty(),
+            "GenericOutdoor must start its looping layers"
+        );
+        assert!(
+            audio
+                .schedule_log()
+                .iter()
+                .any(|entry| entry.reason == "ambient.soundscape" && entry.played)
+        );
+        {
+            let mixer = audio.mixer.lock().unwrap();
+            assert!(
+                old_layers.iter().any(|id| mixer.voice_active(*id)),
+                "crossfade must fade old layers out instead of hard-stopping"
+            );
+            for id in &audio.soundscape_loops {
+                let gain = mixer.voice_gain(*id).expect("new loop active");
+                assert!(
+                    (0.0..0.01).contains(&gain),
+                    "new soundscape layer should start near silence and fade in, gain {gain}"
+                );
+            }
+        }
+
+        // Leaving all soundscape radii fades layers out and targets DSP Off.
+        let far = Listener::from_eye(Vec3::new(50_000.0, 0.0, 0.0), Vec3::X);
+        audio.clear_schedule_log();
+        audio.update_soundscape(far, &gameplay);
+        assert_eq!(audio.active_soundscape, None);
+        assert_eq!(audio.mixer.lock().unwrap().dsp_preset(), DspPreset::Off);
+        assert!(
+            old_layers
+                .iter()
+                .all(|id| audio.mixer.lock().unwrap().voice_active(*id))
+        );
+    }
+
+    #[test]
+    fn content_gated_npc_voice_speaker_and_scripted_sentence_route_once() {
+        let Some(root) = content_root() else {
+            return;
+        };
+        let map_path = root.join("hl2").join("maps").join("d1_canals_01.bsp");
+        let bytes = std::fs::read(&map_path).expect("read d1_canals_01.bsp");
+        let mut gameplay = Gameplay::new(&bytes, None, "d1_canals_01").expect("gameplay");
+        let turret_id = EntityId(9001);
+        let zombie_id = EntityId(9002);
+        gameplay.npc_world_mut().spawn_npc(
+            turret_id,
+            NpcClass::TurretFloor,
+            Vec3::new(100.0, 0.0, 0.0),
+            0.0,
+            None,
+            "voice_test_turret",
+        );
+        gameplay.npc_world_mut().spawn_npc(
+            zombie_id,
+            NpcClass::Zombie,
+            Vec3::new(200.0, 0.0, 0.0),
+            0.0,
+            None,
+            "voice_test_zombie",
+        );
+        let mut audio = AudioSystem::new(Some(&root), AudioOptions::offline());
+
+        // env_speaker TurnOn concept -> shipped G-Man alias, one voice hook.
+        let mut speaker = test_sound_entity("env_speaker", "");
+        speaker.concept = "GMan_02".to_string();
+        audio
+            .sound_entities
+            .insert("speaker_test".to_string(), speaker);
+        audio.clear_schedule_log();
+        audio.handle_sound_entity_input("speaker_test", "TurnOn", "");
+        let entry = audio.schedule_log().last().expect("speaker scheduled");
+        assert_eq!(entry.reason, "world.speaker");
+        assert_eq!(entry.requested, "GMan_02");
+        assert!(entry.played, "speaker decoded: {entry:?}");
+        assert_eq!(
+            entry.wave.as_deref(),
+            Some("sound/vo/gman_misc/gman_02.wav")
+        );
+
+        // scripted_sentence BeginSequence -> sentence hook.
+        let mut sentence = test_sound_entity("scripted_sentence", "");
+        sentence.sentence = "GMan_Exit01".to_string();
+        audio
+            .sound_entities
+            .insert("sentence_test".to_string(), sentence);
+        audio.clear_schedule_log();
+        audio.handle_sound_entity_input("sentence_test", "BeginSequence", "");
+        let entry = audio.schedule_log().last().expect("sentence scheduled");
+        assert_eq!(entry.reason, "world.scripted_sentence");
+        assert_eq!(entry.requested, "GMan_Exit01");
+        assert!(entry.played, "sentence decoded: {entry:?}");
+
+        // Turret deploy/retract voice concepts are newly routed.
+        audio.clear_schedule_log();
+        audio.handle_gameplay_event(
+            &GameplayEvent::Voice {
+                npc: turret_id,
+                name: "voice_test_turret".to_string(),
+                concept: "turret.deploy".to_string(),
+            },
+            &gameplay,
+        );
+        let entry = audio
+            .schedule_log()
+            .iter()
+            .find(|entry| entry.reason == "gameplay.npc_voice")
+            .expect("deploy voice scheduled");
+        assert_eq!(entry.requested, "NPC_FloorTurret.Deploy");
+        assert!(entry.played, "deploy decoded: {entry:?}");
+
+        audio.clear_schedule_log();
+        audio.handle_gameplay_event(
+            &GameplayEvent::Voice {
+                npc: turret_id,
+                name: "voice_test_turret".to_string(),
+                concept: "turret.retract".to_string(),
+            },
+            &gameplay,
+        );
+        let entry = audio
+            .schedule_log()
+            .iter()
+            .find(|entry| entry.reason == "gameplay.npc_voice")
+            .expect("retract voice scheduled");
+        assert_eq!(entry.requested, "NPC_FloorTurret.Retract");
+        assert!(entry.played, "retract decoded: {entry:?}");
+
+        // Dedicated pain event followed by its Voice concept plays once.
+        audio.clear_schedule_log();
+        audio.handle_gameplay_event(
+            &GameplayEvent::NpcDamaged {
+                npc: zombie_id,
+                name: "voice_test_zombie".to_string(),
+                amount: 5.0,
+                health: 50.0,
+            },
+            &gameplay,
+        );
+        audio.handle_gameplay_event(
+            &GameplayEvent::Voice {
+                npc: zombie_id,
+                name: "voice_test_zombie".to_string(),
+                concept: "zombie.pain".to_string(),
+            },
+            &gameplay,
+        );
+        assert_eq!(
+            audio
+                .schedule_log()
+                .iter()
+                .filter(|entry| entry.reason == "gameplay.npc_pain")
+                .count(),
+            1,
+            "pain should play once: {:?}",
+            audio.schedule_log()
+        );
+        assert!(
+            audio
+                .schedule_log()
+                .iter()
+                .all(|entry| entry.reason != "gameplay.npc_voice"),
+            "voice pain must not duplicate the pain event: {:?}",
+            audio.schedule_log()
+        );
+
+        // Dedicated attack event followed by Voice attack plays once too.
+        audio.clear_schedule_log();
+        audio.handle_gameplay_event(
+            &GameplayEvent::NpcAttack {
+                npc: zombie_id,
+                name: "voice_test_zombie".to_string(),
+                kind: AttackKind::Melee,
+                damage: 5.0,
+                health_after: 80.0,
+            },
+            &gameplay,
+        );
+        audio.handle_gameplay_event(
+            &GameplayEvent::Voice {
+                npc: zombie_id,
+                name: "voice_test_zombie".to_string(),
+                concept: "zombie.attack".to_string(),
+            },
+            &gameplay,
+        );
+        assert_eq!(
+            audio
+                .schedule_log()
+                .iter()
+                .filter(|entry| entry.reason == "gameplay.npc_attack")
+                .count(),
+            1,
+            "attack should play once: {:?}",
+            audio.schedule_log()
+        );
+        assert!(
+            audio
+                .schedule_log()
+                .iter()
+                .all(|entry| entry.reason != "gameplay.npc_voice"),
+            "voice attack must not duplicate attack: {:?}",
+            audio.schedule_log()
+        );
+
+        // After the dedup window, standalone voice concepts route normally.
+        audio.map_time += NPC_VOICE_DEDUP_SECS + 0.1;
+        audio.clear_schedule_log();
+        audio.handle_gameplay_event(
+            &GameplayEvent::Voice {
+                npc: zombie_id,
+                name: "voice_test_zombie".to_string(),
+                concept: "zombie.pain".to_string(),
+            },
+            &gameplay,
+        );
+        let entry = audio
+            .schedule_log()
+            .iter()
+            .find(|entry| entry.reason == "gameplay.npc_voice")
+            .expect("standalone pain voice scheduled");
+        assert_eq!(entry.requested, "Zombie.Pain");
+        assert!(entry.played, "pain voice decoded: {entry:?}");
+
+        audio.map_time += NPC_VOICE_DEDUP_SECS + 0.1;
+        audio.clear_schedule_log();
+        audio.handle_gameplay_event(
+            &GameplayEvent::Voice {
+                npc: zombie_id,
+                name: "voice_test_zombie".to_string(),
+                concept: "zombie.alert".to_string(),
+            },
+            &gameplay,
+        );
+        let entry = audio
+            .schedule_log()
+            .iter()
+            .find(|entry| entry.reason == "gameplay.npc_voice")
+            .expect("standalone alert voice scheduled");
+        assert_eq!(entry.requested, "Zombie.Alert");
+        assert!(entry.played, "alert voice decoded: {entry:?}");
+    }
+
+    #[test]
+    fn content_gated_ambient_volume_ramp_and_fadeout_use_mixer_fades() {
+        let Some(root) = content_root() else {
+            return;
+        };
+        let mut audio = AudioSystem::new(Some(&root), AudioOptions::offline());
+        let mut ambient = test_sound_entity("ambient_generic", "ambient/atmosphere/indoor2.wav");
+        ambient.volume = 0.8;
+        audio.sound_entities.insert("amb_test".to_string(), ambient);
+        audio.clear_schedule_log();
+        audio.handle_sound_entity_input("amb_test", "PlaySound", "");
+        let entry = audio.schedule_log().last().expect("ambient loop scheduled");
+        assert!(entry.played, "ambient loop decoded: {entry:?}");
+        let voice = *audio
+            .ambient_voices
+            .get("amb_test")
+            .expect("looping ambient tracked");
+        {
+            let mixer = audio.mixer.lock().unwrap();
+            assert!((mixer.voice_gain(voice).unwrap() - 0.8).abs() < 1e-6);
+        }
+
+        // Volume input stores the new volume and ramps the live voice.
+        audio.handle_sound_entity_input("amb_test", "Volume", "0.25");
+        assert!((audio.sound_entities["amb_test"].volume - 0.25).abs() < 1e-6);
+        {
+            let mut mixer = audio.mixer.lock().unwrap();
+            let frames = (AMBIENT_VOLUME_RAMP_SECS * 48_000.0).ceil() as usize + 16;
+            let mut out = vec![0.0f32; frames * 2];
+            mixer.mix(&mut out, 2);
+            assert!(
+                (mixer.voice_gain(voice).unwrap() - 0.25).abs() < 1e-5,
+                "volume ramp target reached, gain {:?}",
+                mixer.voice_gain(voice)
+            );
+        }
+
+        // FadeOut fades to silence then removes the voice from the mixer.
+        audio.handle_sound_entity_input("amb_test", "FadeOut", "0.1");
+        assert!(!audio.ambient_voices.contains_key("amb_test"));
+        {
+            let mut mixer = audio.mixer.lock().unwrap();
+            assert!(
+                mixer.voice_active(voice),
+                "fadeout should still be audible immediately after input"
+            );
+            let frames = (0.1_f32 * 48_000.0).ceil() as usize + 32;
+            let mut out = vec![0.0f32; frames * 2];
+            mixer.mix(&mut out, 2);
+            assert!(
+                !mixer.voice_active(voice),
+                "fadeout voice should be removed after its fade"
+            );
+            assert!(mixer.voice_gain(voice).is_none());
+        }
+    }
+
+    #[test]
+    fn content_gated_soundscript_rndwave_and_pitch_range_are_selected() {
+        let Some(root) = content_root() else {
+            return;
+        };
+        let mut audio = AudioSystem::new(Some(&root), AudioOptions::offline());
+        let resolved = audio
+            .library
+            .as_ref()
+            .unwrap()
+            .resolve("Zombie.Pain")
+            .expect("Zombie.Pain soundscript");
+        assert!(
+            resolved.waves.len() >= 2,
+            "Zombie.Pain should be a rndwave script: {:?}",
+            resolved.waves
+        );
+        let (pitch_lo, pitch_hi) = resolved.pitch_ratio;
+        assert!(pitch_lo < pitch_hi, "Zombie.Pain has a pitch range");
+        let mut pitches = Vec::new();
+        let mut waves = HashSet::new();
+        for _ in 0..4 {
+            audio.clear_schedule_log();
+            assert!(audio.play_voice("Zombie.Pain", Some(Vec3::new(10.0, 0.0, 0.0))));
+            let entry = &audio.schedule_log()[0];
+            assert_eq!(entry.reason, "voice");
+            assert_eq!(entry.requested, "Zombie.Pain");
+            assert!(entry.played, "selected rndwave decoded: {entry:?}");
+            let wave = entry.wave.clone().expect("selected wave");
+            assert!(
+                resolved.waves.contains(&wave),
+                "selected {wave} from {:?}",
+                resolved.waves
+            );
+            assert!(
+                entry.pitch >= pitch_lo - 1e-5 && entry.pitch <= pitch_hi + 1e-5,
+                "pitch {} outside {pitch_lo}..{pitch_hi}",
+                entry.pitch
+            );
+            assert!((entry.volume - resolved.volume.0).abs() < 1e-4);
+            waves.insert(wave);
+            pitches.push(entry.pitch);
+        }
+        assert!(
+            pitches.iter().any(|pitch| *pitch != pitches[0]),
+            "pitch selection should vary across calls: {pitches:?}"
+        );
+        assert!(waves.len() >= 2, "rndwave selection should vary: {waves:?}");
+    }
+
+    #[test]
+    fn content_gated_voice_concept_soundscripts_resolve_in_hl2_content() {
+        let Some(root) = content_root() else {
+            return;
+        };
+        let library = AudioLibrary::open(&root).expect("audio library");
+        for class in NpcClass::ALL {
+            for moment in [
+                NpcVoiceMoment::Alert,
+                NpcVoiceMoment::Attack,
+                NpcVoiceMoment::Pain,
+                NpcVoiceMoment::Death,
+                NpcVoiceMoment::Deploy,
+                NpcVoiceMoment::Retract,
+            ] {
+                let Some(name) = npc_voice_concept_sound(class, moment) else {
+                    continue;
+                };
+                let resolved = library
+                    .resolve(name)
+                    .unwrap_or_else(|| panic!("{class:?} {moment:?}: {name} resolves"));
+                assert!(
+                    resolved.from_script && !resolved.waves.is_empty(),
+                    "{name} should be a soundscript with waves"
+                );
+                if !name.starts_with("npc_citizen.") {
+                    assert!(
+                        resolved
+                            .waves
+                            .iter()
+                            .any(|wave| library.read_wave_bytes(wave).is_some()),
+                        "{name}: no existing wave in {:?}",
+                        resolved.waves
+                    );
+                }
+            }
+            for kind in [AttackKind::Melee, AttackKind::Hitscan, AttackKind::Energy] {
+                let name = npc_attack_sound(class, kind);
+                let resolved = library
+                    .resolve(name)
+                    .unwrap_or_else(|| panic!("{class:?} {kind:?}: {name} resolves"));
+                assert!(
+                    resolved.from_script && !resolved.waves.is_empty(),
+                    "{name} should be a soundscript with waves"
+                );
+                if !name.starts_with("npc_citizen.") {
+                    assert!(
+                        resolved
+                            .waves
+                            .iter()
+                            .any(|wave| library.read_wave_bytes(wave).is_some()),
+                        "{name}: no existing wave in {:?}",
+                        resolved.waves
+                    );
+                }
+            }
+        }
     }
 }

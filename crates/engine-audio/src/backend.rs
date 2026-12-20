@@ -58,6 +58,11 @@ pub struct AudioOutput {
     pub status: BackendStatus,
 }
 
+/// Fixed scratch block (frames) used by the output callback. The callback
+/// loops over blocks and never allocates; all DSP/delay state lives in the
+/// mixer and is sized before the stream starts.
+const CALLBACK_SCRATCH_FRAMES: usize = 1024;
+
 fn build_stream<T>(
     device: &cpal::Device,
     config: &StreamConfig,
@@ -67,7 +72,7 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = usize::from(config.channels.max(1));
-    let mut scratch: Vec<f32> = Vec::new();
+    let mut scratch: Vec<f32> = vec![0.0; CALLBACK_SCRATCH_FRAMES * channels];
     let mut reported_error = false;
     let err_fn = move |err: cpal::StreamError| {
         if !reported_error {
@@ -79,18 +84,29 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
-                if scratch.len() != data.len() {
-                    scratch.resize(data.len(), 0.0);
-                }
-                {
-                    let mut guard = match mixer.lock() {
-                        Ok(guard) => guard,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    guard.mix(&mut scratch, channels);
-                }
-                for (dst, src) in data.iter_mut().zip(scratch.iter()) {
-                    *dst = T::from_sample(*src);
+                let mut offset = 0usize;
+                while offset < data.len() {
+                    let max_samples = scratch.len();
+                    let samples = (data.len() - offset).min(max_samples);
+                    let frames = samples / channels;
+                    if frames == 0 {
+                        break;
+                    }
+                    let count = frames * channels;
+                    {
+                        let mut guard = match mixer.lock() {
+                            Ok(guard) => guard,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        guard.mix(&mut scratch[..count], channels);
+                    }
+                    for (dst, src) in data[offset..offset + count]
+                        .iter_mut()
+                        .zip(scratch[..count].iter())
+                    {
+                        *dst = T::from_sample(*src);
+                    }
+                    offset += count;
                 }
             },
             err_fn,
