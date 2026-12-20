@@ -1,0 +1,15 @@
+[package]
+name = "engine-campaign"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+asset-bsp.workspace = true
+engine-entities.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+asset-vpk.workspace = true
+testkit = { path = "../testkit" }

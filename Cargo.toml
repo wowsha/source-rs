@@ -13,6 +13,8 @@ members = [
     "crates/engine-entities",
     "crates/engine-interact",
     "crates/engine-ai",
+    "crates/engine-campaign",
+    "crates/engine-props",
     "crates/engine-world",
     "crates/engine-particles",
     "crates/engine-render",
@@ -43,6 +45,8 @@ asset-ain = { path = "crates/asset-ain" }
 engine-entities = { path = "crates/engine-entities" }
 engine-interact = { path = "crates/engine-interact" }
 engine-ai = { path = "crates/engine-ai" }
+engine-campaign = { path = "crates/engine-campaign" }
+engine-props = { path = "crates/engine-props" }
 engine-world = { path = "crates/engine-world" }
 engine-particles = { path = "crates/engine-particles" }
 engine-assets = { path = "crates/engine-assets" }
