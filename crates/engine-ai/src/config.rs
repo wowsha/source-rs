@@ -4,7 +4,7 @@
 use engine_core::collision::Hull;
 use glam::Vec3;
 
-use crate::graph::{HULL_HUMAN, HULL_MEDIUM, HULL_TINY};
+use crate::graph::{HULL_HUMAN, HULL_LARGE, HULL_MEDIUM, HULL_TINY};
 use crate::types::{AttackKind, Faction, NpcClass};
 
 /// Source gravity (`sv_gravity` 600 units/s^2 on HL2 default skill config).
@@ -107,6 +107,22 @@ const MANHACK_HULL: Hull = Hull {
 const ROLLER_HULL: Hull = Hull {
     mins: Vec3::new(-16.0, -16.0, 0.0),
     maxs: Vec3::new(16.0, 16.0, 32.0),
+};
+const HELICOPTER_HULL: Hull = Hull {
+    mins: Vec3::new(-120.0, -120.0, 0.0),
+    maxs: Vec3::new(120.0, 120.0, 90.0),
+};
+const GUNSHIP_HULL: Hull = Hull {
+    mins: Vec3::new(-140.0, -140.0, 0.0),
+    maxs: Vec3::new(140.0, 140.0, 100.0),
+};
+const STRIDER_HULL: Hull = Hull {
+    mins: Vec3::new(-110.0, -110.0, 0.0),
+    maxs: Vec3::new(110.0, 110.0, 280.0),
+};
+const DROPSHIP_HULL: Hull = Hull {
+    mins: Vec3::new(-150.0, -150.0, 0.0),
+    maxs: Vec3::new(150.0, 150.0, 120.0),
 };
 
 macro_rules! base_config {
@@ -269,6 +285,10 @@ pub const METROPOLICE_CONFIG: ClassConfig = ClassConfig {
 };
 
 pub const CITIZEN_CONFIG: ClassConfig = ClassConfig {
+    melee_range: 45.0,
+    melee_damage: 3.0,
+    attack_cooldown: 1.4,
+    windup_time: 0.25,
     faction: Faction::Ally,
     ..base_config!(
         NpcClass::Citizen,
@@ -473,6 +493,125 @@ pub const ROLLERMINE_CONFIG: ClassConfig = ClassConfig {
     )
 };
 
+pub const HELICOPTER_CONFIG: ClassConfig = ClassConfig {
+    attack_cooldown: 1.8,
+    windup_time: 0.15,
+    shoot_range: 2600.0,
+    shoot_damage: 8.0,
+    shoot_burst: 4,
+    shoot_interval: 0.12,
+    flying: true,
+    explodes_on_death: true,
+    death_radius: 220.0,
+    death_damage: 45.0,
+    ragdoll: false,
+    ..base_config!(
+        NpcClass::Helicopter,
+        1000.0,
+        "models/combine_helicopter.mdl",
+        HELICOPTER_HULL,
+        HULL_LARGE,
+        70.0,
+        300.0,
+        420.0,
+        90.0,
+        0.1,
+        3200.0,
+        100.0,
+        2000.0,
+        20.0
+    )
+};
+
+pub const GUNSHIP_CONFIG: ClassConfig = ClassConfig {
+    attack_cooldown: 2.2,
+    windup_time: 0.25,
+    shoot_range: 2800.0,
+    shoot_damage: 12.0,
+    shoot_burst: 2,
+    shoot_interval: 0.25,
+    ranged_kind: AttackKind::Energy,
+    flying: true,
+    explodes_on_death: true,
+    death_radius: 260.0,
+    death_damage: 60.0,
+    ragdoll: false,
+    ..base_config!(
+        NpcClass::Gunship,
+        1100.0,
+        "models/gunship.mdl",
+        GUNSHIP_HULL,
+        HULL_LARGE,
+        80.0,
+        260.0,
+        360.0,
+        120.0,
+        0.15,
+        3400.0,
+        100.0,
+        2200.0,
+        20.0
+    )
+};
+
+pub const STRIDER_CONFIG: ClassConfig = ClassConfig {
+    attack_cooldown: 2.0,
+    windup_time: 0.35,
+    melee_range: 240.0,
+    melee_damage: 35.0,
+    shoot_range: 2400.0,
+    shoot_damage: 22.0,
+    shoot_burst: 1,
+    shoot_interval: 0.5,
+    ranged_kind: AttackKind::Energy,
+    explodes_on_death: true,
+    death_radius: 260.0,
+    death_damage: 70.0,
+    ragdoll: false,
+    ..base_config!(
+        NpcClass::Strider,
+        1500.0,
+        "models/combine_strider.mdl",
+        STRIDER_HULL,
+        HULL_LARGE,
+        180.0,
+        90.0,
+        170.0,
+        90.0,
+        0.2,
+        3200.0,
+        100.0,
+        2000.0,
+        20.0
+    )
+};
+
+pub const DROPSHIP_CONFIG: ClassConfig = ClassConfig {
+    attack_cooldown: 1.5,
+    flying: true,
+    stationary: true,
+    explodes_on_death: true,
+    death_radius: 320.0,
+    death_damage: 80.0,
+    ragdoll: false,
+    ..base_config!(
+        NpcClass::Dropship,
+        900.0,
+        "models/combine_dropship.mdl",
+        DROPSHIP_HULL,
+        HULL_LARGE,
+        90.0,
+        0.0,
+        0.0,
+        90.0,
+        0.2,
+        2600.0,
+        110.0,
+        1800.0,
+        15.0
+    )
+};
+
 pub fn config_for(class: NpcClass) -> &'static ClassConfig {
     match class {
         NpcClass::Zombie => &ZOMBIE_CONFIG,
@@ -488,6 +627,10 @@ pub fn config_for(class: NpcClass) -> &'static ClassConfig {
         NpcClass::PoisonZombie => &POISONZOMBIE_CONFIG,
         NpcClass::ZombieTorso => &ZOMBIE_TORSO_CONFIG,
         NpcClass::Rollermine => &ROLLERMINE_CONFIG,
+        NpcClass::Helicopter => &HELICOPTER_CONFIG,
+        NpcClass::Gunship => &GUNSHIP_CONFIG,
+        NpcClass::Strider => &STRIDER_CONFIG,
+        NpcClass::Dropship => &DROPSHIP_CONFIG,
     }
 }
 
@@ -531,5 +674,9 @@ pub fn voice_concept(class: NpcClass, moment: VoiceMoment) -> &'static str {
         NpcClass::PoisonZombie => table!("poisonzombie"),
         NpcClass::ZombieTorso => table!("zombietorso"),
         NpcClass::Rollermine => table!("rollermine"),
+        NpcClass::Helicopter => table!("helicopter"),
+        NpcClass::Gunship => table!("gunship"),
+        NpcClass::Strider => table!("strider"),
+        NpcClass::Dropship => table!("dropship"),
     }
 }

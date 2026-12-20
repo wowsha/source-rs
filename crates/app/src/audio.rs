@@ -2125,6 +2125,15 @@ fn npc_voice_concept_sound(class: NpcClass, moment: NpcVoiceMoment) -> Option<&'
             NpcVoiceMoment::Deploy => Some("NPC_RollerMine.OpenSpikes"),
             NpcVoiceMoment::Retract => Some("NPC_RollerMine.CloseSpikes"),
         },
+        NpcClass::Helicopter | NpcClass::Gunship | NpcClass::Strider | NpcClass::Dropship => {
+            match moment {
+                NpcVoiceMoment::Alert => Some("NPC_MetroPolice.Alert"),
+                NpcVoiceMoment::Attack => Some("NPC_MetroPolice.Warn"),
+                NpcVoiceMoment::Pain => Some("NPC_MetroPolice.Pain"),
+                NpcVoiceMoment::Death => Some("NPC_MetroPolice.Die"),
+                NpcVoiceMoment::Deploy | NpcVoiceMoment::Retract => None,
+            }
+        }
     }
 }
 
@@ -2147,6 +2156,9 @@ fn npc_attack_sound(class: NpcClass, kind: AttackKind) -> &'static str {
         NpcClass::Manhack => "NPC_Manhack.Slice",
         NpcClass::Rollermine => "NPC_RollerMine.Shock",
         NpcClass::Citizen => "npc_citizen.startle01",
+        NpcClass::Helicopter | NpcClass::Gunship | NpcClass::Strider | NpcClass::Dropship => {
+            "NPC_Combine.WeaponBash"
+        }
     }
 }
 

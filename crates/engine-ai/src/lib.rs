@@ -9,10 +9,16 @@
 //!   hearing stub, enemy memory with LKP/reaction delay/damage retaliation;
 //! * schedule/task interpreter driven by Rust const tables
 //!   ([`schedule`]): idle → alert → chase → attack → dead;
-//! * four classes with default health/models/hulls/speeds:
-//!   `npc_zombie`, `npc_combine_s` (hitscan burst), `npc_headcrab`,
-//!   `npc_antlion`;
-//! * gravity, collision sweeps, ground snapping, waypoint following;
+//! * class roster with default health/models/hulls/speeds: zombies/headcrabs/
+//!   antlions, combine/metropolice/turret/manhack/rollermine, allied
+//!   citizens/vortigaunts, and scripted bosses (`npc_helicopter`,
+//!   `npc_combinegunship`, `npc_strider`, `npc_combinedropship`);
+//! * non-player faction targeting (Combine vs Xen) with retaliation-only
+//!   allied followers, friendly-fire guards, and deterministic small squads
+//!   for hostile humanoids (shared alerts, leader/slot flank & strafe goals);
+//! * follower `.ain` A* pathing with direct-steering fallback;
+//! * gravity, collision sweeps, ground snapping, waypoint following, flying
+//!   and stationary behaviors;
 //! * damage API ([`DamageInfo`]/[`NpcWorld::damage_npc`] or
 //!   [`apply_damage`]) and events ([`NpcEvent`]) for attacks, deaths,
 //!   voice concepts and entity outputs (`OnDeath`).
@@ -28,6 +34,7 @@ pub mod graph;
 pub mod memory;
 pub mod schedule;
 pub mod senses;
+pub mod squad;
 pub mod types;
 
 use engine_core::collision::{CollisionQuery, Hull};
@@ -47,7 +54,8 @@ pub use schedule::{
     ScheduleDef, ScheduleId, ScheduleRuntime, TaskDef, TaskId, TaskParam, TaskStatus, schedule_def,
 };
 pub use senses::{SightResult, SoundStimulus, gather_sight, line_clear, yaw_forward};
-pub use types::{AttackKind, Faction, NpcActivity, NpcClass, NpcState};
+pub use squad::TacticalKind;
+pub use types::{AttackKind, Faction, NpcActivity, NpcClass, NpcState, Team};
 
 use conditions::*;
 use senses::{angle_difference, turn_toward, yaw_of_direction};
@@ -226,6 +234,25 @@ pub struct Npc {
     pub death_impulse: Vec3,
     /// Seconds the NPC has been in its current activity (animation hook).
     pub activity_time: f32,
+    /// Deterministic squad id for hostile humanoids (`None` for other classes).
+    pub squad_id: Option<u32>,
+    /// Slot within the squad (0 = leader).
+    pub squad_slot: u8,
+    /// True when this NPC is the squad leader (slot 0).
+    pub squad_leader: bool,
+    /// Current flank/strafe goal selected by squad tactical coordination.
+    pub tactical_goal: Option<Vec3>,
+    /// Kind of maneuver for `tactical_goal`.
+    pub tactical_kind: TacticalKind,
+    /// Enemy id the tactical goal was selected against.
+    pub tactical_enemy: Option<EntityId>,
+    /// Seconds until the next tactical reposition goal may be selected.
+    pub tactical_timer: f32,
+    /// Seconds until an ally follower refreshes its `.ain` path.
+    pub repath_timer: f32,
+    /// Set when a squadmate shared a target; consumed as a one-tick
+    /// `COND_NEW_ENEMY` / alert edge on the next tick.
+    pub pending_alert_edge: bool,
 }
 
 impl Npc {
@@ -254,6 +281,7 @@ pub struct NpcWorld {
     sounds: Vec<SoundStimulus>,
     events: Vec<NpcEvent>,
     time: f32,
+    next_squad_id: u32,
 }
 
 impl Default for NpcWorld {
@@ -270,7 +298,50 @@ impl NpcWorld {
             sounds: Vec::new(),
             events: Vec::new(),
             time: 0.0,
+            next_squad_id: 0,
         }
+    }
+
+    /// Entity ids of all members (alive or dead) belonging to `squad_id`, in
+    /// spawn order (slot order).
+    pub fn squad_members(&self, squad_id: u32) -> Vec<EntityId> {
+        self.npcs
+            .iter()
+            .filter(|n| n.squad_id == Some(squad_id))
+            .map(|n| n.id)
+            .collect()
+    }
+
+    /// Deterministic squad assignment for a newly spawned hostile humanoid:
+    /// join the first nearby squad (spawn order) with room, else start a new
+    /// squad as leader (slot 0).
+    fn assign_squad(&mut self, class: NpcClass, origin: Vec3) -> (Option<u32>, u8, bool) {
+        if !class.is_squad_class() || !origin.is_finite() {
+            return (None, 0, false);
+        }
+        let mut counts: std::collections::BTreeMap<u32, u8> = std::collections::BTreeMap::new();
+        for npc in &self.npcs {
+            if let Some(sid) = npc.squad_id {
+                *counts.entry(sid).or_insert(0) += 1;
+            }
+        }
+        for npc in &self.npcs {
+            let Some(sid) = npc.squad_id else { continue };
+            if !npc.class.is_squad_class() {
+                continue;
+            }
+            if npc.position.distance(origin) > squad::SQUAD_JOIN_RADIUS {
+                continue;
+            }
+            let count = counts.get(&sid).copied().unwrap_or(0);
+            if count as usize >= squad::SQUAD_MAX_SIZE {
+                continue;
+            }
+            return (Some(sid), count, false);
+        }
+        let sid = self.next_squad_id;
+        self.next_squad_id = self.next_squad_id.wrapping_add(1);
+        (Some(sid), 0, true)
     }
 
     pub fn time(&self) -> f32 {
@@ -339,6 +410,7 @@ impl NpcWorld {
             .filter(|m| !m.is_empty())
             .unwrap_or(config.default_model)
             .to_string();
+        let (squad_id, squad_slot, squad_leader) = self.assign_squad(class, origin);
         let npc = Npc {
             id,
             class,
@@ -373,6 +445,15 @@ impl NpcWorld {
             last_hit_dir: Vec3::ZERO,
             death_impulse: Vec3::ZERO,
             activity_time: 0.0,
+            squad_id,
+            squad_slot,
+            squad_leader,
+            tactical_goal: None,
+            tactical_kind: TacticalKind::None,
+            tactical_enemy: None,
+            tactical_timer: 0.0,
+            repath_timer: 0.0,
+            pending_alert_edge: false,
         };
         self.events.push(NpcEvent::Spawned { id, class, origin });
         self.npcs.push(npc);
@@ -409,9 +490,39 @@ impl NpcWorld {
     }
 
     /// Apply damage to an NPC by entity id. Returns `None` when no NPC has
-    /// that id; dead NPCs return a zero-applied result.
+    /// that id; dead NPCs return a zero-applied result. Friendly fire between
+    /// NPCs on the same team (and self-damage) is ignored so squadmates and
+    /// allied followers never enter retaliation loops against each other.
     pub fn damage_npc(&mut self, id: EntityId, info: &DamageInfo) -> Option<DamageResult> {
         let index = self.npcs.iter().position(|n| n.id == id)?;
+        let victim = &self.npcs[index];
+        if !victim.alive {
+            return Some(DamageResult {
+                applied: 0.0,
+                killed: false,
+                remaining: 0.0,
+            });
+        }
+        if let Some(attacker_id) = info.attacker {
+            if attacker_id != PLAYER_ID {
+                if attacker_id == id {
+                    return Some(DamageResult {
+                        applied: 0.0,
+                        killed: false,
+                        remaining: victim.health,
+                    });
+                }
+                if let Some(attacker) = self.npcs.iter().find(|n| n.id == attacker_id)
+                    && attacker.class.team() == victim.class.team()
+                {
+                    return Some(DamageResult {
+                        applied: 0.0,
+                        killed: false,
+                        remaining: victim.health,
+                    });
+                }
+            }
+        }
         let now = self.time;
         let result = {
             let npc = &mut self.npcs[index];
@@ -432,6 +543,19 @@ impl NpcWorld {
         let player = input.player;
         let collision = input.collision;
         let sounds = std::mem::take(&mut self.sounds);
+        let snapshots: Vec<NpcSnapshot> = self
+            .npcs
+            .iter()
+            .map(|npc| NpcSnapshot {
+                id: npc.id,
+                team: npc.class.team(),
+                position: npc.position,
+                eye: config_for(npc.class).eye_position(npc.position),
+                alive: npc.alive,
+                squad_id: npc.squad_id,
+                squad_slot: npc.squad_slot,
+            })
+            .collect();
         let NpcWorld {
             npcs,
             graph,
@@ -452,11 +576,174 @@ impl NpcWorld {
                 collision,
                 graph_ref,
                 &sounds,
+                &snapshots,
                 &mut new_events,
             );
             integrate_motion(npc, dt, collision);
         }
+        propagate_squad_alerts(npcs, now, player, &snapshots);
         events.extend(new_events);
+    }
+}
+
+/// Immutable per-tick view of an NPC used for targeting and squad coordination.
+#[derive(Debug, Clone, Copy)]
+struct NpcSnapshot {
+    id: EntityId,
+    team: Team,
+    position: Vec3,
+    eye: Vec3,
+    alive: bool,
+    squad_id: Option<u32>,
+    squad_slot: u8,
+}
+
+/// Resolved target info for the current enemy.
+#[derive(Debug, Clone, Copy)]
+struct TargetInfo {
+    id: EntityId,
+    position: Vec3,
+    eye: Vec3,
+    alive: bool,
+}
+
+fn snapshot_target_info(
+    enemy_id: EntityId,
+    player: Option<PlayerTarget>,
+    snapshots: &[NpcSnapshot],
+) -> TargetInfo {
+    if enemy_id == PLAYER_ID {
+        match player {
+            Some(target) if target.position.is_finite() => TargetInfo {
+                id: PLAYER_ID,
+                position: target.position,
+                eye: target.eye,
+                alive: target.alive,
+            },
+            _ => TargetInfo {
+                id: PLAYER_ID,
+                position: Vec3::ZERO,
+                eye: Vec3::Z * PLAYER_EYE_HEIGHT,
+                alive: false,
+            },
+        }
+    } else {
+        snapshots
+            .iter()
+            .find(|snap| snap.id == enemy_id)
+            .map(|snap| TargetInfo {
+                id: snap.id,
+                position: snap.position,
+                eye: snap.eye,
+                alive: snap.alive,
+            })
+            .unwrap_or(TargetInfo {
+                id: enemy_id,
+                position: Vec3::ZERO,
+                eye: Vec3::Z * PLAYER_EYE_HEIGHT,
+                alive: false,
+            })
+    }
+}
+
+/// Share sightings across squad members deterministically (one hop per tick):
+/// a member that currently sees the enemy (or has a fresh sighting) broadcasts
+/// the enemy id + last-known position to squadmates in radio range that do not
+/// already have a target.
+fn propagate_squad_alerts(
+    npcs: &mut [Npc],
+    now: f32,
+    player: Option<PlayerTarget>,
+    snapshots: &[NpcSnapshot],
+) {
+    let mut squad_ids: Vec<u32> = npcs
+        .iter()
+        .filter(|npc| npc.alive && npc.squad_id.is_some())
+        .filter_map(|npc| npc.squad_id)
+        .collect();
+    squad_ids.sort_unstable();
+    squad_ids.dedup();
+    for squad_id in squad_ids {
+        // Freshest broadcast source in this squad: prefer a member with live
+        // sight (seen_now), then the most recent sighting timestamp.
+        let mut shared: Option<(EntityId, Vec3, Vec3, f32)> = None;
+        for npc in npcs
+            .iter()
+            .filter(|npc| npc.alive && npc.squad_id == Some(squad_id))
+        {
+            let Some(enemy) = npc.memory.enemy else {
+                continue;
+            };
+            let Some(lkp) = npc.memory.last_known_pos.filter(|p| p.is_finite()) else {
+                continue;
+            };
+            let fresh_age = (now - npc.memory.last_seen_time).max(0.0);
+            if !npc.memory.seen_now && fresh_age > squad::SQUAD_ALERT_FRESHNESS {
+                continue;
+            }
+            let target_alive = if enemy == PLAYER_ID {
+                player.is_some_and(|target| target.alive)
+            } else {
+                snapshots
+                    .iter()
+                    .find(|snap| snap.id == enemy)
+                    .is_some_and(|snap| snap.alive)
+            };
+            if !target_alive {
+                continue;
+            }
+            let score = if npc.memory.seen_now {
+                1.0e6 - fresh_age
+            } else {
+                -fresh_age
+            };
+            if shared.is_none_or(|(_, _, _, best)| score > best) {
+                shared = Some((enemy, lkp, npc.position, score));
+            }
+        }
+        let Some((enemy, lkp, source_pos, _)) = shared else {
+            continue;
+        };
+        for npc in npcs
+            .iter_mut()
+            .filter(|npc| npc.alive && npc.squad_id == Some(squad_id))
+        {
+            if npc.memory.enemy == Some(enemy) {
+                if npc.memory.last_known_pos.is_none() {
+                    npc.memory.last_known_pos = Some(lkp);
+                    npc.memory.last_seen_pos = Some(lkp);
+                    npc.memory.last_seen_time = now;
+                    npc.memory.time_valid_enemy = now + config_for(npc.class).reaction_time;
+                    npc.reached_lkp = false;
+                }
+                continue;
+            }
+            if npc.memory.enemy.is_some() {
+                continue;
+            }
+            if npc.position.distance(source_pos) > squad::SQUAD_ALERT_RADIUS {
+                continue;
+            }
+            let config = config_for(npc.class);
+            npc.memory.enemy = Some(enemy);
+            npc.memory.first_seen_time = now;
+            npc.memory.time_valid_enemy = now + config.reaction_time;
+            npc.memory.last_seen_time = now;
+            npc.memory.last_seen_pos = Some(lkp);
+            npc.memory.last_known_pos = Some(lkp);
+            npc.memory.seen_now = false;
+            npc.memory.lost_reported = false;
+            npc.reached_lkp = false;
+            npc.enemy_unreachable = false;
+            npc.path.clear();
+            npc.path_index = 0;
+            npc.path_goal = None;
+            npc.tactical_goal = None;
+            npc.tactical_kind = TacticalKind::None;
+            npc.tactical_enemy = None;
+            npc.tactical_timer = 0.0;
+            npc.pending_alert_edge = true;
+        }
     }
 }
 
@@ -515,8 +802,8 @@ fn apply_damage_inner(
     if hit_dir.length_squared() > 0.5 {
         npc.last_hit_dir = hit_dir;
     }
-    // Retaliate: remember the attacker as the current enemy.
-    if let Some(attacker) = info.attacker {
+    // Retaliate: remember the attacker as the current enemy (never self).
+    if let Some(attacker) = info.attacker.filter(|id| *id != npc.id) {
         let was_enemy = npc.memory.enemy == Some(attacker);
         npc.memory.enemy = Some(attacker);
         if !was_enemy {
@@ -610,6 +897,93 @@ impl Npc {
 // Per-NPC tick
 // ---------------------------------------------------------------------------
 
+fn clear_combat_target(npc: &mut Npc) {
+    npc.memory.clear();
+    npc.path.clear();
+    npc.path_index = 0;
+    npc.path_goal = None;
+    npc.reached_lkp = false;
+    npc.enemy_unreachable = false;
+    npc.tactical_goal = None;
+    npc.tactical_kind = TacticalKind::None;
+    npc.tactical_enemy = None;
+    npc.tactical_timer = 0.0;
+    npc.pending_alert_edge = false;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_tactical_goal(
+    npc: &mut Npc,
+    config: &ClassConfig,
+    enemy_alive: bool,
+    enemy_pos: Vec3,
+    enemy_eye: Vec3,
+    snapshots: &[NpcSnapshot],
+    collision: &dyn CollisionQuery,
+) {
+    let eligible = npc.class.is_squad_class()
+        && !npc.squad_leader
+        && !config.stationary
+        && !config.flying
+        && config.shoot_range > 0.0;
+    if !eligible {
+        npc.tactical_goal = None;
+        npc.tactical_kind = TacticalKind::None;
+        npc.tactical_enemy = None;
+        return;
+    }
+    let Some(enemy_id) = npc.memory.enemy else {
+        npc.tactical_goal = None;
+        npc.tactical_kind = TacticalKind::None;
+        npc.tactical_enemy = None;
+        return;
+    };
+    if !enemy_alive {
+        npc.tactical_goal = None;
+        npc.tactical_kind = TacticalKind::None;
+        return;
+    }
+    if npc.tactical_enemy != Some(enemy_id) {
+        npc.tactical_goal = None;
+        npc.tactical_kind = TacticalKind::None;
+        npc.tactical_timer = 0.0;
+        npc.tactical_enemy = Some(enemy_id);
+    }
+    if npc.tactical_goal.is_some() || npc.tactical_timer > 0.0 {
+        return;
+    }
+    let leader_position = snapshots
+        .iter()
+        .find(|snap| {
+            snap.alive
+                && snap.id != npc.id
+                && snap.squad_id.is_some()
+                && snap.squad_id == npc.squad_id
+                && snap.squad_slot == 0
+        })
+        .map(|snap| snap.position);
+    match squad::select_tactical_goal(
+        npc.position,
+        npc.yaw,
+        config,
+        npc.squad_slot,
+        leader_position,
+        enemy_pos,
+        Some(enemy_eye),
+        collision,
+    ) {
+        Some((goal, kind)) => {
+            npc.tactical_goal = Some(goal);
+            npc.tactical_kind = kind;
+        }
+        None => {
+            // No valid candidate this tick; retry shortly instead of probing
+            // collision every tick.
+            npc.tactical_timer = 0.4;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tick_npc(
     npc: &mut Npc,
@@ -619,51 +993,65 @@ fn tick_npc(
     collision: &dyn CollisionQuery,
     graph: Option<&NavGraph>,
     sounds: &[SoundStimulus],
+    snapshots: &[NpcSnapshot],
     events: &mut Vec<NpcEvent>,
 ) {
     let config = config_for(npc.class);
+    let player = player.filter(|p| p.position.is_finite());
     npc.age += dt;
     npc.attack_cooldown = (npc.attack_cooldown - dt).max(0.0);
     npc.desired_velocity = Vec3::ZERO;
+    npc.repath_timer = (npc.repath_timer - dt).max(0.0);
+    npc.tactical_timer = (npc.tactical_timer - dt).max(0.0);
+
+    // Drop dead NPC enemies immediately so the NPC can re-acquire another
+    // target (players keep the existing retain/ENEMY_DEAD behavior).
+    if let Some(enemy_id) = npc.memory.enemy {
+        if enemy_id != PLAYER_ID
+            && !snapshots
+                .iter()
+                .find(|snap| snap.id == enemy_id)
+                .is_some_and(|snap| snap.alive)
+        {
+            clear_combat_target(npc);
+        }
+    }
 
     // ---- senses / memory ----
     let was_seen_prev = npc.memory.seen_now;
-    let mut new_enemy_edge = false;
+    let mut new_enemy_edge = npc.pending_alert_edge;
+    npc.pending_alert_edge = false;
     let mut lost_enemy_edge = false;
+    let follow_alive = player.is_some_and(|p| p.alive);
+    let follow_pos = player.map(|p| p.position).unwrap_or(npc.position);
     let mut target_alive = false;
     let mut target_pos = npc.memory.last_known_pos.unwrap_or(npc.position);
     let mut target_eye = target_pos + Vec3::Z * PLAYER_EYE_HEIGHT;
 
-    if let Some(target) = player.filter(|p| p.position.is_finite()) {
-        target_alive = target.alive;
-        target_pos = target.position;
-        target_eye = target.eye;
-    }
-    let target_alive = target_alive && player.is_some();
-
-    if target_alive {
-        let sight = gather_sight(
-            npc.position,
-            npc.yaw,
-            config,
-            target_pos,
-            Some(target_eye),
-            collision,
-        );
-        npc.line_of_sight = sight.line_of_sight;
-        // Allies do not acquire the player as an enemy on sight; they only
-        // track/fight the player after retaliation (damage) set an enemy.
-        let acquire_enemy = !config.is_ally() || npc.memory.enemy == Some(PLAYER_ID);
-        if acquire_enemy {
+    if let Some(enemy_id) = npc.memory.enemy {
+        let info = snapshot_target_info(enemy_id, player, snapshots);
+        if info.alive {
+            target_alive = true;
+            target_pos = info.position;
+            target_eye = info.eye;
+        } else {
+            let last_known = npc.memory.last_known_pos.unwrap_or(npc.position);
+            target_pos = last_known;
+            target_eye = last_known + Vec3::Z * PLAYER_EYE_HEIGHT;
+        }
+        if target_alive {
+            let sight = gather_sight(
+                npc.position,
+                npc.yaw,
+                config,
+                target_pos,
+                Some(target_eye),
+                collision,
+            );
+            npc.line_of_sight = sight.line_of_sight;
             npc.memory.seen_now = sight.visible;
             if sight.visible {
-                if npc.memory.enemy != Some(PLAYER_ID) {
-                    npc.memory.enemy = Some(PLAYER_ID);
-                    npc.memory.first_seen_time = now;
-                    npc.memory.time_valid_enemy = now + config.reaction_time;
-                    npc.memory.lost_reported = false;
-                    new_enemy_edge = true;
-                } else if !was_seen_prev {
+                if !was_seen_prev {
                     new_enemy_edge = true;
                 }
                 npc.memory.last_seen_time = now;
@@ -677,16 +1065,110 @@ fn tick_npc(
             }
         } else {
             npc.memory.seen_now = false;
+            npc.line_of_sight = false;
             if was_seen_prev {
                 lost_enemy_edge = true;
-                npc.memory.lost_reported = true;
             }
         }
     } else {
         npc.memory.seen_now = false;
         npc.line_of_sight = false;
-        if was_seen_prev {
-            lost_enemy_edge = true;
+        if !config.is_ally() {
+            // Hostiles acquire the player first (preserving player-facing
+            // tests), then scan opposing-team NPCs for the nearest visible one.
+            let mut acquired = false;
+            if let Some(target) = player.filter(|p| p.alive) {
+                let sight = gather_sight(
+                    npc.position,
+                    npc.yaw,
+                    config,
+                    target.position,
+                    Some(target.eye),
+                    collision,
+                );
+                npc.line_of_sight = sight.line_of_sight;
+                if sight.visible {
+                    npc.memory.enemy = Some(PLAYER_ID);
+                    npc.memory.seen_now = true;
+                    npc.memory.first_seen_time = now;
+                    npc.memory.time_valid_enemy = now + config.reaction_time;
+                    npc.memory.last_seen_time = now;
+                    npc.memory.last_seen_pos = Some(target.position);
+                    npc.memory.last_known_pos = Some(target.position);
+                    npc.memory.lost_reported = false;
+                    npc.reached_lkp = false;
+                    npc.enemy_unreachable = false;
+                    new_enemy_edge = true;
+                    target_alive = true;
+                    target_pos = target.position;
+                    target_eye = target.eye;
+                    acquired = true;
+                }
+            }
+            if !acquired {
+                let mut best: Option<(f32, TargetInfo)> = None;
+                for snap in snapshots {
+                    if !snap.alive || snap.id == npc.id || !npc.class.team().hostile_to(snap.team) {
+                        continue;
+                    }
+                    let sight = gather_sight(
+                        npc.position,
+                        npc.yaw,
+                        config,
+                        snap.position,
+                        Some(snap.eye),
+                        collision,
+                    );
+                    if sight.visible {
+                        let better = match &best {
+                            None => true,
+                            Some((best_dist, best_info)) => {
+                                sight.distance < *best_dist
+                                    || (sight.distance == *best_dist && snap.id.0 < best_info.id.0)
+                            }
+                        };
+                        if better {
+                            best = Some((
+                                sight.distance,
+                                TargetInfo {
+                                    id: snap.id,
+                                    position: snap.position,
+                                    eye: snap.eye,
+                                    alive: snap.alive,
+                                },
+                            ));
+                        }
+                    }
+                }
+                if let Some((_, info)) = best {
+                    npc.memory.enemy = Some(info.id);
+                    npc.memory.seen_now = true;
+                    npc.memory.first_seen_time = now;
+                    npc.memory.time_valid_enemy = now + config.reaction_time;
+                    npc.memory.last_seen_time = now;
+                    npc.memory.last_seen_pos = Some(info.position);
+                    npc.memory.last_known_pos = Some(info.position);
+                    npc.memory.lost_reported = false;
+                    npc.reached_lkp = false;
+                    npc.enemy_unreachable = false;
+                    npc.line_of_sight = true;
+                    new_enemy_edge = true;
+                    target_alive = true;
+                    target_pos = info.position;
+                    target_eye = info.eye;
+                }
+            }
+        } else if let Some(target) = player.filter(|p| p.alive) {
+            // Allies do not acquire on sight; refresh debug LOS state only.
+            let sight = gather_sight(
+                npc.position,
+                npc.yaw,
+                config,
+                target.position,
+                Some(target.eye),
+                collision,
+            );
+            npc.line_of_sight = sight.line_of_sight;
         }
     }
 
@@ -716,11 +1198,7 @@ fn tick_npc(
         && !npc.memory.seen_now
         && now - npc.memory.last_seen_time > config.enemy_retain_time
     {
-        npc.memory.clear();
-        npc.path.clear();
-        npc.path_index = 0;
-        npc.reached_lkp = false;
-        npc.enemy_unreachable = false;
+        clear_combat_target(npc);
     }
 
     // Deployable turrets retract when no enemy has been seen recently and
@@ -750,9 +1228,20 @@ fn tick_npc(
         });
     }
 
+    // ---- squad tactical goal selection ----
+    update_tactical_goal(
+        npc,
+        config,
+        target_alive,
+        target_pos,
+        target_eye,
+        snapshots,
+        collision,
+    );
+
     // ---- gather conditions ----
     let mut cond = CondBits::EMPTY;
-    let enemy_present = npc.memory.enemy == Some(PLAYER_ID);
+    let enemy_present = npc.memory.enemy.is_some();
     if enemy_present && target_alive {
         if npc.memory.seen_now {
             cond.set(COND_SEE_ENEMY);
@@ -784,7 +1273,6 @@ fn tick_npc(
         cond.set(COND_HEARD_NOISE);
     }
     if enemy_present && target_alive && npc.memory.seen_now {
-        let last_known = npc.memory.last_known_pos.unwrap_or(target_pos);
         let eye = npc.eye_position();
         let dist = eye.distance(target_pos + Vec3::Z * PLAYER_CENTER_HEIGHT);
         let dz = (npc.position.z - target_pos.z).abs();
@@ -799,13 +1287,16 @@ fn tick_npc(
         if config.shoot_range > 0.0
             && npc.line_of_sight
             && npc.attack_cooldown <= 0.0
-            && npc.position.distance(last_known) <= config.shoot_range
+            && npc.position.distance(target_pos) <= config.shoot_range
         {
             cond.set(COND_CAN_SHOOT);
         }
         if config.melee_range > 0.0 && dist < config.melee_range * 0.4 {
             cond.set(COND_TOO_CLOSE_TO_ATTACK);
         }
+    }
+    if npc.tactical_goal.is_some() {
+        cond.set(COND_TACTICAL_MOVE);
     }
     npc.prev_conditions = npc.conditions;
     npc.conditions = cond;
@@ -840,6 +1331,8 @@ fn tick_npc(
         now,
         target_alive,
         target_pos,
+        follow_pos,
+        follow_alive,
         collision,
         graph,
         events,
@@ -850,10 +1343,25 @@ fn tick_npc(
         npc.activity_time += dt;
     }
     npc.schedule.last_status = status;
+    if current == ScheduleId::CombatReposition {
+        if status == TaskStatus::Complete && task.task == TaskId::RunPath {
+            npc.tactical_goal = None;
+            npc.tactical_kind = TacticalKind::None;
+            npc.tactical_timer = squad::TACTICAL_REPOSITION_INTERVAL + npc.squad_slot as f32 * 0.35;
+        } else if status == TaskStatus::Failed {
+            npc.tactical_goal = None;
+            npc.tactical_kind = TacticalKind::None;
+            npc.tactical_timer = 0.5;
+        }
+    }
     match status {
         TaskStatus::Running => {}
         TaskStatus::Complete => {
-            if task.task == TaskId::RunPath && !npc.memory.seen_now && npc.path_goal.is_some() {
+            if task.task == TaskId::RunPath
+                && !npc.memory.seen_now
+                && npc.path_goal.is_some()
+                && current != ScheduleId::CombatReposition
+            {
                 npc.reached_lkp = true;
             }
             npc.schedule.task_index += 1;
@@ -887,7 +1395,7 @@ fn update_npc_state(npc: &mut Npc, schedule: ScheduleId, events: &mut Vec<NpcEve
     let new_state = match schedule {
         ScheduleId::IdleStand => NpcState::Idle,
         ScheduleId::AlertFace | ScheduleId::Investigate => NpcState::Alert,
-        ScheduleId::ChaseEnemy => NpcState::Chase,
+        ScheduleId::ChaseEnemy | ScheduleId::CombatReposition => NpcState::Chase,
         ScheduleId::HoldFace | ScheduleId::MeleeAttack1 | ScheduleId::ShootEnemy => {
             NpcState::Attack
         }
@@ -936,6 +1444,11 @@ fn select_schedule_inner(npc: &Npc, cond: CondBits, now: f32, failed: bool) -> S
             || (npc.memory.seen_now && now < npc.memory.time_valid_enemy)
         {
             return ScheduleId::AlertFace;
+        }
+        // Squad wingmen reposition to their flank/strafe goal after the alert
+        // face/reaction delay.
+        if cond.contains(COND_TACTICAL_MOVE) && npc.tactical_goal.is_some() {
+            return ScheduleId::CombatReposition;
         }
         // Stationary emplacements (turrets) never chase: face and shoot.
         if config.stationary && !npc.memory.seen_now {
@@ -989,8 +1502,10 @@ fn run_task(
     task: TaskDef,
     dt: f32,
     now: f32,
-    target_alive: bool,
-    target_pos: Vec3,
+    enemy_alive: bool,
+    enemy_pos: Vec3,
+    follow_pos: Vec3,
+    follow_alive: bool,
     _collision: &dyn CollisionQuery,
     graph: Option<&NavGraph>,
     events: &mut Vec<NpcEvent>,
@@ -1040,7 +1555,7 @@ fn run_task(
         TaskId::GetPathToEnemy | TaskId::GetPathToLkp => {
             let target = if task.task == TaskId::GetPathToEnemy {
                 if npc.memory.seen_now {
-                    Some(target_pos)
+                    Some(enemy_pos)
                 } else {
                     npc.memory.last_known_pos
                 }
@@ -1051,15 +1566,35 @@ fn run_task(
                 npc.enemy_unreachable = task.task == TaskId::GetPathToEnemy;
                 return TaskStatus::Failed;
             };
-            // Flyers aim at chest height instead of the player's feet.
+            // Flyers aim at chest height instead of the target's feet.
             let target = if config.flying && task.task == TaskId::GetPathToEnemy {
                 target + Vec3::Z * (PLAYER_CENTER_HEIGHT + 8.0)
             } else {
                 target
             };
-            let path = match graph {
-                Some(nav) => nav.find_path(npc.position, target, config.nav_hull),
-                None => Some(vec![target]),
+            let direct_flying = config.flying
+                && matches!(
+                    npc.class,
+                    NpcClass::Helicopter | NpcClass::Gunship | NpcClass::Dropship
+                );
+            let path = if direct_flying {
+                // Flying bosses steer directly in 3D instead of ground nodes.
+                Some(vec![target])
+            } else {
+                match graph {
+                    Some(nav) => {
+                        let routed = nav.find_path(npc.position, target, config.nav_hull);
+                        // `.ain` graphs are ground navigation; flying agents
+                        // (manhacks) fall back to a direct 3D segment when no
+                        // graph route exists.
+                        if routed.is_none() && config.flying {
+                            Some(vec![target])
+                        } else {
+                            routed
+                        }
+                    }
+                    None => Some(vec![target]),
+                }
             };
             match path {
                 Some(path) if !path.is_empty() => {
@@ -1077,6 +1612,27 @@ fn run_task(
                     }
                     TaskStatus::Failed
                 }
+            }
+        }
+        TaskId::GetPathToTactical => {
+            let Some(goal) = npc.tactical_goal.filter(|p| p.is_finite()) else {
+                return TaskStatus::Failed;
+            };
+            let path = match graph {
+                Some(nav) => nav
+                    .find_path(npc.position, goal, config.nav_hull)
+                    .or_else(|| Some(vec![goal])),
+                None => Some(vec![goal]),
+            };
+            match path {
+                Some(path) if !path.is_empty() => {
+                    npc.path = path;
+                    npc.path_index = 0;
+                    npc.path_goal = Some(goal);
+                    npc.stuck_time = 0.0;
+                    TaskStatus::Complete
+                }
+                _ => TaskStatus::Failed,
             }
         }
         TaskId::RunPath | TaskId::WalkPath => {
@@ -1179,7 +1735,7 @@ fn run_task(
         }
         TaskId::WaitPvs => TaskStatus::Complete,
         TaskId::WaitForEnemy => {
-            if npc.memory.enemy.is_none() || !target_alive {
+            if npc.memory.enemy.is_none() || !enemy_alive {
                 return TaskStatus::Complete;
             }
             if now >= npc.memory.time_valid_enemy {
@@ -1207,10 +1763,10 @@ fn run_task(
                 npc.schedule.task_started = true;
                 npc.activity = NpcActivity::Attack;
                 npc.schedule.task_timer = config.windup_time.max(0.0);
-                if npc.memory.enemy.is_none() || !target_alive {
+                if npc.memory.enemy.is_none() || !enemy_alive {
                     return TaskStatus::Failed;
                 }
-                let target = npc.memory.last_known_pos.unwrap_or(target_pos);
+                let target = npc.memory.last_known_pos.unwrap_or(enemy_pos);
                 let dist = npc
                     .eye_position()
                     .distance(target + Vec3::Z * PLAYER_CENTER_HEIGHT);
@@ -1222,13 +1778,16 @@ fn run_task(
             if npc.schedule.task_timer > 0.0 {
                 return TaskStatus::Running;
             }
-            if npc.memory.enemy.is_none() || !target_alive {
+            if npc.memory.enemy.is_none() || !enemy_alive {
                 return TaskStatus::Failed;
             }
+            let Some(target_id) = npc.memory.enemy else {
+                return TaskStatus::Failed;
+            };
             let target = if npc.memory.seen_now {
-                target_pos
+                enemy_pos
             } else {
-                npc.memory.last_known_pos.unwrap_or(target_pos)
+                npc.memory.last_known_pos.unwrap_or(enemy_pos)
             };
             let dist = npc
                 .eye_position()
@@ -1242,7 +1801,7 @@ fn run_task(
                     id: npc.id,
                     kind: AttackKind::Melee,
                     damage: config.melee_damage,
-                    target: PLAYER_ID,
+                    target: target_id,
                     origin: npc.eye_position(),
                     target_pos: target + Vec3::Z * PLAYER_CENTER_HEIGHT,
                     hit: true,
@@ -1260,13 +1819,13 @@ fn run_task(
                 npc.schedule.shots_left = config.shoot_burst;
                 npc.schedule.task_timer = config.windup_time.max(0.0);
                 if npc.memory.enemy.is_none()
-                    || !target_alive
+                    || !enemy_alive
                     || !npc.line_of_sight
                     || npc.memory.last_known_pos.is_none()
                 {
                     return TaskStatus::Failed;
                 }
-                let target = npc.memory.last_known_pos.unwrap_or(target_pos);
+                let target = npc.memory.last_known_pos.unwrap_or(enemy_pos);
                 if npc.position.distance(target) > config.shoot_range {
                     return TaskStatus::Failed;
                 }
@@ -1281,14 +1840,17 @@ fn run_task(
                 return TaskStatus::Running;
             }
             if npc.memory.enemy.is_none()
-                || !target_alive
+                || !enemy_alive
                 || !npc.line_of_sight
                 || npc.memory.last_known_pos.is_none()
             {
                 npc.attack_cooldown = npc.attack_cooldown.max(0.3);
                 return TaskStatus::Failed;
             }
-            let target = target_pos;
+            let Some(target_id) = npc.memory.enemy else {
+                return TaskStatus::Failed;
+            };
+            let target = enemy_pos;
             if npc.position.distance(target) > config.shoot_range {
                 return TaskStatus::Failed;
             }
@@ -1296,7 +1858,7 @@ fn run_task(
                 id: npc.id,
                 kind: config.ranged_kind,
                 damage: config.shoot_damage,
-                target: PLAYER_ID,
+                target: target_id,
                 origin: npc.eye_position(),
                 target_pos: target + Vec3::Z * (PLAYER_CENTER_HEIGHT + 8.0),
                 hit: true,
@@ -1312,37 +1874,114 @@ fn run_task(
         }
         TaskId::FollowPlayer => {
             // Allied follower: stay near the player, catch up when left behind.
-            if !target_alive {
+            // When an `.ain` graph is loaded, path around obstacles with A*
+            // waypoints; otherwise fall back to direct steering.
+            if !follow_alive {
                 npc.desired_velocity = Vec3::ZERO;
                 npc.activity = NpcActivity::Idle;
                 return TaskStatus::Running;
             }
-            let delta = target_pos - npc.position;
+            let delta = follow_pos - npc.position;
             let horizontal = Vec3::new(delta.x, delta.y, 0.0);
             let dist = horizontal.length();
             const STOP_DISTANCE: f32 = 110.0;
             const RUN_DISTANCE: f32 = 320.0;
             if dist > STOP_DISTANCE {
-                let dir = horizontal / dist;
-                let speed = if dist > RUN_DISTANCE {
-                    config.speed_run
-                } else {
-                    config.speed_walk
-                };
-                npc.desired_velocity = dir * speed;
-                npc.activity = if dist > RUN_DISTANCE {
-                    NpcActivity::Run
-                } else {
-                    NpcActivity::Walk
-                };
-                let desired_yaw = yaw_of_direction(dir, npc.yaw);
-                npc.yaw = turn_toward(npc.yaw, desired_yaw, config.turn_rate_deg * dt);
+                let mut moved_via_path = false;
+                if let Some(nav) = graph {
+                    let target_moved = npc
+                        .path_goal
+                        .is_none_or(|goal| goal.distance(follow_pos) > 96.0);
+                    let path_finished = npc.path_index >= npc.path.len();
+                    let need_repath = npc.repath_timer <= 0.0
+                        && (target_moved || npc.path.is_empty() || path_finished);
+                    if need_repath {
+                        npc.path_goal = Some(follow_pos);
+                        match nav.find_path(npc.position, follow_pos, config.nav_hull) {
+                            Some(path) if !path.is_empty() => {
+                                npc.path = path;
+                                npc.path_index = 0;
+                                npc.stuck_time = 0.0;
+                                npc.repath_timer = 0.35;
+                            }
+                            _ => {
+                                npc.path.clear();
+                                npc.path_index = 0;
+                                npc.repath_timer = 0.35;
+                            }
+                        }
+                    }
+                    if npc.path_index < npc.path.len() {
+                        while npc.path_index < npc.path.len() {
+                            let waypoint = npc.path[npc.path_index];
+                            let delta_w = waypoint - npc.position;
+                            let horiz_w = (delta_w.x * delta_w.x + delta_w.y * delta_w.y).sqrt();
+                            let reached = horiz_w <= WAYPOINT_TOLERANCE && delta_w.z.abs() <= 72.0;
+                            if reached {
+                                npc.path_index += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if npc.path_index < npc.path.len() {
+                            let waypoint = npc.path[npc.path_index];
+                            let delta_w = waypoint - npc.position;
+                            let horizontal_w = Vec3::new(delta_w.x, delta_w.y, 0.0);
+                            let len_w = horizontal_w.length();
+                            if len_w > 1e-4 {
+                                let dir = horizontal_w / len_w;
+                                let speed = if dist > RUN_DISTANCE {
+                                    config.speed_run
+                                } else {
+                                    config.speed_walk
+                                };
+                                npc.desired_velocity = dir * speed;
+                                npc.activity = if dist > RUN_DISTANCE {
+                                    NpcActivity::Run
+                                } else {
+                                    NpcActivity::Walk
+                                };
+                                let desired_yaw = yaw_of_direction(dir, npc.yaw);
+                                npc.yaw =
+                                    turn_toward(npc.yaw, desired_yaw, config.turn_rate_deg * dt);
+                            }
+                            moved_via_path = true;
+                        } else {
+                            npc.path.clear();
+                            npc.path_index = 0;
+                            npc.repath_timer = 0.0;
+                        }
+                    }
+                }
+                if !moved_via_path {
+                    let dir = horizontal / dist;
+                    let speed = if dist > RUN_DISTANCE {
+                        config.speed_run
+                    } else {
+                        config.speed_walk
+                    };
+                    npc.desired_velocity = dir * speed;
+                    npc.activity = if dist > RUN_DISTANCE {
+                        NpcActivity::Run
+                    } else {
+                        NpcActivity::Walk
+                    };
+                    let desired_yaw = yaw_of_direction(dir, npc.yaw);
+                    npc.yaw = turn_toward(npc.yaw, desired_yaw, config.turn_rate_deg * dt);
+                }
                 if npc.stuck_time > STUCK_FAIL_TIME {
                     npc.stuck_time = 0.0;
+                    npc.path.clear();
+                    npc.path_index = 0;
+                    npc.repath_timer = 0.0;
                 }
             } else {
                 npc.desired_velocity = Vec3::ZERO;
                 npc.activity = NpcActivity::Idle;
+                if !npc.path.is_empty() {
+                    npc.path.clear();
+                    npc.path_index = 0;
+                }
                 let desired_yaw = yaw_of_direction(delta, npc.yaw);
                 npc.yaw = turn_toward(npc.yaw, desired_yaw, config.turn_rate_deg * 0.5 * dt);
             }
@@ -1361,10 +2000,10 @@ fn integrate_motion(npc: &mut Npc, dt: f32, collision: &dyn CollisionQuery) {
     let prev_position = npc.position;
     let mut pos = npc.position;
 
-    // Stationary emplacements stay put (turrets).
+    // Stationary emplacements stay put (turrets, hovering dropships).
     if config.stationary {
         npc.velocity = Vec3::ZERO;
-        npc.on_ground = true;
+        npc.on_ground = !config.flying;
         npc.desired_velocity = Vec3::ZERO;
         npc.stuck_time = 0.0;
         return;
@@ -2438,10 +3077,33 @@ mod tests {
             world.spawn_from_classname(EntityId(5), "npc_citizen", Vec3::ZERO, 0.0, None, ""),
             Some(EntityId(5))
         );
-        // Large scripted bosses (strider/gunship/helicopter) stay out of
-        // scope and are not spawned by the AI runtime.
+        // Scripted bosses are spawned by the AI runtime now (real HL2 map
+        // classnames and the short aliases used by sandbox tools).
         assert_eq!(
             world.spawn_from_classname(EntityId(6), "npc_strider", Vec3::ZERO, 0.0, None, ""),
+            Some(EntityId(6))
+        );
+        assert_eq!(
+            world.spawn_from_classname(
+                EntityId(7),
+                "npc_combinegunship",
+                Vec3::ZERO,
+                0.0,
+                None,
+                ""
+            ),
+            Some(EntityId(7))
+        );
+        assert_eq!(
+            world.spawn_from_classname(EntityId(8), "npc_dropship", Vec3::ZERO, 0.0, None, ""),
+            Some(EntityId(8))
+        );
+        assert_eq!(
+            world.spawn_from_classname(EntityId(9), "npc_helicopter", Vec3::ZERO, 0.0, None, ""),
+            Some(EntityId(9))
+        );
+        assert_eq!(
+            world.spawn_from_classname(EntityId(10), "npc_barnacle", Vec3::ZERO, 0.0, None, ""),
             None
         );
         assert_eq!(world.npc(EntityId(1)).expect("z").max_health, 50.0);
@@ -2465,6 +3127,23 @@ mod tests {
             world.npc(EntityId(5)).expect("cit").model,
             "models/humans/group01/male_01.mdl"
         );
+        assert_eq!(
+            world.npc(EntityId(6)).expect("strider").model,
+            "models/combine_strider.mdl"
+        );
+        assert_eq!(
+            world.npc(EntityId(7)).expect("gunship").model,
+            "models/gunship.mdl"
+        );
+        assert_eq!(
+            world.npc(EntityId(8)).expect("dropship").model,
+            "models/combine_dropship.mdl"
+        );
+        assert_eq!(
+            world.npc(EntityId(9)).expect("helicopter").model,
+            "models/combine_helicopter.mdl"
+        );
+        assert_eq!(world.npc(EntityId(6)).expect("strider").max_health, 1500.0);
         // Events include Spawned for each.
         assert_eq!(
             world
@@ -2472,7 +3151,7 @@ mod tests {
                 .iter()
                 .filter(|e| matches!(e, NpcEvent::Spawned { .. }))
                 .count(),
-            5
+            9
         );
         // Headcrab alias classes fold to Headcrab.
         assert_eq!(
@@ -2483,6 +3162,864 @@ mod tests {
             NpcClass::from_classname("npc_zombie"),
             Some(NpcClass::Zombie)
         );
+        // Short boss aliases fold to the canonical class names.
+        assert_eq!(
+            NpcClass::from_classname("npc_gunship"),
+            Some(NpcClass::Gunship)
+        );
+        assert_eq!(
+            NpcClass::from_classname("npc_dropship"),
+            Some(NpcClass::Dropship)
+        );
+    }
+
+    fn ai_node(x: f32, y: f32, z: f32) -> asset_ain::AiNode {
+        asset_ain::AiNode {
+            x,
+            y,
+            z,
+            yaw: 0.0,
+            v_offset: [0.0; asset_ain::NUM_HULLS],
+            node_type: 0,
+            node_info: 0,
+            zone: 0,
+        }
+    }
+
+    fn ai_link(src: u16, dest: u16) -> asset_ain::AiLink {
+        let mut accepted = [0u8; asset_ain::NUM_HULLS];
+        for hull in [HULL_HUMAN, HULL_TINY, HULL_MEDIUM] {
+            accepted[hull] = asset_ain::NavType::Ground.bit();
+        }
+        asset_ain::AiLink {
+            src,
+            dest,
+            accepted_move_types: accepted,
+        }
+    }
+
+    /// Mirrors the app bridge: NPC->NPC Attack hits are routed through
+    /// `damage_npc` with the attacker id so normal damage/death events fire.
+    fn route_npc_attacks(world: &mut NpcWorld, events: &[NpcEvent]) -> usize {
+        let mut routed = 0usize;
+        for event in events {
+            if let NpcEvent::Attack {
+                id,
+                damage,
+                target,
+                origin,
+                target_pos,
+                hit: true,
+                ..
+            } = event
+            {
+                if *target == PLAYER_ID {
+                    continue;
+                }
+                let dir = (*target_pos - *origin).normalize_or_zero();
+                let info = DamageInfo {
+                    amount: *damage,
+                    attacker: Some(*id),
+                    attacker_position: Some(*origin),
+                    damage_type: 0,
+                    direction: dir,
+                };
+                if let Some(result) = world.damage_npc(*target, &info)
+                    && result.applied > 0.0
+                {
+                    routed += 1;
+                }
+            }
+        }
+        routed
+    }
+
+    #[test]
+    fn squads_assign_leader_slots_and_split_deterministically() {
+        let mut world = NpcWorld::new();
+        for index in 0..5u32 {
+            let id = EntityId(100 + index);
+            let pos = Vec3::new(index as f32 * 120.0, 0.0, 0.0);
+            world.spawn_npc(id, NpcClass::Combine, pos, 0.0, None, "");
+        }
+        world.spawn_npc(
+            EntityId(200),
+            NpcClass::Metropolice,
+            Vec3::new(5000.0, 0.0, 0.0),
+            0.0,
+            None,
+            "",
+        );
+        world.spawn_npc(
+            EntityId(201),
+            NpcClass::Zombie,
+            Vec3::new(10.0, 0.0, 0.0),
+            0.0,
+            None,
+            "",
+        );
+        for index in 0..4u32 {
+            let npc = world.npc(EntityId(100 + index)).expect("squad member");
+            assert_eq!(npc.squad_id, Some(0));
+            assert_eq!(npc.squad_slot, index as u8);
+            assert_eq!(npc.squad_leader, index == 0);
+        }
+        let fifth = world.npc(EntityId(104)).expect("fifth humanoid");
+        assert_eq!(fifth.squad_id, Some(1), "full squad should start a new one");
+        assert_eq!(fifth.squad_slot, 0);
+        assert!(fifth.squad_leader);
+        let far = world.npc(EntityId(200)).expect("far humanoid");
+        assert_eq!(far.squad_id, Some(2), "far humanoid starts its own squad");
+        assert!(far.squad_leader);
+        let zombie = world.npc(EntityId(201)).expect("zombie");
+        assert_eq!(zombie.squad_id, None);
+        assert!(!zombie.squad_leader);
+        assert_eq!(
+            world.squad_members(0),
+            vec![EntityId(100), EntityId(101), EntityId(102), EntityId(103)]
+        );
+    }
+
+    #[test]
+    fn squad_wingman_receives_shared_alert_and_enters_alert() {
+        let floor = FlatWorld::floor();
+        let mut world = NpcWorld::new();
+        world.spawn_npc(
+            EntityId(1),
+            NpcClass::Combine,
+            Vec3::new(0.0, 0.0, 0.0),
+            0.0,
+            None,
+            "",
+        );
+        // Wingman faces away from the player so only squad propagation can
+        // tell it about the target.
+        world.spawn_npc(
+            EntityId(2),
+            NpcClass::Combine,
+            Vec3::new(0.0, 180.0, 0.0),
+            180.0,
+            None,
+            "",
+        );
+        let player = Some(PlayerTarget::from_feet(Vec3::new(500.0, 0.0, 0.0)));
+        tick_ai(&mut world, 1.0 / 60.0, player, &floor);
+        let wing = world.npc(EntityId(2)).expect("wingman");
+        assert_eq!(wing.squad_id, Some(0));
+        assert_eq!(wing.squad_slot, 1);
+        assert!(!wing.squad_leader);
+        assert_eq!(wing.memory.enemy, Some(PLAYER_ID));
+        assert_eq!(wing.memory.last_known_pos, Some(Vec3::new(500.0, 0.0, 0.0)));
+        assert!(wing.pending_alert_edge);
+        let _ = world.drain_events();
+        // Next tick consumes the pending edge: Alert state + alert voice.
+        tick_ai(&mut world, 1.0 / 60.0, player, &floor);
+        let events = world.drain_events();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            NpcEvent::StateChanged {
+                id,
+                state: NpcState::Alert
+            } if *id == EntityId(2)
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            NpcEvent::Voice {
+                id,
+                concept: "combine.alert"
+            } if *id == EntityId(2)
+        )));
+        // Eventually the wingman engages/repositions using the shared LKP.
+        run_ticks(&mut world, 2.5, player, &floor);
+        let wing = world.npc(EntityId(2)).expect("wingman");
+        assert_ne!(wing.state, NpcState::Idle);
+        assert_eq!(wing.memory.enemy, Some(PLAYER_ID));
+    }
+
+    #[test]
+    fn squad_wingmen_pick_distinct_probed_flank_goals() {
+        let floor = FlatWorld::floor();
+        let mut world = NpcWorld::new();
+        world.spawn_npc(
+            EntityId(1),
+            NpcClass::Combine,
+            Vec3::new(0.0, 0.0, 0.0),
+            0.0,
+            None,
+            "",
+        );
+        world.spawn_npc(
+            EntityId(2),
+            NpcClass::Combine,
+            Vec3::new(0.0, 120.0, 0.0),
+            0.0,
+            None,
+            "",
+        );
+        world.spawn_npc(
+            EntityId(3),
+            NpcClass::Combine,
+            Vec3::new(0.0, -120.0, 0.0),
+            0.0,
+            None,
+            "",
+        );
+        let player_pos = Vec3::new(600.0, 0.0, 0.0);
+        let player = Some(PlayerTarget::from_feet(player_pos));
+        for _ in 0..20 {
+            tick_ai(&mut world, 1.0 / 60.0, player, &floor);
+        }
+        let leader = world.npc(EntityId(1)).expect("leader");
+        assert!(leader.tactical_goal.is_none(), "leader keeps direct combat");
+        let goal_a = world
+            .npc(EntityId(2))
+            .expect("wingman 1")
+            .tactical_goal
+            .expect("flank goal");
+        let goal_b = world
+            .npc(EntityId(3))
+            .expect("wingman 2")
+            .tactical_goal
+            .expect("flank goal");
+        for id in [EntityId(2), EntityId(3)] {
+            let npc = world.npc(id).expect("wingman");
+            let goal = npc.tactical_goal.expect("goal");
+            assert_eq!(npc.tactical_kind, TacticalKind::Flank);
+            assert!(
+                !floor.sweep(npc.hull(), goal, goal).startsolid,
+                "goal must not be embedded in collision"
+            );
+            let eye = npc.config().eye_position(goal);
+            assert!(
+                line_clear(&floor, eye, player_pos + Vec3::Z * PLAYER_CENTER_HEIGHT)
+                    || line_clear(&floor, eye, player_pos + Vec3::Z * PLAYER_EYE_HEIGHT),
+                "flank goal needs a firing line to the enemy"
+            );
+            assert!(
+                goal.y.abs() > 100.0,
+                "flank goal should be lateral of the direct line: {goal:?}"
+            );
+        }
+        assert!(
+            (goal_a - goal_b).length() > 50.0,
+            "wingman slots should choose different flank positions"
+        );
+
+        // Collision probes reject flank/strafe candidates with no firing line
+        // when a wall completely blocks the enemy.
+        let walled = FlatWorld::with_wall(
+            Vec3::new(160.0, -500.0, 0.0),
+            Vec3::new(200.0, 500.0, 300.0),
+        );
+        let config = config_for(NpcClass::Combine);
+        let blocked = squad::select_tactical_goal(
+            Vec3::new(0.0, 120.0, 0.0),
+            0.0,
+            config,
+            2,
+            Some(Vec3::ZERO),
+            Vec3::new(400.0, 0.0, 0.0),
+            None,
+            &walled,
+        );
+        assert!(
+            blocked.is_none(),
+            "wall-blocked candidates must be rejected, got {blocked:?}"
+        );
+    }
+
+    #[test]
+    fn combine_and_zombie_acquire_damage_and_kill_each_other() {
+        let floor = FlatWorld::floor();
+        let mut world = NpcWorld::new();
+        world.spawn_npc(
+            EntityId(50),
+            NpcClass::Combine,
+            Vec3::new(0.0, 0.0, 0.0),
+            0.0,
+            None,
+            "",
+        );
+        world.spawn_npc(
+            EntityId(51),
+            NpcClass::Zombie,
+            Vec3::new(420.0, 0.0, 0.0),
+            180.0,
+            None,
+            "",
+        );
+        let mut all_events = Vec::new();
+        let mut routed = 0usize;
+        for _ in 0..(120 * 15) {
+            tick_ai(&mut world, 1.0 / 120.0, None, &floor);
+            let events = world.drain_events();
+            routed += route_npc_attacks(&mut world, &events);
+            all_events.extend(events);
+            all_events.extend(world.drain_events());
+            if all_events
+                .iter()
+                .any(|e| matches!(e, NpcEvent::Died { .. }))
+            {
+                break;
+            }
+        }
+        assert!(routed > 0, "NPC-vs-NPC attacks should route damage");
+        assert!(
+            all_events.iter().any(|e| matches!(
+                e,
+                NpcEvent::Attack { id, target, .. }
+                    if *target != PLAYER_ID && (*id == EntityId(50) || *id == EntityId(51))
+            )),
+            "faction enemies should attack each other, not the player"
+        );
+        assert!(
+            all_events
+                .iter()
+                .all(|e| !matches!(e, NpcEvent::Attack { target, .. } if *target == PLAYER_ID)),
+            "no attack should target the absent player"
+        );
+        let died = all_events.iter().find_map(|e| match e {
+            NpcEvent::Died { id, killer, .. } => Some((*id, *killer)),
+            _ => None,
+        });
+        let (victim, killer) = died.expect("one side should die");
+        let attacker = if victim == EntityId(50) {
+            EntityId(51)
+        } else {
+            EntityId(50)
+        };
+        assert_eq!(killer, Some(attacker), "killer should be the other NPC");
+        assert!(
+            all_events
+                .iter()
+                .any(|e| matches!(e, NpcEvent::Output { entity, output, .. } if *entity == victim && output == "OnDeath")),
+            "NPC kill should emit OnDeath via the existing event path"
+        );
+        assert!(
+            all_events
+                .iter()
+                .filter(|e| matches!(e, NpcEvent::Damaged { .. }))
+                .count()
+                >= 2,
+            "both factions should take damage in the exchange"
+        );
+        // The survivor stops attacking the dead target (no infinite loop).
+        let events_after_death = run_ticks(&mut world, 2.0, None, &floor);
+        let survivor = if victim == EntityId(50) {
+            EntityId(51)
+        } else {
+            EntityId(50)
+        };
+        let dead_attacks = events_after_death
+            .iter()
+            .filter(|e| matches!(e, NpcEvent::Attack { id, .. } if *id == survivor))
+            .count();
+        assert_eq!(
+            dead_attacks, 0,
+            "survivor must stop attacking once target dies"
+        );
+        if let Some(npc) = world.npc(survivor) {
+            assert_eq!(npc.memory.enemy, None, "dead NPC enemy should be cleared");
+        }
+    }
+
+    #[test]
+    fn faction_hostility_covers_turrets_manhacks_and_rebels() {
+        let floor = FlatWorld::floor();
+        // Turret floor and manhack (Combine team) acquire a zombie target
+        // with no player present.
+        for (id, class, origin) in [
+            (
+                EntityId(70),
+                NpcClass::TurretFloor,
+                Vec3::new(0.0, 0.0, 0.0),
+            ),
+            (EntityId(71), NpcClass::Manhack, Vec3::new(0.0, 0.0, 60.0)),
+        ] {
+            let mut world = NpcWorld::new();
+            world.spawn_npc(id, class, origin, 0.0, None, "");
+            world.spawn_npc(
+                EntityId(72),
+                NpcClass::Zombie,
+                Vec3::new(300.0, 0.0, 0.0),
+                180.0,
+                None,
+                "",
+            );
+            let mut hit = false;
+            for _ in 0..(120 * 6) {
+                tick_ai(&mut world, 1.0 / 120.0, None, &floor);
+                let events = world.drain_events();
+                let routed = route_npc_attacks(&mut world, &events);
+                if routed > 0
+                    && events.iter().any(|e| {
+                        matches!(
+                            e,
+                            NpcEvent::Attack { id: attack_id, target, .. }
+                                if *attack_id == id && *target == EntityId(72)
+                        )
+                    })
+                {
+                    hit = true;
+                    break;
+                }
+            }
+            assert!(hit, "{class:?} should attack the zombie without a player");
+        }
+        // Zombie can also kill a manhack: the existing Explosion event carries
+        // the NPC killer attribution and OnDeath output.
+        let mut world = NpcWorld::new();
+        world.spawn_npc(EntityId(80), NpcClass::Zombie, Vec3::ZERO, 0.0, None, "");
+        world.spawn_npc(
+            EntityId(81),
+            NpcClass::Manhack,
+            Vec3::new(40.0, 0.0, 50.0),
+            0.0,
+            None,
+            "",
+        );
+        let result = world
+            .damage_npc(
+                EntityId(81),
+                &DamageInfo {
+                    amount: 50.0,
+                    attacker: Some(EntityId(80)),
+                    attacker_position: Some(Vec3::new(40.0, 0.0, 60.0)),
+                    damage_type: 0,
+                    direction: Vec3::X,
+                },
+            )
+            .expect("manhack");
+        assert!(result.killed);
+        let events = world.drain_events();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            NpcEvent::Died { id, killer: Some(k), .. } if *id == EntityId(81) && *k == EntityId(80)
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            NpcEvent::Explosion { id, .. } if *id == EntityId(81)
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            NpcEvent::Output { entity, output, .. } if *entity == EntityId(81) && output == "OnDeath"
+        )));
+    }
+
+    #[test]
+    fn allies_do_not_acquire_on_sight_but_retaliate_when_attacked() {
+        let floor = FlatWorld::floor();
+        // Vortigaunt + citizen face away from a combine that is out of sight;
+        // no attacks should happen until they are damaged by it.
+        let mut world = NpcWorld::new();
+        world.spawn_npc(
+            EntityId(90),
+            NpcClass::Citizen,
+            Vec3::new(0.0, 0.0, 0.0),
+            0.0,
+            None,
+            "",
+        );
+        world.spawn_npc(
+            EntityId(91),
+            NpcClass::Vortigaunt,
+            Vec3::new(0.0, 80.0, 0.0),
+            0.0,
+            None,
+            "",
+        );
+        world.spawn_npc(
+            EntityId(92),
+            NpcClass::Combine,
+            Vec3::new(-300.0, 0.0, 0.0),
+            -90.0,
+            None,
+            "",
+        );
+        let calm = run_ticks(&mut world, 1.0, None, &floor);
+        assert!(calm.iter().all(|e| !matches!(e, NpcEvent::Attack { .. })));
+        for id in [EntityId(90), EntityId(91)] {
+            let npc = world.npc(id).expect("ally");
+            assert_eq!(npc.memory.enemy, None, "ally should not acquire on sight");
+            assert_eq!(npc.state, NpcState::Follow);
+        }
+        // Damage the vortigaunt with the combine as attacker: it retaliates
+        // with its energy attack even without acquiring on sight.
+        world.damage_npc(
+            EntityId(91),
+            &DamageInfo {
+                amount: 5.0,
+                attacker: Some(EntityId(92)),
+                attacker_position: Some(Vec3::new(-300.0, 0.0, 0.0)),
+                damage_type: 0,
+                direction: Vec3::X,
+            },
+        );
+        let retaliation = run_ticks(&mut world, 4.0, None, &floor);
+        assert!(
+            retaliation.iter().any(|e| matches!(
+                e,
+                NpcEvent::Attack {
+                    id,
+                    target,
+                    kind: AttackKind::Energy,
+                    ..
+                } if *id == EntityId(91) && *target == EntityId(92)
+            )),
+            "damaged vortigaunt should retaliate with energy, got {retaliation:?}"
+        );
+        assert_eq!(
+            world.npc(EntityId(91)).expect("vortigaunt").memory.enemy,
+            Some(EntityId(92))
+        );
+
+        // Citizen ally also retaliates when attacked by a hostile NPC.
+        let mut world = NpcWorld::new();
+        world.spawn_npc(
+            EntityId(93),
+            NpcClass::Citizen,
+            Vec3::new(0.0, 0.0, 0.0),
+            0.0,
+            None,
+            "",
+        );
+        world.spawn_npc(
+            EntityId(94),
+            NpcClass::Combine,
+            Vec3::new(-60.0, 0.0, 0.0),
+            -90.0,
+            None,
+            "",
+        );
+        let calm = run_ticks(&mut world, 0.5, None, &floor);
+        assert!(
+            calm.iter().all(|e| !matches!(e, NpcEvent::Attack { .. })),
+            "idle allies must not start fights"
+        );
+        assert_eq!(world.npc(EntityId(93)).expect("citizen").memory.enemy, None);
+        world.damage_npc(
+            EntityId(93),
+            &DamageInfo {
+                amount: 5.0,
+                attacker: Some(EntityId(94)),
+                attacker_position: Some(Vec3::new(-60.0, 0.0, 0.0)),
+                damage_type: 0,
+                direction: Vec3::X,
+            },
+        );
+        let retaliation = run_ticks(&mut world, 3.0, None, &floor);
+        assert!(
+            retaliation.iter().any(|e| matches!(
+                e,
+                NpcEvent::Attack {
+                    id,
+                    target,
+                    kind: AttackKind::Melee,
+                    ..
+                } if *id == EntityId(93) && *target == EntityId(94)
+            )),
+            "attacked citizen should retaliate with melee, got {retaliation:?}"
+        );
+    }
+
+    #[test]
+    fn friendly_fire_and_self_damage_are_ignored_between_npcs() {
+        let mut world = NpcWorld::new();
+        world.spawn_npc(EntityId(1), NpcClass::Combine, Vec3::ZERO, 0.0, None, "");
+        world.spawn_npc(
+            EntityId(2),
+            NpcClass::Metropolice,
+            Vec3::new(60.0, 0.0, 0.0),
+            0.0,
+            None,
+            "",
+        );
+        world.spawn_npc(
+            EntityId(3),
+            NpcClass::Citizen,
+            Vec3::new(120.0, 0.0, 0.0),
+            0.0,
+            None,
+            "",
+        );
+        world.spawn_npc(
+            EntityId(4),
+            NpcClass::Vortigaunt,
+            Vec3::new(180.0, 0.0, 0.0),
+            0.0,
+            None,
+            "",
+        );
+        world.drain_events();
+        let friendly = world
+            .damage_npc(
+                EntityId(2),
+                &DamageInfo {
+                    amount: 20.0,
+                    attacker: Some(EntityId(1)),
+                    attacker_position: Some(Vec3::ZERO),
+                    damage_type: 0,
+                    direction: Vec3::X,
+                },
+            )
+            .expect("metropolice");
+        assert_eq!(friendly.applied, 0.0);
+        assert_eq!(world.npc(EntityId(2)).expect("metro").health, 40.0);
+        assert_eq!(world.npc(EntityId(2)).expect("metro").memory.enemy, None);
+        assert!(
+            world.events().is_empty(),
+            "ignored friendly fire emits nothing"
+        );
+        let self_hit = world
+            .damage_npc(
+                EntityId(1),
+                &DamageInfo {
+                    amount: 10.0,
+                    attacker: Some(EntityId(1)),
+                    attacker_position: Some(Vec3::ZERO),
+                    damage_type: 0,
+                    direction: Vec3::ZERO,
+                },
+            )
+            .expect("combine");
+        assert_eq!(self_hit.applied, 0.0);
+        let ally_friendly = world
+            .damage_npc(
+                EntityId(3),
+                &DamageInfo {
+                    amount: 10.0,
+                    attacker: Some(EntityId(4)),
+                    attacker_position: Some(Vec3::new(180.0, 0.0, 0.0)),
+                    damage_type: 0,
+                    direction: Vec3::X,
+                },
+            )
+            .expect("citizen");
+        assert_eq!(ally_friendly.applied, 0.0);
+        assert_eq!(world.npc(EntityId(3)).expect("citizen").memory.enemy, None);
+        // Player-inflicted damage still works and makes the ally retaliate.
+        let player_hit = world
+            .damage_npc(
+                EntityId(3),
+                &DamageInfo::from_player(5.0, Vec3::new(200.0, 0.0, 0.0)),
+            )
+            .expect("citizen");
+        assert_eq!(player_hit.applied, 5.0);
+        assert_eq!(
+            world.npc(EntityId(3)).expect("citizen").memory.enemy,
+            Some(PLAYER_ID)
+        );
+    }
+
+    #[test]
+    fn follower_paths_around_obstacle_with_ain_graph_and_falls_back_without() {
+        for (class, id) in [
+            (NpcClass::Citizen, EntityId(110)),
+            (NpcClass::Vortigaunt, EntityId(111)),
+        ] {
+            let graph = asset_ain::AiGraph {
+                map_version: 1,
+                nodes: vec![
+                    ai_node(0.0, 0.0, 0.0),
+                    ai_node(80.0, 140.0, 0.0),
+                    ai_node(240.0, 140.0, 0.0),
+                    ai_node(320.0, 0.0, 0.0),
+                ],
+                links: vec![
+                    ai_link(0, 1),
+                    ai_link(1, 2),
+                    ai_link(2, 3),
+                    ai_link(3, 2),
+                    ai_link(2, 1),
+                    ai_link(1, 0),
+                ],
+                editor_ids: Vec::new(),
+            };
+            let mut world = NpcWorld::new();
+            world.set_graph(NavGraph::new(graph));
+            world.spawn_npc(id, class, Vec3::ZERO, 0.0, None, "");
+            let wall =
+                FlatWorld::with_wall(Vec3::new(140.0, -80.0, 0.0), Vec3::new(160.0, 80.0, 300.0));
+            let player_pos = Vec3::new(320.0, 0.0, 0.0);
+            let player = Some(PlayerTarget::from_feet(player_pos));
+            let mut saw_path_waypoint = false;
+            let mut max_y = 0.0f32;
+            for _ in 0..(120 * 10) {
+                tick_ai(&mut world, 1.0 / 120.0, player, &wall);
+                let npc = world.npc(id).expect("follower");
+                if npc.path.len() >= 2 {
+                    saw_path_waypoint = true;
+                }
+                max_y = max_y.max(npc.position.y);
+                if npc.position.distance(player_pos) < 140.0 {
+                    break;
+                }
+            }
+            let npc = world.npc(id).expect("follower");
+            assert!(
+                saw_path_waypoint,
+                "{class:?} follower should build graph waypoint path"
+            );
+            assert!(
+                max_y > 80.0,
+                "{class:?} follower should detour around the wall, max_y={max_y}"
+            );
+            assert!(
+                npc.position.distance(player_pos) < 150.0,
+                "{class:?} follower should reach the player, pos={:?}",
+                npc.position
+            );
+            assert_eq!(npc.state, NpcState::Follow);
+        }
+
+        // No graph: direct steering fallback still catches up.
+        let floor = FlatWorld::floor();
+        let mut world = NpcWorld::new();
+        world.spawn_npc(EntityId(112), NpcClass::Citizen, Vec3::ZERO, 0.0, None, "");
+        let player_pos = Vec3::new(500.0, 0.0, 0.0);
+        run_ticks(
+            &mut world,
+            4.0,
+            Some(PlayerTarget::from_feet(player_pos)),
+            &floor,
+        );
+        let npc = world.npc(EntityId(112)).expect("follower");
+        assert!(npc.path.is_empty(), "no graph means no generated A* path");
+        assert!(npc.position.distance(player_pos) < 160.0);
+    }
+
+    #[test]
+    fn boss_classes_spawn_fly_hover_attack_and_die() {
+        let floor = FlatWorld::floor();
+        let player = Some(PlayerTarget::from_feet(Vec3::new(700.0, 0.0, 0.0)));
+
+        // Helicopter: flying hitscan gunship.
+        let mut world = NpcWorld::new();
+        world.spawn_npc(
+            EntityId(120),
+            NpcClass::Helicopter,
+            Vec3::new(0.0, 0.0, 240.0),
+            0.0,
+            None,
+            "",
+        );
+        let events = run_ticks(&mut world, 2.5, player, &floor);
+        let heli = world.npc(EntityId(120)).expect("helicopter");
+        assert!(!heli.on_ground, "helicopter should fly");
+        assert!(heli.position.z > 100.0, "helicopter z={}", heli.position.z);
+        assert_eq!(heli.max_health, 1000.0);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            NpcEvent::Attack {
+                id,
+                target,
+                kind: AttackKind::Hitscan,
+                hit: true,
+                ..
+            } if *id == EntityId(120) && *target == PLAYER_ID
+        )));
+        let result = world
+            .damage_npc(
+                EntityId(120),
+                &DamageInfo::from_player(2000.0, Vec3::new(700.0, 0.0, 0.0)),
+            )
+            .expect("helicopter");
+        assert!(result.killed);
+        let death_events = world.drain_events();
+        assert!(death_events.iter().any(|e| matches!(
+            e,
+            NpcEvent::Died { id, killer: Some(k), .. } if *id == EntityId(120) && *k == PLAYER_ID
+        )));
+        assert!(death_events.iter().any(|e| matches!(
+            e,
+            NpcEvent::Explosion { id, .. } if *id == EntityId(120)
+        )));
+        assert!(death_events.iter().any(|e| matches!(
+            e,
+            NpcEvent::Output { entity, output, .. } if *entity == EntityId(120) && output == "OnDeath"
+        )));
+
+        // Gunship: flying energy pulse.
+        let mut world = NpcWorld::new();
+        world.spawn_npc(
+            EntityId(121),
+            NpcClass::Gunship,
+            Vec3::new(0.0, 0.0, 200.0),
+            0.0,
+            None,
+            "",
+        );
+        let events = run_ticks(&mut world, 3.0, player, &floor);
+        assert!(!world.npc(EntityId(121)).expect("gunship").on_ground);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            NpcEvent::Attack {
+                id,
+                target,
+                kind: AttackKind::Energy,
+                hit: true,
+                ..
+            } if *id == EntityId(121) && *target == PLAYER_ID
+        )));
+
+        // Strider: heavy ground walker.
+        let mut world = NpcWorld::new();
+        world.spawn_npc(EntityId(122), NpcClass::Strider, Vec3::ZERO, 0.0, None, "");
+        let strider_player = Some(PlayerTarget::from_feet(Vec3::new(1100.0, 0.0, 0.0)));
+        let events = run_ticks(&mut world, 3.0, strider_player, &floor);
+        let strider = world.npc(EntityId(122)).expect("strider");
+        assert!(strider.on_ground);
+        assert!(
+            strider.position.z.abs() < 1.0,
+            "strider should stand on the floor, z={}",
+            strider.position.z
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            NpcEvent::Attack {
+                id,
+                target,
+                kind: AttackKind::Energy,
+                hit: true,
+                ..
+            } if *id == EntityId(122) && *target == PLAYER_ID
+        )));
+
+        // Dropship: stationary flying transport, no weapon, explodes on death.
+        let mut world = NpcWorld::new();
+        world.spawn_npc(
+            EntityId(123),
+            NpcClass::Dropship,
+            Vec3::new(0.0, 0.0, 300.0),
+            0.0,
+            None,
+            "",
+        );
+        let events = run_ticks(&mut world, 2.0, player, &floor);
+        let dropship = world.npc(EntityId(123)).expect("dropship");
+        assert_eq!(dropship.position, Vec3::new(0.0, 0.0, 300.0));
+        assert!(
+            events
+                .iter()
+                .all(|e| !matches!(e, NpcEvent::Attack { id, .. } if *id == EntityId(123))),
+            "dropship should not emit weapon attacks"
+        );
+        let result = world
+            .damage_npc(
+                EntityId(123),
+                &DamageInfo::from_player(1000.0, Vec3::new(700.0, 0.0, 0.0)),
+            )
+            .expect("dropship");
+        assert!(result.killed);
+        let death_events = world.drain_events();
+        assert!(death_events.iter().any(|e| matches!(
+            e,
+            NpcEvent::Explosion { id, .. } if *id == EntityId(123)
+        )));
+        assert!(death_events.iter().any(|e| matches!(
+            e,
+            NpcEvent::Died { id, killer: Some(k), .. } if *id == EntityId(123) && *k == PLAYER_ID
+        )));
     }
 
     // ---------- HL2_DIR-gated real .ain test ----------
