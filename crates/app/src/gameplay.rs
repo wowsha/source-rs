@@ -13,8 +13,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use engine_ai::{
-    AiTickInput, AttackKind, DamageInfo, NavGraph, NpcAnimator, NpcClass, NpcEvent, NpcWorld,
-    PlayerTarget, config_for,
+    AiTickInput, AttackKind, DamageInfo, NavGraph, NpcAnimator, NpcClass, NpcEvent, NpcScriptSpec,
+    NpcWorld, PlayerTarget, config_for,
 };
 use engine_core::collision::{CollisionQuery, Hull, Trace};
 use engine_core::ids::EntityId;
@@ -28,12 +28,14 @@ use engine_render::skinned::SkinnedFrame;
 use engine_render::{
     DynamicModel, DynamicModelFrame, DynamicModelInstance, DynamicModelLighting, DynamicModelMesh,
 };
-use engine_story::{StoryEvent, StoryNpc, StoryPlayer, StoryRuntime, StoryTickContext};
+use engine_story::{
+    ScenePhase, SequencePhase, StoryEvent, StoryNpc, StoryPlayer, StoryRuntime, StoryTickContext,
+};
 use engine_world::CollisionWorld;
 use glam::{Mat4, Vec3};
 
 use crate::interact;
-use crate::npc_skinned::{NpcSkinnedRuntime, parse_bodygroup_selection};
+use crate::npc_skinned::{NpcSkinnedRuntime, npc_held_weapon, parse_bodygroup_selection};
 use crate::physics::{self, PhysicsRuntime, PropAwareCollision};
 
 /// Maximum console `[gameplay] io: ...` lines emitted before suppressing them.
@@ -450,6 +452,8 @@ pub struct Gameplay {
     npc_skins: HashMap<EntityId, u32>,
     /// Map entity `body` bodygroup selection per NPC id (default empty).
     npc_bodygroups: HashMap<EntityId, Vec<u8>>,
+    /// Map entity `modelscale` per NPC id (default 1.0).
+    npc_scales: HashMap<EntityId, f32>,
     cube_model_index: u32,
     physgun_viewmodel_index: Option<u32>,
     /// Externally owned dynamic instances (e.g. vehicles app bridge) drawn
@@ -515,6 +519,7 @@ impl Gameplay {
         let mut npc_equipment: HashMap<EntityId, String> = HashMap::new();
         let mut npc_skins: HashMap<EntityId, u32> = HashMap::new();
         let mut npc_bodygroups: HashMap<EntityId, Vec<u8>> = HashMap::new();
+        let mut npc_scales: HashMap<EntityId, f32> = HashMap::new();
         for entity in entities.entities() {
             let Some(class) = NpcClass::from_classname(&entity.classname) else {
                 continue;
@@ -523,11 +528,14 @@ impl Gameplay {
                 .key_str("model")
                 .map(|m| m.trim())
                 .filter(|m| !m.is_empty());
+            // Preserve an explicit "0" (carries nothing); only a missing key
+            // falls back to the class default weapon.
             if let Some(equipment) = entity
                 .key_str("additionalequipment")
-                .filter(|e| !e.trim().is_empty() && e.trim() != "0")
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
             {
-                npc_equipment.insert(entity.id, equipment.trim().to_ascii_lowercase());
+                npc_equipment.insert(entity.id, equipment.to_ascii_lowercase());
             }
             if let Some(skin) = entity.key_i64("skin") {
                 npc_skins.insert(entity.id, skin.clamp(0, u32::MAX as i64) as u32);
@@ -537,6 +545,13 @@ impl Gameplay {
                 if !parsed.is_empty() {
                     npc_bodygroups.insert(entity.id, parsed);
                 }
+            }
+            if let Some(scale) = entity
+                .key_str("modelscale")
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|s| s.is_finite() && *s > 0.0)
+            {
+                npc_scales.insert(entity.id, scale);
             }
             if npc_world
                 .spawn_from_classname(
@@ -675,12 +690,26 @@ impl Gameplay {
             for npc in npc_world.npcs() {
                 npc_skinned.ensure_model_from_db(db, &npc.model);
             }
+            for npc in npc_world.npcs() {
+                if let Some(kind) =
+                    npc_held_weapon(npc.class, npc_equipment.get(&npc.id).map(String::as_str))
+                {
+                    npc_skinned.ensure_weapon_model_from_db(db, kind);
+                }
+            }
         }
-        npc_skinned.sync_npcs(npc_world.npcs(), &npc_skins, &npc_bodygroups);
+        npc_skinned.sync_npcs(
+            npc_world.npcs(),
+            &npc_skins,
+            &npc_bodygroups,
+            &npc_scales,
+            &npc_equipment,
+        );
         if npc_count > 0 {
             eprintln!(
-                "[gameplay] npc skinned runtime: {} distinct model(s), {}/{} NPC(s) on GPU skinning path",
+                "[gameplay] npc skinned runtime: {} distinct model(s), {} held weapon model(s), {}/{} NPC(s) on GPU skinning path",
                 npc_skinned.loaded_model_count(),
+                npc_skinned.loaded_weapon_model_count(),
                 npc_skinned.skinned_npc_count(),
                 npc_count
             );
@@ -829,6 +858,7 @@ impl Gameplay {
             npc_skinned,
             npc_skins,
             npc_bodygroups,
+            npc_scales,
             cube_model_index,
             physgun_viewmodel_index,
             external_instances: Vec::new(),
@@ -838,6 +868,8 @@ impl Gameplay {
         // template clones that need to render.
         game.build_dynamic_world_assets(map_bytes, db);
         game.collect_story_events();
+        game.npc_skinned
+            .refresh_scripted_poses(game.npc_world.npcs());
         // Spawn-time map logic: logic_auto fires OnNewGame/OnMapSpawn on its
         // first think (time 0). Train path initialization and parent
         // transforms also run on this first think.
@@ -1245,10 +1277,27 @@ impl Gameplay {
         if let Some(equipment) = entity
             .key_str("additionalequipment")
             .map(str::trim)
-            .filter(|e| !e.is_empty() && *e != "0")
+            .filter(|e| !e.is_empty())
         {
             self.npc_equipment
                 .insert(entity.id, equipment.to_ascii_lowercase());
+        }
+        if let Some(scale) = entity
+            .key_str("modelscale")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|s| s.is_finite() && *s > 0.0)
+        {
+            self.npc_scales.insert(entity.id, scale);
+        }
+        if let Some(skin) = entity.key_i64("skin") {
+            self.npc_skins
+                .insert(entity.id, skin.clamp(0, u32::MAX as i64) as u32);
+        }
+        if let Some(body) = entity.key_str("body") {
+            let parsed = parse_bodygroup_selection(body);
+            if !parsed.is_empty() {
+                self.npc_bodygroups.insert(entity.id, parsed);
+            }
         }
         let model_index = self
             .npc_model_by_path
@@ -1353,6 +1402,16 @@ impl Gameplay {
     /// Story / sequence / environment runtime.
     pub fn story(&self) -> &StoryRuntime {
         &self.story
+    }
+
+    #[cfg(test)]
+    pub(crate) fn npc_skinned_runtime(&self) -> &NpcSkinnedRuntime {
+        &self.npc_skinned
+    }
+
+    #[cfg(test)]
+    pub(crate) fn npc_skinned_runtime_mut(&mut self) -> &mut NpcSkinnedRuntime {
+        &mut self.npc_skinned
     }
 
     pub fn story_mut(&mut self) -> &mut StoryRuntime {
@@ -1848,9 +1907,17 @@ impl Gameplay {
                 npc_skinned,
                 npc_skins,
                 npc_bodygroups,
+                npc_scales,
+                npc_equipment,
                 ..
             } = self;
-            npc_skinned.sync_npcs(npc_world.npcs(), npc_skins, npc_bodygroups);
+            npc_skinned.sync_npcs(
+                npc_world.npcs(),
+                npc_skins,
+                npc_bodygroups,
+                npc_scales,
+                npc_equipment,
+            );
             for (npc, animator) in npc_world.npcs().iter().zip(animators.iter_mut()) {
                 if npc.alive && !npc_skinned.has_skinned_state(npc.id) {
                     animator.update(npc.activity, npc.activity_time, dt);
@@ -2302,6 +2369,7 @@ impl Gameplay {
     fn collect_story_events(&mut self) {
         let events = self.story.drain_events();
         for event in events {
+            self.apply_scripted_story_event(&event);
             let line = story_event_summary(&event);
             if self.story_log_lines < MAX_STORY_LOG_LINES {
                 eprintln!("[story] {line}");
@@ -2312,6 +2380,161 @@ impl Gameplay {
                 self.app_story_events.drain(0..256);
             }
             self.app_story_events.push(event);
+        }
+    }
+
+    fn wildcard_name_match(pattern: &str, name: &str) -> bool {
+        let pattern = pattern.to_ascii_lowercase();
+        let name = name.to_ascii_lowercase();
+        if let Some(prefix) = pattern.strip_suffix('*') {
+            name.starts_with(prefix)
+        } else if let Some(suffix) = pattern.strip_prefix('*') {
+            name.ends_with(suffix)
+        } else {
+            pattern == name
+        }
+    }
+
+    /// Deterministic list of live/dead NPC ids matching a story actor name:
+    /// exact targetname, `prefix*` wildcard, or NPC classname.
+    fn resolve_npc_actors(&self, name: &str) -> Vec<EntityId> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Vec::new();
+        }
+        self.npc_world
+            .npcs()
+            .iter()
+            .filter(|npc| {
+                (!npc.targetname.is_empty() && Self::wildcard_name_match(name, &npc.targetname))
+                    || npc.class.classname().eq_ignore_ascii_case(name)
+            })
+            .map(|npc| npc.id)
+            .collect()
+    }
+
+    fn resolve_scripted_actor(&self, entity: EntityId, actor_name: &str) -> Option<EntityId> {
+        if self.npc_world.npc(entity).is_some() {
+            return Some(entity);
+        }
+        let mut matches = self.resolve_npc_actors(actor_name);
+        if matches.is_empty() {
+            return None;
+        }
+        // Prefer the NPC nearest the story actor entity when available.
+        if let Some(origin) = self
+            .entities
+            .entity(entity)
+            .map(|ent| ent.world_origin)
+            .filter(|p| p.is_finite())
+        {
+            matches.sort_by(|a, b| {
+                let da = self
+                    .npc_world
+                    .npc(*a)
+                    .map(|n| (n.position - origin).length_squared())
+                    .unwrap_or(f32::INFINITY);
+                let db = self
+                    .npc_world
+                    .npc(*b)
+                    .map(|n| (n.position - origin).length_squared())
+                    .unwrap_or(f32::INFINITY);
+                da.total_cmp(&db).then_with(|| a.0.cmp(&b.0))
+            });
+        }
+        matches.first().copied()
+    }
+
+    /// Apply a story `NpcSequence` / `Scene` event to the NPC world: lock
+    /// actors, place them at `MoveToPosition` targets/angles, play the
+    /// requested scripted pose, hold looping post-idle poses and release the
+    /// saved AI state on completion/cancel.
+    fn apply_scripted_story_event(&mut self, event: &StoryEvent) {
+        match event {
+            StoryEvent::NpcSequence {
+                entity,
+                sequence_entity,
+                actor_name,
+                action,
+                idle,
+                post_idle,
+                waiting,
+                loop_action,
+                loop_post_idle,
+                move_to,
+                phase,
+                origin,
+                angles,
+                ..
+            } => {
+                let Some(actor_id) = self.resolve_scripted_actor(*entity, actor_name) else {
+                    return;
+                };
+                match phase {
+                    SequencePhase::Start | SequencePhase::Move => {
+                        let mut spec = NpcScriptSpec::new(*sequence_entity);
+                        spec.action = action.clone();
+                        spec.idle = idle.clone();
+                        spec.post_idle = post_idle.clone();
+                        spec.waiting = *waiting || matches!(phase, SequencePhase::Move);
+                        spec.loop_action = *loop_action;
+                        spec.loop_post_idle = *loop_post_idle;
+                        spec.move_to = *move_to;
+                        spec.origin = *origin;
+                        spec.angles = *angles;
+                        self.npc_world.begin_scripted_sequence(actor_id, &spec);
+                    }
+                    SequencePhase::End => {
+                        if *loop_post_idle {
+                            let mut spec = NpcScriptSpec::new(*sequence_entity);
+                            spec.action = action.clone();
+                            spec.idle = idle.clone();
+                            spec.post_idle = post_idle.clone();
+                            spec.waiting = false;
+                            spec.post_idle_active = true;
+                            spec.loop_action = *loop_action;
+                            spec.loop_post_idle = true;
+                            spec.move_to = *move_to;
+                            self.npc_world.begin_scripted_sequence(actor_id, &spec);
+                        } else {
+                            self.npc_world
+                                .end_scripted_sequence(actor_id, *sequence_entity);
+                        }
+                    }
+                    SequencePhase::Cancelled => {
+                        self.npc_world
+                            .end_scripted_sequence(actor_id, *sequence_entity);
+                    }
+                }
+            }
+            StoryEvent::Scene {
+                entity,
+                phase,
+                actors,
+                ..
+            } => match phase {
+                ScenePhase::Start | ScenePhase::Resumed => {
+                    for name in actors {
+                        for id in self.resolve_npc_actors(name) {
+                            self.npc_world.begin_scene_script(id, *entity);
+                        }
+                    }
+                }
+                ScenePhase::Completed | ScenePhase::Cancelled => {
+                    let locked: Vec<EntityId> = self
+                        .npc_world
+                        .npcs()
+                        .iter()
+                        .filter(|npc| npc.scripted_sequence_id() == Some(*entity))
+                        .map(|npc| npc.id)
+                        .collect();
+                    for id in locked {
+                        self.npc_world.end_scene_script(id, *entity);
+                    }
+                }
+                ScenePhase::Paused => {}
+            },
+            _ => {}
         }
     }
 
@@ -2730,39 +2953,19 @@ impl Gameplay {
     }
 
     /// Weapon pickup dropped by a dying NPC based on its map
-    /// `additionalequipment` key or class default.
+    /// `additionalequipment` key or class default. Uses the same held-weapon
+    /// resolution as the rendered hand attachment so drops stay consistent
+    /// (an explicit `"0"` drops nothing; stunstick carriers do not drop a
+    /// phantom pistol).
     fn weapon_drop_for(
         &self,
         id: EntityId,
         class: NpcClass,
     ) -> Option<engine_interact::PickupKind> {
-        use engine_combat::WeaponId;
         use engine_interact::PickupKind;
-        let equipment = self
-            .npc_equipment
-            .get(&id)
-            .map(String::as_str)
-            .unwrap_or("");
-        if equipment.contains("smg1") {
-            return Some(PickupKind::Weapon(WeaponId::Smg1));
-        }
-        if equipment.contains("pistol") {
-            return Some(PickupKind::Weapon(WeaponId::Pistol));
-        }
-        if equipment.contains("shotgun") {
-            return Some(PickupKind::Weapon(WeaponId::Shotgun));
-        }
-        if equipment.contains("crowbar") {
-            return Some(PickupKind::Weapon(WeaponId::Crowbar));
-        }
-        match class {
-            NpcClass::Combine => Some(PickupKind::Weapon(WeaponId::Smg1)),
-            NpcClass::Metropolice => Some(PickupKind::Weapon(WeaponId::Pistol)),
-            NpcClass::Citizen if !equipment.is_empty() => {
-                Some(PickupKind::Weapon(WeaponId::Pistol))
-            }
-            _ => None,
-        }
+        let equipment = self.npc_equipment.get(&id).map(String::as_str);
+        let kind = npc_held_weapon(class, equipment)?;
+        kind.pickup_weapon().map(PickupKind::Weapon)
     }
 
     /// Build the dynamic model frame for the current NPCs (real MDL meshes
@@ -2849,9 +3052,18 @@ impl Gameplay {
             npc_world,
             npc_skins,
             npc_bodygroups,
+            npc_scales,
+            npc_equipment,
             ..
         } = self;
-        npc_skinned.sync_npcs(npc_world.npcs(), npc_skins, npc_bodygroups);
+        npc_skinned.sync_npcs(
+            npc_world.npcs(),
+            npc_skins,
+            npc_bodygroups,
+            npc_scales,
+            npc_equipment,
+        );
+        npc_skinned.refresh_scripted_poses(npc_world.npcs());
     }
 
     fn build_dynamic_instances(
@@ -5263,5 +5475,168 @@ mod tests {
                     .all(|p| p.iter().all(|v| v.is_finite()))
             );
         }
+    }
+
+    fn synthetic_bsp(entity_text: &str) -> Vec<u8> {
+        let mut entities = entity_text.as_bytes().to_vec();
+        entities.push(0);
+        let mut bytes = vec![0u8; 1036];
+        bytes[0..4].copy_from_slice(b"VBSP");
+        bytes[4..8].copy_from_slice(&20i32.to_le_bytes());
+        // Lump 0 = entity lump (offset/length/version at 8/12/16).
+        bytes[8..12].copy_from_slice(&1036i32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&(entities.len() as i32).to_le_bytes());
+        bytes.extend_from_slice(&entities);
+        bytes
+    }
+
+    #[test]
+    fn synthetic_story_gameplay_scripted_sequence_lock_pose_output_and_drop_equipment() {
+        use engine_combat::WeaponId;
+        use engine_interact::PickupKind;
+        let text = r#"
+        { "classname" "npc_metropolice" "targetname" "actor_cop" "origin" "0 0 0"
+          "additionalequipment" "weapon_stunstick" }
+        { "classname" "npc_metropolice" "targetname" "actor_default" "origin" "300 0 0"
+          "additionalequipment" "weapon_stunstick" }
+        { "classname" "npc_metropolice" "targetname" "actor_unarmed" "origin" "400 0 0"
+          "additionalequipment" "0" }
+        { "classname" "npc_citizen" "targetname" "actor_citizen" "origin" "500 0 0"
+          "additionalequipment" "0" }
+        { "classname" "scripted_sequence" "targetname" "ss_sit"
+          "m_iszEntity" "actor_cop" "m_iszIdle" "batonidle1"
+          "m_iszPlay" "activatebaton" "m_iszPostIdle" "batonidle1"
+          "spawnflags" "272" "duration" "0.25" "m_fMoveTo" "4"
+          "origin" "20 0 0" "angles" "0 90 0"
+          "OnBeginSequence" "counter,Add,1,0,-1"
+          "OnEndSequence" "counter,Add,10,0,-1"
+          "OnScriptEvent01" "counter,Add,100,0,-1" }
+        { "classname" "logic_relay" "targetname" "relay" }
+        { "classname" "math_counter" "targetname" "counter" "max" "1000" }
+        "#;
+        let map = synthetic_bsp(text);
+        let mut gameplay = Gameplay::new_with_options(
+            &map,
+            None,
+            "synthetic_story",
+            GameplayOptions { skip_intro: true },
+        )
+        .expect("synthetic gameplay");
+        let actor_id = gameplay
+            .npc_world()
+            .npcs()
+            .iter()
+            .find(|npc| npc.targetname == "actor_cop")
+            .map(|npc| npc.id)
+            .expect("actor_cop");
+        let actor = gameplay.npc_world().npc(actor_id).expect("actor");
+        // Start on Spawn: actor moved/turned to the sequence spot and locked in
+        // its pre-action idle before BeginSequence arrives.
+        assert!(actor.is_scripted());
+        assert_eq!(actor.scripted_pose_request(), Some("batonidle1"));
+        assert!((actor.position - Vec3::new(20.0, 0.0, 0.0)).length() < 1e-4);
+        assert!((actor.yaw - 90.0).abs() < 1e-4);
+        assert_eq!(
+            gameplay.weapon_drop_for(actor_id, NpcClass::Metropolice),
+            None,
+            "stunstick carrier must not drop a phantom pistol"
+        );
+        let default_id = gameplay
+            .npc_world()
+            .npcs()
+            .iter()
+            .find(|npc| npc.targetname == "actor_default")
+            .map(|npc| npc.id)
+            .expect("actor_default");
+        // Remove the explicit weapon key from this entity's stored equipment
+        // to exercise the class default path (Combine/Metropolice default).
+        gameplay.npc_equipment.remove(&default_id);
+        assert_eq!(
+            gameplay.weapon_drop_for(default_id, NpcClass::Metropolice),
+            Some(PickupKind::Weapon(WeaponId::Pistol))
+        );
+        let unarmed_id = gameplay
+            .npc_world()
+            .npcs()
+            .iter()
+            .find(|npc| npc.targetname == "actor_unarmed")
+            .map(|npc| npc.id)
+            .expect("actor_unarmed");
+        assert_eq!(
+            gameplay.weapon_drop_for(unarmed_id, NpcClass::Metropolice),
+            None
+        );
+
+        let near = PlayerView {
+            position: Vec3::new(35.0, 0.0, 0.0),
+            velocity: Vec3::ZERO,
+            eye: Vec3::new(35.0, 0.0, 64.0),
+            hull: FEET_HULL,
+        };
+        let collision = CollisionWorld::empty();
+        for _ in 0..90 {
+            gameplay.step(1.0 / 60.0, near, &collision);
+        }
+        let actor = gameplay.npc_world().npc(actor_id).expect("actor");
+        assert!(
+            (actor.position - Vec3::new(20.0, 0.0, 0.0)).length() < 0.01,
+            "scripted actor must hold position despite player proximity"
+        );
+        assert_eq!(actor.scripted_pose_request(), Some("batonidle1"));
+        let counter_value = |gameplay: &Gameplay| {
+            let counter = gameplay.entities().find_by_name("counter")[0];
+            match &gameplay.entities().entity(counter).unwrap().state {
+                EntityState::Counter(c) => c.value,
+                _ => panic!("counter"),
+            }
+        };
+        assert_eq!(counter_value(&gameplay), 0.0, "OnBegin not fired yet");
+
+        let seq = gameplay.entities().find_by_name("ss_sit")[0];
+        gameplay.entities_mut().accept_input(
+            seq,
+            "BeginSequence",
+            "",
+            PLAYER_ENTITY,
+            PLAYER_ENTITY,
+        );
+        gameplay.step(1.0 / 60.0, near, &collision);
+        let actor = gameplay.npc_world().npc(actor_id).expect("actor");
+        assert_eq!(actor.scripted_pose_request(), Some("activatebaton"));
+        assert_eq!(counter_value(&gameplay), 1.0, "OnBeginSequence output");
+        gameplay
+            .entities_mut()
+            .accept_input(seq, "ScriptEvent", "1", PLAYER_ENTITY, PLAYER_ENTITY);
+        gameplay.step(1.0 / 60.0, near, &collision);
+        assert_eq!(counter_value(&gameplay), 101.0, "OnScriptEvent01 output");
+        for _ in 0..20 {
+            gameplay.step(1.0 / 60.0, near, &collision);
+        }
+        assert_eq!(counter_value(&gameplay), 111.0, "OnEndSequence output");
+        // Loop in Post Idle keeps the actor locked in its post idle pose until
+        // CancelSequence releases the saved AI state.
+        let actor = gameplay.npc_world().npc(actor_id).expect("actor");
+        assert!(actor.is_scripted());
+        assert_eq!(actor.scripted_pose_request(), Some("batonidle1"));
+        gameplay.entities_mut().accept_input(
+            seq,
+            "CancelSequence",
+            "",
+            PLAYER_ENTITY,
+            PLAYER_ENTITY,
+        );
+        gameplay.step(1.0 / 60.0, near, &collision);
+        assert!(
+            !gameplay
+                .npc_world()
+                .npc(actor_id)
+                .expect("actor")
+                .is_scripted(),
+            "CancelSequence must release the scripted lock"
+        );
+        assert!(
+            (gameplay.entities().find_by_name("actor_cop").len() == 1),
+            "actor map entity remains"
+        );
     }
 }

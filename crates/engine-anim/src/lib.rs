@@ -35,8 +35,8 @@ pub mod pose;
 
 pub use instance::{AnimEvent, AnimInstance};
 pub use model::{
-    AnimError, AnimationClip, EvaluatedPose, ModelStats, StudioModel, load_standalone,
-    normalize_asset_path,
+    AnimError, AnimationClip, EvaluatedPose, EyeballBindPose, ModelStats, StudioModel,
+    load_standalone, normalize_asset_path,
 };
 pub use pose::{
     BoneTransform, align_quat, blend_quat, bone_bind_quat, decode_quat48, decode_quat64,

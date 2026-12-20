@@ -12,9 +12,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use asset_mdl::studio::{
-    ANIM_FLAG_DELTA, AnimBlock, Attachment, Bone, BoneController, FlexController, FlexDesc,
-    FlexRule, HitboxSet, IkChain, PoseParam, SequenceDesc, SkinnedMesh, StudioError, StudioTables,
-    load_studio_meshes, parse_tables,
+    ANIM_FLAG_DELTA, AnimBlock, Attachment, Bone, BoneController, Eyeball, FlexController,
+    FlexDesc, FlexRule, HitboxSet, IkChain, PoseParam, SequenceDesc, SkinnedMesh, StudioError,
+    StudioTables, load_studio_meshes, parse_tables,
 };
 use glam::{Mat4, Quat, Vec3};
 use thiserror::Error;
@@ -107,6 +107,26 @@ pub struct EvaluatedPose {
     pub world: Vec<Mat4>,
     /// Model-space skinning matrices (`world_from_bone * pose_to_bone`).
     pub skinning: Vec<Mat4>,
+}
+
+/// Eyeball transform data resolved into model bind-pose space so a
+/// skinned draw can transform it with the owning bone's skinning matrix.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EyeballBindPose {
+    /// Bone whose skinning matrix carries the eyeball.
+    pub bone: usize,
+    /// Eye center in model bind space.
+    pub origin: Vec3,
+    /// Normalized up direction in model bind space (fallback +Z).
+    pub up: Vec3,
+    /// Normalized forward direction in model bind space (fallback +X).
+    pub forward: Vec3,
+    /// Positive finite Source `iris_scale` (fallback 1).
+    pub iris_scale: f32,
+    /// Finite Source `zoffset` (fallback 0).
+    pub z_offset: f32,
+    /// Positive finite eyeball radius (fallback 0.5).
+    pub radius: f32,
 }
 
 /// A loaded studio model ready for CPU animation evaluation.
@@ -403,6 +423,70 @@ impl StudioModel {
 
     pub fn anim_blocks(&self) -> &[AnimBlock] {
         &self.tables.anim_blocks
+    }
+
+    pub fn eyeballs(&self) -> &[Eyeball] {
+        &self.tables.eyeballs
+    }
+
+    /// Resolve every parsed eyeball into model bind-pose space. The result
+    /// aligns by index with [`Self::eyeballs`]; entries are `None` when the
+    /// eyeball references an invalid bone or non-finite data.
+    pub fn eyeball_bind_poses(&self) -> Vec<Option<EyeballBindPose>> {
+        if self.tables.eyeballs.is_empty() {
+            return Vec::new();
+        }
+        let local = self.bind_pose();
+        let mut world = Vec::new();
+        self.compute_world_bones(&local, &mut world);
+        self.tables
+            .eyeballs
+            .iter()
+            .map(|eye| {
+                let bone = usize::try_from(eye.bone).ok()?;
+                let bone_world = *world.get(bone)?;
+                let origin = bone_world.transform_point3(Vec3::from_array(eye.origin));
+                let up_raw = bone_world.transform_vector3(Vec3::from_array(eye.up));
+                let forward_raw = bone_world.transform_vector3(Vec3::from_array(eye.forward));
+                if !origin.is_finite() || !up_raw.is_finite() || !forward_raw.is_finite() {
+                    return None;
+                }
+                let up = if up_raw.length_squared() > 1e-12 {
+                    up_raw.normalize()
+                } else {
+                    Vec3::Z
+                };
+                let forward = if forward_raw.length_squared() > 1e-12 {
+                    forward_raw.normalize()
+                } else {
+                    Vec3::X
+                };
+                let iris_scale = if eye.iris_scale.is_finite() && eye.iris_scale > 0.0 {
+                    eye.iris_scale
+                } else {
+                    1.0
+                };
+                let z_offset = if eye.z_offset.is_finite() {
+                    eye.z_offset
+                } else {
+                    0.0
+                };
+                let radius = if eye.radius.is_finite() && eye.radius > 0.0 {
+                    eye.radius
+                } else {
+                    0.5
+                };
+                Some(EyeballBindPose {
+                    bone,
+                    origin,
+                    up,
+                    forward,
+                    iris_scale,
+                    z_offset,
+                    radius,
+                })
+            })
+            .collect()
     }
 
     pub fn pose_to_bone_matrices(&self) -> &[Mat4] {

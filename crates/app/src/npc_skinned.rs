@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use engine_ai::{Npc, NpcActivity, NpcClass, NpcState, config_for};
-use engine_anim::{AnimInstance, StudioModel, normalize_asset_path};
+use engine_anim::{AnimInstance, StudioModel, mat4_from_matrix3x4, normalize_asset_path};
 use engine_assets::AssetDb;
 use engine_core::ids::EntityId;
 use engine_physics::ragdoll_skin::{RAGDOLL_PART_COUNT, RagdollPartKind, RagdollSkinRig};
@@ -72,6 +72,99 @@ pub(crate) fn parse_bodygroup_selection(value: &str) -> Vec<u8> {
         out.push(parsed as u8);
     }
     out
+}
+
+/// Shipped weapon world-model kind carried by an NPC. Stunstick carriers use
+/// the shipped `w_stunbaton.mdl` asset (there is no `w_stunstick.mdl`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum HeldWeaponKind {
+    Stunstick,
+    Pistol,
+    Smg1,
+    Shotgun,
+    Crowbar,
+    Ar2,
+    Crossbow,
+    Rpg,
+}
+
+impl HeldWeaponKind {
+    /// Shipped world-model path for this weapon on an NPC hand attachment.
+    pub(crate) fn model_path(self) -> &'static str {
+        match self {
+            HeldWeaponKind::Stunstick => "models/weapons/w_stunbaton.mdl",
+            HeldWeaponKind::Pistol => "models/weapons/w_pistol.mdl",
+            HeldWeaponKind::Smg1 => "models/weapons/w_smg1.mdl",
+            HeldWeaponKind::Shotgun => "models/weapons/w_shotgun.mdl",
+            HeldWeaponKind::Crowbar => "models/weapons/w_crowbar.mdl",
+            HeldWeaponKind::Ar2 => "models/weapons/w_irifle.mdl",
+            HeldWeaponKind::Crossbow => "models/weapons/w_crossbow.mdl",
+            HeldWeaponKind::Rpg => "models/weapons/w_rocket_launcher.mdl",
+        }
+    }
+
+    /// Matching player-facing pickup dropped on death, when supported by the
+    /// current weapon roster. The stunstick is NPC-only and drops nothing.
+    pub(crate) fn pickup_weapon(self) -> Option<engine_combat::WeaponId> {
+        use engine_combat::WeaponId;
+        match self {
+            HeldWeaponKind::Stunstick => None,
+            HeldWeaponKind::Pistol => Some(WeaponId::Pistol),
+            HeldWeaponKind::Smg1 => Some(WeaponId::Smg1),
+            HeldWeaponKind::Shotgun => Some(WeaponId::Shotgun),
+            HeldWeaponKind::Crowbar => Some(WeaponId::Crowbar),
+            HeldWeaponKind::Ar2 => Some(WeaponId::Ar2),
+            HeldWeaponKind::Crossbow => Some(WeaponId::Crossbow),
+            HeldWeaponKind::Rpg => Some(WeaponId::Rpg),
+        }
+    }
+}
+
+/// Resolve the held weapon for an NPC from its `additionalequipment` key
+/// (`None` when the key is absent) or class default. An explicit `"0"` means
+/// the NPC carries nothing, matching the FGD choices.
+pub(crate) fn npc_held_weapon(class: NpcClass, equipment: Option<&str>) -> Option<HeldWeaponKind> {
+    if let Some(equipment) = equipment {
+        let lower = equipment.trim().to_ascii_lowercase();
+        if lower.is_empty()
+            || matches!(
+                lower.as_str(),
+                "0" | "none" | "nothing" | "weapon_none" | "false"
+            )
+        {
+            return None;
+        }
+        if lower.contains("stunstick") || lower.contains("stunbaton") || lower.contains("baton") {
+            return Some(HeldWeaponKind::Stunstick);
+        }
+        if lower.contains("smg") {
+            return Some(HeldWeaponKind::Smg1);
+        }
+        if lower.contains("ar2") || lower.contains("irifle") {
+            return Some(HeldWeaponKind::Ar2);
+        }
+        if lower.contains("shotgun") {
+            return Some(HeldWeaponKind::Shotgun);
+        }
+        if lower.contains("pistol") {
+            return Some(HeldWeaponKind::Pistol);
+        }
+        if lower.contains("crowbar") {
+            return Some(HeldWeaponKind::Crowbar);
+        }
+        if lower.contains("crossbow") {
+            return Some(HeldWeaponKind::Crossbow);
+        }
+        if lower.contains("rpg") || lower.contains("rocket") {
+            return Some(HeldWeaponKind::Rpg);
+        }
+        return None;
+    }
+    match class {
+        NpcClass::Combine => Some(HeldWeaponKind::Smg1),
+        NpcClass::Metropolice => Some(HeldWeaponKind::Pistol),
+        _ => None,
+    }
 }
 
 fn normalize_activity_key(name: &str) -> String {
@@ -321,6 +414,7 @@ trait SequenceCatalog {
     fn len(&self) -> usize;
     fn activity_name(&self, idx: usize) -> &str;
     fn label(&self, idx: usize) -> &str;
+    fn sequence_by_name(&self, name: &str) -> Option<usize>;
     fn sequence_by_any_activity(&self, activities: &[&str]) -> Option<usize>;
 }
 
@@ -345,6 +439,10 @@ impl SequenceCatalog for StudioCatalog<'_> {
             .get(idx)
             .map(|seq| seq.label.as_str())
             .unwrap_or("")
+    }
+
+    fn sequence_by_name(&self, name: &str) -> Option<usize> {
+        self.0.sequence_by_name(name)
     }
 
     fn sequence_by_any_activity(&self, activities: &[&str]) -> Option<usize> {
@@ -443,6 +541,177 @@ fn fallback_sequence(model: &StudioModel) -> Option<usize> {
         .or(Some(0))
 }
 
+/// Select the studio sequence for a `scripted_sequence` pose request:
+/// exact sequence label, activity name, token/keyword match, sit-specific
+/// fallback, then the class's nearest idle sequence.
+fn select_scripted_sequence_from_catalog(
+    catalog: &dyn SequenceCatalog,
+    class: NpcClass,
+    request: &str,
+) -> Option<usize> {
+    let trimmed = request.trim();
+    if trimmed.is_empty() {
+        return select_sequence_from_catalog(catalog, class, NpcActivity::Idle, NpcState::Idle);
+    }
+    if let Some(seq) = catalog.sequence_by_name(trimmed) {
+        return Some(seq);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for idx in 0..catalog.len() {
+        if catalog.label(idx).trim().eq_ignore_ascii_case(trimmed) {
+            return Some(idx);
+        }
+    }
+    if let Some(seq) = catalog.sequence_by_any_activity(&[trimmed]) {
+        return Some(seq);
+    }
+    let activity_key = normalize_activity_key(trimmed);
+    if !activity_key.is_empty() {
+        for idx in 0..catalog.len() {
+            if normalize_activity_key(catalog.activity_name(idx)) == activity_key {
+                return Some(idx);
+            }
+        }
+    }
+    // Exact substring / token score against labels and activities.
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| token.len() >= 3)
+        .collect();
+    let mut best: Option<(usize, usize)> = None;
+    for idx in 0..catalog.len() {
+        let label = catalog.label(idx).to_ascii_lowercase();
+        let activity = normalize_activity_key(catalog.activity_name(idx));
+        if label == lower {
+            return Some(idx);
+        }
+        let score = tokens
+            .iter()
+            .filter(|token| label.contains(**token) || activity.contains(**token))
+            .count();
+        if score > 0 && best.is_none_or(|(_, best_score)| score > best_score) {
+            best = Some((idx, score));
+        }
+    }
+    if let Some((idx, _)) = best {
+        return Some(idx);
+    }
+    // Sit requests without an exact shipped label still land on a sitting
+    // pose when the model has one, rather than a standing idle.
+    if lower.contains("sit")
+        || lower.contains("chair")
+        || lower.contains("couch")
+        || lower.contains("bench")
+    {
+        if let Some(seq) = catalog.sequence_by_any_activity(&[
+            "ACT_BUSY_SIT_CHAIR",
+            "ACT_BUSY_SIT_GROUND",
+            "ACT_BUSY_SIT_CHAIR_ENTRY",
+        ]) {
+            return Some(seq);
+        }
+        for idx in 0..catalog.len() {
+            if catalog.label(idx).to_ascii_lowercase().contains("sit") {
+                return Some(idx);
+            }
+        }
+    }
+    // Nearest idle fallback via normal activity selection keywords.
+    let idle_candidates = activity_candidates(NpcActivity::Idle, class, NpcState::Idle);
+    if let Some(seq) = catalog.sequence_by_any_activity(&idle_candidates) {
+        return Some(seq);
+    }
+    for idx in 0..catalog.len() {
+        let key = normalize_activity_key(catalog.activity_name(idx));
+        if !key.is_empty()
+            && activity_keywords(NpcActivity::Idle)
+                .iter()
+                .any(|k| key.contains(k))
+        {
+            return Some(idx);
+        }
+    }
+    for idx in 0..catalog.len() {
+        let label = catalog.label(idx).to_ascii_lowercase();
+        if label.contains("idle") {
+            return Some(idx);
+        }
+    }
+    (catalog.len() > 0).then_some(0)
+}
+
+fn select_scripted_sequence(model: &StudioModel, class: NpcClass, request: &str) -> Option<usize> {
+    let catalog = StudioCatalog(model);
+    select_scripted_sequence_from_catalog(&catalog, class, request)
+        .or_else(|| select_sequence(model, class, NpcActivity::Idle, NpcState::Idle))
+        .or_else(|| fallback_sequence(model))
+}
+
+/// Compose the NPC model→world matrix with the hand attachment transform for
+/// a held weapon world model. This preserves the NPC's rotation and scale.
+fn weapon_model_matrix(npc_model_matrix: Mat4, attachment_model_matrix: Mat4) -> Mat4 {
+    npc_model_matrix * attachment_model_matrix
+}
+
+const WEAPON_ATTACHMENT_NAMES: &[&str] = &[
+    "anim_attachment_RH",
+    "RHand",
+    "rhand",
+    "hand_R",
+    "hand1_R",
+    "right_hand",
+    "anim_attachment_LH",
+    "LHand",
+    "lhand",
+    "hand_L",
+    "hand1_L",
+    "left_hand",
+];
+
+const WEAPON_FALLBACK_BONES: &[&str] = &[
+    "ValveBiped.Bip01_R_Hand",
+    "ValveBiped.Bip01_L_Hand",
+    "ValveBiped.hand1_R",
+    "ValveBiped.hand1_L",
+];
+
+fn finite_matrix(m: Mat4) -> Option<Mat4> {
+    m.to_cols_array().iter().all(|v| v.is_finite()).then_some(m)
+}
+
+/// Locate the NPC's right-hand weapon attachment in model space: named
+/// attachment first (`anim_attachment_RH` / `RHand` on HL2 humanoids), then a
+/// fallback hand bone world matrix.
+fn weapon_attachment_matrix(anim: &AnimInstance) -> Option<Mat4> {
+    for name in WEAPON_ATTACHMENT_NAMES {
+        if let Some(matrix) = anim.attachment_matrix(name)
+            && let Some(matrix) = finite_matrix(matrix)
+        {
+            return Some(matrix);
+        }
+    }
+    let world = anim.world_bones();
+    let model = anim.model();
+    for bone_name in WEAPON_FALLBACK_BONES {
+        if let Some(index) = model.bone_index(bone_name)
+            && let Some(matrix) = world.get(index).copied()
+            && let Some(matrix) = finite_matrix(matrix)
+        {
+            return Some(matrix);
+        }
+    }
+    for (index, bone) in model.bones().iter().enumerate() {
+        let name = bone.name.to_ascii_lowercase();
+        if (name.contains("r_hand") || name.contains("hand1_r") || name.contains("rightclaw"))
+            && let Some(matrix) = world.get(index).copied()
+            && let Some(matrix) = finite_matrix(matrix)
+        {
+            return Some(matrix);
+        }
+    }
+    None
+}
+
 fn effective_activity_policy(
     class: NpcClass,
     alive: bool,
@@ -473,14 +742,25 @@ fn effective_activity_policy(
     }
 }
 
-fn npc_model_matrix(position: Vec3, yaw_deg: f32) -> Mat4 {
+fn npc_model_matrix_scaled(position: Vec3, yaw_deg: f32, scale: f32) -> Mat4 {
     let position = if position.is_finite() {
         position
     } else {
         Vec3::ZERO
     };
     let yaw = if yaw_deg.is_finite() { yaw_deg } else { 0.0 };
-    Mat4::from_translation(position) * Mat4::from_rotation_z(yaw.to_radians())
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    Mat4::from_translation(position)
+        * Mat4::from_rotation_z(yaw.to_radians())
+        * Mat4::from_scale(Vec3::splat(scale))
+}
+
+fn npc_model_matrix(position: Vec3, yaw_deg: f32) -> Mat4 {
+    npc_model_matrix_scaled(position, yaw_deg, 1.0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -488,16 +768,29 @@ enum NpcOneShot {
     Pain,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PoseSelection {
+    Activity(NpcActivity, NpcState),
+    Scripted {
+        owner: EntityId,
+        request: String,
+        looping: bool,
+    },
+}
+
 struct NpcSkinState {
     model_index: usize,
     skin: u32,
     bodygroups: Vec<u8>,
+    scale: f32,
     anim: AnimInstance,
-    last_selection: Option<(NpcActivity, NpcState)>,
+    last_selection: Option<PoseSelection>,
     one_shot: Option<NpcOneShot>,
     pain_pending: bool,
     dead_sequence_applied: bool,
     has_deploy_sequence: bool,
+    weapon_spec: Option<HeldWeaponKind>,
+    weapon_model: Option<usize>,
 }
 
 fn apply_activity_sequence(
@@ -535,6 +828,38 @@ fn apply_activity_sequence(
     }
 }
 
+fn apply_scripted_sequence(
+    state: &mut NpcSkinState,
+    model: &StudioModel,
+    class: NpcClass,
+    request: &str,
+    force_loop: bool,
+) {
+    let selected =
+        select_scripted_sequence(model, class, request).or_else(|| fallback_sequence(model));
+    let Some(seq) = selected else {
+        return;
+    };
+    let sequence_loops = model
+        .sequences()
+        .get(seq)
+        .is_some_and(|desc| desc.is_looping());
+    let looping = force_loop || sequence_loops;
+    if state.anim.sequence() == Some(seq) {
+        state.anim.set_looping(looping);
+        if state.anim.is_finished() && looping {
+            state.anim.play(seq, true);
+        }
+    } else {
+        let fade = if state.anim.sequence().is_some() {
+            ACTIVITY_FADE_SECS
+        } else {
+            0.0
+        };
+        state.anim.crossfade_to_looping(seq, looping, fade);
+    }
+}
+
 fn apply_dead_pose(state: &mut NpcSkinState, model: &StudioModel, class: NpcClass) {
     state.one_shot = None;
     state.pain_pending = false;
@@ -556,6 +881,24 @@ fn advance_alive_state(state: &mut NpcSkinState, model: &StudioModel, npc: &Npc,
         state.last_selection = None;
         state.one_shot = None;
     }
+    if let Some(scripted) = npc.scripted.as_ref() {
+        let request = scripted.pose_request().to_string();
+        let looping = scripted.pose_loops();
+        let selection = PoseSelection::Scripted {
+            owner: scripted.sequence_entity,
+            request: request.clone(),
+            looping,
+        };
+        if state.last_selection.as_ref() != Some(&selection) {
+            apply_scripted_sequence(state, model, npc.class, &request, looping);
+            state.last_selection = Some(selection);
+        }
+        state.one_shot = None;
+        state.pain_pending = false;
+        state.anim.advance(dt);
+        let _ = state.anim.take_events();
+        return;
+    }
     if state.one_shot == Some(NpcOneShot::Pain) && state.anim.is_finished() {
         state.one_shot = None;
         state.last_selection = None;
@@ -568,9 +911,9 @@ fn advance_alive_state(state: &mut NpcSkinState, model: &StudioModel, npc: &Npc,
         npc.state,
         state.has_deploy_sequence,
     );
-    let selection = (activity, npc.state);
+    let selection = PoseSelection::Activity(activity, npc.state);
     let pain_active = state.one_shot.is_some();
-    if state.last_selection != Some(selection) {
+    if state.last_selection.as_ref() != Some(&selection) {
         if pain_active {
             state.last_selection = None;
         } else {
@@ -602,6 +945,9 @@ struct RagdollBoneMapping {
     reference_world: Vec<Mat4>,
     /// Inverse bind matrices (`pose_to_bone`) per model bone.
     pose_to_bone: Vec<Mat4>,
+    /// Hand bone + local attachment transform used to keep held weapons on
+    /// skinned ragdolls.
+    weapon_attachment: Option<(usize, Mat4)>,
 }
 
 impl RagdollBoneMapping {
@@ -614,12 +960,60 @@ impl RagdollBoneMapping {
         let names: Vec<&str> = bones.iter().map(|bone| bone.name.as_str()).collect();
         let bone_parts = map_bone_names_to_parts(&names, &reference_world);
         let pose_to_bone = model.pose_to_bone_matrices().to_vec();
+        let weapon_attachment = weapon_attachment_binding(model);
         Some(Self {
             bone_parts,
             reference_world,
             pose_to_bone,
+            weapon_attachment,
         })
     }
+}
+
+/// Resolve the hand attachment descriptor (bone index + local transform)
+/// once per model for ragdoll held-weapon draws.
+fn weapon_attachment_binding(model: &StudioModel) -> Option<(usize, Mat4)> {
+    for name in WEAPON_ATTACHMENT_NAMES {
+        let Some(index) = model.attachment_index(name) else {
+            continue;
+        };
+        let Some(attachment) = model.attachments().get(index) else {
+            continue;
+        };
+        let Ok(bone) = usize::try_from(attachment.local_bone) else {
+            continue;
+        };
+        if bone < model.bones().len() {
+            return Some((bone, mat4_from_matrix3x4(&attachment.local)));
+        }
+    }
+    for bone_name in WEAPON_FALLBACK_BONES {
+        if let Some(index) = model.bone_index(bone_name) {
+            return Some((index, Mat4::IDENTITY));
+        }
+    }
+    for (index, bone) in model.bones().iter().enumerate() {
+        let name = bone.name.to_ascii_lowercase();
+        if name.contains("r_hand") || name.contains("hand1_r") || name.contains("rightclaw") {
+            return Some((index, Mat4::IDENTITY));
+        }
+    }
+    None
+}
+
+/// World transform for a held weapon attached to a ragdoll hand bone.
+/// `skin_matrix` maps bind-space vertices to world (`current_part * ... *
+/// reference * pose_to_bone`), so removing `pose_to_bone` gives the current
+/// world-from-bone matrix; applying the attachment local transform then yields
+/// the weapon model→world matrix.
+fn ragdoll_weapon_attachment_matrix(
+    skin_matrix: Mat4,
+    pose_to_bone: Mat4,
+    attachment_local: Mat4,
+) -> Option<Mat4> {
+    let inverse_bind = finite_matrix(pose_to_bone.inverse())?;
+    let bone_world = finite_matrix(skin_matrix * inverse_bind)?;
+    finite_matrix(bone_world * attachment_local)
 }
 
 /// Model-space world-from-bone matrices of a reference pose used to bind the
@@ -916,6 +1310,12 @@ fn map_bone_names_to_parts(names: &[&str], reference_world: &[Mat4]) -> Vec<u8> 
     out
 }
 
+/// Held weapon draw state carried by a skinned ragdoll.
+struct RagdollWeaponDraw {
+    model_index: usize,
+    model_matrix: Mat4,
+}
+
 /// Per-frame skinned draw state for one dead ragdolled NPC.
 struct RagdollDrawState {
     id: EntityId,
@@ -923,6 +1323,7 @@ struct RagdollDrawState {
     skin: u32,
     bodygroups: Vec<u8>,
     matrices: Vec<Mat4>,
+    weapon: Option<RagdollWeaponDraw>,
 }
 
 /// Cached skinned NPC models + per-NPC animation state for one gameplay map.
@@ -930,8 +1331,13 @@ struct RagdollDrawState {
 pub struct NpcSkinnedRuntime {
     /// Normalized path -> model slot (`None` caches a failed/absent load).
     model_indices: HashMap<String, Option<usize>>,
+    /// Normalized held-weapon model path -> shared skinned model slot.
+    weapon_model_indices: HashMap<String, Option<usize>>,
     models: Vec<SkinnedModelData>,
     studio_models: Vec<Option<Arc<StudioModel>>>,
+    /// Parallel to `models`: bind-pose skinning matrices for weapon models
+    /// (`None` for animated NPC models, which own an `AnimInstance`).
+    model_bind_skinning: Vec<Option<Vec<Mat4>>>,
     /// Per-model ragdoll bone mapping (`None` when the model cannot map).
     ragdoll_mappings: Vec<Option<RagdollBoneMapping>>,
     states: HashMap<EntityId, NpcSkinState>,
@@ -1007,6 +1413,7 @@ impl NpcSkinnedRuntime {
         let index = self.models.len();
         self.models.push(gpu);
         self.studio_models.push(Some(model));
+        self.model_bind_skinning.push(None);
         self.ragdoll_mappings.push(ragdoll_mapping);
         self.model_indices.insert(key.clone(), Some(index));
         eprintln!(
@@ -1016,6 +1423,80 @@ impl NpcSkinnedRuntime {
         true
     }
 
+    /// Load/cache a shipped weapon world model used by NPC hand attachments.
+    /// Failures are cached so repeated carriers only log once and fall back to
+    /// drawing the NPC without a held weapon.
+    pub(crate) fn ensure_weapon_model_from_db(
+        &mut self,
+        db: &AssetDb,
+        kind: HeldWeaponKind,
+    ) -> bool {
+        let key = npc_model_cache_key(kind.model_path());
+        if let Some(cached) = self.weapon_model_indices.get(&key) {
+            return cached.is_some();
+        }
+        let model = match load_studio_model(db, &key) {
+            Ok(model) => model,
+            Err(error) => {
+                eprintln!(
+                    "[npc-skinned] held weapon model {key} unavailable ({error}); skipping attachment"
+                );
+                self.weapon_model_indices.insert(key, None);
+                return false;
+            }
+        };
+        let mut missing_textures = 0usize;
+        let mut gpu = build_skinned_model_logged(&model, Some(db), |_name| {
+            missing_textures += 1;
+        });
+        if gpu.meshes.is_empty() {
+            eprintln!(
+                "[npc-skinned] held weapon model {key} produced no skinned meshes; skipping attachment"
+            );
+            self.weapon_model_indices.insert(key, None);
+            return false;
+        }
+        gpu.name = format!("weapon:{key}:{}", gpu.name);
+        let bind = AnimInstance::new(Arc::new(model))
+            .skinning_matrices()
+            .to_vec();
+        let index = self.models.len();
+        let meshes = gpu.meshes.len();
+        self.models.push(gpu);
+        self.studio_models.push(None);
+        self.model_bind_skinning.push(Some(bind));
+        self.ragdoll_mappings.push(None);
+        self.weapon_model_indices.insert(key.clone(), Some(index));
+        eprintln!(
+            "[npc-skinned] loaded held weapon {key}: bones={} meshes={meshes} missing_tex={missing_textures}",
+            self.model_bind_skinning[index].as_ref().map_or(0, Vec::len)
+        );
+        true
+    }
+
+    /// Held weapon kind assigned to `id`, if any (debug/tests).
+    #[cfg(test)]
+    pub(crate) fn held_weapon_for(&self, id: EntityId) -> Option<HeldWeaponKind> {
+        self.states.get(&id).and_then(|state| state.weapon_spec)
+    }
+
+    /// Number of distinct loaded held-weapon skinned models (cache probe).
+    pub(crate) fn loaded_weapon_model_count(&self) -> usize {
+        self.weapon_model_indices
+            .values()
+            .filter(|slot| slot.is_some())
+            .count()
+    }
+
+    /// Current selected studio sequence label for an NPC's skinned state.
+    #[cfg(test)]
+    pub(crate) fn pose_sequence_label(&self, id: EntityId) -> Option<String> {
+        let state = self.states.get(&id)?;
+        let studio = self.studio_models.get(state.model_index)?.as_ref()?;
+        let seq = state.anim.sequence()?;
+        studio.sequences().get(seq).map(|s| s.label.clone())
+    }
+
     /// Create per-NPC animation states for any newly spawned NPCs whose
     /// model path is already cached (existing states keep their playback).
     pub fn sync_npcs(
@@ -1023,6 +1504,8 @@ impl NpcSkinnedRuntime {
         npcs: &[Npc],
         skins: &HashMap<EntityId, u32>,
         bodygroups: &HashMap<EntityId, Vec<u8>>,
+        scales: &HashMap<EntityId, f32>,
+        equipment: &HashMap<EntityId, String>,
     ) {
         for npc in npcs {
             if self.states.contains_key(&npc.id) {
@@ -1042,6 +1525,19 @@ impl NpcSkinnedRuntime {
             };
             let skin = skins.get(&npc.id).copied().unwrap_or(0);
             let bodygroups = bodygroups.get(&npc.id).cloned().unwrap_or_default();
+            let scale = scales
+                .get(&npc.id)
+                .copied()
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .unwrap_or(1.0);
+            let weapon_spec =
+                npc_held_weapon(npc.class, equipment.get(&npc.id).map(String::as_str));
+            let weapon_model = weapon_spec.and_then(|kind| {
+                self.weapon_model_indices
+                    .get(&npc_model_cache_key(kind.model_path()))
+                    .copied()
+                    .flatten()
+            });
             let has_deploy_sequence = config_for(npc.class).deploys
                 && select_sequence(studio.as_ref(), npc.class, NpcActivity::Deploy, npc.state)
                     .is_some();
@@ -1049,16 +1545,28 @@ impl NpcSkinnedRuntime {
                 model_index,
                 skin,
                 bodygroups,
+                scale,
                 anim: AnimInstance::new(Arc::clone(&studio)),
                 last_selection: None,
                 one_shot: None,
                 pain_pending: false,
                 dead_sequence_applied: false,
                 has_deploy_sequence,
+                weapon_spec,
+                weapon_model,
             };
             if !npc.alive {
                 apply_dead_pose(&mut state, studio.as_ref(), npc.class);
                 state.dead_sequence_applied = true;
+            } else if let Some(scripted) = npc.scripted.as_ref() {
+                let request = scripted.pose_request().to_string();
+                let looping = scripted.pose_loops();
+                apply_scripted_sequence(&mut state, studio.as_ref(), npc.class, &request, looping);
+                state.last_selection = Some(PoseSelection::Scripted {
+                    owner: scripted.sequence_entity,
+                    request,
+                    looping,
+                });
             } else {
                 let activity = effective_activity_policy(
                     npc.class,
@@ -1075,7 +1583,7 @@ impl NpcSkinnedRuntime {
                     activity,
                     npc.state,
                 );
-                state.last_selection = Some((activity, npc.state));
+                state.last_selection = Some(PoseSelection::Activity(activity, npc.state));
             }
             self.states.insert(npc.id, state);
         }
@@ -1125,6 +1633,51 @@ impl NpcSkinnedRuntime {
         }
     }
 
+    /// Immediately apply/clear scripted pose selections for already-created
+    /// NPC states (used after story events arrive before the next tick/frame).
+    pub(crate) fn refresh_scripted_poses(&mut self, npcs: &[Npc]) {
+        let Self {
+            states,
+            studio_models,
+            ..
+        } = self;
+        for npc in npcs {
+            if !npc.alive {
+                continue;
+            }
+            let Some(state) = states.get_mut(&npc.id) else {
+                continue;
+            };
+            let Some(Some(studio)) = studio_models.get(state.model_index) else {
+                continue;
+            };
+            if let Some(scripted) = npc.scripted.as_ref() {
+                let request = scripted.pose_request().to_string();
+                let looping = scripted.pose_loops();
+                let selection = PoseSelection::Scripted {
+                    owner: scripted.sequence_entity,
+                    request: request.clone(),
+                    looping,
+                };
+                if state.last_selection.as_ref() != Some(&selection) {
+                    apply_scripted_sequence(state, studio.as_ref(), npc.class, &request, looping);
+                    state.last_selection = Some(selection);
+                }
+            } else if matches!(state.last_selection, Some(PoseSelection::Scripted { .. })) {
+                let activity = effective_activity_policy(
+                    npc.class,
+                    true,
+                    npc.deployed,
+                    npc.activity,
+                    npc.state,
+                    state.has_deploy_sequence,
+                );
+                apply_activity_sequence(state, studio.as_ref(), npc.class, activity, npc.state);
+                state.last_selection = Some(PoseSelection::Activity(activity, npc.state));
+            }
+        }
+    }
+
     /// True when this NPC will be drawn through the skinned world pass (and
     /// its static dynamic-model instance may therefore be skipped). Dead
     /// ragdolled NPCs are drawn by [`Self::build_ragdoll_draws`] when a
@@ -1168,6 +1721,7 @@ impl NpcSkinnedRuntime {
         let Self {
             states,
             models,
+            model_bind_skinning,
             ragdoll_mappings,
             ragdoll_rigs,
             ragdoll_draws,
@@ -1218,12 +1772,34 @@ impl NpcSkinnedRuntime {
             {
                 continue;
             }
+            let weapon = if state.weapon_spec.is_some()
+                && let Some(weapon_model) = state.weapon_model
+                && let Some(weapon_gpu) = models.get(weapon_model)
+                && !weapon_gpu.meshes.is_empty()
+                && model_bind_skinning
+                    .get(weapon_model)
+                    .and_then(Option::as_deref)
+                    .is_some_and(|bind| !bind.is_empty())
+                && let Some((bone, attachment_local)) = mapping.weapon_attachment
+                && let Some(skin_matrix) = matrices.get(bone).copied()
+                && let Some(pose_to_bone) = mapping.pose_to_bone.get(bone).copied()
+                && let Some(model_matrix) =
+                    ragdoll_weapon_attachment_matrix(skin_matrix, pose_to_bone, attachment_local)
+            {
+                Some(RagdollWeaponDraw {
+                    model_index: weapon_model,
+                    model_matrix,
+                })
+            } else {
+                None
+            };
             ragdoll_draws.push(RagdollDrawState {
                 id: npc.id,
                 model_index: state.model_index,
                 skin: state.skin,
                 bodygroups: state.bodygroups.clone(),
                 matrices,
+                weapon,
             });
             active.insert(npc.id);
         }
@@ -1241,27 +1817,50 @@ impl NpcSkinnedRuntime {
             NPC_WORLD_TINT[1] * NPC_DEAD_TINT_SCALE,
             NPC_WORLD_TINT[2] * NPC_DEAD_TINT_SCALE,
         ];
-        self.ragdoll_draws
-            .iter()
-            .filter_map(|state| {
-                let gpu = self.models.get(state.model_index)?;
-                if gpu.meshes.is_empty() || state.matrices.is_empty() {
-                    return None;
-                }
-                Some(SkinnedDraw {
-                    model: state.model_index,
-                    skin: state.skin,
-                    bodygroups: state.bodygroups.as_slice(),
-                    bone_matrices: state.matrices.as_slice(),
-                    model_matrix: Mat4::IDENTITY,
+        let mut draws = Vec::with_capacity(self.ragdoll_draws.len() * 2);
+        for state in &self.ragdoll_draws {
+            let Some(gpu) = self.models.get(state.model_index) else {
+                continue;
+            };
+            if gpu.meshes.is_empty() || state.matrices.is_empty() {
+                continue;
+            }
+            draws.push(SkinnedDraw {
+                model: state.model_index,
+                skin: state.skin,
+                bodygroups: state.bodygroups.as_slice(),
+                bone_matrices: state.matrices.as_slice(),
+                model_matrix: Mat4::IDENTITY,
+                clip_from_model: None,
+                pass: SkinnedPass::World,
+                tint,
+                sun_scale: NPC_WORLD_SUN_SCALE,
+                fog: true,
+            });
+            if let Some(weapon) = state.weapon.as_ref()
+                && let Some(weapon_gpu) = self.models.get(weapon.model_index)
+                && !weapon_gpu.meshes.is_empty()
+                && let Some(bind_matrices) = self
+                    .model_bind_skinning
+                    .get(weapon.model_index)
+                    .and_then(Option::as_deref)
+                && !bind_matrices.is_empty()
+            {
+                draws.push(SkinnedDraw {
+                    model: weapon.model_index,
+                    skin: 0,
+                    bodygroups: &[],
+                    bone_matrices: bind_matrices,
+                    model_matrix: weapon.model_matrix,
                     clip_from_model: None,
                     pass: SkinnedPass::World,
                     tint,
                     sun_scale: NPC_WORLD_SUN_SCALE,
                     fog: true,
-                })
-            })
-            .collect()
+                });
+            }
+        }
+        draws
     }
 
     /// Build world-pass skinned draws for all NPCs with cached models, in
@@ -1272,7 +1871,7 @@ impl NpcSkinnedRuntime {
         npcs: &[Npc],
         ragdolled: &HashSet<EntityId>,
     ) -> Vec<SkinnedDraw<'a>> {
-        let mut draws = Vec::with_capacity(npcs.len());
+        let mut draws = Vec::with_capacity(npcs.len() * 2);
         for npc in npcs {
             let Some(state) = self.states.get(&npc.id) else {
                 continue;
@@ -1295,18 +1894,49 @@ impl NpcSkinnedRuntime {
                     NPC_WORLD_TINT[2] * NPC_DEAD_TINT_SCALE,
                 ]
             };
+            let npc_matrix = npc_model_matrix_scaled(npc.position, npc.yaw, state.scale);
             draws.push(SkinnedDraw {
                 model: state.model_index,
                 skin: state.skin,
                 bodygroups: state.bodygroups.as_slice(),
                 bone_matrices: state.anim.skinning_matrices(),
-                model_matrix: npc_model_matrix(npc.position, npc.yaw),
+                model_matrix: npc_matrix,
                 clip_from_model: None,
                 pass: SkinnedPass::World,
                 tint,
                 sun_scale: NPC_WORLD_SUN_SCALE,
                 fog: true,
             });
+            // Held weapon world model attached to the current animated hand
+            // attachment. Uses the NPC model matrix (including scale) so the
+            // weapon follows scripted/live/death poses and remains consistent
+            // with dropped pickup spawns after ragdoll death.
+            if state.weapon_spec.is_some()
+                && let Some(weapon_model) = state.weapon_model
+                && let Some(weapon_gpu) = self.models.get(weapon_model)
+                && !weapon_gpu.meshes.is_empty()
+                && let Some(bind_matrices) = self
+                    .model_bind_skinning
+                    .get(weapon_model)
+                    .and_then(Option::as_deref)
+                && let Some(attachment) = weapon_attachment_matrix(&state.anim)
+            {
+                let model_matrix = weapon_model_matrix(npc_matrix, attachment);
+                if finite_matrix(model_matrix).is_some() {
+                    draws.push(SkinnedDraw {
+                        model: weapon_model,
+                        skin: 0,
+                        bodygroups: &[],
+                        bone_matrices: bind_matrices,
+                        model_matrix,
+                        clip_from_model: None,
+                        pass: SkinnedPass::World,
+                        tint,
+                        sun_scale: NPC_WORLD_SUN_SCALE,
+                        fog: true,
+                    });
+                }
+            }
         }
         draws
     }
@@ -1325,8 +1955,30 @@ impl NpcSkinnedRuntime {
         let index = self.models.len();
         self.models.push(gpu);
         self.studio_models.push(None);
+        self.model_bind_skinning.push(None);
         self.ragdoll_mappings.push(None);
         self.model_indices.insert(key, Some(index));
+        index
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_synthetic_weapon_model(
+        &mut self,
+        model_path: &str,
+        mut gpu: SkinnedModelData,
+        bind_matrices: Vec<Mat4>,
+    ) -> usize {
+        let key = npc_model_cache_key(model_path);
+        if let Some(Some(index)) = self.weapon_model_indices.get(&key).copied() {
+            return index;
+        }
+        gpu.name = format!("weapon:{key}:{}", gpu.name);
+        let index = self.models.len();
+        self.models.push(gpu);
+        self.studio_models.push(None);
+        self.model_bind_skinning.push(Some(bind_matrices));
+        self.ragdoll_mappings.push(None);
+        self.weapon_model_indices.insert(key, Some(index));
         index
     }
 }
@@ -1350,6 +2002,12 @@ mod tests {
 
         fn label(&self, idx: usize) -> &str {
             self.sequences.get(idx).map(|seq| seq.1).unwrap_or("")
+        }
+
+        fn sequence_by_name(&self, name: &str) -> Option<usize> {
+            self.sequences
+                .iter()
+                .position(|(_, label)| label.eq_ignore_ascii_case(name))
         }
 
         fn sequence_by_any_activity(&self, activities: &[&str]) -> Option<usize> {
@@ -2623,5 +3281,1384 @@ mod tests {
             "no skinned equivalent => keep all static/placeholder NPC instances"
         );
         assert!(valid_models, "fallback model instances must have geometry");
+    }
+
+    #[test]
+    fn synthetic_weapon_attachment_matrix_and_scripted_pose_fallback() {
+        let npc_matrix = npc_model_matrix_scaled(Vec3::new(10.0, 20.0, 30.0), 90.0, 2.0);
+        let attachment = Mat4::from_translation(Vec3::new(0.0, 5.0, 1.0));
+        let weapon_matrix = weapon_model_matrix(npc_matrix, attachment);
+        let origin = weapon_matrix.transform_point3(Vec3::ZERO);
+        // NPC origin + yaw 90 rotation * scale 2 applied to local (0,5,1).
+        let expected = Vec3::new(10.0 - 10.0, 20.0, 30.0 + 2.0);
+        assert!((origin - expected).length() < 1e-4, "{origin:?}");
+        assert!(weapon_matrix.to_cols_array().iter().all(|v| v.is_finite()));
+        assert!((weapon_matrix.determinant() - 8.0).abs() < 1e-3);
+        // Degenerate scale is sanitized, NaN yaw/position stay finite.
+        let fallback = npc_model_matrix_scaled(Vec3::splat(f32::NAN), f32::NAN, 0.0);
+        assert!(fallback.to_cols_array().iter().all(|v| v.is_finite()));
+        assert_eq!(fallback, Mat4::IDENTITY);
+
+        // Ragdoll hand attachment: skin * inverse(pose_to_bone) recovers the
+        // current bone world matrix before the local attachment transform.
+        let ragdoll_weapon = ragdoll_weapon_attachment_matrix(
+            Mat4::from_translation(Vec3::new(3.0, 0.0, 0.0)),
+            Mat4::from_translation(Vec3::new(-10.0, 0.0, 0.0)),
+            Mat4::from_translation(Vec3::new(0.0, 5.0, 0.0)),
+        )
+        .expect("ragdoll weapon matrix");
+        let weapon_origin = ragdoll_weapon.transform_point3(Vec3::ZERO);
+        assert!((weapon_origin - Vec3::new(13.0, 5.0, 0.0)).length() < 1e-4);
+        let degenerate = ragdoll_weapon_attachment_matrix(
+            Mat4::from_cols_array(&[f32::NAN; 16]),
+            Mat4::IDENTITY,
+            Mat4::IDENTITY,
+        );
+        assert!(degenerate.is_none());
+
+        let catalog = TestCatalog {
+            sequences: vec![
+                ("ACT_IDLE", "Idle_Relaxed"),
+                ("ACT_BUSY_SIT_CHAIR", "Sit_Chair"),
+                ("", "sweep_idle"),
+                ("", "d1_t01_TrainRide_Sit_Idle"),
+                ("", "d1_t01_Luggage_Drop"),
+            ],
+        };
+        assert_eq!(
+            select_scripted_sequence_from_catalog(
+                &catalog,
+                NpcClass::Citizen,
+                "d1_t01_TrainRide_Sit_Idle"
+            ),
+            Some(3)
+        );
+        assert_eq!(
+            select_scripted_sequence_from_catalog(
+                &catalog,
+                NpcClass::Citizen,
+                "ACT_BUSY_SIT_CHAIR"
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            select_scripted_sequence_from_catalog(&catalog, NpcClass::Citizen, "sweep_idle"),
+            Some(2)
+        );
+        let sit_fallback = select_scripted_sequence_from_catalog(
+            &catalog,
+            NpcClass::Citizen,
+            "missing_scripted_sit_pose",
+        )
+        .expect("sit fallback");
+        assert!(
+            catalog
+                .label(sit_fallback)
+                .to_ascii_lowercase()
+                .contains("sit"),
+            "unexpected label {}",
+            catalog.label(sit_fallback)
+        );
+        assert_eq!(
+            select_scripted_sequence_from_catalog(&catalog, NpcClass::Citizen, "no_such_pose"),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn held_weapon_mapping_and_model_cache() {
+        use engine_combat::WeaponId;
+        assert_eq!(
+            npc_held_weapon(NpcClass::Metropolice, Some("weapon_stunstick")),
+            Some(HeldWeaponKind::Stunstick)
+        );
+        assert_eq!(
+            HeldWeaponKind::Stunstick.model_path(),
+            "models/weapons/w_stunbaton.mdl"
+        );
+        assert_eq!(HeldWeaponKind::Stunstick.pickup_weapon(), None);
+        assert_eq!(
+            npc_held_weapon(NpcClass::Metropolice, None),
+            Some(HeldWeaponKind::Pistol)
+        );
+        assert_eq!(npc_held_weapon(NpcClass::Metropolice, Some("0")), None);
+        assert_eq!(
+            npc_held_weapon(NpcClass::Combine, None),
+            Some(HeldWeaponKind::Smg1)
+        );
+        assert_eq!(
+            npc_held_weapon(NpcClass::Combine, Some("weapon_stunstick")),
+            Some(HeldWeaponKind::Stunstick)
+        );
+        assert_eq!(
+            npc_held_weapon(NpcClass::Citizen, Some("weapon_pistol")),
+            Some(HeldWeaponKind::Pistol)
+        );
+        assert_eq!(npc_held_weapon(NpcClass::Citizen, None), None);
+        assert_eq!(
+            HeldWeaponKind::Pistol.pickup_weapon(),
+            Some(WeaponId::Pistol)
+        );
+        assert_eq!(
+            HeldWeaponKind::Smg1.model_path(),
+            "models/weapons/w_smg1.mdl"
+        );
+
+        let mut runtime = NpcSkinnedRuntime::new();
+        let gpu = SkinnedModelData {
+            name: "weapon_mesh".to_string(),
+            num_skins: 1,
+            ..Default::default()
+        };
+        let first = runtime.insert_synthetic_weapon_model(
+            "models/weapons/w_pistol.mdl",
+            gpu.clone(),
+            vec![Mat4::IDENTITY],
+        );
+        let cached = runtime.insert_synthetic_weapon_model(
+            "MODELS\\WEAPONS\\W_PISTOL.MDL",
+            gpu,
+            vec![Mat4::IDENTITY],
+        );
+        assert_eq!(first, cached);
+        assert_eq!(runtime.loaded_weapon_model_count(), 1);
+        assert_eq!(
+            runtime.models()[first].name,
+            "weapon:models/weapons/w_pistol.mdl:weapon_mesh"
+        );
+    }
+
+    #[test]
+    fn hl2_trainstation_scripted_sequence_lock_pose_and_held_weapons() {
+        let Some(root) = hl2_dir() else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let Some(bytes) = map_bytes(&root, "d1_trainstation_01") else {
+            println!("SKIP: d1_trainstation_01 missing");
+            return;
+        };
+        let db = match AssetDb::open(&root) {
+            Ok(db) => db,
+            Err(error) => panic!("open HL2 content: {error}"),
+        };
+        use crate::gameplay::{Gameplay, GameplayOptions, PlayerView};
+        use engine_core::collision::Hull;
+        use engine_entities::PLAYER_ENTITY;
+        use engine_world::CollisionWorld;
+
+        let find_npc = |gameplay: &Gameplay, name: &str| {
+            gameplay
+                .npc_world()
+                .npcs()
+                .iter()
+                .find(|npc| npc.targetname == name)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing NPC {name}"))
+        };
+        let mut gameplay = Gameplay::new_with_options(
+            &bytes,
+            Some(&db),
+            "d1_trainstation_01",
+            GameplayOptions { skip_intro: true },
+        )
+        .expect("gameplay with content");
+
+        // Start-on-spawn scripted_sequence actors are locked immediately and
+        // select their shipped train-ride sit/stand sequences.
+        let sit_actor = find_npc(&gameplay, "citizen_train_2_intro");
+        let stand_actor = find_npc(&gameplay, "citizen_train_1_intro");
+        assert!(
+            sit_actor.is_scripted(),
+            "train intro sitter must be scripted"
+        );
+        assert!(
+            stand_actor.is_scripted(),
+            "train intro stander must be scripted"
+        );
+        assert_eq!(
+            sit_actor.scripted_pose_request(),
+            Some("d1_t01_TrainRide_Sit_Idle")
+        );
+        assert_eq!(
+            stand_actor.scripted_pose_request(),
+            Some("d1_t01_TrainRide_Stand")
+        );
+        assert_eq!(
+            gameplay
+                .npc_skinned_runtime()
+                .pose_sequence_label(sit_actor.id)
+                .as_deref(),
+            Some("d1_t01_TrainRide_Sit_Idle")
+        );
+        assert_eq!(
+            gameplay
+                .npc_skinned_runtime()
+                .pose_sequence_label(stand_actor.id)
+                .as_deref(),
+            Some("d1_t01_TrainRide_Stand")
+        );
+
+        // Player proximity must not make scripted sitting/standing actors
+        // walk or leave their authored positions.
+        let near_player = PlayerView {
+            position: sit_actor.position + Vec3::new(24.0, 0.0, 0.0),
+            velocity: Vec3::ZERO,
+            eye: sit_actor.position + Vec3::new(24.0, 0.0, 64.0),
+            hull: Hull {
+                mins: Vec3::new(-16.0, -16.0, 0.0),
+                maxs: Vec3::new(16.0, 16.0, 72.0),
+            },
+        };
+        let collision = CollisionWorld::empty();
+        for _ in 0..120 {
+            gameplay.step(1.0 / 60.0, near_player, &collision);
+        }
+        let sit_after = gameplay
+            .npc_world()
+            .npc(sit_actor.id)
+            .expect("sitting actor");
+        assert!(
+            (sit_after.position - sit_actor.position).length() < 0.01,
+            "scripted sitting actor moved: {:?} -> {:?}",
+            sit_actor.position,
+            sit_after.position
+        );
+        assert_eq!(
+            sit_after.scripted_pose_request(),
+            Some("d1_t01_TrainRide_Sit_Idle")
+        );
+        assert_eq!(sit_after.velocity, Vec3::ZERO);
+
+        // Choreographed scene locks and releases a metro cop actor while the
+        // player stands next to it.
+        let cop = find_npc(&gameplay, "razortrain_gate_cop_2");
+        let scene = gameplay
+            .entities()
+            .find_by_name("security_freeze")
+            .into_iter()
+            .next()
+            .expect("security_freeze scene");
+        gameplay
+            .entities_mut()
+            .accept_input(scene, "Start", "", PLAYER_ENTITY, PLAYER_ENTITY);
+        for _ in 0..12 {
+            gameplay.step(1.0 / 60.0, near_player, &collision);
+        }
+        let locked_cop = gameplay.npc_world().npc(cop.id).expect("cop");
+        assert!(locked_cop.is_scripted());
+        assert_eq!(locked_cop.scripted_pose_request(), Some("ACT_IDLE"));
+        let cop_pos = locked_cop.position;
+        for _ in 0..60 {
+            gameplay.step(1.0 / 60.0, near_player, &collision);
+        }
+        assert!(
+            (gameplay.npc_world().npc(cop.id).expect("cop").position - cop_pos).length() < 0.01
+        );
+        gameplay
+            .entities_mut()
+            .accept_input(scene, "Cancel", "", PLAYER_ENTITY, PLAYER_ENTITY);
+        gameplay.step(1.0 / 60.0, near_player, &collision);
+        assert!(!gameplay.npc_world().npc(cop.id).expect("cop").is_scripted());
+
+        // Map MoveToPosition + BeginSequence inputs flow through the story
+        // runtime into the NPC world: both ss_luggageShove actors teleport to
+        // their sequence spots and play the scripted luggage-shove pose.
+        let shove_sequences = gameplay.entities().find_by_name("ss_luggageShove");
+        assert_eq!(shove_sequences.len(), 2);
+        for seq in &shove_sequences {
+            gameplay.entities_mut().accept_input(
+                *seq,
+                "MoveToPosition",
+                "",
+                PLAYER_ENTITY,
+                PLAYER_ENTITY,
+            );
+        }
+        gameplay.step(1.0 / 60.0, near_player, &collision);
+        let shove_cop_id = find_npc(&gameplay, "luggage_cop").id;
+        let shove_citizen_id = find_npc(&gameplay, "luggage_citizen").id;
+        let shove_cop = gameplay
+            .npc_world()
+            .npc(shove_cop_id)
+            .cloned()
+            .expect("luggage cop");
+        assert!(shove_cop.is_scripted());
+        assert_eq!(shove_cop.scripted_pose_request(), Some("batonidle1"));
+        assert!((shove_cop.position - Vec3::new(-4023.0, -1673.0, -31.0)).length() < 0.2);
+        let shove_citizen = gameplay
+            .npc_world()
+            .npc(shove_citizen_id)
+            .expect("luggage citizen");
+        assert!(shove_citizen.is_scripted());
+        assert_eq!(shove_citizen.scripted_pose_request(), Some("luggageidle"));
+        for seq in &shove_sequences {
+            gameplay.entities_mut().accept_input(
+                *seq,
+                "BeginSequence",
+                "",
+                PLAYER_ENTITY,
+                PLAYER_ENTITY,
+            );
+        }
+        gameplay.step(1.0 / 60.0, near_player, &collision);
+        assert_eq!(
+            gameplay
+                .npc_world()
+                .npc(shove_cop_id)
+                .expect("luggage cop")
+                .scripted_pose_request(),
+            Some("ts_luggageShove_All")
+        );
+
+        // Held weapon mapping on the shipped trainstation cast: stunstick
+        // carriers use the real w_stunbaton asset, pistol carriers w_pistol,
+        // explicit "0" carriers hold nothing.
+        let runtime = gameplay.npc_skinned_runtime();
+        assert_eq!(
+            runtime.held_weapon_for(shove_cop_id),
+            Some(HeldWeaponKind::Stunstick)
+        );
+        assert_eq!(
+            runtime.held_weapon_for(find_npc(&gameplay, "customs_director").id),
+            Some(HeldWeaponKind::Stunstick)
+        );
+        assert_eq!(
+            runtime.held_weapon_for(find_npc(&gameplay, "razor_train_cop_1").id),
+            Some(HeldWeaponKind::Pistol)
+        );
+        assert_eq!(
+            runtime.held_weapon_for(find_npc(&gameplay, "razor_train_cop_2").id),
+            None,
+            "explicit additionalequipment 0 must not receive a default weapon"
+        );
+        assert_eq!(
+            runtime.held_weapon_for(find_npc(&gameplay, "citizen_train_2").id),
+            None
+        );
+        assert_eq!(runtime.loaded_weapon_model_count(), 2);
+
+        // The stunstick carrier's current scripted pose exposes a real hand
+        // attachment matrix; composing it with the NPC body transform moves
+        // the weapon origin away from the feet to the animated hand.
+        let cop_state = gameplay
+            .npc_skinned_runtime()
+            .states
+            .get(&shove_cop_id)
+            .expect("skinned state for stunstick cop");
+        let attachment =
+            weapon_attachment_matrix(&cop_state.anim).expect("police hand attachment matrix");
+        assert!(
+            attachment
+                .to_cols_array()
+                .iter()
+                .all(|value| value.is_finite())
+        );
+        let body = npc_model_matrix_scaled(shove_cop.position, shove_cop.yaw, cop_state.scale);
+        let held_origin = weapon_model_matrix(body, attachment).transform_point3(Vec3::ZERO);
+        assert!(
+            (held_origin - shove_cop.position).length() > 10.0,
+            "held stunstick should sit at the hand, not at the feet: {held_origin:?}"
+        );
+        // The same model exposes its hand attachment binding to the skinned
+        // ragdoll mapping, so ragdolls keep carrying the held weapon.
+        assert!(
+            gameplay
+                .npc_skinned_runtime()
+                .ragdoll_mappings
+                .get(cop_state.model_index)
+                .and_then(Option::as_ref)
+                .is_some_and(|mapping| mapping.weapon_attachment.is_some()),
+            "police ragdoll mapping should resolve the hand weapon attachment"
+        );
+
+        let (weapon_model_names, weapon_draws, total_draws, finite) =
+            gameplay.with_render_frames(true, |_, frame| {
+                let weapon_model_names: Vec<String> = frame
+                    .models
+                    .iter()
+                    .filter(|model| model.name.starts_with("weapon:"))
+                    .map(|model| model.name.clone())
+                    .collect();
+                let mut weapon_draws = 0usize;
+                let mut finite = true;
+                for draw in frame.draws {
+                    let model = &frame.models[draw.model];
+                    if model.name.starts_with("weapon:") {
+                        weapon_draws += 1;
+                        finite &= draw
+                            .model_matrix
+                            .to_cols_array()
+                            .iter()
+                            .all(|value| value.is_finite());
+                        finite &= draw.bone_matrices.iter().all(|matrix| {
+                            matrix.to_cols_array().iter().all(|value| value.is_finite())
+                        });
+                    } else {
+                        assert!(model.name.starts_with("npc:"));
+                    }
+                }
+                (weapon_model_names, weapon_draws, frame.draws.len(), finite)
+            });
+        assert!(
+            weapon_model_names
+                .iter()
+                .any(|name| name.contains("models/weapons/w_stunbaton.mdl")),
+            "missing stunstick held weapon model: {weapon_model_names:?}"
+        );
+        assert!(
+            weapon_model_names
+                .iter()
+                .any(|name| name.contains("models/weapons/w_pistol.mdl")),
+            "missing pistol held weapon model: {weapon_model_names:?}"
+        );
+        assert!(
+            weapon_model_names
+                .iter()
+                .filter(|name| name.contains("w_stunbaton"))
+                .count()
+                == 1,
+            "shared weapon models must be cached once: {weapon_model_names:?}"
+        );
+        let armed_live = gameplay
+            .npc_world()
+            .npcs()
+            .iter()
+            .filter(|npc| {
+                npc.alive
+                    && gameplay
+                        .npc_skinned_runtime()
+                        .held_weapon_for(npc.id)
+                        .is_some()
+            })
+            .count();
+        assert!(
+            weapon_draws >= armed_live,
+            "expected one held weapon draw per armed NPC: draws={weapon_draws} armed={armed_live}"
+        );
+        assert!(total_draws > weapon_draws);
+        assert!(finite, "held weapon draw transforms must be finite");
+    }
+}
+
+#[cfg(test)]
+mod eye_probe_tests {
+    use super::*;
+    use crate::viewmodel::build_skinned_model;
+    use engine_core::scene::{Camera, RenderScene};
+    use engine_render::skinned::{SkinnedFrame, SkinnedMeshData, SkinnedVertex};
+    use std::collections::HashSet;
+
+    const PROBE_W: u32 = 256;
+    const PROBE_H: u32 = 256;
+
+    fn hl2_root() -> Option<std::path::PathBuf> {
+        std::env::var_os("HL2_DIR")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+    }
+
+    fn load_model_and_gpu(db: &AssetDb, path: &str) -> (StudioModel, SkinnedModelData) {
+        let model = load_studio_model(db, path).unwrap_or_else(|e| panic!("load {path}: {e}"));
+        let mut missing = Vec::new();
+        let gpu = build_skinned_model_logged(&model, Some(db), |name| {
+            missing.push(name.to_string());
+        });
+        assert!(
+            missing.is_empty(),
+            "{path}: unresolved model materials/textures: {missing:?}"
+        );
+        (model, gpu)
+    }
+
+    fn eye_mesh_indices(gpu: &SkinnedModelData) -> Vec<usize> {
+        gpu.meshes
+            .iter()
+            .enumerate()
+            .filter(|(_, mesh)| mesh.eyeball.is_some())
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn submodel_selected(mesh: &SkinnedMeshData, bodygroups: &[u8]) -> bool {
+        let selected = bodygroups
+            .get(usize::from(mesh.body_part))
+            .copied()
+            .unwrap_or(0);
+        mesh.submodel == u16::from(selected)
+    }
+
+    fn skinned_position(
+        _mesh: &SkinnedMeshData,
+        vertex: &SkinnedVertex,
+        bones: &[Mat4],
+        model_matrix: Mat4,
+    ) -> Vec3 {
+        let mut pos = Vec3::ZERO;
+        let mut total = 0.0f32;
+        for k in 0..4 {
+            let w = vertex.bone_weights[k];
+            if w <= 0.0 {
+                continue;
+            }
+            let Some(bone) = bones.get(usize::from(vertex.bone_indices[k])) else {
+                continue;
+            };
+            pos += bone.transform_point3(Vec3::from_array(vertex.position)) * w;
+            total += w;
+        }
+        let model_pos = if total > 1e-6 {
+            pos / total
+        } else {
+            Vec3::from_array(vertex.position)
+        };
+        model_matrix.transform_point3(model_pos)
+    }
+
+    fn skinned_eye_origin(
+        eye: &engine_render::skinned::SkinnedEyeball,
+        bones: &[Mat4],
+        model_matrix: Mat4,
+    ) -> Vec3 {
+        let local = Vec3::from_array(eye.origin);
+        let model_pos = bones
+            .get(usize::from(eye.bone))
+            .map(|bone| bone.transform_point3(local))
+            .unwrap_or(local);
+        model_matrix.transform_point3(model_pos)
+    }
+
+    fn skinned_eye_dir(
+        dir: [f32; 3],
+        eye: &engine_render::skinned::SkinnedEyeball,
+        bones: &[Mat4],
+        model_matrix: Mat4,
+    ) -> Vec3 {
+        let local = Vec3::from_array(dir);
+        let model_dir = bones
+            .get(usize::from(eye.bone))
+            .map(|bone| bone.transform_vector3(local))
+            .unwrap_or(local);
+        model_matrix.transform_vector3(model_dir)
+    }
+
+    /// Camera framing an eye-model close-up from the outward normal derived
+    /// from the eyeball origin to its eye-surface mesh centroid.
+    fn eye_closeup_camera(
+        gpu: &SkinnedModelData,
+        bones: &[Mat4],
+        model_matrix: Mat4,
+        bodygroups: &[u8],
+    ) -> Option<Camera> {
+        let mut centroids = Vec::new();
+        let mut origins = Vec::new();
+        let mut outward = Vec3::ZERO;
+        let mut up_sum = Vec3::ZERO;
+        for mesh in &gpu.meshes {
+            let Some(eye) = mesh.eyeball else {
+                continue;
+            };
+            if !submodel_selected(mesh, bodygroups) {
+                continue;
+            }
+            let mut sum = Vec3::ZERO;
+            let mut count = 0.0f32;
+            for vertex in &mesh.vertices {
+                sum += skinned_position(mesh, vertex, bones, model_matrix);
+                count += 1.0;
+            }
+            if count <= 0.0 {
+                continue;
+            }
+            let centroid = sum / count;
+            let origin = skinned_eye_origin(&eye, bones, model_matrix);
+            centroids.push(centroid);
+            origins.push(origin);
+            outward += centroid - origin;
+            up_sum += skinned_eye_dir(eye.up, &eye, bones, model_matrix);
+        }
+        if centroids.is_empty() {
+            return None;
+        }
+        let center = centroids.iter().copied().sum::<Vec3>() / centroids.len() as f32;
+        let mut outward = outward.normalize_or_zero();
+        if outward.length_squared() < 1e-6 {
+            outward = Vec3::NEG_Y;
+        }
+        let sep = if origins.len() >= 2 {
+            origins
+                .iter()
+                .enumerate()
+                .flat_map(|(i, a)| origins[i + 1..].iter().map(move |b| a.distance(*b)))
+                .fold(0.0f32, f32::max)
+        } else {
+            3.0
+        };
+        let dist = (sep * 2.0 + 16.0).max(16.0);
+        let cam_eye = center + outward * dist;
+        let mut up = up_sum.normalize_or_zero();
+        if up.length_squared() < 1e-6 || up.cross(outward).length_squared() < 1e-6 {
+            up = Vec3::Z;
+        }
+        Some(Camera {
+            eye: cam_eye,
+            forward: (center - cam_eye).normalize(),
+            up,
+            fov_y_deg: 28.0,
+            aspect: PROBE_W as f32 / PROBE_H as f32,
+            znear: 0.5,
+            zfar: 2000.0,
+        })
+    }
+
+    fn model_head_closeup_camera(
+        gpu: &SkinnedModelData,
+        model_matrix: Mat4,
+        bodygroups: &[u8],
+    ) -> Camera {
+        let mut max_z = f32::NEG_INFINITY;
+        let mut min_z = f32::INFINITY;
+        for mesh in &gpu.meshes {
+            if !submodel_selected(mesh, bodygroups) {
+                continue;
+            }
+            for vertex in &mesh.vertices {
+                let z = model_matrix
+                    .transform_point3(Vec3::from_array(vertex.position))
+                    .z;
+                max_z = max_z.max(z);
+                min_z = min_z.min(z);
+            }
+        }
+        if !max_z.is_finite() {
+            max_z = 64.0;
+            min_z = 0.0;
+        }
+        let head_z = (max_z - 5.5).max(min_z + 2.0);
+        let target = Vec3::new(0.0, 0.0, head_z);
+        let face_dir = model_matrix.transform_vector3(Vec3::NEG_Y);
+        let face_dir = if face_dir.length_squared() > 1e-6 {
+            face_dir.normalize()
+        } else {
+            Vec3::NEG_Y
+        };
+        let dist = 22.0f32.max((max_z - min_z) * 0.35 + 12.0);
+        let cam_eye = target + face_dir * dist;
+        Camera {
+            eye: cam_eye,
+            forward: (target - cam_eye).normalize(),
+            up: Vec3::Z,
+            fov_y_deg: 28.0,
+            aspect: PROBE_W as f32 / PROBE_H as f32,
+            znear: 0.5,
+            zfar: 2000.0,
+        }
+    }
+
+    fn render_skinned_closeup(
+        renderer: &mut engine_render::Renderer,
+        gpu: SkinnedModelData,
+        bones: &[Mat4],
+        model_matrix: Mat4,
+        bodygroups: &[u8],
+        skin: u32,
+        camera: &Camera,
+    ) -> Vec<u8> {
+        let models = [gpu];
+        let draws = [SkinnedDraw {
+            model: 0,
+            skin,
+            bodygroups,
+            bone_matrices: bones,
+            model_matrix,
+            clip_from_model: None,
+            pass: SkinnedPass::World,
+            tint: [0.82, 0.82, 0.82],
+            sun_scale: 0.4,
+            fog: false,
+        }];
+        let frame = SkinnedFrame {
+            models: &models,
+            draws: &draws,
+        };
+        renderer
+            .render_rgba_with_scene(
+                &RenderScene::default(),
+                camera,
+                PROBE_W,
+                PROBE_H,
+                &engine_render::particles::ParticleFrame::default(),
+                &frame,
+                None,
+            )
+            .expect("eye close-up render")
+    }
+
+    fn pixel_at(image: &[u8], x: u32, y: u32) -> [u8; 3] {
+        let offset = ((y * PROBE_W + x) * 4) as usize;
+        [image[offset], image[offset + 1], image[offset + 2]]
+    }
+
+    fn project(vp: Mat4, point: Vec3) -> Option<(f32, f32)> {
+        let clip = vp * point.extend(1.0);
+        if clip.w.abs() < 1e-5 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        Some((
+            (ndc.x * 0.5 + 0.5) * PROBE_W as f32,
+            (1.0 - (ndc.y * 0.5 + 0.5)) * PROBE_H as f32,
+        ))
+    }
+
+    fn eye_screen_boxes(
+        gpu: &SkinnedModelData,
+        bones: &[Mat4],
+        model_matrix: Mat4,
+        bodygroups: &[u8],
+        camera: &Camera,
+    ) -> Vec<(u32, u32, u32, u32)> {
+        let vp = camera.view_proj();
+        let mut boxes = Vec::new();
+        for mesh in &gpu.meshes {
+            if mesh.eyeball.is_none() || !submodel_selected(mesh, bodygroups) {
+                continue;
+            }
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for vertex in &mesh.vertices {
+                let world = skinned_position(mesh, vertex, bones, model_matrix);
+                let Some((sx, sy)) = project(vp, world) else {
+                    continue;
+                };
+                min_x = min_x.min(sx);
+                min_y = min_y.min(sy);
+                max_x = max_x.max(sx);
+                max_y = max_y.max(sy);
+            }
+            if !min_x.is_finite() {
+                continue;
+            }
+            let x0 = (min_x.floor() - 2.0).clamp(0.0, (PROBE_W - 1) as f32) as u32;
+            let y0 = (min_y.floor() - 2.0).clamp(0.0, (PROBE_H - 1) as f32) as u32;
+            let x1 = (max_x.ceil() + 2.0).clamp(0.0, (PROBE_W - 1) as f32) as u32;
+            let y1 = (max_y.ceil() + 2.0).clamp(0.0, (PROBE_H - 1) as f32) as u32;
+            if x1 > x0 && y1 > y0 {
+                boxes.push((x0, y0, x1, y1));
+            }
+        }
+        boxes
+    }
+
+    #[derive(Debug, Default, Clone, Copy)]
+    struct RegionMetrics {
+        pixels: usize,
+        diff_pixels: usize,
+        non_skin_pixels: usize,
+        total_abs_diff: u64,
+    }
+
+    /// Warm mid-tone skin classifier: red-dominant, green >= blue, moderate
+    /// chroma, and neither near-black nor near-white. Iris/pupil/glint and
+    /// neutral sclera pixels fall outside it.
+    fn is_warm_skin_tone(px: [u8; 3]) -> bool {
+        let [r, g, b] = [px[0] as i32, px[1] as i32, px[2] as i32];
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let chroma = max - min;
+        r >= g && g >= b && chroma >= 12 && (45..=248).contains(&max)
+    }
+
+    fn region_metrics(
+        image: &[u8],
+        baseline: &[u8],
+        boxes: &[(u32, u32, u32, u32)],
+    ) -> RegionMetrics {
+        let mut metrics = RegionMetrics::default();
+        let mut seen = HashSet::new();
+        for &(x0, y0, x1, y1) in boxes {
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    if !seen.insert((x, y)) {
+                        continue;
+                    }
+                    let new_px = pixel_at(image, x, y);
+                    let old_px = pixel_at(baseline, x, y);
+                    let diff = new_px
+                        .iter()
+                        .zip(old_px.iter())
+                        .map(|(a, b)| a.abs_diff(*b))
+                        .max()
+                        .unwrap_or(0);
+                    metrics.pixels += 1;
+                    if diff > 10 {
+                        metrics.diff_pixels += 1;
+                    }
+                    metrics.total_abs_diff += diff as u64;
+                    if !is_warm_skin_tone(new_px) {
+                        metrics.non_skin_pixels += 1;
+                    }
+                }
+            }
+        }
+        metrics
+    }
+
+    fn dump_probe_image(name: &str, image: &[u8]) {
+        let Some(dir) = std::env::var_os("SOURCE_RS_EYE_PROBE_DUMP") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mut ppm = format!("P6\n{PROBE_W} {PROBE_H}\n255\n").into_bytes();
+        for px in image.chunks_exact(4) {
+            ppm.extend_from_slice(&px[..3]);
+        }
+        let _ = std::fs::write(dir.join(format!("{name}.ppm")), ppm);
+    }
+
+    #[test]
+    fn hl2_npc_eye_data_materials_and_fallback() {
+        let Some(root) = hl2_root() else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let db = AssetDb::open(&root).expect("open HL2 content");
+        let eye_models: &[(&str, usize)] = &[
+            ("models/humans/group01/male_01.mdl", 2),
+            ("models/humans/group01/female_01.mdl", 2),
+            ("models/humans/group02/male_01.mdl", 2),
+            ("models/humans/group03/male_01.mdl", 2),
+            ("models/humans/group03m/male_01.mdl", 2),
+            ("models/gman.mdl", 2),
+            ("models/gman_high.mdl", 2),
+            ("models/breen.mdl", 2),
+            ("models/alyx.mdl", 2),
+            ("models/barney.mdl", 2),
+            ("models/kleiner.mdl", 2),
+            ("models/eli.mdl", 2),
+            ("models/mossman.mdl", 2),
+            ("models/odessa.mdl", 2),
+            ("models/vortigaunt.mdl", 4),
+            ("models/vortigaunt_slave.mdl", 4),
+            ("models/ichthyosaur.mdl", 2),
+        ];
+        for &(path, expected_eyes) in eye_models {
+            let (model, gpu) = load_model_and_gpu(&db, path);
+            assert_eq!(
+                model.eyeballs().len(),
+                expected_eyes,
+                "{path}: eyeball count"
+            );
+            let poses = model.eyeball_bind_poses();
+            assert_eq!(poses.len(), expected_eyes, "{path}: bind pose count");
+            assert!(
+                poses.iter().all(Option::is_some),
+                "{path}: invalid eyeball bind pose"
+            );
+            let eye_meshes = eye_mesh_indices(&gpu);
+            assert_eq!(
+                eye_meshes.len(),
+                expected_eyes,
+                "{path}: eye mesh count ({eye_meshes:?})"
+            );
+            for &mesh_idx in &eye_meshes {
+                let mesh = &gpu.meshes[mesh_idx];
+                let eye = mesh.eyeball.expect("eye metadata");
+                assert!(
+                    usize::from(eye.bone) < model.bones().len(),
+                    "{path}: eye mesh {mesh_idx} bone {} out of range",
+                    eye.bone
+                );
+                let mut centroid = Vec3::ZERO;
+                for vertex in &mesh.vertices {
+                    centroid += Vec3::from_array(vertex.position);
+                }
+                centroid /= mesh.vertices.len().max(1) as f32;
+                let origin = Vec3::from_array(eye.origin);
+                let dist = centroid.distance(origin);
+                assert!(
+                    dist.is_finite() && dist <= eye.radius.max(0.25) * 2.5 + 0.75,
+                    "{path}: eye mesh {mesh_idx} centroid distance {dist} vs radius {}",
+                    eye.radius
+                );
+                let mat_idx = *mesh
+                    .material_by_skin
+                    .first()
+                    .expect("eye mesh material slot") as usize;
+                let material = &gpu.materials[mat_idx];
+                let iris = material.iris.as_ref().unwrap_or_else(|| {
+                    panic!("{path}: eye material {} has no iris", material.name)
+                });
+                assert!(
+                    material.texture.width > 1
+                        && material.texture.height > 1
+                        && !material.texture.rgba8.is_empty(),
+                    "{path}: eye base texture {} not resolved ({}x{})",
+                    material.texture.name,
+                    material.texture.width,
+                    material.texture.height
+                );
+                assert!(
+                    iris.width > 1 && iris.height > 1 && !iris.rgba8.is_empty(),
+                    "{path}: eye iris texture {} not resolved ({}x{})",
+                    iris.name,
+                    iris.width,
+                    iris.height
+                );
+                assert!(
+                    !material.texture.name.contains("#sclera") && !iris.name.contains("#iris"),
+                    "{path}: eye textures fell back unexpectedly: {} / {}",
+                    material.texture.name,
+                    iris.name
+                );
+                let base_lower = material.texture.name.to_ascii_lowercase();
+                let iris_lower = iris.name.to_ascii_lowercase();
+                assert!(
+                    base_lower.contains("eyeball") || base_lower.contains("vort"),
+                    "{path}: unexpected eye base texture {}",
+                    material.texture.name
+                );
+                assert!(
+                    iris_lower.contains("pupil")
+                        || iris_lower.contains("iris")
+                        || iris_lower.contains("eye"),
+                    "{path}: unexpected eye iris texture {}",
+                    iris.name
+                );
+            }
+        }
+
+        // Shipped NPCs whose eyes are painted into their body/face sheet
+        // (no mstudioeyeball_t or eye-mesh linkage) still resolve real sheet
+        // textures, including platform-conditional VMTs.
+        let sheet_models: &[(&str, &str)] = &[
+            ("models/police.mdl", "metrocop_sheet"),
+            ("models/combine_soldier.mdl", "combinesoldier"),
+            ("models/combine_soldier_prisonguard.mdl", "combinesoldier"),
+            ("models/zombie/classic.mdl", "zombie_classic_sheet"),
+            ("models/zombie/fast.mdl", "fast_zombie_sheet"),
+            ("models/zombie/poison.mdl", "poisonzombie_sheet"),
+        ];
+        for &(path, expected_sheet) in sheet_models {
+            let (model, gpu) = load_model_and_gpu(&db, path);
+            assert!(
+                model.eyeballs().is_empty(),
+                "{path}: unexpected eyeball records for painted-eye model"
+            );
+            assert!(
+                eye_mesh_indices(&gpu).is_empty(),
+                "{path}: unexpected eye-linked meshes"
+            );
+            assert!(
+                gpu.meshes.iter().all(|mesh| mesh.eyeball.is_none()),
+                "{path}: non-eye mesh has eyeball metadata"
+            );
+            assert!(
+                gpu.materials.iter().all(|m| m.iris.is_none()),
+                "{path}: non-eye material has iris overlay"
+            );
+            let sheet = gpu.materials.iter().find(|material| {
+                let base = material.texture.name.to_ascii_lowercase();
+                base.contains(expected_sheet)
+            });
+            let sheet = sheet.unwrap_or_else(|| {
+                panic!(
+                    "{path}: no material matching {expected_sheet} in {:?}",
+                    gpu.materials
+                        .iter()
+                        .map(|m| m.name.as_str())
+                        .collect::<Vec<_>>()
+                )
+            });
+            assert!(
+                sheet.texture.width > 1 && sheet.texture.height > 1,
+                "{path}: sheet texture {} fell back to {}x{}",
+                sheet.texture.name,
+                sheet.texture.width,
+                sheet.texture.height
+            );
+        }
+
+        // Missing content (no AssetDb): eyeball-linked materials get the
+        // procedural sclera + iris fallback instead of opaque gray/black.
+        let (citizen, _) = load_model_and_gpu(&db, "models/humans/group01/male_01.mdl");
+        let fallback = build_skinned_model(&citizen, None);
+        let eye_meshes = eye_mesh_indices(&fallback);
+        assert_eq!(eye_meshes.len(), 2);
+        for mesh_idx in eye_meshes {
+            let mesh = &fallback.meshes[mesh_idx];
+            assert!(mesh.eyeball.is_some());
+            let mat_idx = *mesh.material_by_skin.first().expect("material slot") as usize;
+            let material = &fallback.materials[mat_idx];
+            assert!(
+                material.texture.name.contains("#sclera"),
+                "fallback eye base should be procedural sclera, got {}",
+                material.texture.name
+            );
+            assert!(
+                material
+                    .texture
+                    .rgba8
+                    .chunks_exact(4)
+                    .any(|p| { p[3] == 255 && p[0] > 150 && p[1] > 140 && p[2] > 130 }),
+                "procedural sclera fallback should be light/opaque"
+            );
+            let iris = material.iris.as_ref().expect("procedural iris fallback");
+            assert!(iris.name.contains("#iris"));
+            assert!(
+                iris.rgba8.chunks_exact(4).any(|p| p[3] == 0),
+                "procedural iris should be transparent outside the disc"
+            );
+            assert!(
+                iris.rgba8
+                    .chunks_exact(4)
+                    .any(|p| p[3] == 255 && p[2] > p[0]),
+                "procedural iris should have a blue-ish colored disc"
+            );
+        }
+    }
+
+    #[test]
+    fn hl2_npc_eye_closeup_render_probe() {
+        let Some(root) = hl2_root() else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let db = AssetDb::open(&root).expect("open HL2 content");
+        let mut renderer = match engine_render::Renderer::new_headless() {
+            Ok(renderer) => renderer,
+            Err(engine_render::RenderError::NoAdapter) => {
+                println!("SKIP: no GPU adapter available");
+                return;
+            }
+            Err(error) => panic!("headless renderer creation failed: {error}"),
+        };
+        let eye_models: &[(&str, &str)] = &[
+            ("models/humans/group01/male_01.mdl", "citizen_male01"),
+            ("models/gman.mdl", "gman"),
+            ("models/vortigaunt.mdl", "vortigaunt"),
+            ("models/breen.mdl", "breen"),
+        ];
+        for &(path, label) in eye_models {
+            let (model, gpu) = load_model_and_gpu(&db, path);
+            let anim = AnimInstance::new(Arc::new(model));
+            let bones = anim.skinning_matrices().to_vec();
+            let bodygroups: &[u8] = &[];
+            let camera = eye_closeup_camera(&gpu, &bones, Mat4::IDENTITY, bodygroups)
+                .unwrap_or_else(|| panic!("{path}: no eye meshes for close-up"));
+            let boxes = eye_screen_boxes(&gpu, &bones, Mat4::IDENTITY, bodygroups, &camera);
+            assert!(!boxes.is_empty(), "{path}: no projected eye boxes");
+            let image = render_skinned_closeup(
+                &mut renderer,
+                gpu.clone(),
+                &bones,
+                Mat4::IDENTITY,
+                bodygroups,
+                0,
+                &camera,
+            );
+            dump_probe_image(label, &image);
+            let mut baseline_gpu = gpu.clone();
+            for material in &mut baseline_gpu.materials {
+                material.iris = None;
+            }
+            for mesh in &mut baseline_gpu.meshes {
+                mesh.eyeball = None;
+            }
+            let baseline = render_skinned_closeup(
+                &mut renderer,
+                baseline_gpu,
+                &bones,
+                Mat4::IDENTITY,
+                bodygroups,
+                0,
+                &camera,
+            );
+            dump_probe_image(&format!("{label}_baseline"), &baseline);
+            let metrics = region_metrics(&image, &baseline, &boxes);
+            println!("{path}: eye region metrics {metrics:?}");
+            assert!(
+                metrics.diff_pixels >= 8,
+                "{path}: iris overlay did not change the eye region ({metrics:?})"
+            );
+            assert!(
+                metrics.non_skin_pixels >= 4,
+                "{path}: expected non-skin-tone eye pixels in close-up ({metrics:?})"
+            );
+        }
+
+        // Painted-eye NPC models (no eyeball lump): close-up still shows
+        // resolved sheets rather than flat placeholder/fallback colors.
+        let painted_models: &[(&str, &str)] = &[
+            ("models/police.mdl", "police"),
+            ("models/combine_soldier.mdl", "combine_soldier"),
+            ("models/zombie/classic.mdl", "zombie_classic"),
+        ];
+        for &(path, label) in painted_models {
+            let (model, gpu) = load_model_and_gpu(&db, path);
+            let anim = AnimInstance::new(Arc::new(model));
+            let bones = anim.skinning_matrices().to_vec();
+            let bodygroups: &[u8] = &[];
+            let camera = model_head_closeup_camera(&gpu, Mat4::IDENTITY, bodygroups);
+            let image = render_skinned_closeup(
+                &mut renderer,
+                gpu.clone(),
+                &bones,
+                Mat4::IDENTITY,
+                bodygroups,
+                0,
+                &camera,
+            );
+            dump_probe_image(label, &image);
+            let center_box = vec![(
+                PROBE_W / 2 - PROBE_W / 5,
+                PROBE_H / 2 - PROBE_H / 5,
+                PROBE_W / 2 + PROBE_W / 5,
+                PROBE_H / 2 + PROBE_H / 5,
+            )];
+            let flat = render_skinned_closeup(
+                &mut renderer,
+                SkinnedModelData {
+                    name: format!("{label}_flat_compare"),
+                    materials: vec![],
+                    meshes: vec![],
+                    num_skins: 1,
+                },
+                &bones,
+                Mat4::IDENTITY,
+                bodygroups,
+                0,
+                &camera,
+            );
+            let metrics = region_metrics(&image, &flat, &center_box);
+            println!("{path}: face region metrics {metrics:?}");
+            assert!(
+                metrics.diff_pixels > 20,
+                "{path}: close-up face is flat/untextured ({metrics:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn hl2_live_npc_eye_draws_and_pose_closeup() {
+        let Some(root) = hl2_root() else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let db = AssetDb::open(&root).expect("open HL2 content");
+        let mut renderer = match engine_render::Renderer::new_headless() {
+            Ok(renderer) => renderer,
+            Err(engine_render::RenderError::NoAdapter) => {
+                println!("SKIP: no GPU adapter available");
+                return;
+            }
+            Err(error) => panic!("headless renderer creation failed: {error}"),
+        };
+        let map = "d1_trainstation_01";
+        let bytes = db
+            .map_bytes(map)
+            .unwrap_or_else(|e| panic!("{map} map bytes: {e}"));
+        let mut gameplay = crate::gameplay::Gameplay::new_with_options(
+            &bytes,
+            Some(&db),
+            map,
+            crate::gameplay::GameplayOptions { skip_intro: true },
+        )
+        .unwrap_or_else(|e| panic!("{map}: gameplay: {e}"));
+        let far = Vec3::new(100000.0, 100000.0, 100000.0);
+        let hull = engine_core::collision::Hull {
+            mins: Vec3::new(-16.0, -16.0, 0.0),
+            maxs: Vec3::new(16.0, 16.0, 72.0),
+        };
+        let view = crate::gameplay::PlayerView {
+            position: far,
+            velocity: Vec3::ZERO,
+            eye: far + Vec3::Z * 64.0,
+            hull,
+        };
+        let collision = engine_world::CollisionWorld::empty();
+        for _ in 0..6 {
+            gameplay.step(1.0 / 60.0, view, &collision);
+        }
+        let mut saw_citizen_or_vort = false;
+        let mut metrocop_real_sheet = false;
+        let mut metrics_out = None;
+        gameplay.with_render_frames(true, |_model_frame, skinned_frame| {
+            let mut eye_model_idx = None;
+            for (model_idx, model) in skinned_frame.models.iter().enumerate() {
+                let has_eye = model.meshes.iter().any(|m| m.eyeball.is_some());
+                if has_eye {
+                    saw_citizen_or_vort = true;
+                    assert!(
+                        model
+                            .materials
+                            .iter()
+                            .any(|m| m.iris.is_some() && m.texture.width > 1),
+                        "{map}: live eye model {} missing resolved iris/base",
+                        model.name
+                    );
+                    eye_model_idx.get_or_insert(model_idx);
+                }
+                if model.name.contains("police")
+                    && model.materials.iter().any(|m| {
+                        m.texture
+                            .name
+                            .to_ascii_lowercase()
+                            .contains("metrocop_sheet")
+                            && m.texture.width > 1
+                    })
+                {
+                    metrocop_real_sheet = true;
+                }
+            }
+            let Some(model_idx) = eye_model_idx else {
+                return;
+            };
+            let Some(draw) = skinned_frame
+                .draws
+                .iter()
+                .find(|draw| draw.model == model_idx)
+            else {
+                return;
+            };
+            let model = &skinned_frame.models[model_idx];
+            let camera = eye_closeup_camera(
+                model,
+                draw.bone_matrices,
+                draw.model_matrix,
+                draw.bodygroups,
+            )
+            .expect("live eye model close-up camera");
+            let boxes = eye_screen_boxes(
+                model,
+                draw.bone_matrices,
+                draw.model_matrix,
+                draw.bodygroups,
+                &camera,
+            );
+            let live_models = [model.clone()];
+            let live_draw = SkinnedDraw {
+                model: 0,
+                skin: draw.skin,
+                bodygroups: draw.bodygroups,
+                bone_matrices: draw.bone_matrices,
+                model_matrix: draw.model_matrix,
+                clip_from_model: None,
+                pass: SkinnedPass::World,
+                tint: draw.tint,
+                sun_scale: draw.sun_scale,
+                fog: false,
+            };
+            let live_draws = [live_draw];
+            let live_frame = SkinnedFrame {
+                models: &live_models,
+                draws: &live_draws,
+            };
+            let image = renderer
+                .render_rgba_with_scene(
+                    &RenderScene::default(),
+                    &camera,
+                    PROBE_W,
+                    PROBE_H,
+                    &engine_render::particles::ParticleFrame::default(),
+                    &live_frame,
+                    None,
+                )
+                .expect("live NPC eye render");
+            dump_probe_image("live_trainstation_eye", &image);
+            let mut baseline_model = model.clone();
+            for material in &mut baseline_model.materials {
+                material.iris = None;
+            }
+            for mesh in &mut baseline_model.meshes {
+                mesh.eyeball = None;
+            }
+            let baseline_models = [baseline_model];
+            let baseline_frame = SkinnedFrame {
+                models: &baseline_models,
+                draws: &live_draws,
+            };
+            let baseline = renderer
+                .render_rgba_with_scene(
+                    &RenderScene::default(),
+                    &camera,
+                    PROBE_W,
+                    PROBE_H,
+                    &engine_render::particles::ParticleFrame::default(),
+                    &baseline_frame,
+                    None,
+                )
+                .expect("live NPC eye baseline render");
+            let metrics = region_metrics(&image, &baseline, &boxes);
+            metrics_out = Some((model.name.clone(), metrics));
+        });
+        assert!(
+            saw_citizen_or_vort,
+            "{map}: expected a live citizen/vortigaunt eye model"
+        );
+        assert!(
+            metrocop_real_sheet,
+            "{map}: metropolice sheet material should resolve on live NPC draws"
+        );
+        let (name, metrics) = metrics_out.expect("live eye close-up metrics");
+        println!("live trainstation_01 eye model {name}: {metrics:?}");
+        assert!(
+            metrics.pixels > 0,
+            "live eye close-up projection produced no eye pixels"
+        );
+        assert!(
+            metrics.diff_pixels >= 3,
+            "live NPC iris overlay did not change eye region ({metrics:?})"
+        );
+        assert!(
+            metrics.non_skin_pixels >= 1,
+            "live NPC close-up lacks non-skin-tone eye pixels ({metrics:?})"
+        );
+
+        // d1_town_01 zombies have painted eyes on their body sheet (no
+        // eyeball lump/eye mesh): live draws must use a real resolved sheet.
+        let town = "d1_town_01";
+        let town_bytes = db
+            .map_bytes(town)
+            .unwrap_or_else(|e| panic!("{town} map bytes: {e}"));
+        let mut town_gameplay = crate::gameplay::Gameplay::new_with_options(
+            &town_bytes,
+            Some(&db),
+            town,
+            crate::gameplay::GameplayOptions { skip_intro: true },
+        )
+        .unwrap_or_else(|e| panic!("{town}: gameplay: {e}"));
+        let (zombie_models, real_zombie_sheet) =
+            town_gameplay.with_render_frames(true, |_, frame| {
+                let mut zombie_models = 0usize;
+                let mut real_sheet = false;
+                for model in frame.models {
+                    let has_zombie_sheet = model.materials.iter().any(|material| {
+                        let base = material.texture.name.to_ascii_lowercase();
+                        base.contains("zombie") && base.contains("sheet")
+                    });
+                    if has_zombie_sheet {
+                        zombie_models += 1;
+                        if model.materials.iter().any(|material| {
+                            let base = material.texture.name.to_ascii_lowercase();
+                            base.contains("zombie")
+                                && base.contains("sheet")
+                                && material.texture.width > 1
+                                && material.texture.height > 1
+                        }) && model.meshes.iter().all(|mesh| mesh.eyeball.is_none())
+                        {
+                            real_sheet = true;
+                        }
+                    }
+                }
+                (zombie_models, real_sheet)
+            });
+        assert!(
+            zombie_models > 0 && real_zombie_sheet,
+            "{town}: live zombie draws should use resolved painted sheet textures"
+        );
     }
 }

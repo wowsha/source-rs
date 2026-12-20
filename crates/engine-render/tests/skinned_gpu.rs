@@ -6,8 +6,8 @@ use std::sync::Mutex;
 use engine_core::scene::{Camera, MeshChunk, RenderScene, TextureData};
 use engine_render::Renderer;
 use engine_render::skinned::{
-    SkinnedDraw, SkinnedFrame, SkinnedMaterial, SkinnedMeshData, SkinnedModelData, SkinnedPass,
-    SkinnedVertex, viewmodel_clip_from_model, viewmodel_model_matrix,
+    SkinnedDraw, SkinnedEyeball, SkinnedFrame, SkinnedMaterial, SkinnedMeshData, SkinnedModelData,
+    SkinnedPass, SkinnedVertex, viewmodel_clip_from_model, viewmodel_model_matrix,
 };
 use glam::{Mat4, Vec3};
 
@@ -57,6 +57,7 @@ fn quad_mesh(material: SkinnedMaterial) -> SkinnedModelData {
             vertices,
             indices: vec![0, 1, 2, 1, 3, 2],
             material_by_skin: vec![0],
+            eyeball: None,
         }],
         num_skins: 1,
     }
@@ -293,6 +294,7 @@ fn skinned_deformation_occlusion_and_viewmodel_depth_clear() {
         alpha_test: 0.5,
         translucent: false,
         additive: false,
+        iris: None,
     });
     let cutout_models = [cutout];
     let draws = [SkinnedDraw {
@@ -381,4 +383,113 @@ fn skinned_deformation_occlusion_and_viewmodel_depth_clear() {
     let stats = renderer.skinned_stats();
     assert_eq!(stats.draws_world, 2);
     assert_eq!(stats.draws_prepared, 2);
+}
+
+#[test]
+fn skinned_eye_iris_projection_and_fallback() {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = match Renderer::new_headless() {
+        Ok(renderer) => renderer,
+        Err(engine_render::RenderError::NoAdapter) => {
+            println!("SKIP: no GPU adapter available");
+            return;
+        }
+        Err(error) => panic!("headless renderer creation failed: {error}"),
+    };
+    let cam = camera();
+    let empty_scene = RenderScene::default();
+    let particles = engine_render::particles::ParticleFrame::default();
+    let forward_bones = [Mat4::from_translation(Vec3::new(20.0, 0.0, 0.0))];
+    let eyeball = SkinnedEyeball {
+        bone: 0,
+        origin: [0.0, 0.0, 0.0],
+        up: [0.0, 0.0, 1.0],
+        forward: [1.0, 0.0, 0.0],
+        iris_scale: 2.0,
+        z_offset: 0.0,
+        radius: 1.0,
+    };
+    let iris_texture = |alpha: u8| TextureData {
+        name: format!("test-iris-{alpha}"),
+        width: 2,
+        height: 2,
+        rgba8: [220u8, 30, 20, alpha].repeat(2 * 2),
+        mips: Vec::new(),
+    };
+    let make_model = |name: &str, iris: Option<TextureData>, eye: Option<SkinnedEyeball>| {
+        let mut model = quad_mesh(SkinnedMaterial {
+            name: format!("{name}-mat"),
+            texture: white_texture(),
+            alpha_test: 0.0,
+            translucent: false,
+            additive: false,
+            iris,
+        });
+        model.name = name.to_string();
+        model.meshes[0].eyeball = eye;
+        model
+    };
+    let render = |renderer: &mut Renderer, model: SkinnedModelData| -> [u8; 4] {
+        let models = [model];
+        let draws = [SkinnedDraw {
+            model: 0,
+            skin: 0,
+            bodygroups: &[],
+            bone_matrices: &forward_bones,
+            model_matrix: Mat4::IDENTITY,
+            clip_from_model: None,
+            pass: SkinnedPass::World,
+            tint: [1.0, 1.0, 1.0],
+            sun_scale: 0.0,
+            fog: false,
+        }];
+        let frame = SkinnedFrame {
+            models: &models,
+            draws: &draws,
+        };
+        let img = renderer
+            .render_rgba_with_scene(&empty_scene, &cam, SIZE, SIZE, &particles, &frame, None)
+            .expect("eye render");
+        center_pixel(&img, SIZE, SIZE)
+    };
+
+    // Eyeball mesh + opaque red iris: the view-projected iris overlays the
+    // white base texture.
+    let eye_pixel = render(
+        &mut renderer,
+        make_model("eye", Some(iris_texture(255)), Some(eyeball)),
+    );
+    assert!(
+        eye_pixel[0] > 120 && eye_pixel[1] < 100 && eye_pixel[2] < 100,
+        "iris should tint the eye surface red: {eye_pixel:?}"
+    );
+
+    // Missing iris texture / missing eyeball metadata falls back to the base
+    // texture instead of rendering black.
+    let no_iris = render(
+        &mut renderer,
+        make_model("eye-no-iris", None, Some(eyeball)),
+    );
+    assert!(
+        is_bright(no_iris),
+        "missing iris must keep base visible: {no_iris:?}"
+    );
+    let no_eye = render(
+        &mut renderer,
+        make_model("eye-no-eye", Some(iris_texture(255)), None),
+    );
+    assert!(
+        is_bright(no_eye),
+        "missing eyeball metadata must keep base: {no_eye:?}"
+    );
+
+    // Transparent iris texels composite by alpha and leave the base visible.
+    let transparent = render(
+        &mut renderer,
+        make_model("eye-transparent", Some(iris_texture(0)), Some(eyeball)),
+    );
+    assert!(
+        is_bright(transparent),
+        "transparent iris alpha should preserve base: {transparent:?}"
+    );
 }
