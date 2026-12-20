@@ -59,8 +59,8 @@ pub use dynamic::{DynamicModel, DynamicModelFrame, DynamicModelInstance, Dynamic
 pub use post::HISTOGRAM_BUCKETS;
 
 use material_fx::{
-    MaterialFxUniform, UploadedCubemap, chunk_vertex_normal, fx_digest, make_cubemap_sampler,
-    upload_cubemap,
+    MaterialExtUniform, MaterialFxUniform, UploadedCubemap, chunk_vertex_normal, fx_digest,
+    make_cubemap_sampler, upload_cubemap,
 };
 use water_fx::{WaterFxUniform, water_params_digest};
 
@@ -791,6 +791,11 @@ fn validate_dimensions(
 struct BuiltPipelines {
     bind_group_layout: wgpu::BindGroupLayout,
     texture_bind_group_layout: wgpu::BindGroupLayout,
+    /// Water-only subset of the texture layout (bindings 0,1,2,3,4,5,8,
+    /// 10,11,13) so the water pipeline layout stays under the 16
+    /// sampled-textures-per-stage limit together with the copy and sky
+    /// groups.
+    water_texture_bind_group_layout: wgpu::BindGroupLayout,
     sky_bind_group_layout: wgpu::BindGroupLayout,
     /// Scene-colour/depth copy layout (M7b water): binding 0 = copied
     /// colour texture, 1 = copied depth texture, 2 = clamp sampler.
@@ -807,6 +812,9 @@ struct BuiltPipelines {
     /// `DecalModulate` decal pass: multiplicative blend (`Dst * Src`),
     /// no depth write, `LessEqual`.
     decal_pipeline: wgpu::RenderPipeline,
+    /// `Refract` glass pass: blurred scene-copy refraction with tint and
+    /// optional envmap, alpha blend, no depth write (`refract.wgsl`).
+    refract_pipeline: wgpu::RenderPipeline,
     /// Flat water surfaces: `shader.wgsl::fs_water`, alpha blend.
     flat_water_pipeline: wgpu::RenderPipeline,
     /// Textured water surfaces: `water.wgsl::fs_main`, alpha blend.
@@ -1014,7 +1022,121 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
                     },
                     count: None,
                 },
+                // Material-fidelity extra textures: detail (12), bump
+                // normal map (14), self-illum mask (15), refract tint
+                // texture (16), plus the per-chunk extended material
+                // uniform storage buffer (17, visible to vertex for tree
+                // sway).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 12,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 14,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 15,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 16,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 17,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            size_of::<MaterialExtUniform>() as u64,
+                        ),
+                    },
+                    count: None,
+                },
             ],
+        });
+
+    // Water-only texture layout: same binding numbers/semantics as the
+    // textured layout for the slots water.wgsl samples.
+    let water_entries: Vec<wgpu::BindGroupLayoutEntry> = {
+        let tex = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let cube = wgpu::BindGroupLayoutEntry {
+            binding: 5,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::Cube,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let sampler = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+        vec![
+            tex(0),
+            sampler(1),
+            tex(2),
+            sampler(3),
+            tex(4),
+            cube,
+            sampler(8),
+            tex(10),
+            tex(11),
+            wgpu::BindGroupLayoutEntry {
+                binding: 13,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: std::num::NonZeroU64::new(size_of::<WaterFxUniform>() as u64),
+                },
+                count: None,
+            },
+        ]
+    };
+    let water_texture_bind_group_layout =
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("engine-render:water-texture-layout"),
+            entries: &water_entries,
         });
 
     // Sky layout (group 1 for the sky pipeline): six face textures
@@ -1115,7 +1237,7 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
         label: Some("engine-render:water-pipeline-layout"),
         bind_group_layouts: &[
             Some(&bind_group_layout),
-            Some(&texture_bind_group_layout),
+            Some(&water_texture_bind_group_layout),
             Some(&water_copy_bind_group_layout),
             Some(&sky_bind_group_layout),
         ],
@@ -1124,6 +1246,17 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
     let sun_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("engine-render:sun-pipeline-layout"),
         bind_group_layouts: &[Some(&bind_group_layout)],
+        immediate_size: 0,
+    });
+    // Refract glass: uniforms + texture group + scene-copy group (colour,
+    // depth, clamp sampler) reusing the water copy layout.
+    let refract_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("engine-render:refract-pipeline-layout"),
+        bind_group_layouts: &[
+            Some(&bind_group_layout),
+            Some(&texture_bind_group_layout),
+            Some(&water_copy_bind_group_layout),
+        ],
         immediate_size: 0,
     });
 
@@ -1173,6 +1306,17 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
     let decal_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("engine-render:decal"),
         source: wgpu::ShaderSource::Wgsl(include_str!("decal.wgsl").into()),
+    });
+    let refract_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("engine-render:refract"),
+        source: wgpu::ShaderSource::Wgsl(
+            concat!(
+                include_str!("scene_common.wgsl"),
+                "\n",
+                include_str!("refract.wgsl")
+            )
+            .into(),
+        ),
     });
 
     let flat_pipeline = make_pipeline(
@@ -1230,6 +1374,17 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
         false,
         wgpu::CompareFunction::LessEqual,
     );
+    let refract_pipeline = make_pipeline(
+        device,
+        "engine-render:refract-pipeline",
+        &refract_layout,
+        &refract_shader,
+        color_format,
+        "fs_main",
+        Some(ALPHA_BLEND),
+        false,
+        wgpu::CompareFunction::LessEqual,
+    );
     let flat_water_pipeline = make_pipeline(
         device,
         "engine-render:flat-water-pipeline",
@@ -1269,6 +1424,7 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
     BuiltPipelines {
         bind_group_layout,
         texture_bind_group_layout,
+        water_texture_bind_group_layout,
         sky_bind_group_layout,
         water_copy_bind_group_layout,
         flat_pipeline,
@@ -1276,6 +1432,7 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
         flat_translucent_pipeline,
         textured_translucent_pipeline,
         decal_pipeline,
+        refract_pipeline,
         flat_water_pipeline,
         water_pipeline,
         sky_pipeline,
@@ -1978,25 +2135,256 @@ struct UploadedTexture {
     view: wgpu::TextureView,
 }
 
-/// Upload one base texture as `Rgba8UnormSrgb` (mip 0 only; the sampler's
-/// LOD clamps to the single level, so hardware decodes sRGB→linear on
-/// sample). Malformed entries (zero/oversized dimensions, pixel data
-/// whose length is not exactly `width * height * 4`) upload as `None`,
-/// and chunks referencing them fall back to the flat pipeline.
+/// Convert an f32 to IEEE 754 binary16 bits (round-to-nearest-even), used
+/// to upload linear HDR texels as filterable `Rgba16Float` while preserving
+/// values above 1.0 (clamped to the finite half range).
+fn f32_to_f16(value: f32) -> u16 {
+    if value.is_nan() {
+        return 0;
+    }
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x007f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00;
+    }
+    let half_exp = exp - 127 + 15;
+    if half_exp >= 0x1f {
+        return sign | 0x7bff;
+    }
+    if half_exp <= 0 {
+        if half_exp < -10 {
+            return sign;
+        }
+        let mantissa = frac | 0x0080_0000;
+        let shift = (14 - half_exp) as u32;
+        let mut half = (mantissa >> shift) as u16;
+        let round_bit = 1u32 << (shift - 1);
+        if (mantissa & round_bit) != 0 && ((mantissa & (round_bit - 1)) != 0 || (half & 1) != 0) {
+            half = half.wrapping_add(1);
+        }
+        return sign | half;
+    }
+    let mut half = ((half_exp as u32) << 10) | (frac >> 13);
+    let round_bit = 1u32 << 12;
+    if (frac & round_bit) != 0 && ((frac & (round_bit - 1)) != 0 || (half & 1) != 0) {
+        half += 1;
+    }
+    sign | (half as u16)
+}
+
+/// Upload-level payload: tightly packed LDR RGBA8 or HDR linear RGBA16F.
+enum UploadLevelData {
+    Rgba8(Vec<u8>),
+    Rgba16F(Vec<u8>),
+}
+
+struct UploadLevel {
+    width: u32,
+    height: u32,
+    data: UploadLevelData,
+}
+
+fn generate_ldr_mips(width: u32, height: u32, base: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
+    let mut levels = vec![(width, height, base.to_vec())];
+    let (mut w, mut h) = (width, height);
+    while w > 1 || h > 1 {
+        let next_w = (w / 2).max(1);
+        let next_h = (h / 2).max(1);
+        let prev = &levels.last().expect("base level present").2;
+        let mut next = vec![0u8; next_w as usize * next_h as usize * 4];
+        for y in 0..next_h as usize {
+            for x in 0..next_w as usize {
+                let mut sum = [0u32; 4];
+                let mut count = 0u32;
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let sx = (x * 2 + dx).min(w as usize - 1);
+                        let sy = (y * 2 + dy).min(h as usize - 1);
+                        let src = (sy * w as usize + sx) * 4;
+                        for (c, slot) in sum.iter_mut().enumerate() {
+                            *slot += u32::from(prev[src + c]);
+                        }
+                        count += 1;
+                    }
+                }
+                let dst = (y * next_w as usize + x) * 4;
+                for (c, slot) in sum.iter().enumerate() {
+                    next[dst + c] = ((slot + count / 2) / count) as u8;
+                }
+            }
+        }
+        levels.push((next_w, next_h, next));
+        w = next_w;
+        h = next_h;
+    }
+    levels
+}
+
+/// Upload one base texture with a full mip chain for trilinear/anisotropic
+/// sampling. Uses `TextureData::mips` when present (preserving HDR f32
+/// texels through `Rgba16Float`, non-sRGB), otherwise uploads the legacy
+/// RGBA8 mip 0 as sRGB plus CPU-generated box-filtered mips. Malformed
+/// entries upload as `None` and chunks fall back to the flat pipeline.
 fn upload_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     tex: &TextureData,
 ) -> Option<UploadedTexture> {
-    upload_rgba8(
-        device,
-        queue,
-        tex.width,
-        tex.height,
-        &tex.rgba8,
-        wgpu::TextureFormat::Rgba8UnormSrgb,
-        "engine-render:texture",
-    )
+    let max_dimension = device.limits().max_texture_dimension_2d;
+    let build_levels = || -> Option<(Vec<UploadLevel>, wgpu::TextureFormat)> {
+        if tex.mips.is_empty() {
+            let width = tex.width;
+            let height = tex.height;
+            if width == 0 || height == 0 || width > max_dimension || height > max_dimension {
+                return None;
+            }
+            let expected = (width as usize)
+                .checked_mul(height as usize)?
+                .checked_mul(4)?;
+            if tex.rgba8.len() != expected {
+                return None;
+            }
+            let levels = generate_ldr_mips(width, height, &tex.rgba8)
+                .into_iter()
+                .map(|(width, height, data)| UploadLevel {
+                    width,
+                    height,
+                    data: UploadLevelData::Rgba8(data),
+                })
+                .collect();
+            return Some((levels, wgpu::TextureFormat::Rgba8UnormSrgb));
+        }
+        let hdr = matches!(
+            tex.mips.first()?.data,
+            engine_core::scene::TextureLevelData::Rgba32F(_)
+        );
+        let mut levels = Vec::with_capacity(tex.mips.len());
+        for (level_index, mip) in tex.mips.iter().enumerate() {
+            let width = mip.width;
+            let height = mip.height;
+            if width == 0 || height == 0 || width > max_dimension || height > max_dimension {
+                return None;
+            }
+            let expected = (width as usize)
+                .checked_mul(height as usize)?
+                .checked_mul(4)?;
+            match &mip.data {
+                engine_core::scene::TextureLevelData::Rgba8(bytes) => {
+                    if hdr {
+                        return None;
+                    }
+                    let data = if level_index == 0 && bytes.is_empty() {
+                        if tex.rgba8.len() != expected {
+                            return None;
+                        }
+                        tex.rgba8.clone()
+                    } else {
+                        if bytes.len() != expected {
+                            return None;
+                        }
+                        bytes.clone()
+                    };
+                    levels.push(UploadLevel {
+                        width,
+                        height,
+                        data: UploadLevelData::Rgba8(data),
+                    });
+                }
+                engine_core::scene::TextureLevelData::Rgba32F(values) => {
+                    if !hdr || values.len() != expected {
+                        return None;
+                    }
+                    let mut bytes = Vec::with_capacity(expected * 2);
+                    for &v in values {
+                        bytes.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+                    }
+                    levels.push(UploadLevel {
+                        width,
+                        height,
+                        data: UploadLevelData::Rgba16F(bytes),
+                    });
+                }
+            }
+        }
+        let format = if hdr {
+            wgpu::TextureFormat::Rgba16Float
+        } else {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        };
+        Some((levels, format))
+    };
+    let (mut levels, format) = build_levels()?;
+    let base_width = levels.first().map(|level| level.width).unwrap_or(1).max(1);
+    let base_height = levels.first().map(|level| level.height).unwrap_or(1).max(1);
+    let max_levels = 32 - base_width.max(base_height).leading_zeros();
+    if levels.len() > max_levels as usize {
+        levels.truncate(max_levels as usize);
+    }
+    if levels.is_empty() {
+        return None;
+    }
+    let (width, height) = (levels[0].width, levels[0].height);
+    let mip_level_count = levels.len() as u32;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("engine-render:texture"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+    for (mip_level, level) in levels.iter().enumerate() {
+        let (bytes, bpp) = match &level.data {
+            UploadLevelData::Rgba8(bytes) => (bytes.as_slice(), 4usize),
+            UploadLevelData::Rgba16F(bytes) => (bytes.as_slice(), 8usize),
+        };
+        let unpadded_row = level.width as usize * bpp;
+        let padded_row = unpadded_row.div_ceil(alignment) * alignment;
+        let mut padded: Vec<u8> = Vec::new();
+        let data: &[u8] = if padded_row == unpadded_row {
+            bytes
+        } else {
+            padded.resize(padded_row * level.height as usize, 0);
+            for row in 0..level.height as usize {
+                let src = row * unpadded_row;
+                let dst = row * padded_row;
+                padded[dst..dst + unpadded_row].copy_from_slice(&bytes[src..src + unpadded_row]);
+            }
+            &padded
+        };
+        let bytes_per_row = u32::try_from(padded_row).ok()?;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: mip_level as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(level.height),
+            },
+            wgpu::Extent3d {
+                width: level.width,
+                height: level.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    Some(UploadedTexture { texture, view })
 }
 
 /// Upload one lightmap page as `Rgba8Unorm` — deliberately *not* sRGB:
@@ -2121,6 +2509,11 @@ fn make_texture_bind_group(
     water_normal2_view: &wgpu::TextureView,
     water_flow_view: &wgpu::TextureView,
     water_fx_buffer: &wgpu::Buffer,
+    detail_view: &wgpu::TextureView,
+    bump_view: &wgpu::TextureView,
+    self_illum_view: &wgpu::TextureView,
+    refract_tint_view: &wgpu::TextureView,
+    material_ext_buffer: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("engine-render:texture"),
@@ -2173,6 +2566,91 @@ fn make_texture_bind_group(
             wgpu::BindGroupEntry {
                 binding: 11,
                 resource: wgpu::BindingResource::TextureView(water_flow_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 13,
+                resource: water_fx_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 12,
+                resource: wgpu::BindingResource::TextureView(detail_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 14,
+                resource: wgpu::BindingResource::TextureView(bump_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 15,
+                resource: wgpu::BindingResource::TextureView(self_illum_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 16,
+                resource: wgpu::BindingResource::TextureView(refract_tint_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 17,
+                resource: material_ext_buffer.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+/// Water bind group (group 1 of the textured water pipeline), using the
+/// water-only texture layout subset.
+#[allow(clippy::too_many_arguments)]
+fn make_water_texture_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    lightmap_sampler: &wgpu::Sampler,
+    cube_sampler: &wgpu::Sampler,
+    base_view: &wgpu::TextureView,
+    lightmap_view: &wgpu::TextureView,
+    normal_view: &wgpu::TextureView,
+    cubemap_view: &wgpu::TextureView,
+    normal2_view: &wgpu::TextureView,
+    flow_view: &wgpu::TextureView,
+    water_fx_buffer: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("engine-render:water-texture"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(base_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(lightmap_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(lightmap_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(normal_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(cubemap_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::Sampler(cube_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: wgpu::BindingResource::TextureView(normal2_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 11,
+                resource: wgpu::BindingResource::TextureView(flow_view),
             },
             wgpu::BindGroupEntry {
                 binding: 13,
@@ -2266,8 +2744,9 @@ struct SceneSignature {
     sky_chunks: Vec<ChunkRouting>,
 }
 
-/// `(name, width, height, pixel length)` for one base texture.
-type TextureIdentity = (String, u32, u32, usize);
+/// `(name, width, height, legacy pixel length, mip count, mip0 pixel
+/// count, hdr)` for one base texture.
+type TextureIdentity = (String, u32, u32, usize, u32, usize, bool);
 /// `(name, face size, per-face pixel lengths)` for one cubemap.
 type CubeIdentity = (String, u32, [usize; 6]);
 /// `(width, height, pixel length)` for one lightmap page.
@@ -2335,6 +2814,16 @@ struct ChunkRouting {
     /// Digest of the chunk's material-fx uniform (envmap/phong params,
     /// half-Lambert and vertex-lit flags).
     fx_digest: u64,
+    /// Material-fidelity texture routing (detail/bump/self-illum mask/
+    /// refract tint/normal), selecting bind-group slots.
+    detail_texture: Option<u32>,
+    bump_texture: Option<u32>,
+    self_illum_mask: Option<u32>,
+    refract_normal_texture: Option<u32>,
+    refract_tint_texture: Option<u32>,
+    /// Digest of the chunk's extended material parameters (detail/bump/
+    /// self-illum/refract/unlit/sway).
+    ext_digest: u64,
 }
 
 /// Per-chunk cache identity (routing + geometry shape + baked scalars).
@@ -2372,16 +2861,43 @@ fn chunk_routing(chunk: &MeshChunk) -> ChunkRouting {
             chunk,
             chunk.envmap.is_some(),
         )),
+        detail_texture: chunk.detail.map(|detail| detail.texture),
+        bump_texture: chunk.bump.map(|bump| bump.texture),
+        self_illum_mask: chunk.self_illum.and_then(|s| s.mask_texture),
+        refract_normal_texture: chunk.refract.and_then(|r| r.normal_map),
+        refract_tint_texture: chunk.refract.and_then(|r| r.tint_texture),
+        ext_digest: fx_digest(&MaterialExtUniform::from_chunk(
+            chunk, true, true, true, true, true,
+        )),
     }
+}
+
+fn texture_identity(tex: &TextureData) -> TextureIdentity {
+    let hdr = tex
+        .mips
+        .first()
+        .is_some_and(|mip| matches!(mip.data, engine_core::scene::TextureLevelData::Rgba32F(_)));
+    let (mip0_pixels, mip_count) = match tex.mips.first() {
+        Some(mip) => (
+            mip.width as usize * mip.height as usize,
+            tex.mips.len() as u32,
+        ),
+        None => (tex.width as usize * tex.height as usize, 0),
+    };
+    (
+        tex.name.clone(),
+        tex.width,
+        tex.height,
+        tex.rgba8.len(),
+        mip_count,
+        mip0_pixels,
+        hdr,
+    )
 }
 
 fn scene_signature(scene: &RenderScene) -> SceneSignature {
     SceneSignature {
-        textures: scene
-            .textures
-            .iter()
-            .map(|tex| (tex.name.clone(), tex.width, tex.height, tex.rgba8.len()))
-            .collect(),
+        textures: scene.textures.iter().map(texture_identity).collect(),
         cubemaps: scene
             .cubemaps
             .iter()
@@ -2627,8 +3143,25 @@ fn water_flow_index(chunk: &MeshChunk, textures: &[Option<UploadedTexture>]) -> 
     valid_texture_index(chunk.water.and_then(|water| water.flow_map), textures)
 }
 
+fn detail_texture_index(chunk: &MeshChunk, textures: &[Option<UploadedTexture>]) -> Option<usize> {
+    valid_texture_index(chunk.detail.map(|detail| detail.texture), textures)
+}
+
+fn bump_texture_index(chunk: &MeshChunk, textures: &[Option<UploadedTexture>]) -> Option<usize> {
+    valid_texture_index(chunk.bump.map(|bump| bump.texture), textures)
+}
+
+fn self_illum_mask_index(chunk: &MeshChunk, textures: &[Option<UploadedTexture>]) -> Option<usize> {
+    valid_texture_index(chunk.self_illum.and_then(|s| s.mask_texture), textures)
+}
+
+fn refract_tint_index(chunk: &MeshChunk, textures: &[Option<UploadedTexture>]) -> Option<usize> {
+    valid_texture_index(chunk.refract.and_then(|r| r.tint_texture), textures)
+}
+
 /// Bind-group cache key: base texture, lightmap page, texture2, envmap
-/// cubemap/mask, phong exponent texture, and water normal/normal2/flow
+/// cubemap/mask, phong exponent texture, water normal/normal2/flow
+/// textures, and material-fidelity detail/bump/selfillum/refract
 /// textures. Each `Option<usize>` selects a slot in the group-1 layout
 /// (None = dummy view and feature disabled).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2642,6 +3175,10 @@ struct TextureBindGroupKey {
     water_normal: Option<usize>,
     water_normal2: Option<usize>,
     water_flow: Option<usize>,
+    detail: Option<usize>,
+    bump: Option<usize>,
+    self_illum: Option<usize>,
+    refract_tint: Option<usize>,
 }
 
 /// The bind-group key for a chunk, or `None` when the chunk takes the
@@ -2677,6 +3214,10 @@ fn texture_key_for_chunk(
         water_normal: water_normal_index(chunk, textures),
         water_normal2: water_normal2_index(chunk, textures),
         water_flow: water_flow_index(chunk, textures),
+        detail: detail_texture_index(chunk, textures),
+        bump: bump_texture_index(chunk, textures),
+        self_illum: self_illum_mask_index(chunk, textures),
+        refract_tint: refract_tint_index(chunk, textures),
     };
     // The cache prebuilds one bind group per used key; a missing
     // entry cannot happen when called from the draw loop against the
@@ -2797,6 +3338,9 @@ struct SceneCache {
     /// `lm_enabled = 0`), `None` texture2 = the base view bound again
     /// in the texture2 slot (blend mixing is then a no-op).
     texture_bind_groups: HashMap<TextureBindGroupKey, wgpu::BindGroup>,
+    /// Water-only bind groups keyed by the same routing key, matching
+    /// the reduced `water_texture_bind_group_layout`.
+    water_texture_bind_groups: HashMap<TextureBindGroupKey, wgpu::BindGroup>,
     /// Sky bind group (6 faces + clamp sampler), `Some` only when the
     /// cached scene has a sky whose six faces are all in range and
     /// uploaded successfully.
@@ -2831,6 +3375,9 @@ struct SceneCache {
     /// Per-scene water-fx storage buffer (group 1 binding 13); same
     /// indexing as `material_fx_buffer`.
     water_fx_buffer: Option<wgpu::Buffer>,
+    /// Per-scene extended material storage buffer (group 1 binding 17);
+    /// same indexing as `material_fx_buffer`.
+    material_ext_buffer: Option<wgpu::Buffer>,
     stats: CacheStats,
 }
 
@@ -2892,6 +3439,7 @@ impl SceneCache {
             textures: Vec::new(),
             lightmap_pages: Vec::new(),
             texture_bind_groups: HashMap::new(),
+            water_texture_bind_groups: HashMap::new(),
             sky_bind_group: None,
             dummy_sky_bind_group: None,
             dummy_sky,
@@ -2905,6 +3453,7 @@ impl SceneCache {
             cube_sampler,
             material_fx_buffer: None,
             water_fx_buffer: None,
+            material_ext_buffer: None,
             stats: CacheStats::default(),
         }
     }
@@ -2936,6 +3485,7 @@ impl SceneCache {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         texture_bind_group_layout: &wgpu::BindGroupLayout,
+        water_texture_bind_group_layout: &wgpu::BindGroupLayout,
         sky_bind_group_layout: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
         lightmap_sampler: &wgpu::Sampler,
@@ -3027,9 +3577,49 @@ impl SceneCache {
             .as_ref()
             .expect("water-fx buffer was just created");
 
+        // Per-scene extended material buffer (detail/bump/self-illum/
+        // refract/unlit) indexed by the same baked `fx_index` attribute.
+        let mut ext_entries = Vec::with_capacity(scene.chunks.len() + 1);
+        ext_entries.push(MaterialExtUniform::disabled());
+        for chunk in &scene.chunks {
+            let detail_valid = detail_texture_index(chunk, &self.textures).is_some();
+            let bump_valid = bump_texture_index(chunk, &self.textures).is_some();
+            let self_mask_valid = chunk
+                .self_illum
+                .and_then(|s| s.mask_texture)
+                .is_none_or(|_| self_illum_mask_index(chunk, &self.textures).is_some());
+            let refract_normal_valid = chunk.refract.and_then(|r| r.normal_map).is_none_or(|_| {
+                valid_texture_index(chunk.refract.and_then(|r| r.normal_map), &self.textures)
+                    .is_some()
+            });
+            let tint_valid = chunk
+                .refract
+                .and_then(|r| r.tint_texture)
+                .is_none_or(|_| refract_tint_index(chunk, &self.textures).is_some());
+            ext_entries.push(MaterialExtUniform::from_chunk(
+                chunk,
+                detail_valid,
+                bump_valid,
+                self_mask_valid,
+                refract_normal_valid,
+                tint_valid,
+            ));
+        }
+        let material_ext_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("engine-render:material-ext"),
+            contents: bytemuck::cast_slice(&ext_entries),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        self.material_ext_buffer = Some(material_ext_buffer);
+        let ext_buffer = self
+            .material_ext_buffer
+            .as_ref()
+            .expect("material-ext buffer was just created");
+
         // One bind group per routing key the chunks use (main world and
         // 3D sky chunks share the pool).
         self.texture_bind_groups.clear();
+        self.water_texture_bind_groups.clear();
         let all_chunks = scene
             .chunks
             .iter()
@@ -3050,6 +3640,10 @@ impl SceneCache {
             let water_normal_idx = water_normal_index(chunk, &self.textures);
             let water_normal2_idx = water_normal2_index(chunk, &self.textures);
             let water_flow_idx = water_flow_index(chunk, &self.textures);
+            let detail_idx = detail_texture_index(chunk, &self.textures);
+            let bump_idx = bump_texture_index(chunk, &self.textures);
+            let self_illum_idx = self_illum_mask_index(chunk, &self.textures);
+            let refract_tint_idx = refract_tint_index(chunk, &self.textures);
             let key = TextureBindGroupKey {
                 texture: texture_index,
                 page: page_index,
@@ -3060,6 +3654,10 @@ impl SceneCache {
                 water_normal: water_normal_idx,
                 water_normal2: water_normal2_idx,
                 water_flow: water_flow_idx,
+                detail: detail_idx,
+                bump: bump_idx,
+                self_illum: self_illum_idx,
+                refract_tint: refract_tint_idx,
             };
             if self.texture_bind_groups.contains_key(&key) {
                 continue;
@@ -3137,6 +3735,18 @@ impl SceneCache {
                     .clone(),
                 None => self.dummy_lightmap.view.clone(),
             };
+            let texture_view_for = |index: Option<usize>| match index {
+                Some(index) => self.textures[index]
+                    .as_ref()
+                    .map(|tex| tex.view.clone())
+                    .unwrap_or_else(|| self.dummy_lightmap.view.clone()),
+                None => self.dummy_lightmap.view.clone(),
+            };
+            let detail_view = texture_view_for(detail_idx);
+            let bump_view = texture_view_for(bump_idx);
+            let self_illum_view = texture_view_for(self_illum_idx);
+            let refract_tint_view = texture_view_for(refract_tint_idx);
+            #[allow(clippy::too_many_arguments)]
             let bind_group = make_texture_bind_group(
                 device,
                 texture_bind_group_layout,
@@ -3153,8 +3763,30 @@ impl SceneCache {
                 &water_normal2_view,
                 &water_flow_view,
                 water_fx_buffer,
+                &detail_view,
+                &bump_view,
+                &self_illum_view,
+                &refract_tint_view,
+                ext_buffer,
             );
             self.texture_bind_groups.insert(key, bind_group);
+            if chunk.surface == SurfaceKind::Water {
+                let water_bind_group = make_water_texture_bind_group(
+                    device,
+                    water_texture_bind_group_layout,
+                    sampler,
+                    lightmap_sampler,
+                    &self.cube_sampler,
+                    &base_view,
+                    &lightmap_view,
+                    &texture2_view,
+                    &cubemap_view,
+                    &water_normal2_view,
+                    &water_flow_view,
+                    water_fx_buffer,
+                );
+                self.water_texture_bind_groups.insert(key, water_bind_group);
+            }
         }
 
         // Sky bind group: only when all six faces are in range and
@@ -3205,6 +3837,11 @@ impl SceneCache {
                 &self.dummy_lightmap.view,
                 &self.dummy_lightmap.view,
                 water_fx_buffer,
+                &self.dummy_lightmap.view,
+                &self.dummy_lightmap.view,
+                &self.dummy_lightmap.view,
+                &self.dummy_lightmap.view,
+                ext_buffer,
             ));
         }
 
@@ -3336,6 +3973,7 @@ fn encode_scene(
     let mut stats = FrameStats::default();
     let mut has_water = false;
     let mut has_translucent = false;
+    let mut has_refract = false;
     for (index, (chunk, buffers)) in scene.chunks.iter().zip(cache.geometry.iter()).enumerate() {
         let Some(buffers) = buffers.as_ref() else {
             continue;
@@ -3352,6 +3990,9 @@ fn encode_scene(
             has_water = true;
         } else if chunk.translucent {
             has_translucent = true;
+            if chunk.refract.is_some() {
+                has_refract = true;
+            }
         }
     }
     // P21 sky prepass: when a 2D sky cube or 3D skybox geometry is
@@ -3443,7 +4084,7 @@ fn encode_scene(
     // Scene-colour/depth copy for water refraction. Skipped when the
     // scene has no water (the common case) so translucent-only and
     // opaque frames never pay the copy bandwidth.
-    let copy_bind_group = match (has_water, scene_copy) {
+    let copy_bind_group = match (has_water || has_refract, scene_copy) {
         (true, Some(targets)) => {
             let extent = targets.color.size();
             encoder.copy_texture_to_texture(
@@ -3523,7 +4164,16 @@ fn encode_scene(
         }
         if has_translucent {
             draw_sorted_chunks(
-                &mut pass, scene, camera, uniforms, pipelines, cache, false, None, None, visible,
+                &mut pass,
+                scene,
+                camera,
+                uniforms,
+                pipelines,
+                cache,
+                false,
+                copy_bind_group,
+                None,
+                visible,
             );
         }
     }
@@ -3729,6 +4379,12 @@ fn draw_sorted_chunks(
     }
 }
 
+/// Whether a visible chunk needs the opaque scene colour/depth copy
+/// (water refraction/reflection or Refract glass).
+fn chunk_needs_scene_copy(chunk: &MeshChunk) -> bool {
+    chunk.surface == SurfaceKind::Water || (chunk.translucent && chunk.refract.is_some())
+}
+
 /// Squared distance from `eye` to the chunk's vertex centroid (the
 /// cheap translucent sort key). Empty chunks never reach the sort
 /// (no cached geometry), but return a finite 0 rather than NaN.
@@ -3766,16 +4422,21 @@ fn draw_one_chunk(
     // The cache prebuilt one bind group per (texture, page) pair; a
     // missing entry (cannot happen while the signature matches) is
     // a flat fallback, never a panic.
-    let texture_bind_group = texture_key_for_chunk(
+    let texture_key = texture_key_for_chunk(
         chunk,
         &cache.textures,
         &cache.lightmap_pages,
         &cache.cubemaps,
         &cache.texture_bind_groups,
-    )
-    .and_then(|key| cache.texture_bind_groups.get(&key));
-
+    );
     let water = chunk.surface == SurfaceKind::Water;
+    let texture_bind_group = texture_key.and_then(|key| cache.texture_bind_groups.get(&key));
+    let water_bind_group = texture_key.and_then(|key| cache.water_texture_bind_groups.get(&key));
+    let texture_bind_group = if water {
+        water_bind_group
+    } else {
+        texture_bind_group
+    };
     pass.set_bind_group(0, &uniforms.bind_group, &[]);
     if translucent_pass
         && chunk.surface == SurfaceKind::DecalModulate
@@ -3783,6 +4444,19 @@ fn draw_one_chunk(
     {
         pass.set_pipeline(&pipelines.decal_pipeline);
         pass.set_bind_group(1, bind_group, &[]);
+        pass.set_vertex_buffer(0, buffers.vertex.slice(..));
+        pass.set_index_buffer(buffers.index.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..buffers.index_count, 0, 0..1);
+        return;
+    }
+    if translucent_pass
+        && !water
+        && chunk.refract.is_some()
+        && let (Some(bind_group), Some(copy)) = (texture_bind_group, scene_copy_bind_group)
+    {
+        pass.set_pipeline(&pipelines.refract_pipeline);
+        pass.set_bind_group(1, bind_group, &[]);
+        pass.set_bind_group(2, copy, &[]);
         pass.set_vertex_buffer(0, buffers.vertex.slice(..));
         pass.set_index_buffer(buffers.index.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..buffers.index_count, 0, 0..1);
@@ -4047,6 +4721,12 @@ impl Renderer {
             .expect("HDR scene pipelines are built at construction")
             .texture_bind_group_layout
             .clone();
+        let water_layout = self
+            .pipelines
+            .get(post::HDR_COLOR_FORMAT)
+            .expect("HDR scene pipelines are built at construction")
+            .water_texture_bind_group_layout
+            .clone();
         let sky_layout = self
             .pipelines
             .get(post::HDR_COLOR_FORMAT)
@@ -4060,6 +4740,7 @@ impl Renderer {
             &device,
             &queue,
             &layout,
+            &water_layout,
             &sky_layout,
             &sampler,
             &lightmap_sampler,
@@ -4357,9 +5038,7 @@ impl Renderer {
             .zip(self.cache.geometry.iter())
             .enumerate()
             .any(|(index, (chunk, buffers))| {
-                buffers.is_some()
-                    && chunk_visible(visible, index)
-                    && chunk.surface == SurfaceKind::Water
+                buffers.is_some() && chunk_visible(visible, index) && chunk_needs_scene_copy(chunk)
             });
         let (copy_color, copy_depth, copy_bind_group) = if has_water {
             let (color, depth) =
@@ -4589,9 +5268,7 @@ impl Renderer {
             .zip(self.cache.geometry.iter())
             .enumerate()
             .any(|(index, (chunk, buffers))| {
-                buffers.is_some()
-                    && chunk_visible(visible, index)
-                    && chunk.surface == SurfaceKind::Water
+                buffers.is_some() && chunk_visible(visible, index) && chunk_needs_scene_copy(chunk)
             });
         let (copy_color, copy_depth, copy_bind_group) = if has_water {
             let (color, depth) =
@@ -5144,6 +5821,12 @@ impl WindowRenderer {
             .expect("HDR scene pipelines are built at construction")
             .texture_bind_group_layout
             .clone();
+        let water_layout = self
+            .pipelines
+            .get(post::HDR_COLOR_FORMAT)
+            .expect("HDR scene pipelines are built at construction")
+            .water_texture_bind_group_layout
+            .clone();
         let sky_layout = self
             .pipelines
             .get(post::HDR_COLOR_FORMAT)
@@ -5157,6 +5840,7 @@ impl WindowRenderer {
             &device,
             &queue,
             &layout,
+            &water_layout,
             &sky_layout,
             &sampler,
             &lightmap_sampler,
@@ -5579,9 +6263,7 @@ impl WindowRenderer {
             .zip(self.cache.geometry.iter())
             .enumerate()
             .any(|(index, (chunk, buffers))| {
-                buffers.is_some()
-                    && chunk_visible(visible, index)
-                    && chunk.surface == SurfaceKind::Water
+                buffers.is_some() && chunk_visible(visible, index) && chunk_needs_scene_copy(chunk)
             });
         if has_water {
             self.ensure_scene_copy_targets();
@@ -5681,8 +6363,9 @@ impl WindowRenderer {
 mod tests {
     use super::*;
     use engine_core::scene::{
-        Camera, EnvmapParams, FogParams, LightmapPage, MeshChunk, PhongParams, RenderScene,
-        SkyDesc, SunDesc, SurfaceKind, TextureData, TonemapDesc, WaterParams,
+        BumpParams, Camera, DetailParams, EnvmapParams, FogParams, LightmapPage, MeshChunk,
+        PhongParams, RefractParams, RenderScene, SelfIllumParams, SkyDesc, SunDesc, SurfaceKind,
+        TextureData, TextureLevel, TonemapDesc, WaterParams, detail_mode,
     };
     use glam::Vec3;
 
@@ -5807,6 +6490,7 @@ mod tests {
                 255, 0, 0, 255, 0, 255, 0, 255, //
                 0, 0, 255, 255, 255, 255, 255, 255,
             ],
+            mips: Vec::new(),
         }
     }
 
@@ -5817,6 +6501,7 @@ mod tests {
             width: 1,
             height: 1,
             rgba8: vec![value, value, value, 255],
+            mips: Vec::new(),
         }
     }
 
@@ -5866,6 +6551,7 @@ mod tests {
             width: 1,
             height: 1,
             rgba8: rgba.to_vec(),
+            mips: Vec::new(),
         }
     }
 
@@ -5876,6 +6562,7 @@ mod tests {
             width: 2,
             height: 2,
             rgba8: rgba.repeat(4).to_vec(),
+            mips: Vec::new(),
         }
     }
 
@@ -5957,6 +6644,7 @@ mod tests {
             width: 4,
             height: 4,
             rgba8,
+            mips: Vec::new(),
         }
     }
 
@@ -6236,6 +6924,7 @@ mod tests {
             width: 1,
             height: 1,
             rgba8: vec![128, 128, 128, 255],
+            mips: Vec::new(),
         };
         let scene = RenderScene {
             chunks: vec![quad_at(10.0, 5.0, [1.0, 0.0, 0.0], quad_uvs(), Some(0))],
@@ -6311,6 +7000,7 @@ mod tests {
                 width: 2,
                 height: 2,
                 rgba8: vec![255, 0, 0],
+                mips: Vec::new(),
             }],
             ..Default::default()
         };
@@ -6337,6 +7027,7 @@ mod tests {
             width: 1,
             height: 1,
             rgba8: vec![255, 0, 0, 255],
+            mips: Vec::new(),
         };
         let scene = RenderScene {
             chunks: vec![quad_at(
@@ -6487,6 +7178,7 @@ mod tests {
                 255, 0, 0, 255, 0, 255, 0, 255, //
                 255, 0, 255, 0, 255, 255, 0, 0,
             ],
+            mips: Vec::new(),
         }
     }
 
@@ -9472,6 +10164,7 @@ mod tests {
             width: 64,
             height: 64,
             rgba8: checker_rgba,
+            mips: Vec::new(),
         };
         let make_scene = |scale: f32| {
             let backdrop = MeshChunk {
@@ -9738,6 +10431,7 @@ mod tests {
             width: size,
             height: size,
             rgba8,
+            mips: Vec::new(),
         }
     }
 
@@ -9768,6 +10462,7 @@ mod tests {
                 width: 64,
                 height: 64,
                 rgba8: checker_rgba,
+                mips: Vec::new(),
             },
             varying_map_texture("water-map-normal", 8, true),
             varying_map_texture("water-map-flow", 8, false),
@@ -10892,6 +11587,7 @@ mod tests {
             width: 2,
             height: 1,
             rgba8: vec![255, 0, 0, 255, 0, 0, 255, 255],
+            mips: Vec::new(),
         };
         let params = particles::SpriteCardParams {
             blend_frames: true,
@@ -11251,5 +11947,506 @@ mod tests {
             !(px[0] > 120 && px[1] < 70 && px[2] < 70),
             "dynamic model must not persist into an empty frame: {px:?}"
         );
+    }
+
+    #[test]
+    fn hdr_texels_survive_f16_upload_and_sample_above_one() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        // Legacy rgba8 is clamped white; `mips[0]` carries linear 2.0.
+        let hdr = TextureData {
+            name: "hdr-2x".to_string(),
+            width: 1,
+            height: 1,
+            rgba8: vec![255, 255, 255, 255],
+            mips: vec![TextureLevel::rgba32f(1, 1, vec![2.0, 2.0, 2.0, 1.0])],
+        };
+        let mut chunk = quad_at(10.0, 5.0, [0.0, 0.0, 0.0], quad_uvs(), Some(0));
+        chunk.tint = Some([0.25, 0.25, 0.25]);
+        let scene = RenderScene {
+            chunks: vec![chunk],
+            textures: vec![hdr],
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&scene, &camera_looking_plus_x(), SIZE, SIZE)
+            .expect("hdr render");
+        let px = center(&image);
+        // 2.0 * 0.25 = 0.5 linear -> ~188; clamping to 1.0 would be ~137.
+        let expected = linear_to_srgb_byte(0.5);
+        println!("HDR 2.0 * 0.25 probe: {px:?} expected ~{expected}");
+        assert_pixel_close(px, [expected as u8; 3], 3, "HDR texel 2.0 * 0.25");
+    }
+
+    #[test]
+    fn generated_mips_average_minified_checker_without_shimmer() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let mut rgba8 = Vec::new();
+        for y in 0..8 {
+            for x in 0..8 {
+                let v = if (x + y) % 2 == 0 { 255 } else { 0 };
+                rgba8.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let checker = TextureData {
+            name: "checker-8x8".to_string(),
+            width: 8,
+            height: 8,
+            rgba8,
+            mips: Vec::new(),
+        };
+        // World-space UV tiling: 32 repeats across the quad minifies the
+        // 8x8 checker so hardware selects mip levels ~2-3.
+        let scale = 32.0;
+        let uvs = quad_uvs()
+            .into_iter()
+            .map(|[u, v]| [u * scale, v * scale])
+            .collect();
+        let chunk = quad_at(10.0, 5.0, [0.0, 0.0, 0.0], uvs, Some(0));
+        let scene = RenderScene {
+            chunks: vec![chunk],
+            textures: vec![checker],
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&scene, &camera_looking_plus_x(), SIZE, SIZE)
+            .expect("mip render");
+        let mut min = 255u8;
+        let mut max = 0u8;
+        let mut sum = 0u32;
+        let mut count = 0u32;
+        for y in 16..48 {
+            for x in 16..48 {
+                let px = pixel(&image, x, y);
+                let lum = ((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3) as u8;
+                min = min.min(lum);
+                max = max.max(lum);
+                sum += u32::from(lum);
+                count += 1;
+            }
+        }
+        let mean = sum as f32 / count as f32;
+        println!("mip checker region: min={min} max={max} mean={mean:.1}");
+        assert!(
+            max - min <= 12,
+            "trilinear mips should make the minified checker uniform, got range {min}..{max}"
+        );
+        assert!(
+            (110.0..145.0).contains(&mean),
+            "mip average of a black/white checker should be ~128, got {mean}"
+        );
+    }
+
+    #[test]
+    fn detail_modes_transform_base_texel_as_specified() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let make_scene = |detail: Option<DetailParams>| {
+            let mut chunk = quad_at(10.0, 5.0, [0.0, 0.0, 0.0], quad_uvs(), Some(0));
+            chunk.detail = detail;
+            RenderScene {
+                chunks: vec![chunk],
+                textures: vec![
+                    solid_color_texture("detail-base-grey", [128, 128, 128, 255]),
+                    solid_color_texture("detail-map-grey", [128, 128, 128, 255]),
+                ],
+                ..Default::default()
+            }
+        };
+        let camera = camera_looking_plus_x();
+        let base = renderer
+            .render_rgba(&make_scene(None), &camera, SIZE, SIZE)
+            .unwrap();
+        let base_px = center(&base);
+        assert!((120..=136).contains(&base_px[0]), "base grey: {base_px:?}");
+
+        let detail = |mode: u8, factor: f32| {
+            Some(DetailParams {
+                texture: 1,
+                scale: [2.0, 2.0],
+                offset: [0.0, 0.0],
+                blend_factor: factor,
+                blend_mode: mode,
+                tint: [1.0, 1.0, 1.0],
+            })
+        };
+        // Mode 8 Multiply: linear 0.2158 * raw(0.502) = 0.1083 -> ~92.
+        let mult = renderer
+            .render_rgba(
+                &make_scene(detail(detail_mode::MULTIPLY, 1.0)),
+                &camera,
+                SIZE,
+                SIZE,
+            )
+            .unwrap();
+        let mult_px = center(&mult);
+        let expected_mult = linear_to_srgb_byte(srgb_to_linear(128) * (128.0f32 / 255.0)) as u8;
+        println!("detail mode 8 probe: {mult_px:?} expected ~{expected_mult}");
+        assert_pixel_close(mult_px, [expected_mult; 3], 4, "detail mode 8 multiply");
+
+        // Mode 0 MulDetail2: base * 2*detail -> ~base (128).
+        let mul2 = renderer
+            .render_rgba(
+                &make_scene(detail(detail_mode::MUL_DETAIL_2, 1.0)),
+                &camera,
+                SIZE,
+                SIZE,
+            )
+            .unwrap();
+        assert_pixel_close(center(&mul2), [base_px[0]; 3], 4, "detail mode 0");
+
+        // Mode 1 RgbAdditive: base + detail (linear 0.4316) -> ~175.
+        let add = renderer
+            .render_rgba(
+                &make_scene(detail(detail_mode::RGB_ADDITIVE, 1.0)),
+                &camera,
+                SIZE,
+                SIZE,
+            )
+            .unwrap();
+        let add_px = center(&add);
+        let expected_add = linear_to_srgb_byte(srgb_to_linear(128) * 2.0) as u8;
+        println!("detail mode 1 probe: {add_px:?} expected ~{expected_add}");
+        assert_pixel_close(add_px, [expected_add; 3], 4, "detail mode 1 additive");
+
+        // Blend factor 0 disables the detail contribution.
+        let zero = renderer
+            .render_rgba(
+                &make_scene(detail(detail_mode::MULTIPLY, 0.0)),
+                &camera,
+                SIZE,
+                SIZE,
+            )
+            .unwrap();
+        assert_pixel_close(center(&zero), [base_px[0]; 3], 2, "detail factor 0");
+    }
+
+    #[test]
+    fn bump_lit_diffuse_responds_to_perturbed_normal() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let make_scene = |bump: Option<BumpParams>, ssbump: bool| {
+            let mut chunk = quad_at(10.0, 5.0, [0.0, 0.0, 0.0], quad_uvs(), Some(0));
+            chunk.vertex_light = vec![[0.0; 3]; 4];
+            chunk.normals = vec![[0.0, 0.0, 1.0]; 4];
+            chunk.vertex_lit = true;
+            chunk.bump = bump.map(|mut b| {
+                b.ssbump = ssbump;
+                b
+            });
+            RenderScene {
+                chunks: vec![chunk],
+                textures: vec![
+                    solid_color_texture("bump-base-white", [255, 255, 255, 255]),
+                    solid_color_texture("bump-flat", [128, 128, 255, 255]),
+                    solid_color_texture("bump-tilted-away", [128, 128, 0, 255]),
+                ],
+                sun: Some(SunDesc {
+                    direction: [0.0, 0.0, 1.0],
+                    color: [1.0, 1.0, 1.0],
+                    size: 1.0,
+                }),
+                ..Default::default()
+            }
+        };
+        let flat = renderer
+            .render_rgba(&make_scene(None, false), &camera, SIZE, SIZE)
+            .unwrap();
+        assert!(
+            center(&flat)[0] > 245,
+            "flat normal under overhead sun: {:?}",
+            center(&flat)
+        );
+
+        let bump = |texture| {
+            Some(BumpParams {
+                texture,
+                scale: 1.0,
+                ssbump: false,
+                diffuse_bump: true,
+            })
+        };
+        let lit = renderer
+            .render_rgba(&make_scene(bump(1), false), &camera, SIZE, SIZE)
+            .unwrap();
+        assert!(
+            center(&lit)[0] > 245,
+            "flat bump normal keeps overhead sun lighting: {:?}",
+            center(&lit)
+        );
+        let away = renderer
+            .render_rgba(&make_scene(bump(2), false), &camera, SIZE, SIZE)
+            .unwrap();
+        assert!(
+            center(&away)[0] < 10,
+            "bump normal tilted away from the sun goes dark: {:?}",
+            center(&away)
+        );
+        // $ssbump uses the same decoded normal while ignoring xy scale.
+        let ssb = renderer
+            .render_rgba(&make_scene(bump(2), true), &camera, SIZE, SIZE)
+            .unwrap();
+        assert!(
+            center(&ssb)[0] < 10,
+            "$ssbump tilted-away normal also darkens: {:?}",
+            center(&ssb)
+        );
+    }
+
+    #[test]
+    fn self_illum_mixes_over_dark_diffuse_with_mask_and_fresnel() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let make_scene = |self_illum: Option<SelfIllumParams>, normals: Vec<[f32; 3]>| {
+            let mut chunk = quad_at(10.0, 5.0, [0.0, 0.0, 0.0], quad_uvs(), Some(0));
+            chunk.tint = Some([0.0, 0.0, 0.0]);
+            chunk.self_illum = self_illum;
+            chunk.normals = normals;
+            RenderScene {
+                chunks: vec![chunk],
+                textures: vec![
+                    solid_color_texture("selfillum-base-red", [255, 0, 0, 255]),
+                    solid_color_texture("selfillum-mask-black", [0, 0, 0, 255]),
+                ],
+                ..Default::default()
+            }
+        };
+        let dark = renderer
+            .render_rgba(&make_scene(None, Vec::new()), &camera, SIZE, SIZE)
+            .unwrap();
+        assert!(
+            center(&dark)[0] < 8,
+            "zero tint diffuses to black: {:?}",
+            center(&dark)
+        );
+
+        let emissive = SelfIllumParams {
+            mask_texture: None,
+            mask_alpha: false,
+            base_alpha_mask: false,
+            color: [1.0, 1.0, 1.0],
+            fresnel: false,
+            fresnel_minmaxexp: [0.0, 1.0, 1.0],
+        };
+        let lit = renderer
+            .render_rgba(&make_scene(Some(emissive), Vec::new()), &camera, SIZE, SIZE)
+            .unwrap();
+        let px = center(&lit);
+        assert!(
+            px[0] > 245 && px[1] < 10 && px[2] < 10,
+            "self-illum red mixes over dark diffuse: {px:?}"
+        );
+
+        // Black selfillum mask suppresses emission.
+        let masked = SelfIllumParams {
+            mask_texture: Some(1),
+            ..emissive
+        };
+        let dark_mask = renderer
+            .render_rgba(&make_scene(Some(masked), Vec::new()), &camera, SIZE, SIZE)
+            .unwrap();
+        assert!(
+            center(&dark_mask)[0] < 8,
+            "black mask removes emission: {:?}",
+            center(&dark_mask)
+        );
+
+        // Fresnel: normal perpendicular to view gives ndv=0 -> min 0.25
+        // (linear 0.25 -> ~137); facing camera gives 1.0 -> 255.
+        let fresnel = SelfIllumParams {
+            fresnel: true,
+            fresnel_minmaxexp: [0.25, 1.0, 1.0],
+            ..emissive
+        };
+        let grazing = renderer
+            .render_rgba(
+                &make_scene(Some(fresnel), vec![[0.0, 0.0, 1.0]; 4]),
+                &camera,
+                SIZE,
+                SIZE,
+            )
+            .unwrap();
+        let expected = linear_to_srgb_byte(0.25) as u8;
+        assert_pixel_close(
+            center(&grazing),
+            [expected, 0, 0],
+            3,
+            "selfillum fresnel min",
+        );
+        let head_on = renderer
+            .render_rgba(
+                &make_scene(Some(fresnel), vec![[-1.0, 0.0, 0.0]; 4]),
+                &camera,
+                SIZE,
+                SIZE,
+            )
+            .unwrap();
+        assert!(
+            center(&head_on)[0] > 245,
+            "fresnel max at ndv=1: {:?}",
+            center(&head_on)
+        );
+    }
+
+    #[test]
+    fn refract_glass_distorts_scene_copy_with_bump_and_tint() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        // Background: 2x1 red (u=0, screen right) / blue (u=1, screen left).
+        let background = TextureData {
+            name: "refract-bg".to_string(),
+            width: 2,
+            height: 1,
+            rgba8: vec![255, 0, 0, 255, 0, 0, 255, 255],
+            mips: Vec::new(),
+        };
+        let bump_plus = solid_color_texture("refract-bump-plus", [255, 128, 200, 255]);
+        let bump_minus = solid_color_texture("refract-bump-minus", [0, 128, 200, 255]);
+        let white = solid_color_texture("refract-glass-white", [255, 255, 255, 255]);
+        let make_scene = |bump_tex: Option<u32>, tint: [f32; 3]| {
+            let bg = quad_at(30.0, 15.0, [0.0, 0.0, 0.0], quad_uvs(), Some(0));
+            let mut glass = quad_at(10.0, 3.0, [0.0, 0.0, 0.0], quad_uvs(), Some(2));
+            glass.translucent = true;
+            glass.refract = Some(RefractParams {
+                amount: 2.0,
+                tint,
+                blur: 0.0,
+                tint_texture: None,
+                normal_map: bump_tex,
+                local_refract: false,
+            });
+            glass.bump = bump_tex.map(|texture| BumpParams {
+                texture,
+                scale: 1.0,
+                ssbump: false,
+                diffuse_bump: true,
+            });
+            RenderScene {
+                chunks: vec![bg, glass],
+                textures: vec![background.clone(), bump_plus.clone(), white.clone()],
+                ..Default::default()
+            }
+        };
+        // Build separate scenes to select bump_plus/bump_minus at texture
+        // indices 1 (plus) via replacement.
+        let scene_plus = {
+            let mut s = make_scene(Some(1), [1.0, 1.0, 1.0]);
+            s.textures[1] = bump_plus.clone();
+            s
+        };
+        let scene_minus = {
+            let mut s = make_scene(Some(1), [1.0, 1.0, 1.0]);
+            s.textures[1] = bump_minus.clone();
+            s
+        };
+        let scene_none = make_scene(None, [1.0, 1.0, 1.0]);
+        let img_plus = renderer
+            .render_rgba(&scene_plus, &camera, SIZE, SIZE)
+            .unwrap();
+        let img_minus = renderer
+            .render_rgba(&scene_minus, &camera, SIZE, SIZE)
+            .unwrap();
+        let img_none = renderer
+            .render_rgba(&scene_none, &camera, SIZE, SIZE)
+            .unwrap();
+        let plus = center(&img_plus);
+        let minus = center(&img_minus);
+        let none = center(&img_none);
+        println!("refract probes: plus={plus:?} minus={minus:?} none={none:?}");
+        assert!(
+            plus[0] > plus[2].saturating_add(40),
+            "positive bump offset samples the red/blue background on one side: {plus:?}"
+        );
+        assert!(
+            minus[2] > minus[0].saturating_add(40),
+            "negative bump offset samples the opposite side: {minus:?}"
+        );
+        assert!(
+            none[0].abs_diff(none[2]) < 40,
+            "no bump map samples the background centre undistorted: {none:?}"
+        );
+        // Refract tint multiplies the refracted scene.
+        let scene_tint = make_scene(Some(1), [1.0, 0.0, 0.0]);
+        let img_tint = renderer
+            .render_rgba(&scene_tint, &camera, SIZE, SIZE)
+            .unwrap();
+        let tint_px = center(&img_tint);
+        assert!(
+            tint_px[1] < 10 && tint_px[2] < 10,
+            "red refract tint zeroes green/blue: {tint_px:?}"
+        );
+    }
+
+    #[test]
+    fn f32_to_f16_preserves_hdr_values() {
+        assert_eq!(f32_to_f16(0.0), 0x0000);
+        assert_eq!(f32_to_f16(1.0), 0x3c00);
+        assert_eq!(f32_to_f16(2.0), 0x4000);
+        assert_eq!(f32_to_f16(0.5), 0x3800);
+        assert_eq!(f32_to_f16(-2.0), 0xc000);
+        assert!(f32_to_f16(70000.0) < 0x7c00, "clamps to finite half");
+        assert_eq!(f32_to_f16(f32::NAN), 0);
+    }
+
+    #[test]
+    fn provided_ldr_mips_are_uploaded_and_override_generation() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        // Legacy mip 0 is white, but the provided level 1 is solid red:
+        // a minified quad must sample the supplied red mip, not a
+        // generated grey one.
+        let textured = TextureData {
+            name: "provided-mips".to_string(),
+            width: 2,
+            height: 2,
+            rgba8: vec![255; 2 * 2 * 4],
+            mips: vec![
+                TextureLevel::rgba8(2, 2, Vec::new()),
+                TextureLevel::rgba8(1, 1, vec![255, 0, 0, 255]),
+            ],
+        };
+        let scale = 256.0;
+        let uvs = quad_uvs()
+            .into_iter()
+            .map(|[u, v]| [u * scale, v * scale])
+            .collect();
+        let chunk = quad_at(10.0, 5.0, [0.0, 0.0, 0.0], uvs, Some(0));
+        let scene = RenderScene {
+            chunks: vec![chunk],
+            textures: vec![textured],
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&scene, &camera_looking_plus_x(), SIZE, SIZE)
+            .expect("provided mip render");
+        let px = center(&image);
+        println!("provided LDR mip probe: {px:?}");
+        assert!(
+            px[0] > 240 && px[1] < 15 && px[2] < 15,
+            "supplied red mip level should be sampled at high minification: {px:?}"
+        );
+    }
+
+    #[test]
+    fn generated_mip_chain_averages_checker_to_mid_grey() {
+        let base = vec![
+            0, 0, 0, 255, 255, 255, 255, 255, //
+            255, 255, 255, 255, 0, 0, 0, 255,
+        ];
+        let mips = generate_ldr_mips(2, 2, &base);
+        assert_eq!(mips.len(), 2);
+        assert_eq!((mips[1].0, mips[1].1), (1, 1));
+        assert_eq!(mips[1].2, vec![128, 128, 128, 255]);
     }
 }

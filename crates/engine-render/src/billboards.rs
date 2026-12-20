@@ -294,6 +294,7 @@ mod tests {
                     width: 1,
                     height: 1,
                     rgba8: vec![0, 255, 0, 255],
+                    mips: Vec::new(),
                 }]
             } else {
                 Vec::new()

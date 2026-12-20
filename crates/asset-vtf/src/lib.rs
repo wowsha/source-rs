@@ -31,8 +31,10 @@
 //!   pre-7.5 files. The spheremap is skipped, not exposed; where the
 //!   file size matches exactly 6 faces (two shipped 7.0 cubemaps do
 //!   this) it is treated as having no spheremap face.
-//! - Only frame 0 is decoded; the blocks of later frames are bounds
-//!   checked and skipped. Volume textures (depth > 1) are rejected.
+//! - [`decode`] decodes only frame 0 and bounds-checks/skips the blocks of
+//!   later frames; [`decode_all_frames`] additionally decodes every frame
+//!   of regular multi-frame textures into [`VtfImage::frame_mips`] (used
+//!   for animated sprites). Volume textures (depth > 1) are rejected.
 //!
 //! # Formats
 //!
@@ -179,6 +181,11 @@ pub struct VtfImage {
     /// (right, left, back, front, up, down — file order). A stored 7th
     /// spheremap face is skipped and not exposed.
     pub faces: Vec<Vec<Mip>>,
+    /// Decoded animation frames for multi-frame regular textures: one
+    /// largest-first mip chain per frame (`frame_mips[0]` equals `mips`).
+    /// Empty for single-frame textures and cubemaps (only frame 0 is
+    /// decoded there).
+    pub frame_mips: Vec<Vec<Mip>>,
 }
 
 #[derive(Debug, Error)]
@@ -687,7 +694,20 @@ fn decode_block(
     }
 }
 
+/// Decode a VTF texture (frame 0 only; later frames are bounds-checked
+/// and skipped).
 pub fn decode(bytes: &[u8]) -> Result<VtfImage, VtfError> {
+    decode_impl(bytes, false)
+}
+
+/// Decode a VTF texture including every animation frame of regular
+/// multi-frame textures into [`VtfImage::frame_mips`].
+pub fn decode_all_frames(bytes: &[u8]) -> Result<VtfImage, VtfError> {
+    decode_impl(bytes, true)
+}
+
+#[allow(clippy::needless_range_loop)]
+fn decode_impl(bytes: &[u8], all_frames: bool) -> Result<VtfImage, VtfError> {
     if bytes.len() < 4 {
         return Err(VtfError::TooShort);
     }
@@ -787,9 +807,16 @@ pub fn decode(bytes: &[u8]) -> Result<VtfImage, VtfError> {
         0
     };
 
-    // Decoded storage for frame 0: faces[face][mip level (0 = largest)].
-    let mut storage: Vec<Vec<Option<Mip>>> = (0..exposed_faces)
-        .map(|_| vec![None; mip_count as usize])
+    // Decode all frames only when requested for regular (non-cubemap)
+    // multi-frame textures; cubemaps and frame-0 decodes skip later frames.
+    let decode_all_frames = all_frames && !is_cubemap && frame_count > 1;
+    let decoded_frames = if decode_all_frames { frame_count } else { 1 };
+    let mut storage: Vec<Vec<Vec<Option<Mip>>>> = (0..decoded_frames)
+        .map(|_| {
+            (0..exposed_faces)
+                .map(|_| vec![None; mip_count as usize])
+                .collect()
+        })
         .collect();
 
     let mut cursor = image_start
@@ -801,9 +828,6 @@ pub fn decode(bytes: &[u8]) -> Result<VtfImage, VtfError> {
         let (mw, mh) = mip_dimensions(width, height, level);
         let block_size = raw_level_size(format_id, mw, mh)?;
         for frame in 0..frame_count {
-            // Frame-0 faces are consumed from `storage` in order; the
-            // iterator running out marks the (skipped) spheremap face.
-            let mut face_iter = storage.iter_mut();
             for face in 0..faces_in_file {
                 let end = cursor
                     .checked_add(block_size)
@@ -815,34 +839,50 @@ pub fn decode(bytes: &[u8]) -> Result<VtfImage, VtfError> {
                         bytes.len()
                     ))
                 })?;
-                if frame == 0 {
-                    if let Some(chain) = face_iter.next() {
-                        let data = decode_block(format, block, mw, mh, flags, palette)?;
-                        chain[level as usize] = Some(Mip {
-                            width: mw,
-                            height: mh,
-                            data,
-                        });
-                    }
+                if frame < decoded_frames && face < exposed_faces {
+                    let data = decode_block(format, block, mw, mh, flags, palette)?;
+                    storage[frame][face][level as usize] = Some(Mip {
+                        width: mw,
+                        height: mh,
+                        data,
+                    });
                 }
                 cursor = end;
             }
         }
     }
 
-    let mut faces: Vec<Vec<Mip>> = Vec::with_capacity(exposed_faces);
-    for (face, chain) in storage.into_iter().enumerate() {
+    let finish_chain = |chain: Vec<Option<Mip>>, label: &str| -> Result<Vec<Mip>, VtfError> {
         let mut mips = Vec::with_capacity(chain.len());
         for (level, mip) in chain.into_iter().enumerate() {
             mips.push(mip.ok_or_else(|| {
-                corrupt(format!(
-                    "internal: missing decoded mip {level} for face {face}"
-                ))
+                corrupt(format!("internal: missing decoded mip {level} for {label}"))
             })?);
         }
-        faces.push(mips);
+        Ok(mips)
+    };
+    let mut frame_chains: Vec<Vec<Vec<Mip>>> = Vec::with_capacity(decoded_frames);
+    for (frame, frame_storage) in storage.into_iter().enumerate() {
+        let mut face_chains = Vec::with_capacity(exposed_faces);
+        for (face, chain) in frame_storage.into_iter().enumerate() {
+            face_chains.push(finish_chain(chain, &format!("frame {frame} face {face}"))?);
+        }
+        frame_chains.push(face_chains);
     }
-    let mips = faces.first().cloned().unwrap_or_default();
+    let mut mips = Vec::new();
+    let mut faces: Vec<Vec<Mip>> = Vec::new();
+    if let Some(first) = frame_chains.first() {
+        faces = first.clone();
+        mips = faces.first().cloned().unwrap_or_default();
+    }
+    let frame_mips = if decode_all_frames {
+        frame_chains
+            .into_iter()
+            .map(|faces| faces.into_iter().next().unwrap_or_default())
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     Ok(VtfImage {
         width,
@@ -856,6 +896,7 @@ pub fn decode(bytes: &[u8]) -> Result<VtfImage, VtfError> {
         bump_scale,
         mips,
         faces,
+        frame_mips,
     })
 }
 
@@ -1302,9 +1343,16 @@ mod tests {
         // 2 frames of 1x1 BGR888: frame 0 red-ish, frame 1 different.
         let mut s = spec(3, 1, 1, vec![1, 2, 3, 9, 9, 9]);
         s.frames = 2;
-        let img = decode(&build(&s)).expect("2 frames");
+        let bytes = build(&s);
+        let img = decode(&bytes).expect("2 frames");
         assert_eq!(img.frame_count, 2);
         assert_eq!(rgba8(&img.mips[0]), &[3, 2, 1, 255]);
+        assert!(img.frame_mips.is_empty(), "plain decode stays frame-0 only");
+        // Explicit animated decode materializes every frame chain.
+        let anim = decode_all_frames(&bytes).expect("2 animation frames");
+        assert_eq!(anim.frame_mips.len(), 2);
+        assert_eq!(rgba8(&anim.frame_mips[0][0]), &[3, 2, 1, 255]);
+        assert_eq!(rgba8(&anim.frame_mips[1][0]), &[9, 9, 9, 255]);
     }
 
     #[test]

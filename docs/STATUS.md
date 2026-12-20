@@ -69,12 +69,17 @@ weapons + `6` gravity gun, `Q` last weapon, wheel cycles/rolls held prop,
    gamma + clamp rather than a filmic S-curve, and shipped HL2 content
    contains no `color_correction` entities/LUTs (synthetic LUT probes
    pin the decode/apply path).
-2. **Material fidelity**: detail textures (P9), bump/normal/ssbump shading
-   (P10), self-illumination (P14), refract glass (P19), envmap masks and
-   bump perturbation, phong from world lights beyond `env_sun`.
-3. **Texture pipeline**: mip0-only upload, f32/HDR VTF values clamped to
-   8-bit (P37), animated VMT frames/proxies (P35), `.spr` frame animation,
-   pakfile PCF lookup, parented particle control points.
+2. **Material fidelity**: detail textures (`$detail*` modes 0-9/12),
+   bump/normal/ssbump perturbation (single-direction diffuse modulation,
+   no 4-slice lightmap), self-illumination (mask/fresnel), refract glass
+   (scene-copy blur + tint + envmap), envmap bump perturbation, and
+   UnlitTwoTexture/Modulate/SolidEnergy specialty paths landed; phong from
+   world lights beyond `env_sun` and 4-slice bumped lightmaps remain.
+3. **Texture pipeline**: full VTF mip chains + CPU mip fallback, HDR f32
+   texels via `Rgba16Float` (P37), multi-frame VTF decode + `.spr`/VMT
+   animated sprite atlases and proxy/frame-index plumbing (P35; static
+   world animated textures still use frame 0); pakfile PCF lookup and
+   parented particle control points remain.
 4. **Sky / water**: `$hdrcompressedtexture` HDR sky (P20), 3D-sky static
    props/brush entities, water planar reflection RT and flowmap alignment.
 5. **Props / lighting**: `.vhv` baked prop vertex lighting, static-prop LOD

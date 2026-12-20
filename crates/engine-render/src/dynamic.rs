@@ -437,6 +437,7 @@ impl DynamicModelRenderer {
                 width: 1,
                 height: 1,
                 rgba8: vec![255, 255, 255, 255],
+                mips: Vec::new(),
             },
         }
     }
@@ -773,6 +774,7 @@ mod tests {
             width: 1,
             height: 1,
             rgba8: vec![255, 255, 255, 255],
+            mips: Vec::new(),
         };
         let model = DynamicModel {
             key: "m".to_string(),

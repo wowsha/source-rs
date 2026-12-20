@@ -147,6 +147,7 @@ struct MaterialSignature {
     width: u32,
     height: u32,
     len: usize,
+    mips: usize,
     params: SpriteCardParams,
 }
 
@@ -497,6 +498,7 @@ impl ParticleRenderer {
                 width: m.texture.width,
                 height: m.texture.height,
                 len: m.texture.rgba8.len(),
+                mips: m.texture.mips.len(),
                 params: m.params,
             })
             .collect();
@@ -506,15 +508,7 @@ impl ParticleRenderer {
         self.signature = Some(signature);
         self.materials.clear();
         for material in materials {
-            let uploaded = super::upload_rgba8(
-                device,
-                queue,
-                material.texture.width,
-                material.texture.height,
-                &material.texture.rgba8,
-                wgpu::TextureFormat::Rgba8UnormSrgb,
-                "engine-render:sprite-card-texture",
-            );
+            let uploaded = super::upload_texture(device, queue, &material.texture);
             let Some(texture) = uploaded else {
                 self.materials.push(None);
                 continue;

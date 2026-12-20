@@ -543,6 +543,13 @@ fn emit_mesh_chunks(
             vertex_lit: false,
             lighting_origin: Some(light_origin),
             water: None,
+            detail: None,
+            bump: None,
+            self_illum: None,
+            refract: None,
+            unlit: false,
+            unlit_two_texture: false,
+            tree_sway: false,
         });
         if let (Some(cull), Some(meta)) = (cull.as_deref_mut(), cull_meta) {
             cull.chunks.push(meta);
@@ -1143,7 +1150,10 @@ pub fn spawn_infodecals(
                 continue;
             }
         };
-        let modulate = matches!(material.shader_kind(), ShaderKind::DecalModulate);
+        let modulate = matches!(
+            material.shader_kind(),
+            ShaderKind::DecalModulate | ShaderKind::Modulate
+        );
         let scale = material
             .get_str("$decalscale")
             .and_then(|v| v.trim().parse::<f32>().ok())
@@ -1217,6 +1227,13 @@ pub fn spawn_infodecals(
             vertex_lit: false,
             lighting_origin: None,
             water: None,
+            detail: None,
+            bump: None,
+            self_illum: None,
+            refract: None,
+            unlit: false,
+            unlit_two_texture: false,
+            tree_sway: false,
         });
         if let (Some(cull), Some(meta)) = (cull.as_deref_mut(), cull_meta) {
             cull.chunks.push(meta);

@@ -29,8 +29,9 @@ use clap::Parser;
 use engine_assets::AssetDb;
 use engine_core::collision::{CollisionQuery, Hull};
 use engine_core::scene::{
-    Camera, CubemapData, CubemapSample, EnvmapParams, FogMode, FogParams, MeshChunk, PhongParams,
-    RenderScene, SurfaceKind, TextureData, TonemapDesc, WaterParams,
+    BumpParams, Camera, CubemapData, CubemapSample, DetailParams, EnvmapParams, FogMode, FogParams,
+    MeshChunk, PhongParams, RefractParams, RenderScene, SelfIllumParams, SurfaceKind, TextureData,
+    TonemapDesc, WaterParams,
 };
 use engine_player::{MoveInput, PlayerController};
 use engine_render::{FrameStats, Renderer, WindowRenderer};
@@ -1105,6 +1106,20 @@ struct MaterialStats {
     half_lambert_chunks: usize,
     /// Chunks wired as vertex-lit (props with direct sun shading).
     vertex_lit_chunks: usize,
+    /// Distinct resolved materials with `$detail` / chunks wired.
+    detail_materials: usize,
+    detail_chunks: usize,
+    /// Distinct resolved materials with `$bumpmap`/`$normalmap` / chunks.
+    bump_materials: usize,
+    bump_chunks: usize,
+    /// Distinct resolved materials with `$selfillum` / chunks.
+    self_illum_materials: usize,
+    self_illum_chunks: usize,
+    /// Distinct resolved `Refract` materials / chunks.
+    refract_materials: usize,
+    refract_chunks: usize,
+    /// Chunks wired unlit (`UnlitGeneric`/`UnlitTwoTexture`/`SolidEnergy`).
+    unlit_chunks: usize,
     /// Static props spawned by `load_map` before wiring (0 in pure
     /// `wire_textures` tests, which never see props).
     props_spawned: usize,
@@ -1155,6 +1170,20 @@ impl MaterialStats {
             self.phong_materials,
             self.half_lambert_chunks,
             self.vertex_lit_chunks,
+        ));
+        line.push_str(&format!(
+            "; detail: {} chunks ({} materials); bump: {} chunks ({} materials); \
+             selfillum: {} chunks ({} materials); refract: {} chunks ({} materials); \
+             unlit: {} chunks",
+            self.detail_chunks,
+            self.detail_materials,
+            self.bump_chunks,
+            self.bump_materials,
+            self.self_illum_chunks,
+            self.self_illum_materials,
+            self.refract_chunks,
+            self.refract_materials,
+            self.unlit_chunks,
         ));
         line.push_str(&format!("; props: {} spawned", self.props_spawned));
         if self.no_textures {
@@ -1267,6 +1296,61 @@ struct MaterialResolution {
     /// tints, fog, scrolls, cheap-water distances); `None` for non-water
     /// materials or unparseable water VMTs.
     water: Option<WaterResolution>,
+    /// Raw detail-texture wiring result (`$detail*`).
+    detail: Option<DetailResolution>,
+    /// Raw bump/normal-map wiring result (`$bumpmap`/`$ssbump`).
+    bump: Option<BumpResolution>,
+    /// Raw self-illumination wiring result (`$selfillum*`).
+    self_illum: Option<SelfIllumResolution>,
+    /// Raw refract-glass wiring result (`Refract` shader).
+    refract: Option<RefractResolution>,
+    /// Unlit shader (`UnlitGeneric`/`UnlitTwoTexture`/`SolidEnergy`).
+    unlit: bool,
+    /// `UnlitTwoTexture` second texture (`$texture2`/`$basetexture2`).
+    unlit_two_texture: bool,
+    /// `$treesway` vertex sway.
+    tree_sway: bool,
+    /// Multiplicative `Modulate` shader (uses decal modulate pipeline).
+    modulate: bool,
+}
+
+/// Raw detail-resolution result (texture not yet deduped).
+#[derive(Debug)]
+struct DetailResolution {
+    texture: TextureData,
+    scale: [f32; 2],
+    offset: [f32; 2],
+    blend_factor: f32,
+    blend_mode: u8,
+    tint: [f32; 3],
+}
+
+/// Raw bump-resolution result (texture not yet deduped).
+#[derive(Debug)]
+struct BumpResolution {
+    texture: TextureData,
+    scale: f32,
+    ssbump: bool,
+    diffuse_bump: bool,
+}
+
+/// Raw self-illumination-resolution result (mask not yet deduped).
+#[derive(Debug)]
+struct SelfIllumResolution {
+    mask: Option<TextureData>,
+    mask_alpha: bool,
+    base_alpha_mask: bool,
+    color: [f32; 3],
+    fresnel: bool,
+    fresnel_minmaxexp: [f32; 3],
+}
+
+/// Raw refract-resolution result (textures not yet deduped).
+#[derive(Debug)]
+struct RefractResolution {
+    params: RefractParams,
+    tint_texture: Option<TextureData>,
+    normal_map: Option<TextureData>,
 }
 
 /// Raw water wiring result for one material (textures not yet deduped
@@ -1360,6 +1444,14 @@ struct CachedMaterial {
     /// Water shader parameters with texture indices resolved into the
     /// scene texture pool.
     water: Option<WaterParams>,
+    detail: Option<DetailParams>,
+    bump: Option<BumpParams>,
+    self_illum: Option<SelfIllumParams>,
+    refract: Option<RefractParams>,
+    unlit: bool,
+    unlit_two_texture: bool,
+    tree_sway: bool,
+    modulate: bool,
 }
 
 /// Dedupe `tex` into the scene texture pool by normalized name, returning
@@ -1505,6 +1597,13 @@ where
         chunk.half_lambert = false;
         chunk.vertex_lit = false;
         chunk.water = None;
+        chunk.detail = None;
+        chunk.bump = None;
+        chunk.self_illum = None;
+        chunk.refract = None;
+        chunk.unlit = false;
+        chunk.unlit_two_texture = false;
+        chunk.tree_sway = false;
         // `alpha_test`/`translucent` deliberately not cleared: world-set
         // values (sprite cutout, overlays) are preserved unless the
         // resolved VMT explicitly overrides them below.
@@ -1668,6 +1767,86 @@ where
                     water.params.flow_map = dedupe(water.flow_map, "water_flow");
                     water.params
                 });
+                let detail = resolution.detail.map(|detail| {
+                    let texture = scene_texture_index(
+                        &mut *textures,
+                        &mut index_by_texture_name,
+                        &format!("{key}#detail"),
+                        detail.texture,
+                    );
+                    DetailParams {
+                        texture,
+                        scale: detail.scale,
+                        offset: detail.offset,
+                        blend_factor: detail.blend_factor,
+                        blend_mode: detail.blend_mode,
+                        tint: detail.tint,
+                    }
+                });
+                let bump = resolution.bump.map(|bump| {
+                    let texture = scene_texture_index(
+                        &mut *textures,
+                        &mut index_by_texture_name,
+                        &format!("{key}#bump"),
+                        bump.texture,
+                    );
+                    BumpParams {
+                        texture,
+                        scale: bump.scale,
+                        ssbump: bump.ssbump,
+                        diffuse_bump: bump.diffuse_bump,
+                    }
+                });
+                let self_illum = resolution.self_illum.map(|self_illum| {
+                    let mask_texture = self_illum.mask.map(|tex| {
+                        scene_texture_index(
+                            &mut *textures,
+                            &mut index_by_texture_name,
+                            &format!("{key}#selfillummask"),
+                            tex,
+                        )
+                    });
+                    SelfIllumParams {
+                        mask_texture,
+                        mask_alpha: self_illum.mask_alpha,
+                        base_alpha_mask: self_illum.base_alpha_mask,
+                        color: self_illum.color,
+                        fresnel: self_illum.fresnel,
+                        fresnel_minmaxexp: self_illum.fresnel_minmaxexp,
+                    }
+                });
+                let refract = resolution.refract.map(|refract| {
+                    let mut params = refract.params;
+                    params.tint_texture = refract.tint_texture.map(|tex| {
+                        scene_texture_index(
+                            &mut *textures,
+                            &mut index_by_texture_name,
+                            &format!("{key}#refracttint"),
+                            tex,
+                        )
+                    });
+                    params.normal_map = refract.normal_map.map(|tex| {
+                        scene_texture_index(
+                            &mut *textures,
+                            &mut index_by_texture_name,
+                            &format!("{key}#refractnormal"),
+                            tex,
+                        )
+                    });
+                    params
+                });
+                if detail.is_some() {
+                    stats.detail_materials += 1;
+                }
+                if bump.is_some() {
+                    stats.bump_materials += 1;
+                }
+                if self_illum.is_some() {
+                    stats.self_illum_materials += 1;
+                }
+                if refract.is_some() {
+                    stats.refract_materials += 1;
+                }
                 let cached = CachedMaterial {
                     texture_index,
                     texture2_index,
@@ -1681,6 +1860,14 @@ where
                     half_lambert: resolution.half_lambert,
                     vertex_lit: resolution.vertex_lit,
                     water,
+                    detail,
+                    bump,
+                    self_illum,
+                    refract,
+                    unlit: resolution.unlit,
+                    unlit_two_texture: resolution.unlit_two_texture,
+                    tree_sway: resolution.tree_sway,
+                    modulate: resolution.modulate,
                 };
                 by_material.insert(key, cached);
                 cached
@@ -1691,6 +1878,31 @@ where
         chunk.half_lambert = cached.half_lambert;
         chunk.vertex_lit = cached.vertex_lit;
         chunk.water = cached.water;
+        chunk.detail = cached.detail;
+        chunk.bump = cached.bump;
+        chunk.self_illum = cached.self_illum;
+        chunk.refract = cached.refract;
+        chunk.unlit = cached.unlit;
+        chunk.unlit_two_texture = cached.unlit_two_texture;
+        chunk.tree_sway = cached.tree_sway;
+        if cached.modulate {
+            chunk.surface = SurfaceKind::DecalModulate;
+        }
+        if chunk.detail.is_some() {
+            stats.detail_chunks += 1;
+        }
+        if chunk.bump.is_some() {
+            stats.bump_chunks += 1;
+        }
+        if chunk.self_illum.is_some() {
+            stats.self_illum_chunks += 1;
+        }
+        if chunk.refract.is_some() {
+            stats.refract_chunks += 1;
+        }
+        if chunk.unlit {
+            stats.unlit_chunks += 1;
+        }
         if cached.texture2_index.is_some() {
             stats.texture2_resolved_chunks += 1;
         }
@@ -1800,35 +2012,14 @@ where
 /// companion `.vmt` (e.g. coast's `nature/sandfloor009a`, where
 /// `texture_data` on the name finds no material but the `.vtf` exists).
 fn texture_data_from_vtf_image(texture_path: &str, image: &asset_vtf::VtfImage) -> TextureData {
-    let name = texture_path.to_string();
-    let Some(mip) = image.mips.first() else {
-        return TextureData {
-            name,
-            width: image.width,
-            height: image.height,
-            rgba8: Vec::new(),
-        };
-    };
-    let rgba8 = match &mip.data {
-        asset_vtf::MipData::Rgba8(bytes) => bytes.clone(),
-        asset_vtf::MipData::Rgba32F(values) => values
-            .iter()
-            .map(|&value| {
-                let clamped = if value.is_nan() {
-                    0.0
-                } else {
-                    value.clamp(0.0, 1.0)
-                };
-                (clamped * 255.0).round() as u8
-            })
-            .collect(),
-    };
-    TextureData {
-        name,
-        width: mip.width,
-        height: mip.height,
-        rgba8,
-    }
+    engine_assets::texture_data_from_vtf(texture_path, image)
+}
+
+/// Load a normalized `materials/<name>.vtf` texture path directly as
+/// upload-ready [`TextureData`] (full mip chain + HDR preservation).
+fn load_texture_data(db: &AssetDb, path: &str) -> Option<TextureData> {
+    let image = db.texture(path).ok().flatten()?;
+    Some(texture_data_from_vtf_image(path, &image))
 }
 
 /// Resolve a `$basetexture2` value to upload-ready texture data:
@@ -1881,6 +2072,13 @@ fn wire_textures(
             chunk.half_lambert = false;
             chunk.vertex_lit = false;
             chunk.water = None;
+            chunk.detail = None;
+            chunk.bump = None;
+            chunk.self_illum = None;
+            chunk.refract = None;
+            chunk.unlit = false;
+            chunk.unlit_two_texture = false;
+            chunk.tree_sway = false;
         }
         // Blend weights are producer data, not texture wiring: the
         // counts still describe the scene even in the flat look.
@@ -1927,11 +2125,16 @@ fn wire_textures(
                     width: 1,
                     height: 1,
                     rgba8: vec![255, 255, 255, 255],
+                    mips: Vec::new(),
                 })
             });
             // Blend target: the (cached) VMT's `$basetexture2`, resolved
             // once per distinct material like everything else here.
             let texture2 = material.as_ref().and_then(|material| {
+                if engine_assets::is_unlit_two_texture(material) {
+                    let path = engine_assets::unlit_texture2(material)?;
+                    return load_texture_data(db, &path);
+                }
                 let base_texture2 = material.base_texture2()?;
                 let texture_path = material.texture_path("$basetexture2");
                 texture2_texture_data(db, base_texture2, texture_path.as_deref())
@@ -1986,10 +2189,80 @@ fn wire_textures(
                     invert_mask: settings.invert_mask,
                 })
             });
+            let detail = material.as_ref().and_then(|material| {
+                let settings = engine_assets::detail_settings(material)?;
+                let texture = load_texture_data(db, &settings.texture)?;
+                Some(DetailResolution {
+                    texture,
+                    scale: settings.scale,
+                    offset: settings.offset,
+                    blend_factor: settings.blend_factor,
+                    blend_mode: settings.blend_mode,
+                    tint: settings.tint,
+                })
+            });
+            let bump = material.as_ref().and_then(|material| {
+                let settings = engine_assets::bump_settings(material)?;
+                let texture = load_texture_data(db, &settings.texture)?;
+                Some(BumpResolution {
+                    texture,
+                    scale: settings.scale,
+                    ssbump: settings.ssbump,
+                    diffuse_bump: settings.diffuse_bump,
+                })
+            });
+            let self_illum = material.as_ref().and_then(|material| {
+                let settings = engine_assets::self_illum_settings(material)?;
+                let mask = settings
+                    .mask_texture
+                    .as_deref()
+                    .and_then(|path| load_texture_data(db, path));
+                let base_alpha_mask = mask.is_none() || settings.base_alpha_mask;
+                Some(SelfIllumResolution {
+                    mask,
+                    mask_alpha: settings.mask_alpha,
+                    base_alpha_mask,
+                    color: settings.color,
+                    fresnel: settings.fresnel,
+                    fresnel_minmaxexp: settings.fresnel_minmaxexp,
+                })
+            });
+            let refract = material.as_ref().and_then(|material| {
+                let settings = engine_assets::refract_settings(material)?;
+                let tint_texture = settings
+                    .tint_texture
+                    .as_deref()
+                    .and_then(|path| load_texture_data(db, path));
+                let normal_map = settings
+                    .normal_map
+                    .as_deref()
+                    .and_then(|path| load_texture_data(db, path));
+                let params = RefractParams {
+                    amount: settings.amount,
+                    tint: settings.tint,
+                    blur: settings.blur,
+                    tint_texture: None,
+                    normal_map: None,
+                    local_refract: settings.local_refract,
+                };
+                Some(RefractResolution {
+                    params,
+                    tint_texture,
+                    normal_map,
+                })
+            });
             let half_lambert = material
                 .as_ref()
                 .is_some_and(engine_assets::is_half_lambert);
             let vertex_lit = material.as_ref().is_some_and(engine_assets::is_vertex_lit);
+            let unlit = material.as_ref().is_some_and(engine_assets::is_unlit);
+            let unlit_two_texture = material
+                .as_ref()
+                .is_some_and(engine_assets::is_unlit_two_texture);
+            let tree_sway = material.as_ref().is_some_and(engine_assets::is_tree_sway);
+            let modulate = material
+                .as_ref()
+                .is_some_and(|m| m.shader_kind() == asset_vmt::ShaderKind::Modulate);
             let water = material
                 .as_ref()
                 .and_then(engine_assets::water_settings)
@@ -2050,6 +2323,14 @@ fn wire_textures(
                 half_lambert,
                 vertex_lit,
                 water,
+                detail,
+                bump,
+                self_illum,
+                refract,
+                unlit,
+                unlit_two_texture,
+                tree_sway,
+                modulate,
             }
         }),
         None => wire_textures_with(scene, |_| MaterialResolution::default()),
@@ -2721,6 +3002,13 @@ where
                 vertex_lit: false,
                 lighting_origin: Some(light_origin),
                 water: None,
+                detail: None,
+                bump: None,
+                self_illum: None,
+                refract: None,
+                unlit: false,
+                unlit_two_texture: false,
+                tree_sway: false,
             });
             if let (Some(cull), Some(meta)) = (cull.as_deref_mut(), cull_meta) {
                 cull.chunks.push(meta);
@@ -6006,6 +6294,7 @@ mod tests {
             width: 1,
             height: 1,
             rgba8: vec![10, 20, 30, 255],
+            mips: Vec::new(),
         }
     }
 
@@ -6389,6 +6678,7 @@ mod tests {
                 width: 1,
                 height: 1,
                 rgba8: vec![40, 50, 60, 255],
+                mips: Vec::new(),
             }
         }
         let mut blended = fake_chunk(Some("nature/blendterrain"));
@@ -6505,6 +6795,7 @@ mod tests {
             width: 1,
             height: 1,
             rgba8: vec![10, 20, 30, 255],
+            mips: Vec::new(),
         };
         let mut world = fake_chunk(Some("maps/testmap/metal/wall_-10_0_0"));
         world.texture = Some(99);
@@ -6551,6 +6842,7 @@ mod tests {
                     width: 1,
                     height: 1,
                     rgba8: vec![255, 255, 255, 255],
+                    mips: Vec::new(),
                 },
                 false,
             )),
@@ -6569,6 +6861,7 @@ mod tests {
                 width: 1,
                 height: 1,
                 rgba8: vec![64, 128, 0, 255],
+                mips: Vec::new(),
             }),
             tint: [1.0, 0.8, 0.6],
             boost: 2.0,
@@ -6701,6 +6994,7 @@ mod tests {
             width: 1,
             height: 1,
             rgba8: vec![1, 2, 3, 255],
+            mips: Vec::new(),
         }
     }
 
@@ -8883,6 +9177,61 @@ mod tests {
         );
         assert!(loaded.material_stats.envmap_materials > 50);
         assert!(loaded.material_stats.vertex_lit_chunks > 300);
+        // W10 material fidelity wiring (P9/P10/P14): detail, bump and
+        // self-illumination chunks resolve from shipped VMTs/VTFs.
+        // (P37 mip chains are covered by engine-assets/engine-render tests.)
+        let fidelity = &loaded.material_stats;
+        println!(
+            "HL2 trainstation W10 material wiring: detail={} ({} mats), bump={} ({} mats), \
+             selfillum={} ({} mats), refract={} ({} mats), unlit={} chunks",
+            fidelity.detail_chunks,
+            fidelity.detail_materials,
+            fidelity.bump_chunks,
+            fidelity.bump_materials,
+            fidelity.self_illum_chunks,
+            fidelity.self_illum_materials,
+            fidelity.refract_chunks,
+            fidelity.refract_materials,
+            fidelity.unlit_chunks,
+        );
+        assert!(
+            fidelity.detail_chunks > 0,
+            "trainstation has detail-textured chunks"
+        );
+        assert!(
+            fidelity.bump_chunks > 0,
+            "trainstation has bump-mapped chunks"
+        );
+        assert!(
+            fidelity.self_illum_chunks > 0,
+            "trainstation has self-illuminated chunks"
+        );
+        let detail_chunk = loaded
+            .scene
+            .chunks
+            .iter()
+            .find(|c| c.detail.is_some())
+            .expect("detail chunk");
+        let detail_index = detail_chunk.detail.unwrap().texture as usize;
+        assert!(
+            loaded.scene.textures[detail_index]
+                .name
+                .starts_with("materials/"),
+            "detail texture resolved into scene pool"
+        );
+        let bump_chunk = loaded
+            .scene
+            .chunks
+            .iter()
+            .find(|c| c.bump.is_some())
+            .expect("bump chunk");
+        let bump_index = bump_chunk.bump.unwrap().texture as usize;
+        assert!(
+            loaded.scene.textures[bump_index]
+                .name
+                .starts_with("materials/"),
+            "bump texture resolved into scene pool"
+        );
         let mut synthetic_envmap_chunks = 0usize;
         for chunk in &loaded.scene.chunks {
             if let Some(env) = chunk.envmap {
@@ -9444,5 +9793,145 @@ mod tests {
                 .filter(|n| n.alive)
                 .count()
         );
+    }
+
+    #[test]
+    fn wire_textures_wires_detail_bump_selfillum_refract_and_specialty() {
+        let mut scene = RenderScene {
+            chunks: vec![
+                fake_chunk(Some("mat/detail")),
+                fake_chunk(Some("mat/bump")),
+                fake_chunk(Some("mat/selfillum")),
+                fake_chunk(Some("mat/glass")),
+                fake_chunk(Some("mat/unlit")),
+                fake_chunk(Some("mat/twotext")),
+                fake_chunk(Some("mat/modulate")),
+            ],
+            ..Default::default()
+        };
+        let tex = |name: &str| TextureData {
+            name: name.to_string(),
+            width: 1,
+            height: 1,
+            rgba8: vec![128, 128, 128, 255],
+            mips: Vec::new(),
+        };
+        let stats = wire_textures_with(&mut scene, |name| match name {
+            "mat/detail" => MaterialResolution {
+                texture: Some(tex("materials/mat/base.vtf")),
+                detail: Some(DetailResolution {
+                    texture: tex("materials/detail/noise.vtf"),
+                    scale: [4.0, 4.0],
+                    offset: [0.0, 0.0],
+                    blend_factor: 0.5,
+                    blend_mode: 8,
+                    tint: [1.0, 0.8, 0.6],
+                }),
+                ..Default::default()
+            },
+            "mat/bump" => MaterialResolution {
+                texture: Some(tex("materials/mat/base.vtf")),
+                bump: Some(BumpResolution {
+                    texture: tex("materials/mat/base_normal.vtf"),
+                    scale: 2.0,
+                    ssbump: true,
+                    diffuse_bump: true,
+                }),
+                ..Default::default()
+            },
+            "mat/selfillum" => MaterialResolution {
+                texture: Some(tex("materials/mat/base.vtf")),
+                self_illum: Some(SelfIllumResolution {
+                    mask: Some(tex("materials/mat/emit.vtf")),
+                    mask_alpha: true,
+                    base_alpha_mask: false,
+                    color: [1.0, 0.5, 0.25],
+                    fresnel: true,
+                    fresnel_minmaxexp: [0.1, 1.0, 2.0],
+                }),
+                ..Default::default()
+            },
+            "mat/glass" => MaterialResolution {
+                texture: Some(tex("materials/mat/base.vtf")),
+                translucent: true,
+                material_present: true,
+                refract: Some(RefractResolution {
+                    params: RefractParams {
+                        amount: 0.75,
+                        tint: [0.5, 0.6, 0.7],
+                        blur: 2.0,
+                        tint_texture: None,
+                        normal_map: None,
+                        local_refract: false,
+                    },
+                    tint_texture: Some(tex("materials/mat/glass_tint.vtf")),
+                    normal_map: Some(tex("materials/mat/glass_normal.vtf")),
+                }),
+                ..Default::default()
+            },
+            "mat/unlit" => MaterialResolution {
+                texture: Some(tex("materials/mat/base.vtf")),
+                unlit: true,
+                ..Default::default()
+            },
+            "mat/twotext" => MaterialResolution {
+                texture: Some(tex("materials/mat/base.vtf")),
+                texture2: Some(tex("materials/mat/second.vtf")),
+                unlit: true,
+                unlit_two_texture: true,
+                ..Default::default()
+            },
+            "mat/modulate" => MaterialResolution {
+                texture: Some(tex("materials/mat/base.vtf")),
+                modulate: true,
+                translucent: true,
+                material_present: true,
+                ..Default::default()
+            },
+            other => panic!("unexpected material {other}"),
+        });
+        let detail = scene.chunks[0].detail.expect("detail wired");
+        assert_eq!(
+            scene.textures[detail.texture as usize].name,
+            "materials/detail/noise.vtf"
+        );
+        assert_eq!(detail.blend_mode, 8);
+        assert_eq!(detail.blend_factor, 0.5);
+        let bump = scene.chunks[1].bump.expect("bump wired");
+        assert_eq!(
+            scene.textures[bump.texture as usize].name,
+            "materials/mat/base_normal.vtf"
+        );
+        assert!(bump.ssbump);
+        assert_eq!(bump.scale, 2.0);
+        let self_illum = scene.chunks[2].self_illum.expect("selfillum wired");
+        let mask = self_illum.mask_texture.expect("mask wired");
+        assert_eq!(scene.textures[mask as usize].name, "materials/mat/emit.vtf");
+        assert!(self_illum.mask_alpha);
+        assert!(self_illum.fresnel);
+        let refract = scene.chunks[3].refract.expect("refract wired");
+        assert_eq!(refract.amount, 0.75);
+        assert!(scene.chunks[3].translucent);
+        assert_eq!(
+            scene.textures[refract.tint_texture.unwrap() as usize].name,
+            "materials/mat/glass_tint.vtf"
+        );
+        assert_eq!(
+            scene.textures[refract.normal_map.unwrap() as usize].name,
+            "materials/mat/glass_normal.vtf"
+        );
+        assert!(scene.chunks[4].unlit && !scene.chunks[4].unlit_two_texture);
+        assert!(scene.chunks[5].unlit && scene.chunks[5].unlit_two_texture);
+        assert!(scene.chunks[5].texture2.is_some());
+        assert_eq!(scene.chunks[6].surface, SurfaceKind::DecalModulate);
+        assert_eq!(stats.detail_chunks, 1);
+        assert_eq!(stats.bump_chunks, 1);
+        assert_eq!(stats.self_illum_chunks, 1);
+        assert_eq!(stats.refract_chunks, 1);
+        assert_eq!(stats.unlit_chunks, 2);
+        assert_eq!(stats.detail_materials, 1);
+        assert_eq!(stats.bump_materials, 1);
+        assert_eq!(stats.self_illum_materials, 1);
+        assert_eq!(stats.refract_materials, 1);
     }
 }

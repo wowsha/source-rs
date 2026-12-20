@@ -28,7 +28,7 @@ pub use pcf::{
     ChildSystem, EmitterModule, InitializerModule, OperatorModule, ParticleDatabase,
     ParticleSystemDef, RendererModule,
 };
-pub use sheet::{Sheet, parse_particles_manifest};
+pub use sheet::{Sheet, SheetFrame, SheetSequence, parse_particles_manifest};
 pub use sim::{ControlPoints, ParticleSystemInstance, SpriteCardInstance, SystemResources};
 
 /// Errors surfaced while parsing particle content.

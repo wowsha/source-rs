@@ -38,7 +38,58 @@ impl Camera {
     }
 }
 
-/// A CPU-side texture ready for upload (RGBA8, tightly packed).
+/// Pixel payload of one [`TextureLevel`]: tightly packed RGBA8 (sRGB for
+/// colour textures) or tightly packed linear RGBA f32 (HDR textures, values
+/// above 1.0 preserved).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TextureLevelData {
+    Rgba8(Vec<u8>),
+    Rgba32F(Vec<f32>),
+}
+
+impl Default for TextureLevelData {
+    fn default() -> Self {
+        TextureLevelData::Rgba8(Vec::new())
+    }
+}
+
+/// One mip level of a [`TextureData`], largest first (level 0 = full size).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TextureLevel {
+    pub width: u32,
+    pub height: u32,
+    /// Tightly packed pixel data: Rgba8 = `width * height * 4` bytes,
+    /// Rgba32F = `width * height * 4` f32 values.
+    pub data: TextureLevelData,
+}
+
+impl TextureLevel {
+    pub fn rgba8(width: u32, height: u32, bytes: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            data: TextureLevelData::Rgba8(bytes),
+        }
+    }
+
+    pub fn rgba32f(width: u32, height: u32, values: Vec<f32>) -> Self {
+        Self {
+            width,
+            height,
+            data: TextureLevelData::Rgba32F(values),
+        }
+    }
+}
+
+/// A CPU-side texture ready for upload.
+///
+/// Legacy fields (`width`, `height`, `rgba8`) always carry mip 0 as RGBA8
+/// (HDR mip 0 clamped/rounded for compatibility). [`Self::mips`] optionally
+/// carries the decoded mip chain starting at level 0, preserving HDR f32
+/// texels; when `mips` is non-empty the renderer uploads it instead of the
+/// legacy fields (and generates mips from `rgba8` when `mips` is empty).
+/// For LDR textures level 0's payload may be left empty in `mips` to avoid
+/// duplicating `rgba8`; the renderer then reads level 0 from `rgba8`.
 #[derive(Debug, Clone, Default)]
 pub struct TextureData {
     /// Asset path/key, e.g. `materials/brick/brickfloor001a.vtf`.
@@ -46,6 +97,11 @@ pub struct TextureData {
     pub width: u32,
     pub height: u32,
     pub rgba8: Vec<u8>,
+    /// Optional mip chain (index 0 = full size, largest first). LDR level 0
+    /// may have an empty byte payload (read from `rgba8`); HDR level 0
+    /// carries its linear f32 texels. Empty keeps the legacy mip-0-only
+    /// upload path (renderer generates the remaining mip levels).
+    pub mips: Vec<TextureLevel>,
 }
 
 /// One CPU-side cubemap ready for upload as a cube texture.
@@ -305,6 +361,151 @@ impl Default for WaterParams {
     }
 }
 
+/// Detail-texture blend modes (`$detailblendmode`, formulas mirrored from
+/// `docs/RENDERER.md` §A.4 / noclip `Material_Generic.ts`).
+pub mod detail_mode {
+    /// `base * mix(1, 2 * detail, factor)`
+    pub const MUL_DETAIL_2: u8 = 0;
+    /// `base + detail * factor` (detail sampled as sRGB)
+    pub const RGB_ADDITIVE: u8 = 1;
+    /// `mix(base, detail, factor * detail.a)`
+    pub const DETAIL_OVER_BASE: u8 = 2;
+    /// `mix(base, detail, factor)`
+    pub const FADE: u8 = 3;
+    /// `mix(base.rgb, detail.rgb, factor * (1 - base.a))`, alpha = detail.a
+    pub const BASE_OVER_DETAIL: u8 = 4;
+    /// Post-light `base + detail * factor`
+    pub const RGB_ADDITIVE_SELF_ILLUM: u8 = 5;
+    /// Post-light threshold fade add
+    pub const THRESHOLD_FADE: u8 = 6;
+    /// `base * mix(1, 2 * mix(detail.r, detail.a, base.a), factor)`
+    pub const MOD2X_SELECT_TWO_PATTERNS: u8 = 7;
+    /// `mix(base, base * detail, factor)`
+    pub const MULTIPLY: u8 = 8;
+    /// `saturate(saturate(2 * base) * detail.a + (1 - detail.a)) * detail.rgb`
+    pub const MASK_BY_DETAIL_ALPHA: u8 = 9;
+    /// `saturate(2 * base) * detail.rgb` (alpha-mask base texture variant)
+    pub const ALPHA_MASK_BASE_TEXTURE: u8 = 12;
+}
+
+/// Detail texture parameters for one [`MeshChunk`] (`$detail` family).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetailParams {
+    /// Index into `RenderScene::textures`.
+    pub texture: u32,
+    /// `$detailscale` (scalar expands to `[s, s]`).
+    pub scale: [f32; 2],
+    /// `$detailtexturetransform` / scale UV offset.
+    pub offset: [f32; 2],
+    /// `$detailblendfactor` (default 1).
+    pub blend_factor: f32,
+    /// `$detailblendmode` (see [`detail_mode`]).
+    pub blend_mode: u8,
+    /// `$detailtint` (default white).
+    pub tint: [f32; 3],
+}
+
+impl Default for DetailParams {
+    fn default() -> Self {
+        Self {
+            texture: 0,
+            scale: [1.0, 1.0],
+            offset: [0.0, 0.0],
+            blend_factor: 1.0,
+            blend_mode: detail_mode::MUL_DETAIL_2,
+            tint: [1.0, 1.0, 1.0],
+        }
+    }
+}
+
+/// Bump/normal map parameters (`$bumpmap` / `$normalmap` / `$ssbump`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BumpParams {
+    /// Index into `RenderScene::textures` (normal-map VTF).
+    pub texture: u32,
+    /// `$bumpscale` (default 1): XY normal perturbation strength.
+    pub scale: f32,
+    /// `$ssbump`: self-shadowed bump texture (RGB weights, no scale).
+    pub ssbump: bool,
+    /// `!$nodiffusebumplighting`: perturb diffuse lighting with the bump.
+    pub diffuse_bump: bool,
+}
+
+impl Default for BumpParams {
+    fn default() -> Self {
+        Self {
+            texture: 0,
+            scale: 1.0,
+            ssbump: false,
+            diffuse_bump: true,
+        }
+    }
+}
+
+/// Self-illumination parameters (`$selfillum`, `$selfillummask`,
+/// `$selfillumtint`, `$selfillumfresnel`, `$selfillumfresnelminmaxexp`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SelfIllumParams {
+    /// Optional `$selfillummask` (or bump/envmap mask) texture index.
+    pub mask_texture: Option<u32>,
+    /// Sample the mask's alpha channel instead of RGB.
+    pub mask_alpha: bool,
+    /// Multiply the mask by the base texture alpha (`$basemapalpha...`).
+    pub base_alpha_mask: bool,
+    /// `$selfillumtint` (default white).
+    pub color: [f32; 3],
+    /// `$selfillumfresnel`.
+    pub fresnel: bool,
+    /// `$selfillumfresnelminmaxexp` `[min, max, exp]` (default `[0, 1, 1]`).
+    pub fresnel_minmaxexp: [f32; 3],
+}
+
+impl Default for SelfIllumParams {
+    fn default() -> Self {
+        Self {
+            mask_texture: None,
+            mask_alpha: false,
+            base_alpha_mask: false,
+            color: [1.0, 1.0, 1.0],
+            fresnel: false,
+            fresnel_minmaxexp: [0.0, 1.0, 1.0],
+        }
+    }
+}
+
+/// Refract glass parameters (`Refract` shader: `$refractamount`,
+/// `$refracttint`, optional `$refracttinttexture`, blur radius and normal
+/// map). Evaluated against the opaque scene copy in `refract.wgsl`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RefractParams {
+    /// `$refractamount` (UV distortion scale).
+    pub amount: f32,
+    /// `$refracttint` (linear-light RGB).
+    pub tint: [f32; 3],
+    /// Blur tap radius in UV pixels (`$refractblur`, default 1).
+    pub blur: f32,
+    /// Optional `$refracttinttexture` index into `RenderScene::textures`.
+    pub tint_texture: Option<u32>,
+    /// Optional `$normalmap` index; `None` uses the chunk's bump map (if
+    /// any) or an undistorted sample.
+    pub normal_map: Option<u32>,
+    /// `$localrefract` (screen-space look-direction warp).
+    pub local_refract: bool,
+}
+
+impl Default for RefractParams {
+    fn default() -> Self {
+        Self {
+            amount: 0.2,
+            tint: [1.0, 1.0, 1.0],
+            blur: 1.0,
+            tint_texture: None,
+            normal_map: None,
+            local_refract: false,
+        }
+    }
+}
+
 /// One draw unit: positions + indices + a flat colour. Normals and
 /// materials arrive in later milestones (M2/M3).
 #[derive(Debug, Clone, Default)]
@@ -376,6 +577,25 @@ pub struct MeshChunk {
     /// `SurfaceKind::Water` chunks. `None` keeps the procedural P18
     /// fallback parameters in the renderer.
     pub water: Option<WaterParams>,
+    /// `$detail` texture parameters (`$detailscale`, `$detailblendmode`,
+    /// `$detailblendfactor`, `$detailtint`). `None` = no detail blend.
+    pub detail: Option<DetailParams>,
+    /// `$bumpmap` / `$normalmap` / `$ssbump` parameters. `None` = flat
+    /// normal (unless the vertex normal is present).
+    pub bump: Option<BumpParams>,
+    /// `$selfillum` emission parameters. `None` = no self-illumination.
+    pub self_illum: Option<SelfIllumParams>,
+    /// `Refract` glass parameters. Chunks with this set are drawn with
+    /// the refracted-framebuffer pipeline in the translucent pass.
+    pub refract: Option<RefractParams>,
+    /// Unlit material (`UnlitGeneric`, `SolidEnergy`, bare unlit): skip
+    /// lightmap/vertex-light shading.
+    pub unlit: bool,
+    /// `UnlitTwoTexture`: multiply the second texture (`texture2`) into
+    /// the unlit base colour.
+    pub unlit_two_texture: bool,
+    /// `$treesway`: gentle vertex-shader wind displacement.
+    pub tree_sway: bool,
 }
 
 /// How a chunk interacts with the scene distance fog (`env_fog_controller`).

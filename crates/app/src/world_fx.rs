@@ -172,7 +172,7 @@ impl WorldFx {
         }
         if self.sprites_enabled {
             for sprite in &self.sprites {
-                sprite.collect_draws(camera_eye, &mut self.draws);
+                sprite.collect_draws(self.sim_time, camera_eye, &mut self.draws);
             }
         }
         &self.draws
@@ -207,6 +207,7 @@ impl WorldFx {
 
         let mut material_set = SpriteCardMaterialSet::new();
         let mut sheets: Vec<Option<Arc<Sheet>>> = Vec::new();
+        let mut frames: Vec<Vec<[f32; 4]>> = Vec::new();
         let mut dims: Vec<(u32, u32)> = Vec::new();
         let mut material_cache: HashMap<String, u32> = HashMap::new();
         let mut missing_materials = 0usize;
@@ -276,6 +277,7 @@ impl WorldFx {
             db,
             set: &mut material_set,
             sheets: &mut sheets,
+            frames: &mut frames,
             dims: &mut dims,
             cache: &mut material_cache,
             missing: &mut missing_materials,
@@ -487,6 +489,7 @@ impl WorldFx {
                         continue;
                     }
                     let lower = model.to_ascii_lowercase();
+                    let spr_path = lower.ends_with(".spr").then(|| model.replace('\\', "/"));
                     let material_name = if let Some(stem) = lower.strip_suffix(".spr") {
                         format!("{stem}.vmt")
                     } else {
@@ -498,7 +501,12 @@ impl WorldFx {
                         3 | 5 | 7 | 8 | 9 => Some(true),
                         _ => None,
                     };
-                    let material = loader.ensure_material(&material_name, additive_override);
+                    let material = loader.ensure_sprite(
+                        &material_name,
+                        spr_path.as_deref(),
+                        additive_override,
+                    );
+                    let frame_rects = loader.frame_rects(material);
                     let targetname = ent.get_str("targetname").map(str::trim).unwrap_or("");
                     let spawnflags = parse_i32(ent.get_str("spawnflags"), 0);
                     let visible =
@@ -513,6 +521,8 @@ impl WorldFx {
                         .get(material as usize)
                         .map(|&(w, h)| w.max(h) as f32 * 0.5)
                         .unwrap_or(64.0);
+                    let framerate = parse_f32(ent.get_str("framerate"), 10.0);
+                    let start_frame = parse_i32(ent.get_str("startframe"), 0);
                     pending_sprites.push(SpriteEntity {
                         material,
                         origin,
@@ -522,6 +532,9 @@ impl WorldFx {
                         render_mode,
                         half_extent,
                         visible,
+                        frame_rects,
+                        framerate,
+                        start_frame,
                     });
                 }
                 _ => {}
@@ -557,6 +570,7 @@ struct MaterialLoader<'a> {
     db: &'a AssetDb,
     set: &'a mut SpriteCardMaterialSet,
     sheets: &'a mut Vec<Option<Arc<Sheet>>>,
+    frames: &'a mut Vec<Vec<[f32; 4]>>,
     dims: &'a mut Vec<(u32, u32)>,
     cache: &'a mut HashMap<String, u32>,
     missing: &'a mut usize,
@@ -564,15 +578,29 @@ struct MaterialLoader<'a> {
 
 impl<'a> MaterialLoader<'a> {
     fn ensure_material(&mut self, name: &str, additive_override: Option<bool>) -> u32 {
+        self.ensure_sprite(name, None, additive_override)
+    }
+
+    /// Resolve an `env_sprite` / particle material. `spr_path` is the
+    /// entity's `.spr` model when present: its frames are decoded into an
+    /// atlas texture and per-frame UV rects, with the companion `.vmt`
+    /// still supplying shader parameters.
+    fn ensure_sprite(
+        &mut self,
+        name: &str,
+        spr_path: Option<&str>,
+        additive_override: Option<bool>,
+    ) -> u32 {
         let key = format!(
-            "{}|{:?}",
+            "{}|{}|{:?}",
             name.trim().replace('\\', "/").to_ascii_lowercase(),
+            spr_path.unwrap_or(""),
             additive_override
         );
         if let Some(&id) = self.cache.get(&key) {
             return id;
         }
-        let id = match self.build(name, additive_override) {
+        let id = match self.build(name, spr_path, additive_override) {
             Some(id) => id,
             None => {
                 *self.missing += 1;
@@ -583,47 +611,98 @@ impl<'a> MaterialLoader<'a> {
         id
     }
 
-    fn build(&mut self, name: &str, additive_override: Option<bool>) -> Option<u32> {
+    fn frame_rects(&self, material: u32) -> Vec<[f32; 4]> {
+        self.frames
+            .get(material as usize)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn build(
+        &mut self,
+        name: &str,
+        spr_path: Option<&str>,
+        additive_override: Option<bool>,
+    ) -> Option<u32> {
         let material = self.db.material(name).ok().flatten();
-        let texture: TextureData = match material.as_ref() {
-            Some(mat) => {
-                let path = mat.texture_path("$basetexture")?;
-                let image = self.db.texture(&path).ok().flatten()?;
-                let rgba8 = match image.mips.first()?.data {
-                    asset_vtf::MipData::Rgba8(ref bytes) => bytes.clone(),
-                    asset_vtf::MipData::Rgba32F(ref values) => values
-                        .iter()
-                        .map(|&v| {
-                            let c = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
-                            (c * 255.0).round() as u8
-                        })
-                        .collect(),
-                };
-                let mip = image.mips.first()?;
-                TextureData {
-                    name: path.clone(),
-                    width: mip.width,
-                    height: mip.height,
-                    rgba8,
-                }
-            }
-            None => {
-                // Bare texture material name (no VMT): try <name>.vtf through
-                // texture_data on the material name is not possible; skip.
-                return None;
-            }
-        };
-        let sheet = material
+        let mut frame_rects: Vec<[f32; 4]> = Vec::new();
+        let mut frame_dims: Option<(u32, u32)> = None;
+        let atlas = spr_path.and_then(|path| {
+            let bytes = self.db.read(path).ok()?;
+            let sheet = engine_assets::parse_spr(&bytes)?;
+            frame_dims = Some((sheet.width, sheet.height));
+            sheet.to_atlas_texture(path)
+        });
+        let base_path = material
             .as_ref()
-            .and_then(|mat| mat.texture_path("$basetexture"))
-            .and_then(|path| self.db.read(&path).ok())
+            .and_then(|mat| mat.texture_path("$basetexture"));
+        let vtf_sheet = base_path
+            .as_deref()
+            .and_then(|path| self.db.read(path).ok())
             .and_then(|bytes| Sheet::from_vtf_bytes(&bytes))
             .map(Arc::new);
+        let texture: TextureData = if let Some((texture, rects)) = atlas {
+            frame_rects = rects;
+            texture
+        } else {
+            match material.as_ref() {
+                Some(_) => {
+                    let path = base_path.clone()?;
+                    let image = self.db.texture(&path).ok().flatten()?;
+                    // Multi-frame VTFs animate through an atlas unless the
+                    // VTF carries an explicit sheet resource (the particle
+                    // system samples that sheet on the original texture).
+                    let animated = if vtf_sheet.is_none() {
+                        self.db
+                            .texture_all_frames(&path)
+                            .ok()
+                            .flatten()
+                            .and_then(|frames| engine_assets::animated_sprite_atlas(&path, &frames))
+                    } else {
+                        None
+                    };
+                    if let Some((texture, rects)) = animated {
+                        frame_rects = rects;
+                        frame_dims = Some((image.width, image.height));
+                        texture
+                    } else {
+                        engine_assets::texture_data_from_vtf(&path, &image)
+                    }
+                }
+                None => {
+                    // Bare texture material name (no VMT): skip.
+                    return None;
+                }
+            }
+        };
+        let sheet = if let Some(sheet) = vtf_sheet {
+            Some(sheet)
+        } else if frame_rects.len() > 1 && spr_path.is_none() {
+            // Synthesize a sprite sheet over the atlas frames so particle
+            // sprite-card systems animate VTF-frame materials too.
+            let frames = frame_rects
+                .iter()
+                .map(|r| engine_particles::SheetFrame {
+                    coords: [[r[2], r[3], r[2] + r[0], r[3] + r[1]]; 4],
+                    duration: 1.0,
+                })
+                .collect();
+            Some(Arc::new(Sheet {
+                sequences: vec![Some(engine_particles::SheetSequence {
+                    clamp: false,
+                    duration: frame_rects.len() as f32,
+                    frames,
+                })],
+            }))
+        } else {
+            None
+        };
         let params = sprite_params_from_vmt(material.as_ref(), additive_override);
-        let dims = (texture.width, texture.height);
+        let dims = frame_dims.unwrap_or((texture.width, texture.height));
         let id = self.set.insert(name, texture, params);
         if id as usize >= self.sheets.len() {
             self.sheets.push(sheet);
+            self.frames.push(frame_rects);
             self.dims.push(dims);
         }
         Some(id)
@@ -704,7 +783,7 @@ fn sprite_params_from_vmt(
         params.nofog = vmt_bool(mat, "$nofog", false);
         params.alpha_test = params.add_self || params.add_base_texture2 > 0.0;
     } else {
-        params.blend_frames = false;
+        params.blend_frames = vmt_bool(mat, "$blendframes", false);
         params.additive = vmt_bool(mat, "$additive", false);
         params.nofog = vmt_bool(mat, "$nofog", false);
         params.alpha_test = mat.is_alpha_tested();
@@ -997,10 +1076,15 @@ struct SpriteEntity {
     render_mode: i32,
     half_extent: f32,
     visible: bool,
+    /// Per-frame UV transforms `[scale_u, scale_v, bias_u, bias_v]` for
+    /// `.spr` atlas animation (empty/single = static frame).
+    frame_rects: Vec<[f32; 4]>,
+    framerate: f32,
+    start_frame: i32,
 }
 
 impl SpriteEntity {
-    fn collect_draws(&self, camera_eye: Vec3, out: &mut Vec<SpriteCardInstance>) {
+    fn collect_draws(&self, sim_time: f32, camera_eye: Vec3, out: &mut Vec<SpriteCardInstance>) {
         if !self.visible || self.render_mode == 10 || self.alpha <= 0.0 || self.material == u32::MAX
         {
             return;
@@ -1020,6 +1104,21 @@ impl SpriteEntity {
         if scale <= 0.0 || size <= 0.0 || alpha <= 0.001 {
             return;
         }
+        let mut uv = SpriteCardInstance::full_uv();
+        let mut blend0 = 0.0f32;
+        if self.frame_rects.len() > 1 && self.framerate.is_finite() && self.framerate > 0.0 {
+            let count = self.frame_rects.len();
+            let t = sim_time.max(0.0) * self.framerate + self.start_frame as f32;
+            let base = t.floor();
+            let frac = t - base;
+            let current = (base as i64).rem_euclid(count as i64) as usize;
+            let next = (current + 1) % count;
+            uv[0] = self.frame_rects[current];
+            uv[1] = self.frame_rects[next];
+            blend0 = frac;
+        } else if let Some(rect) = self.frame_rects.first() {
+            uv[0] = *rect;
+        }
         out.push(SpriteCardInstance {
             material: self.material,
             pos: self.origin.to_array(),
@@ -1027,8 +1126,8 @@ impl SpriteEntity {
             rotation: 0.0,
             color: self.color,
             alpha: alpha.clamp(0.0, 1.0),
-            uv: SpriteCardInstance::full_uv(),
-            blend0: 0.0,
+            uv,
+            blend0,
             blend1: 0.0,
             orientation_type: 0,
         });
@@ -1202,33 +1301,70 @@ mod tests {
             render_mode,
             half_extent: 50.0,
             visible: true,
+            frame_rects: Vec::new(),
+            framerate: 10.0,
+            start_frame: 0,
         };
         // WorldGlow (9): distance alpha only, scale unchanged.
         let world_glow = make(9);
         let mut draws = Vec::new();
-        world_glow.collect_draws(Vec3::new(2400.0, 0.0, 0.0), &mut draws);
+        world_glow.collect_draws(0.0, Vec3::new(2400.0, 0.0, 0.0), &mut draws);
         assert_eq!(draws.len(), 1);
         assert!((draws[0].alpha - 0.25).abs() < 1e-4);
         assert!((draws[0].size - 50.0).abs() < 1e-4);
         // Glow (3): distance alpha and scale grows with distance.
         let glow = make(3);
         draws.clear();
-        glow.collect_draws(Vec3::new(2400.0, 0.0, 0.0), &mut draws);
+        glow.collect_draws(0.0, Vec3::new(2400.0, 0.0, 0.0), &mut draws);
         assert_eq!(draws.len(), 1);
         assert!((draws[0].alpha - 0.25).abs() < 1e-4);
         assert!((draws[0].size - 50.0 * 12.0).abs() < 1e-2);
         // Normal sprite ignores distance, hidden stays hidden.
         let normal = make(0);
         draws.clear();
-        normal.collect_draws(Vec3::new(5000.0, 0.0, 0.0), &mut draws);
+        normal.collect_draws(0.0, Vec3::new(5000.0, 0.0, 0.0), &mut draws);
         assert_eq!(draws.len(), 1);
         assert!((draws[0].alpha - 1.0).abs() < 1e-6);
         assert!((draws[0].size - 50.0).abs() < 1e-6);
         let mut hidden = make(0);
         hidden.visible = false;
         draws.clear();
-        hidden.collect_draws(Vec3::ZERO, &mut draws);
+        hidden.collect_draws(0.0, Vec3::ZERO, &mut draws);
         assert!(draws.is_empty());
+    }
+
+    #[test]
+    fn sprite_sheet_frames_advance_and_wrap_with_framerate() {
+        let entity = SpriteEntity {
+            material: 0,
+            origin: Vec3::ZERO,
+            color: [1.0, 1.0, 1.0],
+            alpha: 1.0,
+            scale: 1.0,
+            render_mode: 0,
+            half_extent: 32.0,
+            visible: true,
+            frame_rects: vec![
+                [0.5, 1.0, 0.0, 0.0],
+                [0.5, 1.0, 0.5, 0.0],
+                [0.5, 1.0, 0.0, 0.0],
+            ],
+            framerate: 10.0,
+            start_frame: 0,
+        };
+        let mut draws = Vec::new();
+        entity.collect_draws(0.0, Vec3::ZERO, &mut draws);
+        assert_eq!(draws[0].uv[0], [0.5, 1.0, 0.0, 0.0]);
+        assert_eq!(draws[0].uv[1], [0.5, 1.0, 0.5, 0.0]);
+        assert!(draws[0].blend0.abs() < 1e-6);
+        draws.clear();
+        entity.collect_draws(0.15, Vec3::ZERO, &mut draws);
+        assert_eq!(draws[0].uv[0], [0.5, 1.0, 0.5, 0.0]);
+        assert_eq!(draws[0].uv[1], [0.5, 1.0, 0.0, 0.0]);
+        assert!((draws[0].blend0 - 0.5).abs() < 1e-4);
+        draws.clear();
+        entity.collect_draws(0.25, Vec3::ZERO, &mut draws);
+        assert_eq!(draws[0].uv[0], [0.5, 1.0, 0.0, 0.0], "wraps to frame 0");
     }
 
     #[test]
