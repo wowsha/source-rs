@@ -3199,6 +3199,10 @@ struct LoadedMap {
     /// M8 P38 chunk culling descriptors (parallel to `scene.chunks`);
     /// `None` when `--no-cull` was requested.
     cull: Option<SceneCull>,
+    /// Breakable brush-model ownership per scene chunk (parallel to
+    /// `scene.chunks`): `Some(model "*N")` chunks are hidden when that
+    /// breakable brush breaks.
+    chunk_owners: Vec<Option<u32>>,
     /// Gameplay entity/AI runtime (absent with `--no-entities` or on init error).
     gameplay: Option<gameplay::Gameplay>,
     /// Map vehicle runtime (`prop_vehicle_jeep` / `prop_vehicle_airboat`).
@@ -3281,17 +3285,29 @@ fn load_map_with_entities(
         );
     }
     let start = Instant::now();
-    let (mut scene, stats, mut cull) = if enable_cull {
-        let (scene, stats, cull) =
-            engine_world::build_scene_with_culling_excluding(&bytes, &dynamic_brush_models)
-                .with_context(|| format!("failed to build geometry from {}", path.display()))?;
-        (scene, stats, Some(cull))
+    let (mut scene, stats, mut cull, mut chunk_owners) = if enable_cull {
+        let (scene, stats, cull, owners) =
+            engine_world::build_scene_with_culling_excluding_with_breakable_chunks(
+                &bytes,
+                &dynamic_brush_models,
+            )
+            .with_context(|| format!("failed to build geometry from {}", path.display()))?;
+        (scene, stats, Some(cull), owners)
     } else {
-        let (scene, stats) =
-            engine_world::build_scene_with_stats_excluding(&bytes, &dynamic_brush_models)
-                .with_context(|| format!("failed to build geometry from {}", path.display()))?;
-        (scene, stats, None)
+        let (scene, stats, owners) =
+            engine_world::build_scene_with_stats_excluding_with_breakable_chunks(
+                &bytes,
+                &dynamic_brush_models,
+            )
+            .with_context(|| format!("failed to build geometry from {}", path.display()))?;
+        (scene, stats, None, owners)
     };
+    let breakable_chunks = chunk_owners.iter().filter(|owner| owner.is_some()).count();
+    if breakable_chunks > 0 {
+        eprintln!(
+            "[gameplay] breakable brush visuals: {breakable_chunks} scene chunk(s) tagged for runtime hiding"
+        );
+    }
     let elapsed = start.elapsed();
 
     // Open the content database once: it serves prop model bytes below
@@ -3386,6 +3402,15 @@ fn load_map_with_entities(
         &mut detail_report,
         no_textures,
     );
+    // Static props / detail / decal chunks are appended after the world
+    // scene build; pad the breakable owner table with `None` so it stays
+    // parallel to the final `scene.chunks` (those appended chunks are never
+    // breakable brush chunks).
+    if chunk_owners.len() < scene.chunks.len() {
+        chunk_owners.resize(scene.chunks.len(), None);
+    } else {
+        chunk_owners.truncate(scene.chunks.len());
+    }
     eprintln!("{}", detail_report.log_line(detail_start.elapsed()));
 
     // Build the spatial grids once, now that terrain, prop hulls and
@@ -3542,6 +3567,7 @@ fn load_map_with_entities(
         chunk_rules,
         fx,
         cull,
+        chunk_owners,
         gameplay,
         vehicles,
     })
@@ -3653,6 +3679,40 @@ fn scene_with_exposure(scene: &RenderScene, exposure: Option<f32>) -> RenderScen
         scene.tonemap = Some(tonemap);
     }
     scene
+}
+
+/// Mask out static scene chunks owned by broken breakable brush models
+/// (`Some(model)` entries in `owners`, parallel to `scene.chunks`). Combined
+/// with the existing PVS/frustum/distance mask: when no culling mask was
+/// produced (e.g. `--no-cull`) a full-visible mask is materialised so only the
+/// broken brush chunks are hidden. Returns true when at least one chunk was
+/// hidden, telling callers to pass the mask to the renderer.
+fn apply_breakable_chunk_hiding(
+    owners: &[Option<u32>],
+    hidden_models: Option<&HashSet<u32>>,
+    chunk_count: usize,
+    mask: &mut Vec<bool>,
+) -> bool {
+    let Some(hidden) = hidden_models.filter(|set| !set.is_empty()) else {
+        return false;
+    };
+    if owners.len() != chunk_count {
+        return false;
+    }
+    if mask.len() != chunk_count {
+        mask.clear();
+        mask.resize(chunk_count, true);
+    }
+    let mut any_hidden = false;
+    for (index, owner) in owners.iter().enumerate() {
+        if let Some(model) = owner
+            && hidden.contains(model)
+        {
+            mask[index] = false;
+            any_hidden = true;
+        }
+    }
+    any_hidden
 }
 
 fn compute_visible_mask(
@@ -3799,7 +3859,17 @@ fn run_screenshot(
         &mut visible_mask,
         &mut cull_stats,
     );
-    let visible = cull_enabled.then_some(visible_mask.as_slice());
+    let hidden_brush_chunks = apply_breakable_chunk_hiding(
+        &loaded.chunk_owners,
+        loaded
+            .gameplay
+            .as_ref()
+            .and_then(|gameplay| gameplay.broken_brush_models()),
+        loaded.scene.chunks.len(),
+        &mut visible_mask,
+    );
+    let visible_enabled = cull_enabled || hidden_brush_chunks;
+    let visible = visible_enabled.then_some(visible_mask.as_slice());
     if let Some(gameplay) = loaded.gameplay.as_mut() {
         let mut vehicle_instances = Vec::new();
         loaded.vehicles.append_instances(&mut vehicle_instances);
@@ -3848,7 +3918,7 @@ fn run_screenshot(
     let frame_stats = renderer.frame_stats();
     eprintln!(
         "{}",
-        frame_stats_line(cull_enabled.then_some(&cull_stats), frame_stats)
+        frame_stats_line(visible_enabled.then_some(&cull_stats), frame_stats)
     );
     let ppm = ppm_bytes(&rgba, args.width, args.height)
         .map_err(|e| anyhow::anyhow!("screenshot encode failed: {e}"))?;
@@ -3915,7 +3985,16 @@ fn run_benchmark(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyho
     } else {
         None
     };
-    let visible = cull_enabled.then_some(visible_mask.as_slice());
+    let hidden_brush_chunks = apply_breakable_chunk_hiding(
+        &loaded.chunk_owners,
+        loaded
+            .gameplay
+            .as_ref()
+            .and_then(|gameplay| gameplay.broken_brush_models()),
+        loaded.scene.chunks.len(),
+        &mut visible_mask,
+    );
+    let visible = (cull_enabled || hidden_brush_chunks).then_some(visible_mask.as_slice());
 
     // One untimed warm-up frame builds the scene cache (textures/pages +
     // per-chunk GPU buffers) so steady-state fps excludes load uploads.
@@ -3956,7 +4035,10 @@ fn run_benchmark(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyho
     };
     eprintln!(
         "{}",
-        frame_stats_line(cull_enabled.then_some(&cull_stats), bench.frame_stats)
+        frame_stats_line(
+            (cull_enabled || hidden_brush_chunks).then_some(&cull_stats),
+            bench.frame_stats
+        )
     );
     if let Some(per_frame_ms) = cull_time {
         eprintln!(
@@ -4088,6 +4170,9 @@ struct App {
     scene_epoch: u64,
     /// M8 P38 chunk culling metadata + per-frame visibility mask.
     cull: Option<SceneCull>,
+    /// Breakable brush-model ownership per scene chunk (parallel to
+    /// `scene.chunks`), used to mask destroyed breakable brush visuals.
+    chunk_owners: Vec<Option<u32>>,
     /// Sparse LOD/fade distance rules applied to the per-frame mask.
     chunk_rules: Vec<prop_detail::ChunkDistanceRule>,
     visible_mask: Vec<bool>,
@@ -4591,6 +4676,7 @@ impl App {
         self.collision = loaded.collision;
         self.fx = loaded.fx;
         self.cull = loaded.cull;
+        self.chunk_owners = loaded.chunk_owners;
         self.chunk_rules = loaded.chunk_rules;
         self.visible_mask.clear();
         self.last_cull = CullFrameStats::default();
@@ -4666,6 +4752,7 @@ impl App {
                     self.collision = loaded.collision;
                     self.fx = loaded.fx;
                     self.cull = loaded.cull;
+                    self.chunk_owners = loaded.chunk_owners;
                     self.chunk_rules = loaded.chunk_rules;
                     self.visible_mask.clear();
                     self.last_cull = CullFrameStats::default();
@@ -5452,6 +5539,14 @@ impl ApplicationHandler for App {
                     &mut self.visible_mask,
                     &mut cull_stats,
                 );
+                let hidden_brush_chunks = apply_breakable_chunk_hiding(
+                    &self.chunk_owners,
+                    self.gameplay
+                        .as_ref()
+                        .and_then(|gameplay| gameplay.broken_brush_models()),
+                    self.scene.chunks.len(),
+                    &mut self.visible_mask,
+                );
                 self.last_cull = cull_stats;
 
                 let mut ui_draw = self
@@ -5475,7 +5570,8 @@ impl ApplicationHandler for App {
                     .map(|gameplay| gameplay.dynamic_frame_with_interact());
                 let empty_models = engine_render::DynamicModelFrame::default();
                 let models_ref = model_frame.as_ref().unwrap_or(&empty_models);
-                let visible = cull_enabled.then_some(self.visible_mask.as_slice());
+                let visible =
+                    (cull_enabled || hidden_brush_chunks).then_some(self.visible_mask.as_slice());
                 let scene = &self.scene;
                 let viewmodel = &self.viewmodel;
                 let Some(renderer) = &mut self.renderer else {
@@ -5784,6 +5880,7 @@ fn run_windowed(
         redraw_pending: false,
         scene_epoch: 1,
         cull: loaded.cull,
+        chunk_owners: loaded.chunk_owners,
         chunk_rules: loaded.chunk_rules,
         visible_mask: Vec::new(),
         last_cull: CullFrameStats::default(),

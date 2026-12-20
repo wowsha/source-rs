@@ -264,15 +264,20 @@ impl Station {
     }
 }
 
-/// A brush `func_breakable` (or `func_breakable_surf`) volume. The baked
-/// static brush geometry/collision is not removed when broken; the entity is
-/// removed from the target list and its `OnBreak` outputs fire (documented
-/// limitation).
+/// A brush `func_breakable` (or `func_breakable_surf`) volume. When broken,
+/// the entity leaves the target list, `OnBreak` outputs fire, the owning BSP
+/// brush model `*N` is recorded for runtime collision disabling
+/// ([`InteractWorld::broken_brush_models`]) and the app masks its dedicated
+/// static scene chunks out of the render frame.
 #[derive(Debug, Clone)]
 pub struct BreakableBrush {
     pub entity: EntityId,
     pub classname: String,
     pub targetname: String,
+    /// Owning BSP brush model index parsed from entity `model "*N"`
+    /// (`None` for synthetic entities without a valid `*N` model key).
+    /// Runtime collision disabling and visual chunk hiding key off this.
+    pub model_index: Option<u32>,
     pub center: Vec3,
     pub half_extents: Vec3,
     pub rotation: Mat3,
@@ -431,6 +436,14 @@ pub struct InteractWorld {
     pub remains: Vec<BrokenRemain>,
     pub events: Vec<InteractEvent>,
     pub bounds: HashMap<String, (Vec3, Vec3)>,
+    /// Brush model indices (`model "*N"`) of broken breakable brushes; the
+    /// app reads this set to hide their static scene chunks and sync
+    /// collision/physics removal. Members are added exactly once on break
+    /// and persist for the life of the map.
+    broken_brush_models: HashSet<u32>,
+    /// Newly broken brush model indices not yet consumed by the app/gameplay
+    /// collision sync (deterministic break order).
+    pending_brush_breaks: Vec<u32>,
     /// When true, the built-in simple prop integrator is skipped because an
     /// external rigid-body physics world drives `props` (the app syncs
     /// transforms/velocities each tick through `engine-physics`). All other
@@ -715,6 +728,7 @@ impl InteractWorld {
             entity: entity.id,
             classname: entity.classname.clone(),
             targetname: entity.targetname.clone(),
+            model_index: brush_model_index(entity),
             center: obb.center,
             half_extents: obb.half_extents,
             rotation: obb.rotation,
@@ -735,6 +749,29 @@ impl InteractWorld {
     /// Drain queued events.
     pub fn drain_events(&mut self) -> Vec<InteractEvent> {
         std::mem::take(&mut self.events)
+    }
+
+    /// Brush model indices (`model "*N"`) with at least one broken breakable
+    /// brush entity. Stable membership set; added once when the brush breaks
+    /// and kept for the rest of the map so visual hiding/disabled collision
+    /// persist across steps.
+    pub fn broken_brush_models(&self) -> &HashSet<u32> {
+        &self.broken_brush_models
+    }
+
+    /// Sorted list of broken breakable brush model indices (deterministic
+    /// for logs/tests/debug dumps).
+    pub fn broken_brush_model_indices(&self) -> Vec<u32> {
+        let mut models: Vec<u32> = self.broken_brush_models.iter().copied().collect();
+        models.sort_unstable();
+        models
+    }
+
+    /// Drain newly broken brush model indices in break order for runtime
+    /// collision/physics removal. The persistent
+    /// [`Self::broken_brush_models`] set is unaffected.
+    pub fn take_pending_brush_breaks(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.pending_brush_breaks)
     }
 
     /// Snapshot counts for logs/dumps.
@@ -1650,10 +1687,17 @@ impl InteractWorld {
         }
     }
 
-    fn spawn_wood_brush_debris(&mut self, center: Vec3, seed: u32) {
+    /// Spawn break debris for a destroyed breakable brush. Uses shipped gib
+    /// models when the material has a mapped chunk pool (wood/metal) and
+    /// falls back to placeholder cube debris (tinted by material) otherwise.
+    fn spawn_brush_debris(&mut self, center: Vec3, seed: u32, material: u8) {
+        let models = brush_debris_models(material);
+        if models.is_empty() {
+            self.spawn_debris(center, material, seed);
+            return;
+        }
         for i in 0..4usize {
-            let Some(model) = WOOD_GIB_MODELS.get((seed as usize + i) % WOOD_GIB_MODELS.len())
-            else {
+            let Some(model) = models.get((seed as usize + i) % models.len()) else {
                 continue;
             };
             let angle = (seed as f32 * 1.3 + i as f32 * 0.9).sin();
@@ -1673,7 +1717,7 @@ impl InteractWorld {
                 half_extents: Vec3::new(5.0, 2.5, 1.5),
                 life: max_life,
                 max_life,
-                material: 1,
+                material,
                 model: Some((*model).to_string()),
                 local_center: Vec3::ZERO,
             });
@@ -1735,7 +1779,17 @@ impl InteractWorld {
 
     fn damage_brush(&mut self, index: usize, event: &DamageEvent) -> DamageResult {
         let damage = event.damage.max(0.0);
-        let (before, after, entity, classname, targetname, center, material, now_broken) = {
+        let (
+            before,
+            after,
+            entity,
+            classname,
+            targetname,
+            center,
+            material,
+            model_index,
+            now_broken,
+        ) = {
             let Some(brush) = self.breakables.get_mut(index) else {
                 return DamageResult::default();
             };
@@ -1757,6 +1811,7 @@ impl InteractWorld {
                 brush.targetname.clone(),
                 brush.center,
                 brush.material,
+                brush.model_index,
                 now_broken,
             )
         };
@@ -1769,11 +1824,15 @@ impl InteractWorld {
         });
         if now_broken {
             self.brushes_broken += 1;
-            // Wooden breakable brushes (plank barricades) shatter into real
-            // shipped wood gib models rather than vanishing without a trace.
-            if material == 1 {
-                self.spawn_wood_brush_debris(center, entity.0);
+            if let Some(model_index) = model_index
+                && self.broken_brush_models.insert(model_index)
+            {
+                self.pending_brush_breaks.push(model_index);
             }
+            // Shatter into material-appropriate debris: real shipped wood
+            // gibs for wooden planks/barricades, shipped metal chunks where
+            // available, generic placeholder chunks otherwise.
+            self.spawn_brush_debris(center, entity.0, material);
             self.events.push(InteractEvent::BreakableBroken {
                 entity,
                 classname,
@@ -1897,7 +1956,7 @@ impl InteractWorld {
         }
         for (index, brush) in self.breakables.iter().enumerate() {
             lines.push(format!(
-                "[gameplay] breakable#{} {}[{}] at ({:.1},{:.1},{:.1}) hp={:.1}/{:.1} material={} broken={} (brush visual is baked static; logical break only)",
+                "[gameplay] breakable#{} {}[{}] at ({:.1},{:.1},{:.1}) hp={:.1}/{:.1} material={} model={} broken={}",
                 index,
                 if brush.targetname.is_empty() {
                     brush.classname.as_str()
@@ -1911,6 +1970,10 @@ impl InteractWorld {
                 brush.health,
                 brush.max_health,
                 brush.material,
+                brush
+                    .model_index
+                    .map(|m| format!("*{m}"))
+                    .unwrap_or_else(|| "-".to_string()),
                 brush.broken,
             ));
         }
@@ -1941,6 +2004,17 @@ fn lookup_bounds(
         return None;
     }
     Some((mins.min(maxs), mins.max(maxs)))
+}
+
+/// Parse a brush entity's `model "*N"` key into the BSP model index.
+fn brush_model_index(entity: &Entity) -> Option<u32> {
+    let raw = entity
+        .model
+        .as_deref()
+        .or_else(|| entity.key_str("model"))?;
+    let digits = raw.trim().strip_prefix('*')?.trim();
+    let index = digits.parse::<u32>().ok()?;
+    (index > 0).then_some(index)
 }
 
 fn normalized_model(entity: &Entity) -> Option<String> {
@@ -2070,6 +2144,34 @@ fn ray_obb(
 fn distance_sq_point_aabb(point: Vec3, mins: Vec3, maxs: Vec3) -> f32 {
     let clamped = point.clamp(mins, maxs);
     (point - clamped).length_squared()
+}
+
+/// Shipped metal chunk `.mdl` paths for destroyed metal breakable brushes.
+pub const BRUSH_METAL_DEBRIS_MODELS: &[&str] = &[
+    "models/props_debris/metal_panelchunk01a.mdl",
+    "models/props_debris/metal_panelchunk01b.mdl",
+    "models/props_debris/metal_panelchunk01d.mdl",
+    "models/props_debris/metal_panelchunk01e.mdl",
+];
+
+/// Shipped concrete chunk `.mdl` paths for destroyed concrete breakable
+/// brushes (`func_breakable` material `4`).
+pub const BRUSH_CONCRETE_DEBRIS_MODELS: &[&str] = &[
+    "models/props_debris/concrete_chunk01a.mdl",
+    "models/props_debris/concrete_chunk02a.mdl",
+];
+
+/// Shipped debris models for a destroyed breakable brush of `material`
+/// (`1` = wood, `2` = metal, `4` = concrete; glass/flesh/other materials
+/// return empty so callers use the placeholder debris cube). Kept public so
+/// preload lists and spawn logic share one mapping.
+pub fn brush_debris_models(material: u8) -> &'static [&'static str] {
+    match material {
+        1 => WOOD_GIB_MODELS,
+        2 => BRUSH_METAL_DEBRIS_MODELS,
+        4 => BRUSH_CONCRETE_DEBRIS_MODELS,
+        _ => &[],
+    }
 }
 
 /// Unique sorted `.mdl` paths (plus [`DEBRIS_MODEL`]) needed to render and
@@ -2279,10 +2381,9 @@ pub fn required_models(entities: &EntitySystem) -> Vec<String> {
             && let Some(kind) = PickupKind::from_classname(class)
         {
             set.insert(kind.model().to_string());
-        } else if (class == "func_breakable" || class == "func_breakable_surf")
-            && entity.key_i64("material").unwrap_or(0) as u8 == 1
-        {
-            for path in WOOD_GIB_MODELS {
+        } else if class == "func_breakable" || class == "func_breakable_surf" {
+            let material = entity.key_i64("material").unwrap_or(0) as u8;
+            for path in brush_debris_models(material) {
                 set.insert((*path).to_string());
             }
         }

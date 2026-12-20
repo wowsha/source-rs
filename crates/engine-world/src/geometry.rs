@@ -356,6 +356,20 @@ pub struct WorldStats {
     pub sky_chunks: usize,
 }
 
+/// Per-chunk breakable brush-model ownership table parallel to
+/// `RenderScene::chunks`: `Some(model)` means the chunk contains only faces
+/// of that breakable brush model (`func_breakable`/`func_breakable_surf`,
+/// `model "*N"`), `None` means normal world/non-breakable geometry.
+pub type BreakableChunkOwners = Vec<Option<u32>>;
+
+type BuildSceneResult = (
+    RenderScene,
+    WorldStats,
+    Option<SceneCull>,
+    BreakableChunkOwners,
+);
+type FaceJob = (usize, Option<Mat4>, bool, bool, Option<usize>);
+
 /// Deterministic flat colour for a material name, each channel in
 /// `0.2..=0.9`. FNV-1a over the name bytes, then the same SplitMix-style
 /// finalizer M1 used per texinfo — no RNG, stable across runs and
@@ -483,6 +497,10 @@ struct ChunkKey {
     surface: ChunkSurface,
     has_blend: bool,
     cell: Option<[i32; 3]>,
+    /// `Some(model)` only in breakable-chunk builds: isolates all faces of a
+    /// `func_breakable`/`func_breakable_surf` brush model so the runtime can
+    /// hide that model's chunks when it breaks. Always `None` otherwise.
+    breakable_model: Option<usize>,
 }
 
 /// World builder spatial cell edge for culling chunks (Hammer units,
@@ -674,6 +692,9 @@ pub(crate) struct BrushPlacement {
     /// `func_water_analog`: every face of this model is water
     /// regardless of material/flags (M7, module docs).
     pub(crate) is_water: bool,
+    /// `func_breakable`/`func_breakable_surf`: faces can be emitted into
+    /// dedicated per-model chunks so the runtime can hide them when broken.
+    pub(crate) is_breakable: bool,
 }
 
 /// Parse a brush-model reference `"*<n>"`. Anything else (studio
@@ -786,6 +807,7 @@ pub(crate) fn brush_placements(
             model_index,
             transform: entity_transform(origin, angles),
             is_water: classname == "func_water_analog",
+            is_breakable: matches!(classname.as_str(), "func_breakable" | "func_breakable_surf"),
         });
         placed.insert(model_index);
     }
@@ -2222,8 +2244,30 @@ pub fn build_scene_with_stats_and_style_intensities_excluding(
     style_intensities: &lightmap::StyleIntensities,
     skip_models: &HashSet<usize>,
 ) -> Result<(RenderScene, WorldStats), WorldError> {
-    let (scene, stats, _) = build_scene_impl(data, style_intensities, false, skip_models)?;
+    let (scene, stats, _, _) =
+        build_scene_impl(data, style_intensities, false, skip_models, false)?;
     Ok((scene, stats))
+}
+
+/// [`build_scene_with_stats_excluding`] that additionally isolates every
+/// `func_breakable`/`func_breakable_surf` brush model's faces into chunks
+/// keyed by that model index, and returns a chunk-owner table parallel to
+/// `scene.chunks` (`Some(model_index)` for chunks exclusively owned by a
+/// breakable brush model, `None` for world/non-breakable geometry). The
+/// runtime can mask out those chunks when the brush breaks without
+/// rebuilding GPU scene buffers; all other chunk grouping is unchanged.
+pub fn build_scene_with_stats_excluding_with_breakable_chunks(
+    data: &[u8],
+    skip_models: &HashSet<usize>,
+) -> Result<(RenderScene, WorldStats, BreakableChunkOwners), WorldError> {
+    let (scene, stats, _, owners) = build_scene_impl(
+        data,
+        &lightmap::default_style_intensities(),
+        false,
+        skip_models,
+        true,
+    )?;
+    Ok((scene, stats, owners))
 }
 
 /// Culling-enabled variant of [`build_scene_with_stats`] (M8 P38).
@@ -2247,11 +2291,12 @@ pub fn build_scene_with_culling_excluding(
     data: &[u8],
     skip_models: &HashSet<usize>,
 ) -> Result<(RenderScene, WorldStats, SceneCull), WorldError> {
-    let (scene, stats, cull) = build_scene_impl(
+    let (scene, stats, cull, _) = build_scene_impl(
         data,
         &lightmap::default_style_intensities(),
         true,
         skip_models,
+        false,
     )?;
     Ok((
         scene,
@@ -2260,12 +2305,35 @@ pub fn build_scene_with_culling_excluding(
     ))
 }
 
+/// [`build_scene_with_culling_excluding`] that also isolates breakable
+/// brush-model faces into per-model chunks and returns the chunk-owner
+/// table described on [`build_scene_with_stats_excluding_with_breakable_chunks`].
+pub fn build_scene_with_culling_excluding_with_breakable_chunks(
+    data: &[u8],
+    skip_models: &HashSet<usize>,
+) -> Result<(RenderScene, WorldStats, SceneCull, BreakableChunkOwners), WorldError> {
+    let (scene, stats, cull, owners) = build_scene_impl(
+        data,
+        &lightmap::default_style_intensities(),
+        true,
+        skip_models,
+        true,
+    )?;
+    Ok((
+        scene,
+        stats,
+        cull.expect("build_scene_impl(true) returns culling"),
+        owners,
+    ))
+}
+
 fn build_scene_impl(
     data: &[u8],
     style_intensities: &lightmap::StyleIntensities,
     split_for_culling: bool,
     skip_models: &HashSet<usize>,
-) -> Result<(RenderScene, WorldStats, Option<SceneCull>), WorldError> {
+    split_breakable_chunks: bool,
+) -> Result<BuildSceneResult, WorldError> {
     let bsp = BspFile::parse(data)?;
     let vertices = bsp.vertices()?;
     let edges = bsp.edges()?;
@@ -2370,10 +2438,9 @@ fn build_scene_impl(
     let (placements, skipped) = brush_placements(&entities, models, faces, skip_models);
     stats.brush_skipped = skipped;
     // (face index, spawn transform, is-brush-model face,
-    // is-func_water_analog face)
-    let mut jobs: Vec<(usize, Option<Mat4>, bool, bool)> =
-        Vec::with_capacity(num_faces + placements.len() * 4);
-    jobs.extend((first_face..face_end).map(|i| (i, None, false, false)));
+    // is-func_water_analog face, breakable brush-model owner)
+    let mut jobs: Vec<FaceJob> = Vec::with_capacity(num_faces + placements.len() * 4);
+    jobs.extend((first_face..face_end).map(|i| (i, None, false, false, None)));
     // Face -> spawn transform for overlay clipping (brush-model
     // faces are model-local; overlay planes are world-space).
     let mut face_transforms: std::collections::HashMap<usize, Mat4> =
@@ -2390,13 +2457,23 @@ fn build_scene_impl(
             continue;
         };
         stats.brush_models += 1;
-        jobs.extend((first..end).map(|i| (i, Some(placement.transform), true, placement.is_water)));
+        let breakable_owner =
+            (split_breakable_chunks && placement.is_breakable).then_some(placement.model_index);
+        jobs.extend((first..end).map(|i| {
+            (
+                i,
+                Some(placement.transform),
+                true,
+                placement.is_water,
+                breakable_owner,
+            )
+        }));
         for i in first..end {
             face_transforms.insert(i, placement.transform);
         }
     }
 
-    for &(face_index, transform, is_brush, is_water_brush) in &jobs {
+    for &(face_index, transform, is_brush, is_water_brush, breakable_model) in &jobs {
         let face = &faces[face_index];
         stats.faces += 1;
         if is_brush {
@@ -2595,6 +2672,7 @@ fn build_scene_impl(
             surface: surface.into(),
             has_blend,
             cell,
+            breakable_model,
         };
         let side_chunks = if is_sky_face {
             &mut sky_chunks
@@ -2769,18 +2847,31 @@ fn build_scene_impl(
         sprite_chunks = emit_detail_sprites(&ctx, &detail_props, &material, &mut stats)?;
     }
 
-    // Pair every chunk with its culling metadata (when requested) before
-    // the final sort, so the parallel `SceneCull::chunks` vector stays
-    // aligned with `RenderScene::chunks`.
-    let mut entries: Vec<(MeshChunk, Option<ChunkCull>)> = Vec::new();
+    // Pair every chunk with its culling metadata (when requested) and
+    // breakable-brush owner before the final sort, so the parallel
+    // `SceneCull::chunks` / owner vectors stay aligned with
+    // `RenderScene::chunks`.
+    let mut entries: Vec<(MeshChunk, Option<ChunkCull>, Option<u32>)> = Vec::new();
     if split_for_culling {
         for (key, chunk) in chunks {
             let meta = chunk_meta.remove(&key).unwrap_or_default();
             let meta = meta.build(&chunk.positions);
-            entries.push((chunk, Some(meta)));
+            let owner = if split_breakable_chunks {
+                key.breakable_model.and_then(|m| u32::try_from(m).ok())
+            } else {
+                None
+            };
+            entries.push((chunk, Some(meta), owner));
         }
     } else {
-        entries.extend(chunks.into_values().map(|chunk| (chunk, None)));
+        for (key, chunk) in chunks {
+            let owner = if split_breakable_chunks {
+                key.breakable_model.and_then(|m| u32::try_from(m).ok())
+            } else {
+                None
+            };
+            entries.push((chunk, None, owner));
+        }
     }
     for chunk in &sprite_chunks {
         debug_assert_eq!(chunk.uv.len(), chunk.positions.len());
@@ -2810,7 +2901,7 @@ fn build_scene_impl(
             }
             meta
         });
-        entries.push((chunk, meta));
+        entries.push((chunk, meta, None));
     }
     // Overlays (lump 45): translucent chunks after all faces, in
     // lump order. A malformed lump length is a typed Bsp error like
@@ -2829,14 +2920,14 @@ fn build_scene_impl(
     for chunk in overlay_chunks {
         let meta = split_for_culling
             .then(|| ChunkCull::from_positions(&chunk.positions).always_visible_pvs());
-        entries.push((chunk, meta));
+        entries.push((chunk, meta, None));
     }
     // Re-establish the documented (material, page) chunk order with
     // the sprite/overlay chunks included. Tie-breaks keep it
     // deterministic: opaque before water, opaque before
     // translucent (stable sort alone would also preserve the
     // insertion order above).
-    entries.sort_by(|(a, _), (b, _)| {
+    entries.sort_by(|(a, _, _), (b, _, _)| {
         a.material
             .cmp(&b.material)
             .then_with(|| a.lightmap_page.cmp(&b.lightmap_page))
@@ -2845,12 +2936,15 @@ fn build_scene_impl(
     });
     let mut chunk_vec: Vec<MeshChunk> = Vec::with_capacity(entries.len());
     let mut cull_chunks: Vec<ChunkCull> = Vec::with_capacity(entries.len());
-    for (chunk, meta) in entries {
+    let mut chunk_owners: Vec<Option<u32>> = Vec::with_capacity(entries.len());
+    for (chunk, meta, owner) in entries {
         chunk_vec.push(chunk);
+        chunk_owners.push(owner);
         if let Some(meta) = meta {
             cull_chunks.push(meta);
         }
     }
+    debug_assert_eq!(chunk_owners.len(), chunk_vec.len());
     stats.materials = chunk_vec
         .iter()
         .filter_map(|c| c.material.as_deref())
@@ -2902,7 +2996,7 @@ fn build_scene_impl(
         tonemap: env_tonemap(&entities),
         ..Default::default()
     };
-    Ok((scene, stats, cull))
+    Ok((scene, stats, cull, chunk_owners))
 }
 
 /// Build local-space render meshes for one brush model (`model "*N"`).
@@ -3915,6 +4009,86 @@ mod tests {
             assert!(pos.iter().all(|c| c.is_finite()), "finite {pos:?}");
         }
         assert_eq!(chunk.uv.len(), chunk.positions.len());
+    }
+
+    #[test]
+    fn tagged_build_isolates_breakable_brush_chunks_and_keeps_other_brush_chunks() {
+        let (vertices, edges, _) = quad_parts();
+        // Four quads sharing one material: model 0 (world), *1 func_door
+        // (non-breakable), *2 func_breakable, *3 func_breakable_surf.
+        let mut surfedges = Vec::new();
+        let mut face_records = Vec::new();
+        for i in 0..4usize {
+            surfedges.extend_from_slice(&[1, -2, 3, -4]);
+            face_records.push(face_record((i * 4) as i32, 4, 0));
+        }
+        let entities = entities_bytes(
+            "{\n\"classname\" \"worldspawn\"\n}\n\
+             {\n\"classname\" \"func_door\"\n\"model\" \"*1\"\n}\n\
+             {\n\"classname\" \"func_breakable\"\n\"model\" \"*2\"\n}\n\
+             {\n\"classname\" \"func_breakable_surf\"\n\"model\" \"*3\"\n}\n",
+        );
+        let models = &[(0, 1), (1, 1), (2, 1), (3, 1)];
+        let bytes = make_bsp_lit(
+            &vertices,
+            &edges,
+            &surfedges,
+            &face_records,
+            models,
+            &[texinfo_record(
+                [0.25, 0.0, 0.0, 0.0],
+                [0.0, 0.25, 0.0, 0.0],
+                0,
+                0,
+            )],
+            &[texdata_record(0, 64, 128)],
+            &["DEV/DEFAULT"],
+            &[(asset_bsp::LUMP_ENTITIES, entities)],
+        );
+
+        // Legacy build keeps the historical single merged chunk + total
+        // triangle count; non-breakable brushes are untouched by the split.
+        let (legacy, legacy_stats) = build_scene_with_stats(&bytes).expect("legacy scene");
+        assert_eq!(legacy_stats.triangles, 8);
+        assert_eq!(legacy.chunks.len(), 1);
+        assert_eq!(legacy.chunks[0].positions.len(), 16);
+
+        let (scene, stats, owners) =
+            build_scene_with_stats_excluding_with_breakable_chunks(&bytes, &HashSet::new())
+                .expect("tagged scene");
+        assert_eq!(stats.triangles, legacy_stats.triangles);
+        assert_eq!(owners.len(), scene.chunks.len());
+        assert_eq!(scene.chunks.len(), 3, "world+door, *2 and *3 split apart");
+        // World + func_door share an untagged chunk (4 + 4 vertices), while
+        // each breakable model owns a dedicated single-quad chunk.
+        let mut untagged_vertices = 0usize;
+        let mut owner_models = Vec::new();
+        for (chunk, owner) in scene.chunks.iter().zip(owners.iter()) {
+            assert_eq!(chunk.uv.len(), chunk.positions.len());
+            match owner {
+                None => untagged_vertices += chunk.positions.len(),
+                Some(model) => {
+                    owner_models.push(*model);
+                    assert_eq!(chunk.positions.len(), 4);
+                    assert_eq!(chunk.indices.len(), 6);
+                }
+            }
+        }
+        assert_eq!(untagged_vertices, 8, "world + func_door stay together");
+        owner_models.sort_unstable();
+        assert_eq!(owner_models, vec![2, 3]);
+        assert!(stats.brush_models == legacy_stats.brush_models);
+        assert!(stats.brush_triangles == legacy_stats.brush_triangles);
+
+        // Culling build keeps owner/cull metadata parallel to the chunks.
+        let (scene, stats, cull, owners) =
+            build_scene_with_culling_excluding_with_breakable_chunks(&bytes, &HashSet::new())
+                .expect("tagged culling scene");
+        assert_eq!(stats.triangles, legacy_stats.triangles);
+        assert_eq!(scene.chunks.len(), 3);
+        assert_eq!(owners.len(), scene.chunks.len());
+        assert_eq!(cull.chunks.len(), scene.chunks.len());
+        assert_eq!(owners.iter().filter(|owner| owner.is_some()).count(), 2);
     }
 
     // ---------- lightmaps (M3 synthetic) ----------

@@ -599,6 +599,10 @@ impl App {
                 &self.collision,
                 &mut targets,
             );
+            // A weapon hit this tick may have destroyed a breakable brush:
+            // disable its collision immediately so the next movement query is
+            // already passable.
+            gameplay.sync_breakable_brush_collision(&self.collision);
         } else {
             self.combat
                 .update_world(dt, camera.eye, camera.forward, &self.collision);
@@ -886,7 +890,7 @@ mod tests {
     use super::*;
     use crate::{LoadConfig, ui_host};
     use engine_combat::{AmmoType, CombatState, DamageType, WeaponCatalog, WeaponId};
-    use engine_core::collision::Hull;
+    use engine_core::collision::{CollisionQuery, Hull};
     use engine_entities::EntityState;
     use std::collections::HashSet;
     use std::path::Path;
@@ -1394,6 +1398,7 @@ mod tests {
             redraw_pending: false,
             scene_epoch: 1,
             cull: loaded.cull,
+            chunk_owners: loaded.chunk_owners,
             chunk_rules: Vec::new(),
             visible_mask: Vec::new(),
             last_cull: engine_world::CullFrameStats::default(),
@@ -1722,5 +1727,417 @@ mod tests {
                 .any(|i| { frame.models[i.model as usize].key == shell_key }),
             "persistent broken crate shell is rendered after break"
         );
+    }
+
+    #[test]
+    fn breakable_chunk_hiding_masks_only_broken_models_and_materialises_mask() {
+        let owners = vec![None, Some(2), Some(3), None];
+        let mut hidden = HashSet::new();
+        let mut existing_mask = vec![true, true, true, true];
+        assert!(!crate::apply_breakable_chunk_hiding(
+            &owners,
+            Some(&hidden),
+            4,
+            &mut existing_mask
+        ));
+        assert_eq!(existing_mask, vec![true, true, true, true]);
+        hidden.insert(2);
+        assert!(crate::apply_breakable_chunk_hiding(
+            &owners,
+            Some(&hidden),
+            4,
+            &mut existing_mask
+        ));
+        assert_eq!(existing_mask, vec![true, false, true, true]);
+        // No existing mask (no-cull path): materialise all-visible except the
+        // broken model's chunks and report that a mask must be passed.
+        let mut fresh_mask = Vec::new();
+        assert!(crate::apply_breakable_chunk_hiding(
+            &owners,
+            Some(&hidden),
+            4,
+            &mut fresh_mask
+        ));
+        assert_eq!(fresh_mask, vec![true, false, true, true]);
+        // Mismatched/absent ownership never hides anything.
+        let mut untouched = Vec::new();
+        assert!(!crate::apply_breakable_chunk_hiding(
+            &[],
+            Some(&hidden),
+            4,
+            &mut untouched
+        ));
+        assert!(untouched.is_empty());
+    }
+
+    #[test]
+    fn hl2_breakable_brush_breaks_collision_visuals_physics_and_outputs() {
+        if load_map_bytes("d1_trainstation_01").is_none() {
+            eprintln!("HL2_DIR unset: skipping breakable brush probe");
+            return;
+        }
+        let Some(root) = std::env::var_os("HL2_DIR").map(std::path::PathBuf::from) else {
+            return;
+        };
+        if let Some(db) = open_db() {
+            for material in [1u8, 2, 4] {
+                for path in engine_interact::brush_debris_models(material) {
+                    let data = db
+                        .read(path)
+                        .unwrap_or_else(|e| panic!("missing shipped brush debris {path}: {e}"));
+                    assert!(!data.is_empty(), "empty shipped brush debris asset {path}");
+                }
+            }
+        }
+        let mut app = make_test_app("d1_trainstation_01", Some(root.as_path()));
+        assert!(
+            app.cull.is_some(),
+            "tagged scene built with culling metadata"
+        );
+        assert_eq!(app.chunk_owners.len(), app.scene.chunks.len());
+        assert!(
+            app.chunk_owners.iter().any(|owner| owner.is_some()),
+            "shipped map has tagged breakable brush chunks"
+        );
+
+        // Find a breakable brush with a solid non-world brush model and a
+        // tagged scene chunk, plus a point solidly inside that brush model.
+        let chosen = {
+            let world = app
+                .gameplay
+                .as_ref()
+                .expect("gameplay")
+                .interact()
+                .expect("interact")
+                .world();
+            let mut found = None;
+            'search: for (index, brush) in world.breakables.iter().enumerate() {
+                let Some(model) = brush.model_index else {
+                    continue;
+                };
+                if !app.chunk_owners.contains(&Some(model)) {
+                    continue;
+                }
+                let (mins, maxs) = brush.world_aabb();
+                for ix in 0..=8u8 {
+                    for iy in 0..=8u8 {
+                        for iz in 0..=8u8 {
+                            let p = Vec3::new(
+                                mins.x + (maxs.x - mins.x) * f32::from(ix) / 8.0,
+                                mins.y + (maxs.y - mins.y) * f32::from(iy) / 8.0,
+                                mins.z + (maxs.z - mins.z) * f32::from(iz) / 8.0,
+                            );
+                            let hits = app.collision.debug_hits(Hull::POINT, p, p);
+                            if !hits.is_empty()
+                                && hits.iter().all(|hit| {
+                                    hit.model_index == model
+                                        && hit.source
+                                            == engine_world::collision::CollisionSource::Brush
+                                })
+                            {
+                                found = Some((
+                                    index,
+                                    model,
+                                    p,
+                                    brush.entity,
+                                    brush.material,
+                                    brush.classname.clone(),
+                                ));
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+            found
+        };
+        let Some((brush_index, model, point, entity, _material, _classname)) = chosen else {
+            panic!(
+                "no breakable brush in d1_trainstation_01 has both tagged visual chunks and isolated solid collision"
+            );
+        };
+        let owner_chunks: Vec<usize> = app
+            .chunk_owners
+            .iter()
+            .enumerate()
+            .filter_map(|(index, owner)| (*owner == Some(model)).then_some(index))
+            .collect();
+        assert!(
+            !owner_chunks.is_empty(),
+            "breakable brush *{model} must own visual chunks"
+        );
+
+        // Pre-break: the collision point is solid/blocked.
+        let pre_hits = app.collision.debug_hits(Hull::POINT, point, point);
+        assert!(
+            pre_hits.iter().any(|hit| hit.model_index == model),
+            "pre-break point must be inside breakable brush *{model}: {pre_hits:?}"
+        );
+        let pre_trace = app.collision.sweep(Hull::POINT, point, point);
+        assert!(pre_trace.startsolid, "pre-break brush blocks collision");
+        let physics_brushes_before = app
+            .gameplay
+            .as_ref()
+            .expect("gameplay")
+            .physics()
+            .expect("physics runtime")
+            .static_report()
+            .brushes;
+        assert!(physics_brushes_before > 0);
+        let instances_before = {
+            let frame = app
+                .gameplay
+                .as_mut()
+                .expect("gameplay")
+                .dynamic_frame_with_interact();
+            frame.instances.len()
+        };
+
+        // Break the brush through the interact damage path.
+        let event = DamageEvent {
+            target: engine_interact::interact_target_id(
+                engine_interact::TargetCategory::BreakableBrush,
+                brush_index,
+            ),
+            attacker_weapon: WeaponId::Crowbar,
+            damage_type: DamageType::Club,
+            damage: 1000.0,
+            position: point,
+            direction: Vec3::X,
+            normal: Vec3::NEG_X,
+            distance: 1.0,
+            secondary: false,
+            explosive: false,
+        };
+        let result = app
+            .gameplay
+            .as_mut()
+            .expect("gameplay")
+            .interact_mut()
+            .expect("interact")
+            .world_mut()
+            .apply_target_damage(&event);
+        assert!(result.killed, "breakable brush *{model} breaks");
+        let far = player_view_at(Vec3::new(100000.0, 100000.0, 100000.0));
+        app.gameplay
+            .as_mut()
+            .expect("gameplay")
+            .step(1.0 / 60.0, far, &app.collision);
+
+        // Collision: disabled model skipped by direct queries and by Rapier.
+        assert!(app.collision.is_brush_model_disabled(model));
+        let post_hits = app.collision.debug_hits(Hull::POINT, point, point);
+        assert!(
+            post_hits.iter().all(|hit| hit.model_index != model),
+            "disabled brush *{model} must not appear in collision hits: {post_hits:?}"
+        );
+        let post_trace = app.collision.sweep(Hull::POINT, point, point);
+        assert!(
+            !post_trace.startsolid,
+            "post-break point must be passable: {post_trace:?}"
+        );
+        let physics_brushes_after = app
+            .gameplay
+            .as_ref()
+            .expect("gameplay")
+            .physics()
+            .expect("physics runtime")
+            .static_report()
+            .brushes;
+        assert!(
+            physics_brushes_after < physics_brushes_before,
+            "Rapier static brush colliders for *{model} must be removed ({physics_brushes_before} -> {physics_brushes_after})"
+        );
+
+        // Visual: tagged chunks hidden via both no-cull mask materialisation
+        // and combined with the real PVS/frustum mask; other chunks stay.
+        let hidden_models = app
+            .gameplay
+            .as_ref()
+            .expect("gameplay")
+            .broken_brush_models();
+        assert!(
+            hidden_models.is_some_and(|models| models.contains(&model)),
+            "InteractWorld records broken brush model *{model}"
+        );
+        let mut fresh_mask = Vec::new();
+        let hidden = crate::apply_breakable_chunk_hiding(
+            &app.chunk_owners,
+            hidden_models,
+            app.scene.chunks.len(),
+            &mut fresh_mask,
+        );
+        assert!(hidden, "broken brush chunks must be hidden");
+        assert_eq!(fresh_mask.len(), app.scene.chunks.len());
+        for index in &owner_chunks {
+            assert!(
+                !fresh_mask[*index],
+                "broken brush chunk {index} must be hidden"
+            );
+        }
+        assert!(
+            fresh_mask.iter().any(|visible| *visible),
+            "non-broken scene chunks remain visible"
+        );
+        let camera = engine_core::scene::Camera {
+            eye: point,
+            forward: Vec3::X,
+            up: Vec3::Z,
+            fov_y_deg: 90.0,
+            aspect: 16.0 / 9.0,
+            znear: 0.5,
+            zfar: 20000.0,
+        };
+        let mut cull_mask = Vec::new();
+        let mut cull_stats = engine_world::CullFrameStats::default();
+        let cull_enabled = crate::compute_visible_mask(
+            app.cull.as_ref(),
+            &app.chunk_rules,
+            app.scene.chunks.len(),
+            &camera,
+            &mut cull_mask,
+            &mut cull_stats,
+        );
+        assert!(cull_enabled, "tagged scene culling enabled");
+        assert_eq!(cull_mask.len(), app.scene.chunks.len());
+        let hidden = crate::apply_breakable_chunk_hiding(
+            &app.chunk_owners,
+            hidden_models,
+            app.scene.chunks.len(),
+            &mut cull_mask,
+        );
+        assert!(hidden);
+        for index in &owner_chunks {
+            assert!(
+                !cull_mask[*index],
+                "broken brush chunk {index} must be hidden in culled mask"
+            );
+        }
+
+        // Break debris renders through the dynamic frame.
+        let debris_count = app
+            .gameplay
+            .as_ref()
+            .expect("gameplay")
+            .interact()
+            .expect("interact")
+            .world()
+            .debris
+            .len();
+        assert!(debris_count > 0, "breakable brush spawns break debris");
+        let instances_after = {
+            let frame = app
+                .gameplay
+                .as_mut()
+                .expect("gameplay")
+                .dynamic_frame_with_interact();
+            frame.instances.len()
+        };
+        assert!(
+            instances_after >= instances_before + debris_count,
+            "dynamic frame renders break debris ({instances_before} -> {instances_after}, debris {debris_count})"
+        );
+
+        // OnBreak output fired exactly once and the pending collision queue
+        // drained; stepping again keeps broken state/collision/visibility.
+        let onbreak_count = |app: &crate::App| {
+            app.gameplay
+                .as_ref()
+                .expect("gameplay")
+                .event_log()
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event,
+                        crate::gameplay::GameplayEvent::EntityOutput {
+                            caller,
+                            output,
+                            ..
+                        } if *caller == entity && output == "OnBreak"
+                    )
+                })
+                .count()
+        };
+        assert_eq!(onbreak_count(&app), 1, "OnBreak fires once");
+        assert!(
+            app.gameplay
+                .as_mut()
+                .expect("gameplay")
+                .interact_mut()
+                .expect("interact")
+                .world_mut()
+                .take_pending_brush_breaks()
+                .is_empty(),
+            "collision sync consumed the pending break"
+        );
+        assert!(
+            app.gameplay
+                .as_ref()
+                .expect("gameplay")
+                .dump_entities()
+                .contains("broken=true")
+        );
+        for _ in 0..10 {
+            let far = player_view_at(Vec3::new(100000.0, 100000.0, 100000.0));
+            app.gameplay
+                .as_mut()
+                .expect("gameplay")
+                .step(1.0 / 120.0, far, &app.collision);
+        }
+        assert!(app.collision.is_brush_model_disabled(model));
+        assert!(
+            app.collision
+                .debug_hits(Hull::POINT, point, point)
+                .iter()
+                .all(|hit| hit.model_index != model)
+        );
+        assert!(!app.collision.sweep(Hull::POINT, point, point).startsolid);
+        let still_hidden = {
+            let world = app
+                .gameplay
+                .as_ref()
+                .expect("gameplay")
+                .interact()
+                .expect("interact")
+                .world();
+            world.broken_brush_models().contains(&model)
+        };
+        assert!(still_hidden, "broken brush state persists after stepping");
+        let mut persisted_mask = Vec::new();
+        assert!(crate::apply_breakable_chunk_hiding(
+            &app.chunk_owners,
+            app.gameplay
+                .as_ref()
+                .expect("gameplay")
+                .broken_brush_models(),
+            app.scene.chunks.len(),
+            &mut persisted_mask
+        ));
+        for index in &owner_chunks {
+            assert!(!persisted_mask[*index]);
+        }
+        assert_eq!(onbreak_count(&app), 1, "no duplicate OnBreak outputs");
+        let again = app
+            .gameplay
+            .as_mut()
+            .expect("gameplay")
+            .interact_mut()
+            .expect("interact")
+            .world_mut()
+            .apply_target_damage(&event);
+        assert_eq!(again.damage_dealt, 0.0);
+        assert!(!again.killed);
+        assert!(
+            app.gameplay
+                .as_mut()
+                .expect("gameplay")
+                .interact_mut()
+                .expect("interact")
+                .world_mut()
+                .take_pending_brush_breaks()
+                .is_empty(),
+            "re-damaging a broken brush does not re-queue collision sync"
+        );
+        assert_eq!(onbreak_count(&app), 1);
     }
 }

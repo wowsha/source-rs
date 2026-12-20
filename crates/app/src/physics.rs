@@ -235,6 +235,14 @@ impl PhysicsRuntime {
         self.static_report
     }
 
+    /// Remove static Rapier colliders belonging to a disabled brush model
+    /// (`model "*N"`) after the brush is destroyed at runtime.
+    pub fn remove_static_brush_model(&mut self, model_index: u32) -> usize {
+        let removed = self.world.remove_static_brush_model(model_index);
+        self.static_report.brushes = self.static_report.brushes.saturating_sub(removed);
+        removed
+    }
+
     #[allow(dead_code)]
     pub fn prop_body(&self, index: usize) -> Option<BodyHandle> {
         self.prop_bodies.get(index).copied().flatten()

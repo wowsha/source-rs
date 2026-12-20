@@ -1036,6 +1036,37 @@ impl Gameplay {
         self.interact.as_mut()
     }
 
+    /// Brush model indices (`model "*N"`) with at least one broken breakable
+    /// brush, used by the renderer paths to hide their static scene chunks.
+    pub fn broken_brush_models(&self) -> Option<&HashSet<u32>> {
+        self.interact
+            .as_ref()
+            .map(|runtime| runtime.world().broken_brush_models())
+    }
+
+    /// Apply pending broken-brush collision removals to the shared
+    /// [`CollisionWorld`] (all Rust queries skip disabled models immediately)
+    /// and to the Rapier static colliders in the physics runtime. Idempotent:
+    /// each break is synced once via the InteractWorld pending queue.
+    pub fn sync_breakable_brush_collision(&mut self, collision: &CollisionWorld) {
+        let pending = self
+            .interact
+            .as_mut()
+            .map(|runtime| runtime.world_mut().take_pending_brush_breaks())
+            .unwrap_or_default();
+        for model_index in pending {
+            let disabled = collision.disable_brush_model(model_index);
+            let rapier_removed = self
+                .physics
+                .as_mut()
+                .map(|physics| physics.remove_static_brush_model(model_index))
+                .unwrap_or(0);
+            eprintln!(
+                "[gameplay] breakable brush model *{model_index}: collision disabled={disabled} (rapier static colliders removed={rapier_removed})"
+            );
+        }
+    }
+
     /// Append externally owned dynamic models (e.g. vehicle models) to the
     /// shared palette and return the index of the first added model.
     pub fn add_dynamic_models(&mut self, models: Vec<DynamicModel>) -> u32 {
@@ -1379,6 +1410,9 @@ impl Gameplay {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
+        // Apply collision removal for any brush broken since the last step
+        // before movement/physics/collision queries run this tick.
+        self.sync_breakable_brush_collision(collision);
         // Player pushing through a hinged prop (the turnstile) applies an
         // angular impulse before movers integrate this step.
         self.apply_turnstile_forces(&player, dt);
@@ -1470,6 +1504,7 @@ impl Gameplay {
         self.pump_events(collision);
         self.pump_interact_events(player);
         self.pump_events(collision);
+        self.sync_breakable_brush_collision(collision);
     }
 
     /// Step the full rigid-body physics world, sync props/NPC proxies, and
@@ -1528,6 +1563,7 @@ impl Gameplay {
         self.combat_health = vitals.health;
         self.combat_armor = vitals.armor;
         self.pump_interact_events(player);
+        self.sync_breakable_brush_collision(collision);
         // Deliver outputs queued by breakable/interact events on the same tick
         // (e.g. func_breakable OnBreak -> window bars SetBodyGroup).
         self.pump_events(collision);

@@ -25,11 +25,11 @@ pub use pickups::{
     StationKind, ammo_crate_profile, apply_pickup, weapon_ammo,
 };
 pub use world::{
-    BROKEN_DEBRIS_LIFETIME, BreakableInfo, BrokenRemain, DEBRIS_MODEL, Debris, EXPLOSIVE_DAMAGE,
-    EXPLOSIVE_RADIUS, GRAVITY, InteractEvent, InteractSummary, InteractWorld, PICKUP_INFLATE,
-    PICKUP_REJECT_COOLDOWN, PROP_GROUND_FRICTION, PROP_MAX_SPEED, PROP_RESTITUTION,
-    PROP_SLEEP_ANGVEL, PROP_SLEEP_SPEED, PROP_SLEEP_TIME, PhysicsProp, Pickup, PlayerContact,
-    STATION_USE_RANGE, Station, TARGET_TAG, TargetCategory, Vitals, broken_debris_models,
-    damaged_stage_model, decode_interact_target, heuristic_prop_bounds, interact_target_id,
-    required_models,
+    BROKEN_DEBRIS_LIFETIME, BRUSH_CONCRETE_DEBRIS_MODELS, BRUSH_METAL_DEBRIS_MODELS, BreakableInfo,
+    BrokenRemain, DEBRIS_MODEL, Debris, EXPLOSIVE_DAMAGE, EXPLOSIVE_RADIUS, GRAVITY, InteractEvent,
+    InteractSummary, InteractWorld, PICKUP_INFLATE, PICKUP_REJECT_COOLDOWN, PROP_GROUND_FRICTION,
+    PROP_MAX_SPEED, PROP_RESTITUTION, PROP_SLEEP_ANGVEL, PROP_SLEEP_SPEED, PROP_SLEEP_TIME,
+    PhysicsProp, Pickup, PlayerContact, STATION_USE_RANGE, Station, TARGET_TAG, TargetCategory,
+    Vitals, broken_debris_models, brush_debris_models, damaged_stage_model, decode_interact_target,
+    heuristic_prop_bounds, interact_target_id, required_models,
 };

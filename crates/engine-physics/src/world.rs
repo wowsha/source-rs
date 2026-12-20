@@ -401,6 +401,10 @@ pub struct PhysicsWorld {
     solver_iterations: usize,
     /// Flag stored in `BodyState::dynamic` etc. derived on demand.
     body_user_data: HashMap<BodyHandle, u64>,
+    /// Static collider handles created from each BSP brush model
+    /// (`PhysicsBrushExport::model_index`) so runtime-disabled brush models
+    /// (destroyed breakable brushes) can be removed without rebuilding.
+    static_brush_colliders: HashMap<u32, Vec<ColliderHandle>>,
 }
 
 // Alias so the public struct name `PhysicsWorld` does not clash with the
@@ -443,6 +447,7 @@ impl PhysicsWorld {
             steps: 0,
             solver_iterations: 8,
             body_user_data: HashMap::new(),
+            static_brush_colliders: HashMap::new(),
         }
     }
 
@@ -532,28 +537,33 @@ impl PhysicsWorld {
                 continue;
             }
             let points = convex_vertices_from_planes(&brush.planes);
-            let added = if points.len() >= 4 {
+            let convex = if points.len() >= 4 {
                 let pts: Vec<_> = points.iter().map(|p| vec_to(*p)).collect();
-                if let Some(builder) = ColliderBuilder::convex_hull(&pts) {
-                    self.inner
-                        .colliders
-                        .insert(builder.friction(0.8).restitution(0.05).build());
-                    true
-                } else {
-                    false
-                }
+                ColliderBuilder::convex_hull(&pts)
+                    .map(|builder| builder.friction(0.8).restitution(0.05).build())
             } else {
-                false
+                None
             };
-            if added {
-                report.brushes += 1;
-            } else {
-                let center = (brush.mins + brush.maxs) * 0.5;
-                let half = ((brush.maxs - brush.mins) * 0.5).max(Vec3::splat(0.5));
-                self.add_static_box(center, half, Quat::IDENTITY, 0.8, 0.05);
+            let (handle, fallback) = match convex {
+                Some(collider) => (self.inner.colliders.insert(collider), false),
+                None => {
+                    let center = (brush.mins + brush.maxs) * 0.5;
+                    let half = ((brush.maxs - brush.mins) * 0.5).max(Vec3::splat(0.5));
+                    let builder = ColliderBuilder::cuboid(half.x, half.y, half.z)
+                        .position(Pose::from_parts(vec_to(center), Rotation::IDENTITY))
+                        .friction(0.8)
+                        .restitution(0.05);
+                    (self.inner.colliders.insert(builder.build()), true)
+                }
+            };
+            self.static_brush_colliders
+                .entry(brush.model_index)
+                .or_default()
+                .push(handle);
+            if fallback {
                 report.brush_fallbacks += 1;
-                report.brushes += 1;
             }
+            report.brushes += 1;
         }
         // Terrain + prop triangles as one welded trimesh.
         if !export.triangles.is_empty() {
@@ -595,6 +605,24 @@ impl PhysicsWorld {
             }
         }
         report
+    }
+
+    /// Remove every static Rapier collider created from BSP brush model
+    /// `model_index` (e.g. a destroyed `func_breakable`/`func_breakable_surf`
+    /// entity model `*N`). Returns the number of colliders removed (`0` when
+    /// the model has none / was already removed). Dynamic bodies stay alive;
+    /// subsequent steps no longer collide with the removed brush geometry.
+    pub fn remove_static_brush_model(&mut self, model_index: u32) -> usize {
+        let Some(handles) = self.static_brush_colliders.remove(&model_index) else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        for handle in handles {
+            if self.inner.remove_collider(handle).is_some() {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     // -----------------------------------------------------------------
