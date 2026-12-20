@@ -162,6 +162,7 @@ struct SoundEntity {
     play_everywhere: bool,
     not_looped: bool,
     starts_active: bool,
+    volume: f32,
     pitch: Option<f32>,
 }
 
@@ -552,10 +553,19 @@ impl AudioSystem {
                         .key_f32("radius")
                         .filter(|v| v.is_finite() && *v > 0.0)
                         .unwrap_or(1250.0);
+                    // SDK ambient_generic spawnflags: 1 = play everywhere,
+                    // 16 = start silent, 32 = not looping. Looping sounds
+                    // auto-start unless start-silent; non-looping sounds wait
+                    // for a PlaySound input.
                     let flags = entity.spawn_flags;
                     let play_everywhere = flags & 1 != 0;
-                    let start_silent = flags & 2 != 0;
-                    let not_looped = flags & 16 != 0;
+                    let start_silent = flags & 16 != 0;
+                    let not_looped = flags & 32 != 0;
+                    let volume = entity
+                        .key_f32("health")
+                        .filter(|v| v.is_finite())
+                        .map(|h| (h / 10.0).clamp(0.0, 1.0))
+                        .unwrap_or(1.0);
                     let pitch = entity
                         .key_f32("pitch")
                         .filter(|v| v.is_finite() && *v > 0.0)
@@ -570,7 +580,7 @@ impl AudioSystem {
                     } else {
                         target_key.clone()
                     };
-                    let starts_active = !start_silent;
+                    let starts_active = !start_silent && !not_looped;
                     self.sound_entities.insert(
                         key.clone(),
                         SoundEntity {
@@ -585,6 +595,7 @@ impl AudioSystem {
                             play_everywhere,
                             not_looped,
                             starts_active,
+                            volume,
                             pitch,
                         },
                     );
@@ -626,6 +637,7 @@ impl AudioSystem {
                             play_everywhere: false,
                             not_looped: true,
                             starts_active: false,
+                            volume: 1.0,
                             pitch: None,
                         },
                     );
@@ -980,6 +992,7 @@ impl AudioSystem {
                 let mut event = SoundEvent::new(entity.message.clone())
                     .at_opt(position)
                     .looping(looping)
+                    .volume(entity.volume * ambient_volume_scale(&entity.message))
                     .reason("world.ambient");
                 if entity.radius > 0.0 {
                     event = event.max_distance(entity.radius);
@@ -1631,7 +1644,8 @@ fn npc_class_from_label(label: &str) -> Option<NpcClass> {
         "combine" => Some(NpcClass::Combine),
         "headcrab" => Some(NpcClass::Headcrab),
         "antlion" => Some(NpcClass::Antlion),
-        other => NpcClass::from_classname(&format!("npc_{other}")),
+        other => NpcClass::from_classname(other)
+            .or_else(|| NpcClass::from_classname(&format!("npc_{other}"))),
     }
 }
 
@@ -1682,6 +1696,21 @@ fn npc_alert_sound(class: NpcClass) -> &'static str {
         NpcClass::Vortigaunt => "NPC_Vortigaunt.Alert",
         NpcClass::Manhack => "NPC_Manhack.Charge",
         NpcClass::Rollermine => "NPC_RollerMine.Hurt",
+    }
+}
+
+/// Per-wave loudness correction for ambient beams (helicopter/chopper rotor
+/// flyovers are authored very loud as 2D everywhere loops).
+fn ambient_volume_scale(name: &str) -> f32 {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("chopper")
+        || lower.contains("helicopter")
+        || lower.contains("rotor")
+        || lower.contains("heli")
+    {
+        0.35
+    } else {
+        1.0
     }
 }
 
@@ -2248,6 +2277,21 @@ mod tests {
             !audio.soundscape_entities.is_empty(),
             "map env_soundscape entities registered"
         );
+        // d1_canals_01 `chopper_overhead` is a non-looping Play Everywhere
+        // ambient (spawnflags 33) that must not loop forever at map start.
+        if let Some(chopper) = audio
+            .sound_entities
+            .values()
+            .find(|e| e.name == "chopper_overhead")
+        {
+            assert!(chopper.play_everywhere);
+            assert!(chopper.not_looped, "spawnflags 32 = Is NOT Looped");
+            assert!(
+                !chopper.starts_active,
+                "non-looping ambient_generic waits for PlaySound"
+            );
+            assert!((ambient_volume_scale(&chopper.message) - 0.35).abs() < 1e-6);
+        }
 
         // Triggering an ambient_generic via entity I/O (PlaySound) schedules
         // its real message wave.

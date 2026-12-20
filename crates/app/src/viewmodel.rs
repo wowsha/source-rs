@@ -64,6 +64,7 @@ use engine_render::skinned::{
     SkinnedDraw, SkinnedFrame, SkinnedMaterial, SkinnedMeshData, SkinnedModelData, SkinnedPass,
     SkinnedVertex, viewmodel_clip_from_model, viewmodel_model_matrix,
 };
+use glam::{Mat4, Vec3};
 
 /// Viewmodel vertical FOV (Source `viewmodel_fov 54`).
 pub const VIEWMODEL_FOV_DEG: f32 = 54.0;
@@ -298,6 +299,155 @@ struct ActiveViewmodel {
     one_shot: Option<OneShot>,
 }
 
+/// Player motion sampled by the host each frame to drive viewmodel sway,
+/// weapon bob, velocity inertia and landing dip.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ViewmodelMotionInput {
+    /// Player velocity along the horizontal view forward (units/sec).
+    pub velocity_forward: f32,
+    /// Player velocity along the camera right vector (units/sec).
+    pub velocity_right: f32,
+    /// Vertical player velocity (units/sec, positive up).
+    pub vertical_velocity: f32,
+    pub on_ground: bool,
+    /// Mouse look delta this frame in degrees (Source convention: positive
+    /// yaw turns left, positive pitch looks down).
+    pub look_delta_yaw_deg: f32,
+    pub look_delta_pitch_deg: f32,
+}
+
+/// Spring-damped procedural viewmodel pose (camera-local Source model space:
+/// +X forward, +Y left, +Z up).
+#[derive(Debug, Clone, Copy, Default)]
+struct ViewmodelMotionState {
+    sway_yaw: f32,
+    sway_yaw_vel: f32,
+    sway_pitch: f32,
+    sway_pitch_vel: f32,
+    vel_forward: f32,
+    vel_right: f32,
+    bob_phase: f32,
+    bob_amount: f32,
+    dip: f32,
+    dip_vel: f32,
+    was_on_ground: bool,
+    last_air_z: f32,
+    started: bool,
+}
+
+fn spring_to(
+    value: &mut f32,
+    velocity: &mut f32,
+    target: f32,
+    stiffness: f32,
+    damping: f32,
+    dt: f32,
+) {
+    let accel = (target - *value) * stiffness - *velocity * damping;
+    *velocity += accel * dt;
+    *value += *velocity * dt;
+}
+
+impl ViewmodelMotionState {
+    fn step(&mut self, dt: f32, input: &ViewmodelMotionInput) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let dt = dt.min(0.1);
+        let turn_yaw = input.look_delta_yaw_deg / dt;
+        let turn_pitch = input.look_delta_pitch_deg / dt;
+        // Counter-rotate against the look turn rate while it is happening;
+        // the spring settles the weapon back to rest when the mouse stops.
+        let target_yaw = (-turn_yaw * 0.012).clamp(-8.0, 8.0);
+        let target_pitch = (-turn_pitch * 0.012).clamp(-8.0, 8.0);
+        for _ in 0..2 {
+            let h = dt * 0.5;
+            spring_to(
+                &mut self.sway_yaw,
+                &mut self.sway_yaw_vel,
+                target_yaw,
+                140.0,
+                16.0,
+                h,
+            );
+            spring_to(
+                &mut self.sway_pitch,
+                &mut self.sway_pitch_vel,
+                target_pitch,
+                140.0,
+                16.0,
+                h,
+            );
+            spring_to(&mut self.dip, &mut self.dip_vel, 0.0, 120.0, 14.0, h);
+        }
+        self.sway_yaw = self.sway_yaw.clamp(-12.0, 12.0);
+        self.sway_pitch = self.sway_pitch.clamp(-12.0, 12.0);
+        self.dip = self.dip.clamp(-2.5, 1.2);
+
+        let k = 1.0 - (-12.0 * dt).exp();
+        let vf = if input.velocity_forward.is_finite() {
+            input.velocity_forward
+        } else {
+            0.0
+        };
+        let vr = if input.velocity_right.is_finite() {
+            input.velocity_right
+        } else {
+            0.0
+        };
+        self.vel_forward += (vf - self.vel_forward) * k;
+        self.vel_right += (vr - self.vel_right) * k;
+
+        let speed = (vf * vf + vr * vr).sqrt();
+        let target_amount = if input.on_ground && speed > 1.0 {
+            (speed / 320.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.bob_amount += (target_amount - self.bob_amount) * (1.0 - (-9.0 * dt).exp());
+        if input.on_ground && speed > 1.0 {
+            self.bob_phase = (self.bob_phase + speed * dt * 0.032) % std::f32::consts::TAU;
+        } else if self.bob_amount < 0.005 {
+            self.bob_amount = 0.0;
+        }
+
+        if !input.on_ground {
+            self.last_air_z = input.vertical_velocity;
+        } else if self.started && !self.was_on_ground {
+            if self.last_air_z < -40.0 {
+                let fall = self.last_air_z.abs().clamp(0.0, 900.0);
+                self.dip_vel -= (fall / 450.0).clamp(0.0, 1.8) * 7.0;
+            }
+            self.last_air_z = 0.0;
+        }
+        if !self.started {
+            self.started = true;
+        }
+        self.was_on_ground = input.on_ground;
+    }
+
+    fn local_transform(&self) -> Mat4 {
+        let bob_v = (self.bob_phase * 2.0).sin() * 0.55 * self.bob_amount;
+        let bob_h = self.bob_phase.sin() * 0.38 * self.bob_amount;
+        // Inertia: weapon lags acceleration opposite the motion direction.
+        let forward = (-self.vel_forward * 0.0022).clamp(-1.8, 1.8);
+        let left = (self.vel_right * 0.0016 + bob_h).clamp(-1.8, 1.8) + self.sway_yaw * 0.02;
+        let up = (bob_v + self.dip).clamp(-2.6, 1.4);
+        let yaw_rad = self.sway_yaw.to_radians();
+        let pitch_rad = self.sway_pitch.to_radians();
+        let roll_rad = (-self.sway_yaw * 0.35 - self.vel_right * 0.0075).to_radians();
+        Mat4::from_translation(Vec3::new(forward, left, up))
+            * Mat4::from_rotation_z(yaw_rad)
+            * Mat4::from_rotation_y(pitch_rad)
+            * Mat4::from_rotation_x(roll_rad)
+    }
+
+    #[cfg(test)]
+    fn translation(&self) -> Vec3 {
+        self.local_transform().w_axis.truncate()
+    }
+}
+
 /// Per-app first-person viewmodel controller. Missing content/models or
 /// `--no-viewmodel` degrade to rendering no viewmodel (log once).
 pub struct ViewmodelController {
@@ -314,6 +464,7 @@ pub struct ViewmodelController {
     was_switching: bool,
     was_reloading: bool,
     last_shots: u32,
+    motion: ViewmodelMotionState,
 }
 
 impl ViewmodelController {
@@ -333,6 +484,7 @@ impl ViewmodelController {
             was_switching: false,
             was_reloading: false,
             last_shots: 0,
+            motion: ViewmodelMotionState::default(),
         }
     }
 
@@ -370,6 +522,7 @@ impl ViewmodelController {
             was_switching: false,
             was_reloading: false,
             last_shots: 0,
+            motion: ViewmodelMotionState::default(),
         }
     }
 
@@ -556,13 +709,28 @@ impl ViewmodelController {
     }
 
     /// Advance the viewmodel state machine from a combat snapshot and
-    /// integrate animation time by `dt` seconds.
+    /// integrate animation time by `dt` seconds (no player motion; used by
+    /// screenshots and tests).
     pub fn update(&mut self, dt: f32, snapshot: &CombatSnapshot) {
+        self.update_with_motion(dt, snapshot, &ViewmodelMotionInput::default());
+    }
+
+    /// Like [`Self::update`] plus player motion driving the sway/bob/inertia
+    /// spring pose.
+    pub fn update_with_motion(
+        &mut self,
+        dt: f32,
+        snapshot: &CombatSnapshot,
+        motion: &ViewmodelMotionInput,
+    ) {
         let dt = if dt.is_finite() && dt > 0.0 {
             dt.min(0.1)
         } else {
             0.0
         };
+        if dt > 0.0 {
+            self.motion.step(dt, motion);
+        }
         if !self.enabled {
             self.visible = false;
             self.current_weapon = snapshot.weapon;
@@ -687,18 +855,17 @@ impl ViewmodelController {
             return None;
         }
         let active = self.active.as_ref()?;
+        let local = self.motion.local_transform();
         let draws = [SkinnedDraw {
             model: 0,
             skin: 0,
             bodygroups: &[],
             bone_matrices: active.anim.skinning_matrices(),
-            model_matrix: viewmodel_model_matrix(camera),
-            clip_from_model: Some(viewmodel_clip_from_model(
-                camera,
-                VIEWMODEL_FOV_DEG,
-                VIEWMODEL_NEAR,
-                VIEWMODEL_FAR,
-            )),
+            model_matrix: viewmodel_model_matrix(camera) * local,
+            clip_from_model: Some(
+                viewmodel_clip_from_model(camera, VIEWMODEL_FOV_DEG, VIEWMODEL_NEAR, VIEWMODEL_FAR)
+                    * local,
+            ),
             pass: SkinnedPass::Viewmodel,
             tint: VIEWMODEL_TINT,
             sun_scale: VIEWMODEL_SUN_SCALE,
@@ -741,6 +908,105 @@ mod tests {
         no_content.update(0.016, &snap);
         assert!(no_content.active_weapon().is_none());
         assert!(!no_content.is_visible());
+    }
+
+    #[test]
+    fn motion_sway_bob_inertia_and_landing_dip() {
+        // Mouse look sway: sustained turn right (negative yaw delta)
+        // counter-rotates the weapon, then the spring settles back to rest.
+        let dt = 1.0 / 60.0;
+        let mut sway = ViewmodelMotionState::default();
+        for _ in 0..10 {
+            sway.step(
+                dt,
+                &ViewmodelMotionInput {
+                    look_delta_yaw_deg: -4.0,
+                    look_delta_pitch_deg: 2.0,
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(sway.sway_yaw > 0.2, "yaw sway {}", sway.sway_yaw);
+        assert!(sway.sway_pitch < -0.1, "pitch sway {}", sway.sway_pitch);
+        let peak = sway.sway_yaw.abs();
+        for _ in 0..120 {
+            sway.step(dt, &ViewmodelMotionInput::default());
+        }
+        assert!(
+            sway.sway_yaw.abs() < peak * 0.1,
+            "sway should settle: {} vs {}",
+            sway.sway_yaw,
+            peak
+        );
+
+        // Ground bob + forward inertia.
+        let mut bob = ViewmodelMotionState::default();
+        let mut max_bob = 0.0f32;
+        for _ in 0..120 {
+            bob.step(
+                dt,
+                &ViewmodelMotionInput {
+                    velocity_forward: 300.0,
+                    on_ground: true,
+                    ..Default::default()
+                },
+            );
+            max_bob = max_bob.max(bob.translation().z.abs());
+        }
+        assert!(max_bob > 0.15, "bob should be visible: {max_bob}");
+        assert!(
+            bob.translation().x < -0.3,
+            "forward motion lags the weapon back: {:?}",
+            bob.translation()
+        );
+
+        // Strafing adds lateral lag + roll.
+        let strafe_before = bob.local_transform();
+        for _ in 0..20 {
+            bob.step(
+                dt,
+                &ViewmodelMotionInput {
+                    velocity_right: 250.0,
+                    on_ground: true,
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(
+            bob.translation().y > 0.15,
+            "right strafe lags the weapon left: {:?}",
+            bob.translation()
+        );
+        assert_ne!(strafe_before, bob.local_transform());
+
+        // Landing dip after falling.
+        let mut land = ViewmodelMotionState::default();
+        land.step(
+            dt,
+            &ViewmodelMotionInput {
+                on_ground: false,
+                vertical_velocity: -400.0,
+                ..Default::default()
+            },
+        );
+        let mut min_z = 0.0f32;
+        for _ in 0..40 {
+            land.step(
+                dt,
+                &ViewmodelMotionInput {
+                    on_ground: true,
+                    ..Default::default()
+                },
+            );
+            min_z = min_z.min(land.translation().z);
+        }
+        assert!(min_z < -0.15, "landing should dip the weapon: {min_z}");
+        assert!(
+            land.local_transform()
+                .to_cols_array()
+                .iter()
+                .all(|v| v.is_finite())
+        );
     }
 
     fn dummy_camera() -> Camera {

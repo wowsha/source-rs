@@ -1353,6 +1353,8 @@ mod tests {
             combat,
             gameplay: loaded.gameplay,
             viewmodel: crate::viewmodel::ViewmodelController::disabled(),
+            viewmodel_look_yaw_delta: 0.0,
+            viewmodel_look_pitch_delta: 0.0,
             audio: crate::audio::AudioSystem::new(None, crate::audio::AudioOptions::offline()),
             fatal: None,
             ui,

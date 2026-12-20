@@ -3624,6 +3624,9 @@ struct App {
     gameplay: Option<gameplay::Gameplay>,
     /// First-person weapon viewmodel controller (lazy model load).
     viewmodel: viewmodel::ViewmodelController,
+    /// Accumulated mouse-look deltas since the last render frame (degrees).
+    viewmodel_look_yaw_delta: f32,
+    viewmodel_look_pitch_delta: f32,
     /// Audio director: mixer/device + soundscript event mapping.
     audio: audio::AudioSystem,
     fatal: Option<String>,
@@ -4838,7 +4841,27 @@ impl ApplicationHandler for App {
                 } else {
                     0.0
                 };
-                self.viewmodel.update(viewmodel_dt, &combat_snapshot);
+                let look_yaw_delta = std::mem::take(&mut self.viewmodel_look_yaw_delta);
+                let look_pitch_delta = std::mem::take(&mut self.viewmodel_look_pitch_delta);
+                let motion = if viewmodel_visible && self.mode == CameraMode::Walk {
+                    let cam = player_camera(&self.player, self.fov_y_deg, self.aspect);
+                    let flat_forward =
+                        Vec3::new(cam.forward.x, cam.forward.y, 0.0).normalize_or_zero();
+                    let right = flat_forward.cross(Vec3::Z).normalize_or_zero();
+                    let velocity = self.player.state.velocity;
+                    viewmodel::ViewmodelMotionInput {
+                        velocity_forward: velocity.dot(flat_forward),
+                        velocity_right: velocity.dot(right),
+                        vertical_velocity: velocity.z,
+                        on_ground: self.player.state.on_ground,
+                        look_delta_yaw_deg: look_yaw_delta,
+                        look_delta_pitch_deg: look_pitch_delta,
+                    }
+                } else {
+                    viewmodel::ViewmodelMotionInput::default()
+                };
+                self.viewmodel
+                    .update_with_motion(viewmodel_dt, &combat_snapshot, &motion);
                 self.ui.hud.health = combat_snapshot.health.max(0.0).round() as i32;
                 self.ui.hud.ammo = combat_snapshot.clip.max(0);
                 self.ui.hud.ammo_reserve = if combat_snapshot.clip >= 0 {
@@ -4998,6 +5021,8 @@ impl ApplicationHandler for App {
                         let delta_yaw = -(delta.0 as f32) * MOUSE_DEG_PER_COUNT;
                         let delta_pitch = delta.1 as f32 * MOUSE_DEG_PER_COUNT;
                         self.player.look(delta_yaw, delta_pitch);
+                        self.viewmodel_look_yaw_delta += delta_yaw;
+                        self.viewmodel_look_pitch_delta += delta_pitch;
                     }
                 }
             }
@@ -5176,6 +5201,8 @@ fn run_windowed(
         combat,
         gameplay: loaded.gameplay,
         viewmodel,
+        viewmodel_look_yaw_delta: 0.0,
+        viewmodel_look_pitch_delta: 0.0,
         audio,
         fatal: None,
         ui,
