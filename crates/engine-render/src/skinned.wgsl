@@ -7,11 +7,12 @@
 // Group 0: shared scene camera uniform (same 208-byte block as
 //          textured.wgsl; view_proj is unused here because each draw
 //          carries its own clip_from_model matrix).
-// Group 1: base texture + sampler.
+// Group 1: base texture + sampler + iris texture (eyes only).
 // Group 2: per-draw uniform (dynamic offset): clip_from_model,
 //          world_from_model, tint/sun, params
 //          (x = alpha test threshold, y = fog enabled, z = bone array
-//          base offset, w = bone count for this draw).
+//          base offset, w = bone count for this draw), eye origin/scale
+//          and eye up/zoffset (w = 0 disables the eye path).
 // Group 3: bone matrix storage buffer (`array<mat4x4<f32>>`).
 
 struct Uniforms {
@@ -47,11 +48,16 @@ struct DrawUniform {
     world_from_model: mat4x4<f32>,
     tint_sun: vec4<f32>,
     params: vec4<f32>,
+    // rgb = world-space eyeball center, w = iris scale (0 disables).
+    eye_origin_scale: vec4<f32>,
+    // rgb = world-space eyeball up, w = gaze horizontal offset.
+    eye_up_offset: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(1) @binding(0) var base_texture: texture_2d<f32>;
 @group(1) @binding(1) var base_sampler: sampler;
+@group(1) @binding(2) var iris_texture: texture_2d<f32>;
 @group(2) @binding(0) var<uniform> draw: DrawUniform;
 @group(3) @binding(0) var<storage, read> bones: array<mat4x4<f32>>;
 
@@ -123,6 +129,71 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     if (draw.params.x > 0.0 && texel.a < draw.params.x) {
         discard;
     }
+    var surface_rgb = texel.rgb;
+    var glint = 0.0;
+    let eye_scale = draw.eye_origin_scale.w;
+    if (eye_scale > 0.0) {
+        // Source-style eye shader: project a view-facing iris disc onto the
+        // sclera surface in world space and composite it by iris alpha. The
+        // gaze offset shifts the projection horizontally; the eyeball up
+        // vector keeps the iris upright as the skinned head turns.
+        let eye_origin = draw.eye_origin_scale.xyz;
+        var eye_up = draw.eye_up_offset.xyz;
+        let eye_up_len = length(eye_up);
+        if (eye_up_len > 1e-5) {
+            eye_up = eye_up / eye_up_len;
+        } else {
+            eye_up = vec3<f32>(0.0, 0.0, 1.0);
+        }
+        let to_camera = uniforms.camera_eye - eye_origin;
+        let to_camera_len = length(to_camera);
+        var look = vec3<f32>(0.0, 1.0, 0.0);
+        if (to_camera_len > 1e-5) {
+            look = to_camera / to_camera_len;
+        } else {
+            let from_surface = eye_origin - input.world_pos;
+            let from_len = length(from_surface);
+            if (from_len > 1e-5) {
+                look = from_surface / from_len;
+            }
+        }
+        var right = cross(look, eye_up);
+        let right_len = length(right);
+        if (right_len > 1e-5) {
+            right = right / right_len;
+        } else {
+            var alt = cross(eye_up, vec3<f32>(1.0, 0.0, 0.0));
+            if (length(alt) < 1e-5) {
+                alt = cross(eye_up, vec3<f32>(0.0, 1.0, 0.0));
+            }
+            right = normalize(alt);
+        }
+        look = normalize(look + right * (draw.eye_up_offset.w * 2.0));
+        right = cross(look, eye_up);
+        let right2_len = length(right);
+        if (right2_len > 1e-5) {
+            right = right / right2_len;
+        } else {
+            right = vec3<f32>(1.0, 0.0, 0.0);
+        }
+        var iris_up = cross(right, look);
+        let iris_up_len = length(iris_up);
+        if (iris_up_len > 1e-5) {
+            iris_up = iris_up / iris_up_len;
+        } else {
+            iris_up = eye_up;
+        }
+        let iris_uv = vec2<f32>(
+            dot(eye_origin - input.world_pos, right) * eye_scale + 0.5,
+            dot(eye_origin - input.world_pos, iris_up) * eye_scale + 0.5,
+        );
+        let iris_texel = textureSample(iris_texture, base_sampler, iris_uv);
+        let iris_alpha = clamp(iris_texel.a, 0.0, 1.0);
+        surface_rgb = mix(surface_rgb, iris_texel.rgb, iris_alpha);
+        // Small additive catchlight (Source model glint is unlit-additive).
+        let glint_d = iris_uv - vec2<f32>(0.42, 0.40);
+        glint = exp(-dot(glint_d, glint_d) / 0.0018);
+    }
     let n = normalize(input.world_normal);
     var light = max(draw.tint_sun.rgb, vec3<f32>(0.0));
     let sun_scale = draw.tint_sun.w;
@@ -134,7 +205,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         let wrapped = ndl * 0.5 + 0.5;
         light += max(uniforms.sun_color, vec3<f32>(0.0)) * (wrapped * wrapped) * sun_scale;
     }
-    let lit = texel.rgb * light;
+    var lit = surface_rgb * light;
+    lit += vec3<f32>(1.0, 0.97, 0.90) * (glint * 0.55);
     var out_color = lit;
     if (draw.params.y > 0.5) {
         out_color = apply_fog_scene(

@@ -28,15 +28,15 @@
 //! # Bind groups
 //!
 //! 0 = shared scene camera uniform (same layout object as the rest of the
-//! renderer; only sun/fog/exposure fields are read), 1 = material texture +
-//! sampler, 2 = per-draw uniform (dynamic offset), 3 = bone matrix storage
-//! buffer (`array<mat4x4<f32>>`).
+//! renderer; only sun/fog/exposure fields are read), 1 = material base
+//! texture + sampler + iris overlay texture, 2 = per-draw uniform (dynamic
+//! offset), 3 = bone matrix storage buffer (`array<mat4x4<f32>>`).
 
 use std::num::NonZeroU64;
 
 use bytemuck::{Pod, Zeroable};
 use engine_core::scene::{Camera, TextureData};
-use glam::{Mat4, Vec4};
+use glam::{Mat4, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
 /// Which render pass a skinned draw belongs to.
@@ -71,6 +71,10 @@ pub struct SkinnedMaterial {
     pub translucent: bool,
     /// `$additive`: additive blend, no depth write.
     pub additive: bool,
+    /// Optional iris/pupil overlay texture for eye-shader materials
+    /// (`$iris` / EyeRefract fallback). Sampled with a view-projected iris
+    /// transform on eyeball meshes.
+    pub iris: Option<TextureData>,
 }
 
 impl SkinnedMaterial {
@@ -81,8 +85,29 @@ impl SkinnedMaterial {
             alpha_test: 0.0,
             translucent: false,
             additive: false,
+            iris: None,
         }
     }
+}
+
+/// Eyeball metadata attached to an eyeball mesh. Vectors are in model bind
+/// space; the bone's skinning matrix carries them with the animated head.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkinnedEyeball {
+    /// Eyeball bone index into the draw's `bone_matrices`.
+    pub bone: u16,
+    /// Eye center in model bind space.
+    pub origin: [f32; 3],
+    /// Eye up direction in model bind space.
+    pub up: [f32; 3],
+    /// Eye forward direction in model bind space.
+    pub forward: [f32; 3],
+    /// Source `iris_scale` (view-projected iris texture scale).
+    pub iris_scale: f32,
+    /// Source `zoffset` (horizontal gaze offset).
+    pub z_offset: f32,
+    /// Source eyeball radius in model units.
+    pub radius: f32,
 }
 
 /// One skinned mesh (body-part/submodel identity + per-skin material
@@ -96,6 +121,8 @@ pub struct SkinnedMeshData {
     /// Material index into [`SkinnedModelData::materials`] for each skin
     /// family (missing entries fall back to slot 0).
     pub material_by_skin: Vec<u32>,
+    /// Present for eyeball surface meshes (`materialtype == eyeball`).
+    pub eyeball: Option<SkinnedEyeball>,
 }
 
 /// CPU-side skinned model handed to the renderer each frame. GPU geometry
@@ -138,6 +165,16 @@ impl SkinnedModelData {
             mix(&(mat.texture.rgba8.len() as u64).to_le_bytes());
             mix(&mat.alpha_test.to_bits().to_le_bytes());
             mix(&[u8::from(mat.translucent), u8::from(mat.additive)]);
+            match &mat.iris {
+                Some(iris) => {
+                    mix(&[1]);
+                    mix(iris.name.as_bytes());
+                    mix(&iris.width.to_le_bytes());
+                    mix(&iris.height.to_le_bytes());
+                    mix(&(iris.rgba8.len() as u64).to_le_bytes());
+                }
+                None => mix(&[0]),
+            }
         }
         mix(&(self.meshes.len() as u64).to_le_bytes());
         for mesh in &self.meshes {
@@ -148,6 +185,22 @@ impl SkinnedModelData {
             mix(&(mesh.material_by_skin.len() as u64).to_le_bytes());
             for &m in &mesh.material_by_skin {
                 mix(&m.to_le_bytes());
+            }
+            match &mesh.eyeball {
+                Some(eye) => {
+                    mix(&[1]);
+                    mix(&eye.bone.to_le_bytes());
+                    for v in eye
+                        .origin
+                        .into_iter()
+                        .chain(eye.up)
+                        .chain(eye.forward)
+                        .chain([eye.iris_scale, eye.z_offset, eye.radius])
+                    {
+                        mix(&v.to_bits().to_le_bytes());
+                    }
+                }
+                None => mix(&[0]),
             }
         }
         mix(&(self.effective_skins() as u64).to_le_bytes());
@@ -287,6 +340,10 @@ struct DrawUniform {
     tint_sun: [f32; 4],
     /// x alpha test, y fog enabled (1/0), z bone base offset, w bone count.
     params: [f32; 4],
+    /// rgb world-space eyeball center, w = iris scale (0 disables).
+    eye_origin_scale: [f32; 4],
+    /// rgb world-space eyeball up, w = gaze zoffset.
+    eye_up_offset: [f32; 4],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,6 +372,7 @@ struct GpuMesh {
     body_part: u16,
     submodel: u16,
     material_by_skin: Vec<u32>,
+    eyeball: Option<SkinnedEyeball>,
 }
 
 struct GpuMaterial {
@@ -322,9 +380,12 @@ struct GpuMaterial {
     #[allow(dead_code)]
     texture: super::UploadedTexture,
     #[allow(dead_code)]
+    iris_texture: Option<super::UploadedTexture>,
+    #[allow(dead_code)]
     name: String,
     alpha_test: f32,
     blend: BlendKind,
+    has_iris: bool,
 }
 
 struct GpuModel {
@@ -380,6 +441,61 @@ pub struct SkinnedRenderer {
 
 const DRAW_UNIFORM_SIZE: u64 = size_of::<DrawUniform>() as u64;
 const BONE_MATRIX_SIZE: u64 = 64;
+
+/// Resolve an eyeball's bind-space origin/up through the draw's bone and
+/// model matrices for the fragment shader's iris projection. Returns zeros
+/// (eye shading disabled) when no iris material or valid bone is present.
+fn eye_uniform_values(
+    eyeball: Option<SkinnedEyeball>,
+    has_iris: bool,
+    bone_matrices: &[Mat4],
+    model_matrix: Mat4,
+) -> ([f32; 4], [f32; 4]) {
+    let disabled = ([0.0f32; 4], [0.0f32; 4]);
+    if !has_iris {
+        return disabled;
+    }
+    let Some(eye) = eyeball else {
+        return disabled;
+    };
+    let Some(bone) = bone_matrices.get(usize::from(eye.bone)) else {
+        return disabled;
+    };
+    let model_origin = bone.transform_point3(Vec3::from_array(eye.origin));
+    let model_up = bone.transform_vector3(Vec3::from_array(eye.up));
+    if !model_origin.is_finite() || !model_up.is_finite() {
+        return disabled;
+    }
+    let world_origin = model_matrix.transform_point3(model_origin);
+    let mut world_up = model_matrix.transform_vector3(model_up);
+    if !world_origin.is_finite() || !world_up.is_finite() {
+        return disabled;
+    }
+    world_up = if world_up.length_squared() > 1e-12 {
+        world_up.normalize()
+    } else {
+        let fallback = model_matrix.transform_vector3(Vec3::Z);
+        if fallback.is_finite() && fallback.length_squared() > 1e-12 {
+            fallback.normalize()
+        } else {
+            Vec3::Z
+        }
+    };
+    let iris_scale = if eye.iris_scale.is_finite() && eye.iris_scale > 1e-4 {
+        eye.iris_scale
+    } else {
+        1.0
+    };
+    let z_offset = if eye.z_offset.is_finite() {
+        eye.z_offset
+    } else {
+        0.0
+    };
+    (
+        [world_origin.x, world_origin.y, world_origin.z, iris_scale],
+        [world_up.x, world_up.y, world_up.z, z_offset],
+    )
+}
 
 fn align_up(value: usize, alignment: usize) -> usize {
     if alignment <= 1 {
@@ -442,6 +558,16 @@ impl SkinnedRenderer {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -612,6 +738,22 @@ impl SkinnedRenderer {
             )
         })
         .expect("1x1 fallback texture must upload");
+        let iris_texture = mat.iris.as_ref().and_then(|iris| {
+            super::upload_rgba8(
+                device,
+                queue,
+                iris.width,
+                iris.height,
+                &iris.rgba8,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                "engine-render:skinned-eye-iris",
+            )
+        });
+        let iris_view = iris_texture
+            .as_ref()
+            .map(|tex| &tex.view)
+            .unwrap_or(&uploaded.view);
+        let has_iris = iris_texture.is_some();
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("engine-render:skinned-material-bind-group"),
             layout: &self.material_layout,
@@ -624,6 +766,10 @@ impl SkinnedRenderer {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(iris_view),
+                },
             ],
         });
         let alpha_test = if mat.alpha_test.is_finite() {
@@ -634,9 +780,11 @@ impl SkinnedRenderer {
         GpuMaterial {
             bind_group,
             texture: uploaded,
+            iris_texture,
             name: mat.name.clone(),
             alpha_test,
             blend: BlendKind::from_material(mat),
+            has_iris,
         }
     }
 
@@ -688,6 +836,7 @@ impl SkinnedRenderer {
                 body_part: mesh.body_part,
                 submodel: mesh.submodel,
                 material_by_skin: mesh.material_by_skin.clone(),
+                eyeball: mesh.eyeball,
             });
         }
         GpuModel {
@@ -840,6 +989,12 @@ impl SkinnedRenderer {
                 let Some(material) = gpu_model.materials.get(material_idx) else {
                     continue;
                 };
+                let (eye_origin_scale, eye_up_offset) = eye_uniform_values(
+                    mesh.eyeball,
+                    material.has_iris,
+                    draw.bone_matrices,
+                    draw.model_matrix,
+                );
                 let uniform = DrawUniform {
                     clip_from_model: clip_from_model.to_cols_array(),
                     world_from_model: draw.model_matrix.to_cols_array(),
@@ -850,6 +1005,8 @@ impl SkinnedRenderer {
                         bone_offset as f32,
                         bone_count as f32,
                     ],
+                    eye_origin_scale,
+                    eye_up_offset,
                 };
                 let slot = uniform_slots;
                 uniform_slots += 1;

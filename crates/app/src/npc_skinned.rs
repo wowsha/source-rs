@@ -1579,3 +1579,925 @@ mod tests {
         assert!(valid_models, "fallback model instances must have geometry");
     }
 }
+
+#[cfg(test)]
+mod eye_probe_tests {
+    use super::*;
+    use crate::viewmodel::build_skinned_model;
+    use engine_core::scene::{Camera, RenderScene};
+    use engine_render::skinned::{SkinnedFrame, SkinnedMeshData, SkinnedVertex};
+    use std::collections::HashSet;
+
+    const PROBE_W: u32 = 256;
+    const PROBE_H: u32 = 256;
+
+    fn hl2_root() -> Option<std::path::PathBuf> {
+        std::env::var_os("HL2_DIR")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+    }
+
+    fn load_model_and_gpu(db: &AssetDb, path: &str) -> (StudioModel, SkinnedModelData) {
+        let model = load_studio_model(db, path).unwrap_or_else(|e| panic!("load {path}: {e}"));
+        let mut missing = Vec::new();
+        let gpu = build_skinned_model_logged(&model, Some(db), |name| {
+            missing.push(name.to_string());
+        });
+        assert!(
+            missing.is_empty(),
+            "{path}: unresolved model materials/textures: {missing:?}"
+        );
+        (model, gpu)
+    }
+
+    fn eye_mesh_indices(gpu: &SkinnedModelData) -> Vec<usize> {
+        gpu.meshes
+            .iter()
+            .enumerate()
+            .filter(|(_, mesh)| mesh.eyeball.is_some())
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn submodel_selected(mesh: &SkinnedMeshData, bodygroups: &[u8]) -> bool {
+        let selected = bodygroups
+            .get(usize::from(mesh.body_part))
+            .copied()
+            .unwrap_or(0);
+        mesh.submodel == u16::from(selected)
+    }
+
+    fn skinned_position(
+        _mesh: &SkinnedMeshData,
+        vertex: &SkinnedVertex,
+        bones: &[Mat4],
+        model_matrix: Mat4,
+    ) -> Vec3 {
+        let mut pos = Vec3::ZERO;
+        let mut total = 0.0f32;
+        for k in 0..4 {
+            let w = vertex.bone_weights[k];
+            if w <= 0.0 {
+                continue;
+            }
+            let Some(bone) = bones.get(usize::from(vertex.bone_indices[k])) else {
+                continue;
+            };
+            pos += bone.transform_point3(Vec3::from_array(vertex.position)) * w;
+            total += w;
+        }
+        let model_pos = if total > 1e-6 {
+            pos / total
+        } else {
+            Vec3::from_array(vertex.position)
+        };
+        model_matrix.transform_point3(model_pos)
+    }
+
+    fn skinned_eye_origin(
+        eye: &engine_render::skinned::SkinnedEyeball,
+        bones: &[Mat4],
+        model_matrix: Mat4,
+    ) -> Vec3 {
+        let local = Vec3::from_array(eye.origin);
+        let model_pos = bones
+            .get(usize::from(eye.bone))
+            .map(|bone| bone.transform_point3(local))
+            .unwrap_or(local);
+        model_matrix.transform_point3(model_pos)
+    }
+
+    fn skinned_eye_dir(
+        dir: [f32; 3],
+        eye: &engine_render::skinned::SkinnedEyeball,
+        bones: &[Mat4],
+        model_matrix: Mat4,
+    ) -> Vec3 {
+        let local = Vec3::from_array(dir);
+        let model_dir = bones
+            .get(usize::from(eye.bone))
+            .map(|bone| bone.transform_vector3(local))
+            .unwrap_or(local);
+        model_matrix.transform_vector3(model_dir)
+    }
+
+    /// Camera framing an eye-model close-up from the outward normal derived
+    /// from the eyeball origin to its eye-surface mesh centroid.
+    fn eye_closeup_camera(
+        gpu: &SkinnedModelData,
+        bones: &[Mat4],
+        model_matrix: Mat4,
+        bodygroups: &[u8],
+    ) -> Option<Camera> {
+        let mut centroids = Vec::new();
+        let mut origins = Vec::new();
+        let mut outward = Vec3::ZERO;
+        let mut up_sum = Vec3::ZERO;
+        for mesh in &gpu.meshes {
+            let Some(eye) = mesh.eyeball else {
+                continue;
+            };
+            if !submodel_selected(mesh, bodygroups) {
+                continue;
+            }
+            let mut sum = Vec3::ZERO;
+            let mut count = 0.0f32;
+            for vertex in &mesh.vertices {
+                sum += skinned_position(mesh, vertex, bones, model_matrix);
+                count += 1.0;
+            }
+            if count <= 0.0 {
+                continue;
+            }
+            let centroid = sum / count;
+            let origin = skinned_eye_origin(&eye, bones, model_matrix);
+            centroids.push(centroid);
+            origins.push(origin);
+            outward += centroid - origin;
+            up_sum += skinned_eye_dir(eye.up, &eye, bones, model_matrix);
+        }
+        if centroids.is_empty() {
+            return None;
+        }
+        let center = centroids.iter().copied().sum::<Vec3>() / centroids.len() as f32;
+        let mut outward = outward.normalize_or_zero();
+        if outward.length_squared() < 1e-6 {
+            outward = Vec3::NEG_Y;
+        }
+        let sep = if origins.len() >= 2 {
+            origins
+                .iter()
+                .enumerate()
+                .flat_map(|(i, a)| origins[i + 1..].iter().map(move |b| a.distance(*b)))
+                .fold(0.0f32, f32::max)
+        } else {
+            3.0
+        };
+        let dist = (sep * 2.0 + 16.0).max(16.0);
+        let cam_eye = center + outward * dist;
+        let mut up = up_sum.normalize_or_zero();
+        if up.length_squared() < 1e-6 || up.cross(outward).length_squared() < 1e-6 {
+            up = Vec3::Z;
+        }
+        Some(Camera {
+            eye: cam_eye,
+            forward: (center - cam_eye).normalize(),
+            up,
+            fov_y_deg: 28.0,
+            aspect: PROBE_W as f32 / PROBE_H as f32,
+            znear: 0.5,
+            zfar: 2000.0,
+        })
+    }
+
+    fn model_head_closeup_camera(
+        gpu: &SkinnedModelData,
+        model_matrix: Mat4,
+        bodygroups: &[u8],
+    ) -> Camera {
+        let mut max_z = f32::NEG_INFINITY;
+        let mut min_z = f32::INFINITY;
+        for mesh in &gpu.meshes {
+            if !submodel_selected(mesh, bodygroups) {
+                continue;
+            }
+            for vertex in &mesh.vertices {
+                let z = model_matrix
+                    .transform_point3(Vec3::from_array(vertex.position))
+                    .z;
+                max_z = max_z.max(z);
+                min_z = min_z.min(z);
+            }
+        }
+        if !max_z.is_finite() {
+            max_z = 64.0;
+            min_z = 0.0;
+        }
+        let head_z = (max_z - 5.5).max(min_z + 2.0);
+        let target = Vec3::new(0.0, 0.0, head_z);
+        let face_dir = model_matrix.transform_vector3(Vec3::NEG_Y);
+        let face_dir = if face_dir.length_squared() > 1e-6 {
+            face_dir.normalize()
+        } else {
+            Vec3::NEG_Y
+        };
+        let dist = 22.0f32.max((max_z - min_z) * 0.35 + 12.0);
+        let cam_eye = target + face_dir * dist;
+        Camera {
+            eye: cam_eye,
+            forward: (target - cam_eye).normalize(),
+            up: Vec3::Z,
+            fov_y_deg: 28.0,
+            aspect: PROBE_W as f32 / PROBE_H as f32,
+            znear: 0.5,
+            zfar: 2000.0,
+        }
+    }
+
+    fn render_skinned_closeup(
+        renderer: &mut engine_render::Renderer,
+        gpu: SkinnedModelData,
+        bones: &[Mat4],
+        model_matrix: Mat4,
+        bodygroups: &[u8],
+        skin: u32,
+        camera: &Camera,
+    ) -> Vec<u8> {
+        let models = [gpu];
+        let draws = [SkinnedDraw {
+            model: 0,
+            skin,
+            bodygroups,
+            bone_matrices: bones,
+            model_matrix,
+            clip_from_model: None,
+            pass: SkinnedPass::World,
+            tint: [0.82, 0.82, 0.82],
+            sun_scale: 0.4,
+            fog: false,
+        }];
+        let frame = SkinnedFrame {
+            models: &models,
+            draws: &draws,
+        };
+        renderer
+            .render_rgba_with_scene(
+                &RenderScene::default(),
+                camera,
+                PROBE_W,
+                PROBE_H,
+                &engine_render::particles::ParticleFrame::default(),
+                &frame,
+                None,
+            )
+            .expect("eye close-up render")
+    }
+
+    fn pixel_at(image: &[u8], x: u32, y: u32) -> [u8; 3] {
+        let offset = ((y * PROBE_W + x) * 4) as usize;
+        [image[offset], image[offset + 1], image[offset + 2]]
+    }
+
+    fn project(vp: Mat4, point: Vec3) -> Option<(f32, f32)> {
+        let clip = vp * point.extend(1.0);
+        if clip.w.abs() < 1e-5 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        Some((
+            (ndc.x * 0.5 + 0.5) * PROBE_W as f32,
+            (1.0 - (ndc.y * 0.5 + 0.5)) * PROBE_H as f32,
+        ))
+    }
+
+    fn eye_screen_boxes(
+        gpu: &SkinnedModelData,
+        bones: &[Mat4],
+        model_matrix: Mat4,
+        bodygroups: &[u8],
+        camera: &Camera,
+    ) -> Vec<(u32, u32, u32, u32)> {
+        let vp = camera.view_proj();
+        let mut boxes = Vec::new();
+        for mesh in &gpu.meshes {
+            if mesh.eyeball.is_none() || !submodel_selected(mesh, bodygroups) {
+                continue;
+            }
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for vertex in &mesh.vertices {
+                let world = skinned_position(mesh, vertex, bones, model_matrix);
+                let Some((sx, sy)) = project(vp, world) else {
+                    continue;
+                };
+                min_x = min_x.min(sx);
+                min_y = min_y.min(sy);
+                max_x = max_x.max(sx);
+                max_y = max_y.max(sy);
+            }
+            if !min_x.is_finite() {
+                continue;
+            }
+            let x0 = (min_x.floor() - 2.0).clamp(0.0, (PROBE_W - 1) as f32) as u32;
+            let y0 = (min_y.floor() - 2.0).clamp(0.0, (PROBE_H - 1) as f32) as u32;
+            let x1 = (max_x.ceil() + 2.0).clamp(0.0, (PROBE_W - 1) as f32) as u32;
+            let y1 = (max_y.ceil() + 2.0).clamp(0.0, (PROBE_H - 1) as f32) as u32;
+            if x1 > x0 && y1 > y0 {
+                boxes.push((x0, y0, x1, y1));
+            }
+        }
+        boxes
+    }
+
+    #[derive(Debug, Default, Clone, Copy)]
+    struct RegionMetrics {
+        pixels: usize,
+        diff_pixels: usize,
+        non_skin_pixels: usize,
+        total_abs_diff: u64,
+    }
+
+    /// Warm mid-tone skin classifier: red-dominant, green >= blue, moderate
+    /// chroma, and neither near-black nor near-white. Iris/pupil/glint and
+    /// neutral sclera pixels fall outside it.
+    fn is_warm_skin_tone(px: [u8; 3]) -> bool {
+        let [r, g, b] = [px[0] as i32, px[1] as i32, px[2] as i32];
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let chroma = max - min;
+        r >= g && g >= b && chroma >= 12 && (45..=248).contains(&max)
+    }
+
+    fn region_metrics(
+        image: &[u8],
+        baseline: &[u8],
+        boxes: &[(u32, u32, u32, u32)],
+    ) -> RegionMetrics {
+        let mut metrics = RegionMetrics::default();
+        let mut seen = HashSet::new();
+        for &(x0, y0, x1, y1) in boxes {
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    if !seen.insert((x, y)) {
+                        continue;
+                    }
+                    let new_px = pixel_at(image, x, y);
+                    let old_px = pixel_at(baseline, x, y);
+                    let diff = new_px
+                        .iter()
+                        .zip(old_px.iter())
+                        .map(|(a, b)| a.abs_diff(*b))
+                        .max()
+                        .unwrap_or(0);
+                    metrics.pixels += 1;
+                    if diff > 10 {
+                        metrics.diff_pixels += 1;
+                    }
+                    metrics.total_abs_diff += diff as u64;
+                    if !is_warm_skin_tone(new_px) {
+                        metrics.non_skin_pixels += 1;
+                    }
+                }
+            }
+        }
+        metrics
+    }
+
+    fn dump_probe_image(name: &str, image: &[u8]) {
+        let Some(dir) = std::env::var_os("SOURCE_RS_EYE_PROBE_DUMP") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mut ppm = format!("P6\n{PROBE_W} {PROBE_H}\n255\n").into_bytes();
+        for px in image.chunks_exact(4) {
+            ppm.extend_from_slice(&px[..3]);
+        }
+        let _ = std::fs::write(dir.join(format!("{name}.ppm")), ppm);
+    }
+
+    #[test]
+    fn hl2_npc_eye_data_materials_and_fallback() {
+        let Some(root) = hl2_root() else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let db = AssetDb::open(&root).expect("open HL2 content");
+        let eye_models: &[(&str, usize)] = &[
+            ("models/humans/group01/male_01.mdl", 2),
+            ("models/humans/group01/female_01.mdl", 2),
+            ("models/humans/group02/male_01.mdl", 2),
+            ("models/humans/group03/male_01.mdl", 2),
+            ("models/humans/group03m/male_01.mdl", 2),
+            ("models/gman.mdl", 2),
+            ("models/gman_high.mdl", 2),
+            ("models/breen.mdl", 2),
+            ("models/alyx.mdl", 2),
+            ("models/barney.mdl", 2),
+            ("models/kleiner.mdl", 2),
+            ("models/eli.mdl", 2),
+            ("models/mossman.mdl", 2),
+            ("models/odessa.mdl", 2),
+            ("models/vortigaunt.mdl", 4),
+            ("models/vortigaunt_slave.mdl", 4),
+            ("models/ichthyosaur.mdl", 2),
+        ];
+        for &(path, expected_eyes) in eye_models {
+            let (model, gpu) = load_model_and_gpu(&db, path);
+            assert_eq!(
+                model.eyeballs().len(),
+                expected_eyes,
+                "{path}: eyeball count"
+            );
+            let poses = model.eyeball_bind_poses();
+            assert_eq!(poses.len(), expected_eyes, "{path}: bind pose count");
+            assert!(
+                poses.iter().all(Option::is_some),
+                "{path}: invalid eyeball bind pose"
+            );
+            let eye_meshes = eye_mesh_indices(&gpu);
+            assert_eq!(
+                eye_meshes.len(),
+                expected_eyes,
+                "{path}: eye mesh count ({eye_meshes:?})"
+            );
+            for &mesh_idx in &eye_meshes {
+                let mesh = &gpu.meshes[mesh_idx];
+                let eye = mesh.eyeball.expect("eye metadata");
+                assert!(
+                    usize::from(eye.bone) < model.bones().len(),
+                    "{path}: eye mesh {mesh_idx} bone {} out of range",
+                    eye.bone
+                );
+                let mut centroid = Vec3::ZERO;
+                for vertex in &mesh.vertices {
+                    centroid += Vec3::from_array(vertex.position);
+                }
+                centroid /= mesh.vertices.len().max(1) as f32;
+                let origin = Vec3::from_array(eye.origin);
+                let dist = centroid.distance(origin);
+                assert!(
+                    dist.is_finite() && dist <= eye.radius.max(0.25) * 2.5 + 0.75,
+                    "{path}: eye mesh {mesh_idx} centroid distance {dist} vs radius {}",
+                    eye.radius
+                );
+                let mat_idx = *mesh
+                    .material_by_skin
+                    .first()
+                    .expect("eye mesh material slot") as usize;
+                let material = &gpu.materials[mat_idx];
+                let iris = material.iris.as_ref().unwrap_or_else(|| {
+                    panic!("{path}: eye material {} has no iris", material.name)
+                });
+                assert!(
+                    material.texture.width > 1
+                        && material.texture.height > 1
+                        && !material.texture.rgba8.is_empty(),
+                    "{path}: eye base texture {} not resolved ({}x{})",
+                    material.texture.name,
+                    material.texture.width,
+                    material.texture.height
+                );
+                assert!(
+                    iris.width > 1 && iris.height > 1 && !iris.rgba8.is_empty(),
+                    "{path}: eye iris texture {} not resolved ({}x{})",
+                    iris.name,
+                    iris.width,
+                    iris.height
+                );
+                assert!(
+                    !material.texture.name.contains("#sclera") && !iris.name.contains("#iris"),
+                    "{path}: eye textures fell back unexpectedly: {} / {}",
+                    material.texture.name,
+                    iris.name
+                );
+                let base_lower = material.texture.name.to_ascii_lowercase();
+                let iris_lower = iris.name.to_ascii_lowercase();
+                assert!(
+                    base_lower.contains("eyeball") || base_lower.contains("vort"),
+                    "{path}: unexpected eye base texture {}",
+                    material.texture.name
+                );
+                assert!(
+                    iris_lower.contains("pupil")
+                        || iris_lower.contains("iris")
+                        || iris_lower.contains("eye"),
+                    "{path}: unexpected eye iris texture {}",
+                    iris.name
+                );
+            }
+        }
+
+        // Shipped NPCs whose eyes are painted into their body/face sheet
+        // (no mstudioeyeball_t or eye-mesh linkage) still resolve real sheet
+        // textures, including platform-conditional VMTs.
+        let sheet_models: &[(&str, &str)] = &[
+            ("models/police.mdl", "metrocop_sheet"),
+            ("models/combine_soldier.mdl", "combinesoldier"),
+            ("models/combine_soldier_prisonguard.mdl", "combinesoldier"),
+            ("models/zombie/classic.mdl", "zombie_classic_sheet"),
+            ("models/zombie/fast.mdl", "fast_zombie_sheet"),
+            ("models/zombie/poison.mdl", "poisonzombie_sheet"),
+        ];
+        for &(path, expected_sheet) in sheet_models {
+            let (model, gpu) = load_model_and_gpu(&db, path);
+            assert!(
+                model.eyeballs().is_empty(),
+                "{path}: unexpected eyeball records for painted-eye model"
+            );
+            assert!(
+                eye_mesh_indices(&gpu).is_empty(),
+                "{path}: unexpected eye-linked meshes"
+            );
+            assert!(
+                gpu.meshes.iter().all(|mesh| mesh.eyeball.is_none()),
+                "{path}: non-eye mesh has eyeball metadata"
+            );
+            assert!(
+                gpu.materials.iter().all(|m| m.iris.is_none()),
+                "{path}: non-eye material has iris overlay"
+            );
+            let sheet = gpu.materials.iter().find(|material| {
+                let base = material.texture.name.to_ascii_lowercase();
+                base.contains(expected_sheet)
+            });
+            let sheet = sheet.unwrap_or_else(|| {
+                panic!(
+                    "{path}: no material matching {expected_sheet} in {:?}",
+                    gpu.materials
+                        .iter()
+                        .map(|m| m.name.as_str())
+                        .collect::<Vec<_>>()
+                )
+            });
+            assert!(
+                sheet.texture.width > 1 && sheet.texture.height > 1,
+                "{path}: sheet texture {} fell back to {}x{}",
+                sheet.texture.name,
+                sheet.texture.width,
+                sheet.texture.height
+            );
+        }
+
+        // Missing content (no AssetDb): eyeball-linked materials get the
+        // procedural sclera + iris fallback instead of opaque gray/black.
+        let (citizen, _) = load_model_and_gpu(&db, "models/humans/group01/male_01.mdl");
+        let fallback = build_skinned_model(&citizen, None);
+        let eye_meshes = eye_mesh_indices(&fallback);
+        assert_eq!(eye_meshes.len(), 2);
+        for mesh_idx in eye_meshes {
+            let mesh = &fallback.meshes[mesh_idx];
+            assert!(mesh.eyeball.is_some());
+            let mat_idx = *mesh.material_by_skin.first().expect("material slot") as usize;
+            let material = &fallback.materials[mat_idx];
+            assert!(
+                material.texture.name.contains("#sclera"),
+                "fallback eye base should be procedural sclera, got {}",
+                material.texture.name
+            );
+            assert!(
+                material
+                    .texture
+                    .rgba8
+                    .chunks_exact(4)
+                    .any(|p| { p[3] == 255 && p[0] > 150 && p[1] > 140 && p[2] > 130 }),
+                "procedural sclera fallback should be light/opaque"
+            );
+            let iris = material.iris.as_ref().expect("procedural iris fallback");
+            assert!(iris.name.contains("#iris"));
+            assert!(
+                iris.rgba8.chunks_exact(4).any(|p| p[3] == 0),
+                "procedural iris should be transparent outside the disc"
+            );
+            assert!(
+                iris.rgba8
+                    .chunks_exact(4)
+                    .any(|p| p[3] == 255 && p[2] > p[0]),
+                "procedural iris should have a blue-ish colored disc"
+            );
+        }
+    }
+
+    #[test]
+    fn hl2_npc_eye_closeup_render_probe() {
+        let Some(root) = hl2_root() else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let db = AssetDb::open(&root).expect("open HL2 content");
+        let mut renderer = match engine_render::Renderer::new_headless() {
+            Ok(renderer) => renderer,
+            Err(engine_render::RenderError::NoAdapter) => {
+                println!("SKIP: no GPU adapter available");
+                return;
+            }
+            Err(error) => panic!("headless renderer creation failed: {error}"),
+        };
+        let eye_models: &[(&str, &str)] = &[
+            ("models/humans/group01/male_01.mdl", "citizen_male01"),
+            ("models/gman.mdl", "gman"),
+            ("models/vortigaunt.mdl", "vortigaunt"),
+            ("models/breen.mdl", "breen"),
+        ];
+        for &(path, label) in eye_models {
+            let (model, gpu) = load_model_and_gpu(&db, path);
+            let anim = AnimInstance::new(Arc::new(model));
+            let bones = anim.skinning_matrices().to_vec();
+            let bodygroups: &[u8] = &[];
+            let camera = eye_closeup_camera(&gpu, &bones, Mat4::IDENTITY, bodygroups)
+                .unwrap_or_else(|| panic!("{path}: no eye meshes for close-up"));
+            let boxes = eye_screen_boxes(&gpu, &bones, Mat4::IDENTITY, bodygroups, &camera);
+            assert!(!boxes.is_empty(), "{path}: no projected eye boxes");
+            let image = render_skinned_closeup(
+                &mut renderer,
+                gpu.clone(),
+                &bones,
+                Mat4::IDENTITY,
+                bodygroups,
+                0,
+                &camera,
+            );
+            dump_probe_image(label, &image);
+            let mut baseline_gpu = gpu.clone();
+            for material in &mut baseline_gpu.materials {
+                material.iris = None;
+            }
+            for mesh in &mut baseline_gpu.meshes {
+                mesh.eyeball = None;
+            }
+            let baseline = render_skinned_closeup(
+                &mut renderer,
+                baseline_gpu,
+                &bones,
+                Mat4::IDENTITY,
+                bodygroups,
+                0,
+                &camera,
+            );
+            dump_probe_image(&format!("{label}_baseline"), &baseline);
+            let metrics = region_metrics(&image, &baseline, &boxes);
+            println!("{path}: eye region metrics {metrics:?}");
+            assert!(
+                metrics.diff_pixels >= 8,
+                "{path}: iris overlay did not change the eye region ({metrics:?})"
+            );
+            assert!(
+                metrics.non_skin_pixels >= 4,
+                "{path}: expected non-skin-tone eye pixels in close-up ({metrics:?})"
+            );
+        }
+
+        // Painted-eye NPC models (no eyeball lump): close-up still shows
+        // resolved sheets rather than flat placeholder/fallback colors.
+        let painted_models: &[(&str, &str)] = &[
+            ("models/police.mdl", "police"),
+            ("models/combine_soldier.mdl", "combine_soldier"),
+            ("models/zombie/classic.mdl", "zombie_classic"),
+        ];
+        for &(path, label) in painted_models {
+            let (model, gpu) = load_model_and_gpu(&db, path);
+            let anim = AnimInstance::new(Arc::new(model));
+            let bones = anim.skinning_matrices().to_vec();
+            let bodygroups: &[u8] = &[];
+            let camera = model_head_closeup_camera(&gpu, Mat4::IDENTITY, bodygroups);
+            let image = render_skinned_closeup(
+                &mut renderer,
+                gpu.clone(),
+                &bones,
+                Mat4::IDENTITY,
+                bodygroups,
+                0,
+                &camera,
+            );
+            dump_probe_image(label, &image);
+            let center_box = vec![(
+                PROBE_W / 2 - PROBE_W / 5,
+                PROBE_H / 2 - PROBE_H / 5,
+                PROBE_W / 2 + PROBE_W / 5,
+                PROBE_H / 2 + PROBE_H / 5,
+            )];
+            let flat = render_skinned_closeup(
+                &mut renderer,
+                SkinnedModelData {
+                    name: format!("{label}_flat_compare"),
+                    materials: vec![],
+                    meshes: vec![],
+                    num_skins: 1,
+                },
+                &bones,
+                Mat4::IDENTITY,
+                bodygroups,
+                0,
+                &camera,
+            );
+            let metrics = region_metrics(&image, &flat, &center_box);
+            println!("{path}: face region metrics {metrics:?}");
+            assert!(
+                metrics.diff_pixels > 20,
+                "{path}: close-up face is flat/untextured ({metrics:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn hl2_live_npc_eye_draws_and_pose_closeup() {
+        let Some(root) = hl2_root() else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let db = AssetDb::open(&root).expect("open HL2 content");
+        let mut renderer = match engine_render::Renderer::new_headless() {
+            Ok(renderer) => renderer,
+            Err(engine_render::RenderError::NoAdapter) => {
+                println!("SKIP: no GPU adapter available");
+                return;
+            }
+            Err(error) => panic!("headless renderer creation failed: {error}"),
+        };
+        let map = "d1_trainstation_01";
+        let bytes = db
+            .map_bytes(map)
+            .unwrap_or_else(|e| panic!("{map} map bytes: {e}"));
+        let mut gameplay = crate::gameplay::Gameplay::new_with_options(
+            &bytes,
+            Some(&db),
+            map,
+            crate::gameplay::GameplayOptions { skip_intro: true },
+        )
+        .unwrap_or_else(|e| panic!("{map}: gameplay: {e}"));
+        let far = Vec3::new(100000.0, 100000.0, 100000.0);
+        let hull = engine_core::collision::Hull {
+            mins: Vec3::new(-16.0, -16.0, 0.0),
+            maxs: Vec3::new(16.0, 16.0, 72.0),
+        };
+        let view = crate::gameplay::PlayerView {
+            position: far,
+            velocity: Vec3::ZERO,
+            eye: far + Vec3::Z * 64.0,
+            hull,
+        };
+        let collision = engine_world::CollisionWorld::empty();
+        for _ in 0..6 {
+            gameplay.step(1.0 / 60.0, view, &collision);
+        }
+        let mut saw_citizen_or_vort = false;
+        let mut metrocop_real_sheet = false;
+        let mut metrics_out = None;
+        gameplay.with_render_frames(true, |_model_frame, skinned_frame| {
+            let mut eye_model_idx = None;
+            for (model_idx, model) in skinned_frame.models.iter().enumerate() {
+                let has_eye = model.meshes.iter().any(|m| m.eyeball.is_some());
+                if has_eye {
+                    saw_citizen_or_vort = true;
+                    assert!(
+                        model
+                            .materials
+                            .iter()
+                            .any(|m| m.iris.is_some() && m.texture.width > 1),
+                        "{map}: live eye model {} missing resolved iris/base",
+                        model.name
+                    );
+                    eye_model_idx.get_or_insert(model_idx);
+                }
+                if model.name.contains("police")
+                    && model.materials.iter().any(|m| {
+                        m.texture
+                            .name
+                            .to_ascii_lowercase()
+                            .contains("metrocop_sheet")
+                            && m.texture.width > 1
+                    })
+                {
+                    metrocop_real_sheet = true;
+                }
+            }
+            let Some(model_idx) = eye_model_idx else {
+                return;
+            };
+            let Some(draw) = skinned_frame
+                .draws
+                .iter()
+                .find(|draw| draw.model == model_idx)
+            else {
+                return;
+            };
+            let model = &skinned_frame.models[model_idx];
+            let camera = eye_closeup_camera(
+                model,
+                draw.bone_matrices,
+                draw.model_matrix,
+                draw.bodygroups,
+            )
+            .expect("live eye model close-up camera");
+            let boxes = eye_screen_boxes(
+                model,
+                draw.bone_matrices,
+                draw.model_matrix,
+                draw.bodygroups,
+                &camera,
+            );
+            let live_models = [model.clone()];
+            let live_draw = SkinnedDraw {
+                model: 0,
+                skin: draw.skin,
+                bodygroups: draw.bodygroups,
+                bone_matrices: draw.bone_matrices,
+                model_matrix: draw.model_matrix,
+                clip_from_model: None,
+                pass: SkinnedPass::World,
+                tint: draw.tint,
+                sun_scale: draw.sun_scale,
+                fog: false,
+            };
+            let live_draws = [live_draw];
+            let live_frame = SkinnedFrame {
+                models: &live_models,
+                draws: &live_draws,
+            };
+            let image = renderer
+                .render_rgba_with_scene(
+                    &RenderScene::default(),
+                    &camera,
+                    PROBE_W,
+                    PROBE_H,
+                    &engine_render::particles::ParticleFrame::default(),
+                    &live_frame,
+                    None,
+                )
+                .expect("live NPC eye render");
+            dump_probe_image("live_trainstation_eye", &image);
+            let mut baseline_model = model.clone();
+            for material in &mut baseline_model.materials {
+                material.iris = None;
+            }
+            for mesh in &mut baseline_model.meshes {
+                mesh.eyeball = None;
+            }
+            let baseline_models = [baseline_model];
+            let baseline_frame = SkinnedFrame {
+                models: &baseline_models,
+                draws: &live_draws,
+            };
+            let baseline = renderer
+                .render_rgba_with_scene(
+                    &RenderScene::default(),
+                    &camera,
+                    PROBE_W,
+                    PROBE_H,
+                    &engine_render::particles::ParticleFrame::default(),
+                    &baseline_frame,
+                    None,
+                )
+                .expect("live NPC eye baseline render");
+            let metrics = region_metrics(&image, &baseline, &boxes);
+            metrics_out = Some((model.name.clone(), metrics));
+        });
+        assert!(
+            saw_citizen_or_vort,
+            "{map}: expected a live citizen/vortigaunt eye model"
+        );
+        assert!(
+            metrocop_real_sheet,
+            "{map}: metropolice sheet material should resolve on live NPC draws"
+        );
+        let (name, metrics) = metrics_out.expect("live eye close-up metrics");
+        println!("live trainstation_01 eye model {name}: {metrics:?}");
+        assert!(
+            metrics.pixels > 0,
+            "live eye close-up projection produced no eye pixels"
+        );
+        assert!(
+            metrics.diff_pixels >= 3,
+            "live NPC iris overlay did not change eye region ({metrics:?})"
+        );
+        assert!(
+            metrics.non_skin_pixels >= 1,
+            "live NPC close-up lacks non-skin-tone eye pixels ({metrics:?})"
+        );
+
+        // d1_town_01 zombies have painted eyes on their body sheet (no
+        // eyeball lump/eye mesh): live draws must use a real resolved sheet.
+        let town = "d1_town_01";
+        let town_bytes = db
+            .map_bytes(town)
+            .unwrap_or_else(|e| panic!("{town} map bytes: {e}"));
+        let mut town_gameplay = crate::gameplay::Gameplay::new_with_options(
+            &town_bytes,
+            Some(&db),
+            town,
+            crate::gameplay::GameplayOptions { skip_intro: true },
+        )
+        .unwrap_or_else(|e| panic!("{town}: gameplay: {e}"));
+        let (zombie_models, real_zombie_sheet) =
+            town_gameplay.with_render_frames(true, |_, frame| {
+                let mut zombie_models = 0usize;
+                let mut real_sheet = false;
+                for model in frame.models {
+                    let has_zombie_sheet = model.materials.iter().any(|material| {
+                        let base = material.texture.name.to_ascii_lowercase();
+                        base.contains("zombie") && base.contains("sheet")
+                    });
+                    if has_zombie_sheet {
+                        zombie_models += 1;
+                        if model.materials.iter().any(|material| {
+                            let base = material.texture.name.to_ascii_lowercase();
+                            base.contains("zombie")
+                                && base.contains("sheet")
+                                && material.texture.width > 1
+                                && material.texture.height > 1
+                        }) && model.meshes.iter().all(|mesh| mesh.eyeball.is_none())
+                        {
+                            real_sheet = true;
+                        }
+                    }
+                }
+                (zombie_models, real_sheet)
+            });
+        assert!(
+            zombie_models > 0 && real_zombie_sheet,
+            "{town}: live zombie draws should use resolved painted sheet textures"
+        );
+    }
+}

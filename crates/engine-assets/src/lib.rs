@@ -121,6 +121,7 @@ use thiserror::Error;
 
 mod color_correction;
 mod cubemap;
+mod eye;
 mod material_fx;
 mod sky;
 mod sprite;
@@ -131,6 +132,7 @@ pub use color_correction::{
     ColorCorrectionError, decode_color_correction_lut,
 };
 pub use cubemap::{PakEntry, PakFile};
+pub use eye::{EyeMaterialTextures, eye_material_textures, material_base_texture};
 pub use material_fx::{
     AnimatedTexture, AnimatedTextureProxy, BumpSettings, DetailSettings, EnvmapSettings,
     PhongSettings, ProxySettings, RefractSettings, SelfIllumSettings, animated_texture_settings,

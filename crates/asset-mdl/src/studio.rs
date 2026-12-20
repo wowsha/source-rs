@@ -221,6 +221,11 @@ const FLEXCONTROLLER_STRIDE: usize = 0x14;
 const FLEXRULE_STRIDE: usize = 0x0C;
 const INCLUDE_MODEL_STRIDE: usize = 0x08;
 const ANIMSECTION_STRIDE: usize = 0x08;
+const EYEBALL_STRIDE: usize = 0xAC;
+
+/// `mstudiomesh_t.materialtype` value marking an eyeball surface mesh; its
+/// `materialparam` is the index into the owning submodel's eyeball table.
+pub const MESH_MATERIAL_TYPE_EYEBALL: i32 = 1;
 
 // ---- public table types ----
 
@@ -429,6 +434,35 @@ pub struct Attachment {
     pub local: [f32; 12],
 }
 
+/// One `mstudioeyeball_t` record from a body-part submodel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Eyeball {
+    pub name: String,
+    pub body_part: u16,
+    pub submodel: u16,
+    /// Bone whose local space defines `origin`/`up`/`forward`.
+    pub bone: i32,
+    /// Eye center in the eyeball bone's local space.
+    pub origin: [f32; 3],
+    /// Horizontal gaze offset (Source `zoffset`).
+    pub z_offset: f32,
+    pub radius: f32,
+    /// Up vector in the eyeball bone's local space.
+    pub up: [f32; 3],
+    /// Forward vector in the eyeball bone's local space.
+    pub forward: [f32; 3],
+    /// Texture-table index field (`texture`; often 0/unused in shipped files).
+    pub texture: i32,
+    pub iris_scale: f32,
+    pub upper_flex_desc: [i32; 3],
+    pub lower_flex_desc: [i32; 3],
+    pub upper_target: [f32; 3],
+    pub lower_target: [f32; 3],
+    pub upper_lid_flex_desc: i32,
+    pub lower_lid_flex_desc: i32,
+    pub non_facs: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PoseParam {
     pub name: String,
@@ -503,6 +537,8 @@ pub struct StudioTables {
     pub num_skin_ref: usize,
     pub num_skin_families: usize,
     pub body_parts: Vec<BodyPartInfo>,
+    /// Decoded eyeball records from every body-part submodel, in table order.
+    pub eyeballs: Vec<Eyeball>,
     pub include_models: Vec<String>,
     pub anim_block_name: String,
     pub anim_blocks: Vec<AnimBlock>,
@@ -857,10 +893,12 @@ pub fn parse_tables(mdl: &[u8]) -> Result<StudioTables, StudioError> {
         skin_table.push(u16_at(mdl, skin_index + i * 2, "skinref")?);
     }
 
-    // ---- body part names ----
+    // ---- body part names + model eyeballs ----
     let mut body_parts = Vec::with_capacity(num_body_parts);
+    let mut eyeballs: Vec<Eyeball> = Vec::new();
     for i in 0..num_body_parts {
         let rec = body_part_index + i * MDL_BODYPART_STRIDE;
+        let num_models_raw = i32_at(mdl, rec + 4, "bodypart nummodels")?;
         body_parts.push(BodyPartInfo {
             name: cstr_rel(
                 mdl,
@@ -869,8 +907,88 @@ pub fn parse_tables(mdl: &[u8]) -> Result<StudioTables, StudioError> {
                 "bodypart name",
             )?,
             base: i32_at(mdl, rec + 8, "bodypart base")?,
-            num_models: i32_at(mdl, rec + 4, "bodypart nummodels")?,
+            num_models: num_models_raw,
         });
+        let num_models = count_i32(num_models_raw, "bodypart nummodels")?;
+        if num_models == 0 {
+            continue;
+        }
+        let models_base = rel_data(
+            mdl,
+            rec,
+            i32_at(mdl, rec + 0x0C, "bodypart modelindex")?,
+            "bodypart models",
+        )?;
+        check_array(
+            models_base,
+            num_models,
+            MDL_MODEL_STRIDE,
+            mdl.len(),
+            "mdl models",
+        )?;
+        for m in 0..num_models {
+            let model_rec = models_base + m * MDL_MODEL_STRIDE;
+            let num_model_eyeballs = count_i32(
+                i32_at(mdl, model_rec + 0x64, "model numeyeballs")?,
+                "model numeyeballs",
+            )?;
+            if num_model_eyeballs == 0 {
+                continue;
+            }
+            let eyeball_base = rel_data(
+                mdl,
+                model_rec,
+                i32_at(mdl, model_rec + 0x68, "model eyeballindex")?,
+                "model eyeballs",
+            )?;
+            check_array(
+                eyeball_base,
+                num_model_eyeballs,
+                EYEBALL_STRIDE,
+                mdl.len(),
+                "model eyeballs",
+            )?;
+            let body_part = u16::try_from(i).unwrap_or(u16::MAX);
+            let submodel = u16::try_from(m).unwrap_or(u16::MAX);
+            for e in 0..num_model_eyeballs {
+                let er = eyeball_base + e * EYEBALL_STRIDE;
+                let origin = f32x3_at(mdl, er + 0x08, "eyeball org")?;
+                let up = f32x3_at(mdl, er + 0x1C, "eyeball up")?;
+                let forward = f32x3_at(mdl, er + 0x28, "eyeball forward")?;
+                let mut upper_flex_desc = [0i32; 3];
+                let mut lower_flex_desc = [0i32; 3];
+                for k in 0..3 {
+                    upper_flex_desc[k] = i32_at(mdl, er + 0x44 + k * 4, "eyeball upperflexdesc")?;
+                    lower_flex_desc[k] = i32_at(mdl, er + 0x50 + k * 4, "eyeball lowerflexdesc")?;
+                }
+                let mut upper_target = [0.0f32; 3];
+                let mut lower_target = [0.0f32; 3];
+                for k in 0..3 {
+                    upper_target[k] = f32_at(mdl, er + 0x5C + k * 4, "eyeball uppertarget")?;
+                    lower_target[k] = f32_at(mdl, er + 0x68 + k * 4, "eyeball lowertarget")?;
+                }
+                eyeballs.push(Eyeball {
+                    name: cstr_rel(mdl, er, i32_at(mdl, er, "eyeball name")?, "eyeball name")?,
+                    body_part,
+                    submodel,
+                    bone: i32_at(mdl, er + 0x04, "eyeball bone")?,
+                    origin,
+                    z_offset: f32_at(mdl, er + 0x14, "eyeball zoffset")?,
+                    radius: f32_at(mdl, er + 0x18, "eyeball radius")?,
+                    up,
+                    forward,
+                    texture: i32_at(mdl, er + 0x34, "eyeball texture")?,
+                    iris_scale: f32_at(mdl, er + 0x3C, "eyeball irisscale")?,
+                    upper_flex_desc,
+                    lower_flex_desc,
+                    upper_target,
+                    lower_target,
+                    upper_lid_flex_desc: i32_at(mdl, er + 0x74, "eyeball upperlidflexdesc")?,
+                    lower_lid_flex_desc: i32_at(mdl, er + 0x78, "eyeball lowerlidflexdesc")?,
+                    non_facs: u8_at(mdl, er + 0x8C, "eyeball nonfacs")? != 0,
+                });
+            }
+        }
     }
 
     // ---- attachments ----
@@ -1377,6 +1495,7 @@ pub fn parse_tables(mdl: &[u8]) -> Result<StudioTables, StudioError> {
         num_skin_ref,
         num_skin_families,
         body_parts,
+        eyeballs,
         include_models,
         anim_block_name,
         anim_blocks,
@@ -1399,6 +1518,9 @@ pub struct SkinnedMesh {
     /// Raw MDL mesh material field (skinref index; see
     /// [`StudioTables::material_for_skin_ref`]).
     pub skin_ref: u16,
+    /// Index into [`StudioTables::eyeballs`] when the MDL mesh has
+    /// `materialtype == 1` (an eyeball surface mesh).
+    pub eyeball_index: Option<u16>,
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uv: Vec<[f32; 2]>,
@@ -1778,6 +1900,14 @@ pub fn load_studio_meshes(
                 let skin_ref_raw = i32_at(mdl, mdl_mesh, "mdl mesh material")?;
                 let skin_ref = u16::try_from(skin_ref_raw.clamp(0, u16::MAX as i32))
                     .map_err(|_| corrupt("mesh material out of range"))?;
+                let material_type = i32_at(mdl, mdl_mesh + 0x18, "mdl mesh materialtype")?;
+                let material_param = i32_at(mdl, mdl_mesh + 0x1C, "mdl mesh materialparam")?;
+                let eyeball_index =
+                    if material_type == MESH_MATERIAL_TYPE_EYEBALL && material_param >= 0 {
+                        Some(u16::try_from(material_param).unwrap_or(u16::MAX))
+                    } else {
+                        None
+                    };
                 let mdl_mesh_vertex_offset = count_i32(
                     i32_at(mdl, mdl_mesh + 0x0C, "mdl mesh vertexoffset")?,
                     "mdl mesh vertexoffset",
@@ -1811,6 +1941,7 @@ pub fn load_studio_meshes(
                     body_part: u16::try_from(bp).unwrap_or(u16::MAX),
                     submodel: u16::try_from(m).unwrap_or(u16::MAX),
                     skin_ref,
+                    eyeball_index,
                     ..SkinnedMesh::default()
                 };
 
@@ -2185,6 +2316,8 @@ mod tests {
         mdl.resize(bp_off + MDL_BODYPART_STRIDE, 0);
         let model_off = align4(mdl.len());
         mdl.resize(model_off + MDL_MODEL_STRIDE, 0);
+        let eye_off = align4(mdl.len());
+        mdl.resize(eye_off + EYEBALL_STRIDE, 0);
         let ab_off = align4(mdl.len());
         mdl.resize(ab_off + ANIM_BLOCK_STRIDE, 0);
         let inc_off = align4(mdl.len());
@@ -2198,6 +2331,7 @@ mod tests {
         let tex_name = append_str(&mut mdl, "tex_a");
         let cd_name = append_str(&mut mdl, "models\\test\\");
         let bp_name = append_str(&mut mdl, "body");
+        let eye_name = append_str(&mut mdl, "eyeball_l");
         let ab_name = append_str(&mut mdl, "models/test.ani");
         let inc_name = append_str(&mut mdl, "models/include.mdl");
         let anim_grid_off = align4(mdl.len());
@@ -2320,6 +2454,35 @@ mod tests {
         w_i32(&mut mdl, bp_off + 4, 1);
         w_i32(&mut mdl, bp_off + 8, 1);
         w_i32(&mut mdl, bp_off + 12, (model_off as i32) - bp_off as i32);
+        // One eyeball on the submodel.
+        w_i32(&mut mdl, model_off + 0x64, 1); // numeyeballs
+        w_i32(
+            &mut mdl,
+            model_off + 0x68,
+            (eye_off as i32) - model_off as i32,
+        );
+        w_i32(&mut mdl, eye_off, (eye_name as i32) - eye_off as i32);
+        w_i32(&mut mdl, eye_off + 0x04, 0); // bone
+        w_f32(&mut mdl, eye_off + 0x08, 1.25); // org
+        w_f32(&mut mdl, eye_off + 0x0C, -2.5);
+        w_f32(&mut mdl, eye_off + 0x10, 3.75);
+        w_f32(&mut mdl, eye_off + 0x14, 0.1); // zoffset
+        w_f32(&mut mdl, eye_off + 0x18, 0.5); // radius
+        w_f32(&mut mdl, eye_off + 0x1C, 0.0); // up
+        w_f32(&mut mdl, eye_off + 0x20, 1.0);
+        w_f32(&mut mdl, eye_off + 0x24, 0.0);
+        w_f32(&mut mdl, eye_off + 0x28, 1.0); // forward
+        w_f32(&mut mdl, eye_off + 0x2C, 0.0);
+        w_f32(&mut mdl, eye_off + 0x30, 0.0);
+        w_i32(&mut mdl, eye_off + 0x34, 2); // texture
+        w_f32(&mut mdl, eye_off + 0x3C, 1.5); // iris_scale
+        w_i32(&mut mdl, eye_off + 0x44, 7); // upperflexdesc[0]
+        w_i32(&mut mdl, eye_off + 0x50, 8); // lowerflexdesc[0]
+        w_f32(&mut mdl, eye_off + 0x5C, 0.4); // uppertarget[0]
+        w_f32(&mut mdl, eye_off + 0x68, -0.3); // lowertarget[0]
+        w_i32(&mut mdl, eye_off + 0x74, 9);
+        w_i32(&mut mdl, eye_off + 0x78, 10);
+        mdl[eye_off + 0x8C] = 1; // non_facs
         w_u16(&mut mdl, anim_grid_off, 0);
         w_u32(&mut mdl, ab_off, 416);
         w_u32(&mut mdl, ab_off + 4, 1024);
@@ -2385,6 +2548,31 @@ mod tests {
         );
         assert_eq!(tables.body_parts.len(), 1);
         assert_eq!(tables.body_parts[0].name, "body");
+        assert_eq!(tables.eyeballs.len(), 1);
+        let eye = &tables.eyeballs[0];
+        assert_eq!(eye.name, "eyeball_l");
+        assert_eq!(eye.body_part, 0);
+        assert_eq!(eye.submodel, 0);
+        assert_eq!(eye.bone, 0);
+        assert_eq!(eye.origin, [1.25, -2.5, 3.75]);
+        assert_eq!(eye.z_offset, 0.1);
+        assert_eq!(eye.radius, 0.5);
+        assert_eq!(eye.up, [0.0, 1.0, 0.0]);
+        assert_eq!(eye.forward, [1.0, 0.0, 0.0]);
+        assert_eq!(eye.texture, 2);
+        assert_eq!(eye.iris_scale, 1.5);
+        assert_eq!(eye.upper_flex_desc[0], 7);
+        assert_eq!(eye.lower_flex_desc[0], 8);
+        assert_eq!(eye.upper_target[0], 0.4);
+        assert_eq!(eye.lower_target[0], -0.3);
+        assert_eq!(eye.upper_lid_flex_desc, 9);
+        assert_eq!(eye.lower_lid_flex_desc, 10);
+        assert!(eye.non_facs);
+
+        // Corrupt eyeball counts must return an error, never allocate/panic.
+        let mut bad_eyes = mdl.clone();
+        w_i32(&mut bad_eyes, model_off + 0x64, i32::MAX);
+        assert!(parse_tables(&bad_eyes).is_err());
     }
 
     fn align4(v: usize) -> usize {
@@ -2578,5 +2766,131 @@ mod tests {
                 .iter()
                 .any(|s| s.activity_name == "ACT_MELEE_ATTACK1" && s.act_weight > 0)
         );
+    }
+
+    #[test]
+    fn hl2_real_eyeballs_and_eye_meshes() {
+        let Some(hl2) = hl2_dir() else {
+            eprintln!("HL2_DIR unset: skipping real eyeball test");
+            return;
+        };
+        let archive = open_misc(&hl2);
+        let eye_cases: [(&str, usize, &[&str]); 5] = [
+            (
+                "models/humans/group01/male_01.mdl",
+                2,
+                &["dark_eyeball_l", "dark_eyeball_r"],
+            ),
+            ("models/gman.mdl", 2, &["eyeball_l", "eyeball_r"]),
+            ("models/breen.mdl", 2, &["eyeball_l", "eyeball_r"]),
+            ("models/alyx.mdl", 2, &["eyeball_l", "eyeball_r"]),
+            (
+                "models/vortigaunt.mdl",
+                4,
+                &[
+                    "uprighteyeball",
+                    "vort_eye",
+                    "upmideyeball",
+                    "uplefteyeball",
+                ],
+            ),
+        ];
+        for (path, expected_eyes, expected_textures) in eye_cases {
+            let (mdl, vvd, vtx) = load_parts(&archive, path);
+            let tables = parse_tables(&mdl).unwrap_or_else(|e| panic!("{path}: tables: {e}"));
+            assert_eq!(
+                tables.eyeballs.len(),
+                expected_eyes,
+                "{path}: eyeball count"
+            );
+            for eye in &tables.eyeballs {
+                assert!(!eye.name.is_empty() || eye.bone >= 0, "{path}: eye record");
+                assert!(
+                    eye.origin.iter().all(|v| v.is_finite()),
+                    "{path}: eye origin non-finite"
+                );
+                assert!(
+                    eye.up.iter().all(|v| v.is_finite())
+                        && eye.forward.iter().all(|v| v.is_finite()),
+                    "{path}: eye basis non-finite"
+                );
+                assert!(
+                    eye.radius.is_finite() && eye.radius > 0.0,
+                    "{path}: eye radius {}",
+                    eye.radius
+                );
+                assert!(
+                    eye.iris_scale.is_finite() && eye.iris_scale > 0.0,
+                    "{path}: eye iris_scale {}",
+                    eye.iris_scale
+                );
+                assert!(
+                    usize::try_from(eye.bone)
+                        .ok()
+                        .is_some_and(|bone| bone < tables.bones.len()),
+                    "{path}: eye bone {} out of range",
+                    eye.bone
+                );
+            }
+            for material in expected_textures {
+                assert!(
+                    tables
+                        .raw_texture_names
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(material)),
+                    "{path}: missing eye texture name {material}"
+                );
+            }
+            let meshes = load_studio_meshes(&mdl, &vvd, &vtx)
+                .unwrap_or_else(|e| panic!("{path}: meshes: {e}"));
+            let mut linked = Vec::new();
+            for mesh in &meshes.meshes {
+                if let Some(index) = mesh.eyeball_index {
+                    assert!(
+                        usize::from(index) < tables.eyeballs.len(),
+                        "{path}: eyeball mesh index {index} out of range"
+                    );
+                    linked.push(index);
+                }
+            }
+            linked.sort_unstable();
+            linked.dedup();
+            assert_eq!(
+                linked.len(),
+                expected_eyes,
+                "{path}: expected one eye mesh per eyeball"
+            );
+        }
+        for (path, expected_textures) in [
+            ("models/police.mdl", &["metrocop_sheet"][..]),
+            ("models/combine_soldier.mdl", &["combinesoldiersheet"][..]),
+            ("models/zombie/classic.mdl", &["Zombie_Classic_sheet"][..]),
+        ] {
+            let (mdl, vvd, vtx) = load_parts(&archive, path);
+            let tables = parse_tables(&mdl).unwrap_or_else(|e| panic!("{path}: tables: {e}"));
+            assert!(
+                tables.eyeballs.is_empty(),
+                "{path}: unexpected eyeballs {}",
+                tables.eyeballs.len()
+            );
+            for material in expected_textures {
+                assert!(
+                    tables
+                        .raw_texture_names
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(material)),
+                    "{path}: missing sheet texture name {material}"
+                );
+            }
+            let meshes = load_studio_meshes(&mdl, &vvd, &vtx)
+                .unwrap_or_else(|e| panic!("{path}: meshes: {e}"));
+            assert!(
+                meshes
+                    .meshes
+                    .iter()
+                    .all(|mesh| mesh.eyeball_index.is_none()),
+                "{path}: unexpected eye-linked mesh"
+            );
+        }
     }
 }

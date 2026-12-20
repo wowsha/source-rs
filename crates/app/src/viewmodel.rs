@@ -57,12 +57,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use engine_anim::{AnimError, AnimInstance, StudioModel, normalize_asset_path};
-use engine_assets::AssetDb;
+use engine_assets::{AssetDb, eye_material_textures, material_base_texture};
 use engine_combat::{CombatEvent, CombatSnapshot, WeaponCatalog, WeaponId};
 use engine_core::scene::{Camera, TextureData};
 use engine_render::skinned::{
-    SkinnedDraw, SkinnedFrame, SkinnedMaterial, SkinnedMeshData, SkinnedModelData, SkinnedPass,
-    SkinnedVertex, viewmodel_clip_from_model, viewmodel_model_matrix,
+    SkinnedDraw, SkinnedEyeball, SkinnedFrame, SkinnedMaterial, SkinnedMeshData, SkinnedModelData,
+    SkinnedPass, SkinnedVertex, viewmodel_clip_from_model, viewmodel_model_matrix,
 };
 use glam::{Mat4, Vec3};
 
@@ -131,6 +131,78 @@ fn fallback_texture(name: &str) -> TextureData {
     }
 }
 
+/// Procedural sclera fallback for eye materials whose shipped texture is
+/// unavailable: a soft off-white sphere shading instead of an opaque
+/// gray/black blob.
+fn procedural_sclera_texture(name: &str) -> TextureData {
+    const SIZE: u32 = 32;
+    let mut rgba8 = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let u = (x as f32 + 0.5) / SIZE as f32 * 2.0 - 1.0;
+            let v = (y as f32 + 0.5) / SIZE as f32 * 2.0 - 1.0;
+            let r = (u * u + v * v).sqrt().min(1.0);
+            let shade = 1.0 - 0.16 * r * r;
+            let vein = (u * 9.0 + v * 5.0).sin() * (v * 7.0 - u * 3.0).cos();
+            let vein = if r > 0.45 {
+                (vein - 0.75).max(0.0) * 18.0
+            } else {
+                0.0
+            };
+            rgba8.extend_from_slice(&[
+                (228.0 * shade + vein).clamp(0.0, 255.0) as u8,
+                (220.0 * shade - vein * 0.4).clamp(0.0, 255.0) as u8,
+                (210.0 * shade - vein * 0.5).clamp(0.0, 255.0) as u8,
+                255,
+            ]);
+        }
+    }
+    TextureData {
+        name: name.to_string(),
+        width: SIZE,
+        height: SIZE,
+        rgba8,
+        mips: Vec::new(),
+    }
+}
+
+/// Procedural radial iris/pupil fallback texture: transparent outside the
+/// iris disc, fibrous blue-gray ring, dark limbal edge and black pupil.
+fn procedural_iris_texture(name: &str) -> TextureData {
+    const SIZE: u32 = 64;
+    let mut rgba8 = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let u = (x as f32 + 0.5) / SIZE as f32 - 0.5;
+            let v = (y as f32 + 0.5) / SIZE as f32 - 0.5;
+            let rho = (u * u + v * v).sqrt() * 2.0;
+            let angle = v.atan2(u);
+            let fiber = 0.78 + 0.22 * (angle * 13.0).sin() * (rho * 17.0).cos();
+            let (r, g, b, a) = if rho >= 1.0 {
+                (0.0, 0.0, 0.0, 0.0)
+            } else if rho < 0.30 {
+                (8.0, 9.0, 12.0, 255.0)
+            } else if rho < 0.84 {
+                let t = (rho - 0.30) / 0.54;
+                let ring = (1.0 - t * 0.35) * fiber;
+                (62.0 * ring, 104.0 * ring, 158.0 * ring, 255.0)
+            } else {
+                let t = (rho - 0.84) / 0.16;
+                let edge = 1.0 - t;
+                (30.0 * edge, 42.0 * edge, 58.0 * edge, 255.0)
+            };
+            rgba8.extend_from_slice(&[r as u8, g as u8, b as u8, a as u8]);
+        }
+    }
+    TextureData {
+        name: name.to_string(),
+        width: SIZE,
+        height: SIZE,
+        rgba8,
+        mips: Vec::new(),
+    }
+}
+
 fn build_skinned_model_impl(
     model: &StudioModel,
     db: Option<&AssetDb>,
@@ -151,6 +223,19 @@ fn build_skinned_model_impl(
     if texture_ids.is_empty() {
         texture_ids.push(0);
     }
+    // Texture-table entries used by eyeball surface meshes get a procedural
+    // sclera/iris fallback when content or the eye material is missing.
+    let mut eye_texture_ids: HashSet<usize> = HashSet::new();
+    for (mesh_idx, mesh) in model.meshes.iter().enumerate() {
+        if mesh.eyeball_index.is_none() {
+            continue;
+        }
+        for skin in 0..skin_count {
+            if let Some(tex_id) = model.mesh_texture_id(mesh_idx, skin) {
+                eye_texture_ids.insert(tex_id);
+            }
+        }
+    }
     let mut materials = Vec::with_capacity(texture_ids.len());
     let mut material_index_by_tex: HashMap<usize, u32> = HashMap::new();
     for (slot, &tex_id) in texture_ids.iter().enumerate() {
@@ -164,34 +249,47 @@ fn build_skinned_model_impl(
             .get(tex_id)
             .cloned()
             .unwrap_or_else(|| format!("material{tex_id}"));
+        let valid_texture = |texture: Option<TextureData>| {
+            texture.filter(|tex| tex.width > 0 && tex.height > 0 && !tex.rgba8.is_empty())
+        };
         let mut chosen_name: Option<String> = None;
         let mut chosen_texture: Option<TextureData> = None;
-        let mut chosen_vmt = None;
+        let mut chosen_vmt: Option<asset_vmt::VmtMaterial> = None;
         if let Some(db) = db {
             // Studio material resolution searches each `$cdmaterials`
             // directory for `<dir>/<texture-name>.vmt`. Prefer the first
             // candidate whose material has a decodable base texture, then
-            // one with any VMT.
+            // one with any VMT. Eye shaders resolve their sclera/iris slots
+            // and platform-conditional VMTs fall back to their DX90 branch.
             for cand in candidates {
-                let texture = db.texture_data(cand).ok().flatten();
+                let Some(mat) = db.material(cand).ok().flatten() else {
+                    continue;
+                };
+                let eye_info = eye_material_textures(&mat);
+                let base_name = eye_info
+                    .as_ref()
+                    .and_then(|info| info.base_texture.clone())
+                    .or_else(|| material_base_texture(&mat));
+                let texture = valid_texture(
+                    base_name
+                        .as_deref()
+                        .and_then(|name| db.texture_data_by_name(name).ok().flatten()),
+                );
                 if texture.is_some() {
                     chosen_name = Some(cand.clone());
                     chosen_texture = texture;
-                    chosen_vmt = db.material(cand).ok().flatten();
+                    chosen_vmt = Some(mat);
                     break;
                 }
-            }
-            if chosen_name.is_none() {
-                for cand in candidates {
-                    if let Some(vmt) = db.material(cand).ok().flatten() {
-                        chosen_name = Some(cand.clone());
-                        chosen_vmt = Some(vmt);
-                        break;
-                    }
+                if chosen_name.is_none() {
+                    chosen_name = Some(cand.clone());
+                    chosen_vmt = Some(mat);
                 }
             }
         }
         let display_name = chosen_name.unwrap_or(fallback_name);
+        let vmt_eye = chosen_vmt.as_ref().and_then(eye_material_textures);
+        let is_eye = vmt_eye.is_some() || eye_texture_ids.contains(&tex_id);
         let (alpha_test, translucent, additive) = match &chosen_vmt {
             Some(mat) => {
                 let alpha_test = if mat.is_alpha_tested() {
@@ -203,19 +301,37 @@ fn build_skinned_model_impl(
             }
             None => (0.0, false, false),
         };
-        let texture = match chosen_texture {
-            Some(tex) if tex.width > 0 && tex.height > 0 && !tex.rgba8.is_empty() => tex,
-            _ => {
-                on_missing(&display_name);
-                fallback_texture(&display_name)
+        let mut iris: Option<TextureData> = None;
+        if let Some(info) = &vmt_eye {
+            if let (Some(db), Some(iris_name)) = (db, info.iris_texture.as_deref()) {
+                iris = valid_texture(db.texture_data_by_name(iris_name).ok().flatten());
+            }
+        }
+        if is_eye && iris.is_none() {
+            iris = Some(procedural_iris_texture(&format!("{display_name}#iris")));
+        }
+        let mut base_missing = false;
+        let texture = match valid_texture(chosen_texture) {
+            Some(tex) => tex,
+            None => {
+                base_missing = true;
+                if is_eye {
+                    procedural_sclera_texture(&format!("{display_name}#sclera"))
+                } else {
+                    fallback_texture(&display_name)
+                }
             }
         };
+        if base_missing {
+            on_missing(&display_name);
+        }
         materials.push(SkinnedMaterial {
             name: display_name,
             texture,
             alpha_test,
             translucent,
             additive,
+            iris,
         });
         material_index_by_tex.insert(tex_id, slot as u32);
     }
@@ -226,6 +342,7 @@ fn build_skinned_model_impl(
         ));
     }
 
+    let eyeball_bind_poses = model.eyeball_bind_poses();
     let mut meshes = Vec::with_capacity(model.meshes.len());
     for (mesh_idx, src) in model.meshes.iter().enumerate() {
         if src.positions.is_empty() || src.indices.is_empty() {
@@ -256,12 +373,28 @@ fn build_skinned_model_impl(
                 .unwrap_or(0);
             material_by_skin.push(idx);
         }
+        let eyeball = src.eyeball_index.and_then(|eyeball_index| {
+            let pose = eyeball_bind_poses
+                .get(usize::from(eyeball_index))
+                .copied()
+                .flatten()?;
+            Some(SkinnedEyeball {
+                bone: u16::try_from(pose.bone).unwrap_or(u16::MAX),
+                origin: pose.origin.to_array(),
+                up: pose.up.to_array(),
+                forward: pose.forward.to_array(),
+                iris_scale: pose.iris_scale,
+                z_offset: pose.z_offset,
+                radius: pose.radius,
+            })
+        });
         meshes.push(SkinnedMeshData {
             body_part: src.body_part,
             submodel: src.submodel,
             vertices,
             indices: src.indices.clone(),
             material_by_skin,
+            eyeball,
         });
     }
     SkinnedModelData {
