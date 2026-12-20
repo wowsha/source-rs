@@ -2430,7 +2430,8 @@ impl Gameplay {
     /// instance; [`Self::with_render_frames`] skips static NPCs whose skinned
     /// draw is actually supplied.
     pub fn dynamic_frame(&mut self) -> DynamicModelFrame<'_> {
-        self.build_dynamic_instances(false, false);
+        let no_skinned_ragdolls = HashSet::new();
+        self.build_dynamic_instances(false, false, &no_skinned_ragdolls);
         DynamicModelFrame {
             models: &self.model_assets,
             instances: &self.model_instances,
@@ -2442,7 +2443,8 @@ impl Gameplay {
     /// instances (physics props, pickups, stations, break debris) from the
     /// shared dynamic-model palette. Used by the viewer and screenshots.
     pub fn dynamic_frame_with_interact(&mut self) -> DynamicModelFrame<'_> {
-        self.build_dynamic_instances(true, false);
+        let no_skinned_ragdolls = HashSet::new();
+        self.build_dynamic_instances(true, false, &no_skinned_ragdolls);
         DynamicModelFrame {
             models: &self.model_assets,
             instances: &self.model_instances,
@@ -2452,7 +2454,9 @@ impl Gameplay {
 
     /// Build both render frames for the live map: the dynamic-model frame
     /// (skipping static NPC instances whose skinned equivalent is present in
-    /// the skinned frame) and the world NPC skinned frame. The callback runs
+    /// the skinned frame) and the world NPC skinned frame (live animated NPCs
+    /// plus dead ragdolled NPCs whose model maps onto the physics ragdoll;
+    /// proxy boxes remain for unmapped/no-content ragdolls). The callback runs
     /// while both borrows are live so hosts can combine the skinned world
     /// draws with the viewmodel pass and render a single frame.
     pub fn with_render_frames<R>(
@@ -2461,11 +2465,25 @@ impl Gameplay {
         f: impl FnOnce(&DynamicModelFrame<'_>, &SkinnedFrame<'_>) -> R,
     ) -> R {
         self.sync_npc_skinned();
-        self.build_dynamic_instances(include_interact, true);
+        let ragdoll_poses = self
+            .physics
+            .as_ref()
+            .map(|physics| physics.ragdoll_poses())
+            .unwrap_or_default();
+        let skinned_ragdolls = {
+            let Gameplay {
+                npc_skinned,
+                npc_world,
+                ..
+            } = self;
+            npc_skinned.prepare_ragdoll_draws(npc_world.npcs(), &ragdoll_poses)
+        };
+        self.build_dynamic_instances(include_interact, true, &skinned_ragdolls);
         let fade = self.intro_fade();
-        let draws = self
+        let mut draws = self
             .npc_skinned
             .build_draws(self.npc_world.npcs(), &self.ragdolled);
+        draws.extend(self.npc_skinned.build_ragdoll_draws());
         let model_frame = DynamicModelFrame {
             models: &self.model_assets,
             instances: &self.model_instances,
@@ -2489,7 +2507,12 @@ impl Gameplay {
         npc_skinned.sync_npcs(npc_world.npcs(), npc_skins, npc_bodygroups);
     }
 
-    fn build_dynamic_instances(&mut self, include_interact: bool, skip_skinned_npcs: bool) {
+    fn build_dynamic_instances(
+        &mut self,
+        include_interact: bool,
+        skip_skinned_npcs: bool,
+        skinned_ragdolls: &HashSet<EntityId>,
+    ) {
         self.model_instances.clear();
         for (index, npc) in self.npc_world.npcs().iter().enumerate() {
             if !npc.alive && self.ragdolled.contains(&npc.id) {
@@ -2582,7 +2605,12 @@ impl Gameplay {
         }
         if let Some(physics) = &self.physics {
             let cube = self.cube_model_index;
-            for part in physics.ragdoll_render_parts() {
+            let proxy_parts = if skinned_ragdolls.is_empty() {
+                physics.ragdoll_render_parts()
+            } else {
+                physics.ragdoll_render_parts_excluding(skinned_ragdolls)
+            };
+            for part in proxy_parts {
                 self.model_instances.push(DynamicModelInstance {
                     model: cube,
                     transform: part.transform,
