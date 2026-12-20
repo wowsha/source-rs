@@ -39,6 +39,7 @@ pub mod types;
 
 use thiserror::Error;
 
+pub use parse::template_entity_names;
 pub use system::{EntitySystem, MAX_ACTIONS_PER_TICK, TRIGGER_HURT_INTERVAL};
 pub use types::{
     ButtonStateData, CaseState, CounterState, DoorState, DoorStateData, Entity, EntityEvent,
@@ -1007,6 +1008,181 @@ mod tests {
                     && (*yaw_deg - 15.0).abs() < 1e-4
                     && pitch_deg.abs() < 1e-4
         )));
+    }
+
+    #[test]
+    fn synthetic_template_clone_remaps_ids_outputs_parents_and_relocates() {
+        let text = r#"
+        { "classname" "point_template" "targetname" "tmpl" "origin" "100 200 300" "angles" "0 90 0"
+          "template01" "prop_a" "template02" "npc_b" "template03" "relay_c" }
+        { "classname" "prop_physics" "targetname" "prop_a" "origin" "110 200 300" "angles" "0 90 0"
+          "model" "models/test.mdl" "health" "43" "OnBroken" "relay_c,Trigger,,0,-1" }
+        { "classname" "npc_zombie" "targetname" "npc_b" "origin" "100 250 300" "angles" "0 180 0"
+          "parentname" "prop_a" }
+        { "classname" "logic_relay" "targetname" "relay_c" "origin" "120 210 305" "StartDisabled" "1"
+          "OnTrigger" "prop_a,Disable,,0,-1" }
+        { "classname" "point_template" "targetname" "wild_tmpl" "origin" "0 0 0"
+          "Template1" "wild_*" "template02" "prop_a" }
+        { "classname" "info_target" "targetname" "wild_one" "origin" "10 0 0" }
+        { "classname" "info_target" "targetname" "wild_two" "origin" "20 0 0" }
+        { "classname" "info_target" "targetname" "unrelated" "origin" "30 0 0" }
+        "#;
+        let mut system = EntitySystem::from_entity_lump_text(text).expect("parse");
+        let tmpl = id_by_name(&system, "tmpl");
+        let prop_source = id_by_name(&system, "prop_a");
+        let npc_source = id_by_name(&system, "npc_b");
+        let relay_source = id_by_name(&system, "relay_c");
+        assert!(system.is_template_source(prop_source));
+        assert!(system.is_template_source(npc_source));
+        assert!(system.is_template_source(relay_source));
+        assert!(!system.is_template_source(tmpl));
+        // Template sources are latent until spawned: direct output targeting
+        // their names resolves to nothing yet.
+        assert!(
+            system
+                .resolve_target("prop_a", PLAYER_ENTITY, tmpl)
+                .is_empty()
+        );
+
+        // Source-native AddOutput syntax (colon-separated) on the template
+        // source must survive into later clones.
+        system.accept_input(
+            prop_source,
+            "AddOutput",
+            "OnSpawned relay_c:Trigger::0:1",
+            PLAYER_ENTITY,
+            tmpl,
+        );
+
+        let origin = Vec3::new(200.0, 300.0, 400.0);
+        let angles = [0.0, 180.0, 0.0];
+        let first = system.spawn_template_from(tmpl, origin, angles);
+        assert_eq!(first.len(), 3, "prop_a, npc_b and relay_c cloned");
+        let prop_clone = first[0];
+        let npc_clone = first[1];
+        let relay_clone = first[2];
+        for id in &first {
+            assert_ne!(*id, prop_source);
+            assert!(!system.is_template_source(*id));
+            assert!(system.entity(*id).is_some());
+        }
+        assert_eq!(system.template_source_of(prop_clone), Some(prop_source));
+        assert!(system.template_source_has_spawned(prop_source));
+        assert!(!system.template_source_has_spawned(id_by_name(&system, "wild_one")));
+
+        let prop = system.entity(prop_clone).expect("prop clone");
+        assert_eq!(prop.classname, "prop_physics");
+        assert_eq!(prop.targetname, "prop_a");
+        assert_eq!(prop.model.as_deref(), Some("models/test.mdl"));
+        assert_eq!(prop.key_str("health"), Some("43"));
+        assert!((prop.world_origin - Vec3::new(210.0, 300.0, 400.0)).length() < 1e-4);
+        assert!((prop.angles[1] - 180.0).abs() < 1e-4);
+        assert!(
+            prop.outputs
+                .iter()
+                .any(|output| output.def.name == "OnBroken" && output.remaining == -1)
+        );
+        assert!(
+            prop.outputs
+                .iter()
+                .any(|output| output.def.name == "OnSpawned"
+                    && output.def.target == "relay_c"
+                    && output.def.times_to_fire == 1),
+            "AddOutput survived template clone"
+        );
+
+        let npc = system.entity(npc_clone).expect("npc clone");
+        assert_eq!(npc.classname, "npc_zombie");
+        assert!((npc.world_origin - Vec3::new(200.0, 350.0, 400.0)).length() < 1e-4);
+        assert!((npc.angles[1] - 270.0).abs() < 1e-4);
+        assert_eq!(npc.parent, Some(prop_clone), "parentname remapped to clone");
+        assert!((npc.parent_offset - Vec3::new(-10.0, 50.0, 0.0)).length() < 1e-4);
+
+        let relay = system.entity(relay_clone).expect("relay clone");
+        assert_eq!(relay.classname, "logic_relay");
+        assert!((relay.world_origin - Vec3::new(220.0, 310.0, 405.0)).length() < 1e-4);
+        assert!(
+            matches!(relay.state, EntityState::Relay(ref state) if !state.enabled),
+            "StartDisabled preserved on cloned relay"
+        );
+
+        // Outputs now resolve to the live clone only, not the latent source.
+        let targets = system.resolve_target("prop_a", PLAYER_ENTITY, tmpl);
+        assert_eq!(targets, vec![prop_clone]);
+
+        // Repeated spawns create distinct entities (no duplicates on ticks).
+        let before = system.entities().len();
+        let second = system.spawn_template_from(tmpl, origin, angles);
+        assert_eq!(second.len(), 3);
+        assert_eq!(system.entities().len(), before + 3);
+        assert!(second.iter().all(|id| !first.contains(id)));
+        let snapshot_count = system.entities().len();
+        let ctx = TickContext::default();
+        system.tick(0.1, &ctx);
+        system.tick(0.1, &ctx);
+        assert_eq!(system.entities().len(), snapshot_count);
+
+        // Wildcard slot expansion spawns all matching sources in order and
+        // does not clone unrelated entities.
+        let wild_tmpl = id_by_name(&system, "wild_tmpl");
+        let spawned = system.spawn_template_from(wild_tmpl, Vec3::ZERO, [0.0, 0.0, 0.0]);
+        assert_eq!(spawned.len(), 3, "wild_one, wild_two + prop_a");
+        let names: Vec<String> = spawned
+            .iter()
+            .map(|id| system.entity(*id).expect("spawned").targetname.clone())
+            .collect();
+        assert_eq!(names, vec!["wild_one", "wild_two", "prop_a"]);
+        assert!(!spawned.iter().any(|id| {
+            system
+                .entity(*id)
+                .is_some_and(|e| e.targetname == "unrelated")
+        }));
+        // Non-template caller ids are rejected safely.
+        assert!(
+            system
+                .spawn_template_from(prop_source, Vec3::ZERO, [0.0; 3])
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn synthetic_template_addoutput_npc_and_chain_output_fires() {
+        let text = r#"
+        { "classname" "point_template" "targetname" "tmpl" "origin" "0 0 0"
+          "template01" "relay_a" }
+        { "classname" "logic_relay" "targetname" "relay_a" "OnTrigger" "relay_b,Trigger,,0,-1" }
+        { "classname" "logic_relay" "targetname" "relay_b" }
+        { "classname" "env_entity_maker" "targetname" "maker" "origin" "50 60 70"
+          "EntityTemplate" "tmpl" }
+        "#;
+        let mut system = EntitySystem::from_entity_lump_text(text).expect("parse");
+        let tmpl = id_by_name(&system, "tmpl");
+        let spawned = system.spawn_template_from(tmpl, Vec3::new(50.0, 60.0, 70.0), [0.0; 3]);
+        assert_eq!(spawned.len(), 1);
+        let relay = spawned[0];
+        assert!(
+            (system.entity(relay).unwrap().world_origin - Vec3::new(50.0, 60.0, 70.0)).length()
+                < 1e-4
+        );
+        // Dynamic AddOutput on the spawned relay adds a second connection.
+        system.accept_input(
+            relay,
+            "AddOutput",
+            "OnTrigger relay_b:Enable::0:2",
+            PLAYER_ENTITY,
+            relay,
+        );
+        system.fire_output(relay, "OnTrigger", PLAYER_ENTITY);
+        let events = system.drain_events();
+        let to_b = events
+            .iter()
+            .filter(|event| matches!(event, EntityEvent::OutputFired { target, input, .. } if target == "relay_b" && input == "Trigger"))
+            .count();
+        assert_eq!(to_b, 1, "original OnTrigger fires once: {events:?}");
+        let relay_b = id_by_name(&system, "relay_b");
+        assert!(
+            matches!(system.entity(relay_b).unwrap().state, EntityState::Relay(ref r) if r.enabled)
+        );
     }
 
     #[test]

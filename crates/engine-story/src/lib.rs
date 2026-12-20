@@ -52,6 +52,6 @@ pub use dialogue::{
 };
 pub use runtime::{
     CameraOverride, ENV_CREDITS_ROLL_SECS, STORY_CLASSES, ScenePhase, SequencePhase, StoryEvent,
-    StoryNpc, StoryOutput, StoryPlayer, StoryRuntime, StoryTickContext, TonemapState,
-    is_story_class,
+    StoryNpc, StoryOutput, StoryPlayer, StoryRuntime, StoryTickContext, TemplateSpawnRequest,
+    TonemapState, is_story_class,
 };

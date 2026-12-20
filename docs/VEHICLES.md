@@ -24,17 +24,18 @@ non-jeep model/script (`models/combine_apc.mdl` / `apc_*.txt`, used by
 Combine APCs in shipped maps, or crane models) are skipped; `prop_vehicle_crane`
 and `prop_vehicle_apc` are out of scope.
 
-Shipped maps use `prop_vehicle_airboat` named
-`global_newgame_spawner_airboat`; the entity is spawned at its authored map
-origin. Maps where that fixture sits inside water (for example
-`d1_canals_07`) float and drive normally. On maps where the authored fixture
-is inside a sealed spawner/template room or outside the water mesh (for
-example `d1_canals_06`), the vehicle remains at that authored origin; map
-logic that would relocate/re-spawn the airboat is not implemented yet.
-`VehicleSystem::adopt_new_entities` can add vehicles from newly materialized
-`prop_vehicle_*` entities without disturbing existing state (returns the new
-indices), so a future template-spawn hook only needs to adopt entities and
-append their models to the shared palette.
+Shipped canal maps use `prop_vehicle_airboat` named
+`global_newgame_spawner_airboat` inside a `point_template`; canal maps that
+continue the airboat route also carry a `logic_auto` `OnNewGame` output to
+`global_newgame_entmaker` (`env_entity_maker`), which spawns and relocates
+the template group to the maker pose. The app applies those template spawn
+requests to the entity world, registers the spawned airboat with the vehicle
+runtime, and replaces the latent source-entity fallback without duplicating
+it. `d1_canals_05` keeps the fallback active until its trigger fires
+`template_airboat,ForceSpawn`. Toxic-slime surfaces are included in the
+airboat water field, and a template-spawned airboat whose hull is embedded
+in brush geometry is relocated to the nearest clear water surface. See
+`docs/TEMPLATES.md` for the full template lifecycle and limitations.
 
 ## Controls
 
@@ -206,12 +207,10 @@ reimplementation; see the tuning table in `VehicleConfig::for_kind`.
   prop/NPC bodies (no new vehicle rigid body or prop duplication); NPC
   collisions are plow-through with damage/knock/ragdoll events rather than
   continuous rigid-body contact.
-- Some canal maps author the airboat spawner fixture inside a sealed template
-  room/out of water; without map-template relocation logic such vehicles stay
-  at their authored origin and may not be reachable or floating. The engine
-  exposes `VehicleSystem::adopt_new_entities` for a future template-spawn
-  integration, but template code is not modified.
 - No swimming/underwater player handling, engine loop audio, gear shifts,
   damage smoke/fire particles, or first-person vehicle viewmodels.
 - Driving uses a third-person chase camera; HUD shows a speed/vehicle label
   plus health/boost meters, while player combat health remains separate.
+- Map template spawning/relocation is textual/entity-based (see
+  variance keys are not applied, and only airboat spawns get the
+

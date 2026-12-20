@@ -3700,8 +3700,12 @@ fn load_map_with_entities(
     // palette so they render through the normal dynamic model pass.
     let mut vehicles = vehicle::VehicleRuntime::empty();
     if let Some(gameplay) = gameplay.as_mut() {
-        let (mut runtime, models) =
-            vehicle::VehicleRuntime::new(gameplay.entities(), db.as_ref(), &scene);
+        let (mut runtime, models) = vehicle::VehicleRuntime::new_with_collision(
+            gameplay.entities(),
+            db.as_ref(),
+            &scene,
+            Some(&collision),
+        );
         let base = gameplay.add_dynamic_models(models);
         runtime.set_model_base(base);
         vehicles = runtime;
