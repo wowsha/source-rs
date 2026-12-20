@@ -12,20 +12,29 @@
 //! NPCs whose skinned model is unavailable stay on the existing dynamic-model
 //! path (static MDL or placeholder box) with the procedural [`NpcAnimator`]
 //! fallback; the app skips those static instances only when the skinned draw
-//! is actually present. Dead ragdolled NPCs keep rendering their physics
-//! ragdoll proxies; other dead NPCs hold a skinned death pose (or frozen
-//! fallback pose) with darkened tint.
+//! is actually present.
+//!
+//! Dead ragdolled NPCs render through the same world skinned pass when their
+//! model has a cached bone→ragdoll-part mapping: each model bone's rigid
+//! transform is derived from the physics ragdoll's part bodies, mapped to the
+//! model's skeleton bones by shipped MDL bone names (nearest-part fallback for
+//! unknown/attachment bones) and bound to the model's `ACT_DIERAGDOLL`
+//! reference pose. Models without content or a usable mapping keep the
+//! physics proxy-box fallback; non-ragdolled dead NPCs hold a skinned death
+//! pose (or frozen fallback pose) with darkened tint.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use engine_ai::{Npc, NpcActivity, NpcClass, NpcState, config_for};
-use engine_anim::{AnimInstance, StudioModel, normalize_asset_path};
+use engine_anim::{AnimInstance, StudioModel, mat4_from_matrix3x4, normalize_asset_path};
 use engine_assets::AssetDb;
 use engine_core::ids::EntityId;
+use engine_physics::ragdoll_skin::{RAGDOLL_PART_COUNT, RagdollPartKind, RagdollSkinRig};
 use engine_render::skinned::{SkinnedDraw, SkinnedModelData, SkinnedPass};
 use glam::{Mat4, Vec3};
 
+use crate::physics::RagdollRenderPose;
 use crate::viewmodel::{build_skinned_model_logged, load_studio_model};
 
 /// Ambient world tint for opaque NPC skinned draws (matches the renderer's
@@ -750,7 +759,6 @@ fn npc_model_matrix_scaled(position: Vec3, yaw_deg: f32, scale: f32) -> Mat4 {
         * Mat4::from_scale(Vec3::splat(scale))
 }
 
-#[cfg(test)]
 fn npc_model_matrix(position: Vec3, yaw_deg: f32) -> Mat4 {
     npc_model_matrix_scaled(position, yaw_deg, 1.0)
 }
@@ -927,6 +935,397 @@ fn advance_alive_state(state: &mut NpcSkinState, model: &StudioModel, npc: &Npc,
     let _ = state.anim.take_events();
 }
 
+/// Cached per-model bone→ragdoll-part mapping plus the reference pose and
+/// inverse bind matrices needed to bind a physics ragdoll to model bones.
+#[derive(Debug, Clone)]
+struct RagdollBoneMapping {
+    /// Canonical [`RagdollPartKind`] index per model bone.
+    bone_parts: Vec<u8>,
+    /// Model-space reference-pose world-from-bone matrices.
+    reference_world: Vec<Mat4>,
+    /// Inverse bind matrices (`pose_to_bone`) per model bone.
+    pose_to_bone: Vec<Mat4>,
+    /// Hand bone + local attachment transform used to keep held weapons on
+    /// skinned ragdolls.
+    weapon_attachment: Option<(usize, Mat4)>,
+}
+
+impl RagdollBoneMapping {
+    fn from_studio(model: &StudioModel) -> Option<Self> {
+        let bones = model.bones();
+        if bones.is_empty() {
+            return None;
+        }
+        let reference_world = reference_pose_world_bones(model);
+        let names: Vec<&str> = bones.iter().map(|bone| bone.name.as_str()).collect();
+        let bone_parts = map_bone_names_to_parts(&names, &reference_world);
+        let pose_to_bone = model.pose_to_bone_matrices().to_vec();
+        let weapon_attachment = weapon_attachment_binding(model);
+        Some(Self {
+            bone_parts,
+            reference_world,
+            pose_to_bone,
+            weapon_attachment,
+        })
+    }
+}
+
+/// Resolve the hand attachment descriptor (bone index + local transform)
+/// once per model for ragdoll held-weapon draws.
+fn weapon_attachment_binding(model: &StudioModel) -> Option<(usize, Mat4)> {
+    for name in WEAPON_ATTACHMENT_NAMES {
+        let Some(index) = model.attachment_index(name) else {
+            continue;
+        };
+        let Some(attachment) = model.attachments().get(index) else {
+            continue;
+        };
+        let Ok(bone) = usize::try_from(attachment.local_bone) else {
+            continue;
+        };
+        if bone < model.bones().len() {
+            return Some((bone, mat4_from_matrix3x4(&attachment.local)));
+        }
+    }
+    for bone_name in WEAPON_FALLBACK_BONES {
+        if let Some(index) = model.bone_index(bone_name) {
+            return Some((index, Mat4::IDENTITY));
+        }
+    }
+    for (index, bone) in model.bones().iter().enumerate() {
+        let name = bone.name.to_ascii_lowercase();
+        if name.contains("r_hand") || name.contains("hand1_r") || name.contains("rightclaw") {
+            return Some((index, Mat4::IDENTITY));
+        }
+    }
+    None
+}
+
+/// World transform for a held weapon attached to a ragdoll hand bone.
+/// `skin_matrix` maps bind-space vertices to world (`current_part * ... *
+/// reference * pose_to_bone`), so removing `pose_to_bone` gives the current
+/// world-from-bone matrix; applying the attachment local transform then yields
+/// the weapon model→world matrix.
+fn ragdoll_weapon_attachment_matrix(
+    skin_matrix: Mat4,
+    pose_to_bone: Mat4,
+    attachment_local: Mat4,
+) -> Option<Mat4> {
+    let inverse_bind = finite_matrix(pose_to_bone.inverse())?;
+    let bone_world = finite_matrix(skin_matrix * inverse_bind)?;
+    finite_matrix(bone_world * attachment_local)
+}
+
+/// Model-space world-from-bone matrices of a reference pose used to bind the
+/// skeleton to ragdoll bodies. Prefers the shipped death-ragdoll start pose
+/// (`ACT_DIERAGDOLL`), then other death/idle poses and finally the bind pose.
+fn reference_pose_world_bones(model: &StudioModel) -> Vec<Mat4> {
+    let seq = model
+        .sequence_by_activity("ACT_DIERAGDOLL")
+        .or_else(|| {
+            model.sequence_by_any_activity(&[
+                "ACT_DIE_BACKWARD",
+                "ACT_DIE_FORWARD",
+                "ACT_DIE_HEADSHOT",
+                "ACT_IDLE_RELAXED",
+                "ACT_IDLE",
+            ])
+        })
+        .or_else(|| model.sequences().iter().position(|s| s.is_looping()))
+        .or_else(|| (!model.sequences().is_empty()).then_some(0));
+    let mut local = Vec::new();
+    let sampled = seq.is_some_and(|seq| model.sample_sequence(seq, 0.0, &[], &mut local));
+    if !sampled {
+        local = model.bind_pose();
+    }
+    let mut world = Vec::new();
+    model.compute_world_bones(&local, &mut world);
+    world
+}
+
+fn bone_tokens(bare: &str) -> Vec<&str> {
+    bare.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+fn limb_token_side(token: &str) -> Option<bool> {
+    let trimmed = token.trim_end_matches(|c: char| c.is_ascii_digit());
+    if trimmed.len() < 2 {
+        return None;
+    }
+    let is_limb = trimmed.contains("arm")
+        || trimmed.contains("leg")
+        || trimmed.contains("thigh")
+        || trimmed.contains("calf")
+        || trimmed.contains("hand")
+        || trimmed.contains("foot")
+        || trimmed.contains("toe")
+        || trimmed.contains("clavicle")
+        || trimmed.contains("clavical")
+        || trimmed.contains("shoulder")
+        || trimmed.contains("finger");
+    if !is_limb {
+        return None;
+    }
+    match trimmed.as_bytes().last().copied() {
+        Some(b'l') => Some(true),
+        Some(b'r') => Some(false),
+        _ => None,
+    }
+}
+
+/// Left/right side hint from a shipped bone name (`L_UpperArm`, `arm1_L`,
+/// `UpperArmL_Bone`, `LegMidR2_Bone`, ...). `true` = left.
+fn detect_bone_side(bare: &str) -> Option<bool> {
+    let tokens = bone_tokens(bare);
+    for token in &tokens {
+        if *token == "left" || *token == "l" {
+            return Some(true);
+        }
+        if *token == "right" || *token == "r" {
+            return Some(false);
+        }
+    }
+    tokens.iter().find_map(|token| limb_token_side(token))
+}
+
+fn first_digit_after(bare: &str, marker: &str) -> Option<u32> {
+    let start = bare.find(marker)? + marker.len();
+    bare[start..].chars().find_map(|c| c.to_digit(10))
+}
+
+/// Classify a studio bone name to a canonical ragdoll part. Covers shipped
+/// ValveBiped, Vortigaunt, zombie/headcrab and Antlion naming conventions;
+/// returns `None` for attachments/unknown bones so the caller can fall back
+/// to the nearest mapped part.
+fn classify_bone_part(name: &str) -> Option<RagdollPartKind> {
+    let lower = name.to_ascii_lowercase();
+    let bare = lower.rsplit('.').next().unwrap_or(&lower).trim();
+    // Headcrab body/cube names on zombies are noisy extra submodels: let the
+    // nearest-part positional fallback place them against the reference pose.
+    if bare.contains("headcrab") || bare.starts_with("hc5") || bare.starts_with("hcb") {
+        return None;
+    }
+    // Headcrab limbs (`HC_*`) ride on the zombie's head.
+    if bare.starts_with("hc_") {
+        return Some(RagdollPartKind::Head);
+    }
+    if bare.contains("spinecontrol") {
+        return Some(RagdollPartKind::Chest);
+    }
+    if bare.contains("bodycontrol") || bare.contains("hipcontrol") || bare.contains("holecontrol") {
+        return Some(RagdollPartKind::Pelvis);
+    }
+    if bare.contains("neck") {
+        return Some(RagdollPartKind::Chest);
+    }
+    if bare.contains("head") || bare.contains("fang") || bare.contains("jaw") {
+        return Some(RagdollPartKind::Head);
+    }
+    if bare.contains("clavicle")
+        || bare.contains("clavical")
+        || bare.contains("shoulder")
+        || bare.contains("wing")
+    {
+        return Some(RagdollPartKind::Chest);
+    }
+    if bare.contains("pelvis") {
+        return Some(RagdollPartKind::Pelvis);
+    }
+    if bare.contains("hips") || bare == "hip" {
+        return Some(RagdollPartKind::Pelvis);
+    }
+    if bare.contains("chest") {
+        return Some(RagdollPartKind::Chest);
+    }
+    if bare.contains("spine") {
+        let level = first_digit_after(bare, "spine").unwrap_or(0);
+        return Some(if level >= 1 {
+            RagdollPartKind::Chest
+        } else {
+            RagdollPartKind::Pelvis
+        });
+    }
+    if bare == "bip01" || bare.ends_with("bip01") {
+        return Some(RagdollPartKind::Pelvis);
+    }
+    if bare.contains("body") || bare.contains("root") {
+        return Some(RagdollPartKind::Pelvis);
+    }
+    if bare.contains("back") {
+        return Some(RagdollPartKind::Chest);
+    }
+    let side = detect_bone_side(bare)?;
+    let (upper_arm, lower_arm, upper_leg, lower_leg) = if side {
+        (
+            RagdollPartKind::UpperArmL,
+            RagdollPartKind::LowerArmL,
+            RagdollPartKind::UpperLegL,
+            RagdollPartKind::LowerLegL,
+        )
+    } else {
+        (
+            RagdollPartKind::UpperArmR,
+            RagdollPartKind::LowerArmR,
+            RagdollPartKind::UpperLegR,
+            RagdollPartKind::LowerLegR,
+        )
+    };
+    if bare.contains("upperarm") || bare.contains("upper_arm") {
+        return Some(upper_arm);
+    }
+    if bare.contains("forearm")
+        || bare.contains("fore_arm")
+        || bare.contains("lower_arm")
+        || bare.contains("lowerarm")
+    {
+        return Some(lower_arm);
+    }
+    if let Some(segment) = first_digit_after(bare, "arm") {
+        return Some(if segment <= 1 { upper_arm } else { lower_arm });
+    }
+    if bare.contains("hand")
+        || bare.contains("finger")
+        || bare.contains("thumb")
+        || bare.contains("index")
+        || bare.contains("pinky")
+        || bare.contains("palm")
+    {
+        return Some(lower_arm);
+    }
+    if bare.contains("thigh") || bare.contains("upperleg") || bare.contains("upper_leg") {
+        return Some(upper_leg);
+    }
+    if bare.contains("calf")
+        || bare.contains("shin")
+        || bare.contains("lowerleg")
+        || bare.contains("lower_leg")
+    {
+        return Some(lower_leg);
+    }
+    if bare.contains("foot") || bare.contains("ankle") || bare.contains("toe") {
+        return Some(lower_leg);
+    }
+    if bare.contains("leg")
+        && let Some(segment) = first_digit_after(bare, "leg")
+    {
+        return Some(if segment <= 1 { upper_leg } else { lower_leg });
+    }
+    None
+}
+
+fn fallback_part_centers(
+    sums: &[Vec3; RAGDOLL_PART_COUNT],
+    counts: &[usize; RAGDOLL_PART_COUNT],
+    reference_positions: &[Vec3],
+) -> [Vec3; RAGDOLL_PART_COUNT] {
+    let mut mins = Vec3::splat(f32::INFINITY);
+    let mut maxs = Vec3::splat(f32::NEG_INFINITY);
+    for pos in reference_positions {
+        if pos.is_finite() {
+            mins = mins.min(*pos);
+            maxs = maxs.max(*pos);
+        }
+    }
+    if !mins.is_finite() || !maxs.is_finite() {
+        mins = Vec3::new(-10.0, -10.0, 0.0);
+        maxs = Vec3::new(10.0, 10.0, 72.0);
+    }
+    let span = (maxs - mins).max(Vec3::splat(1.0));
+    let cx = (mins.x + maxs.x) * 0.5;
+    let cy = (mins.y + maxs.y) * 0.5;
+    let height = span.z;
+    let lateral = (span.x.max(span.y) * 0.22).max(1.0);
+    let canonical = |kind: RagdollPartKind| -> Vec3 {
+        match kind {
+            RagdollPartKind::Pelvis => Vec3::new(cx, cy, mins.z + height * 0.50),
+            RagdollPartKind::Chest => Vec3::new(cx, cy, mins.z + height * 0.72),
+            RagdollPartKind::Head => Vec3::new(cx, cy, mins.z + height * 0.93),
+            RagdollPartKind::UpperArmL => Vec3::new(cx, cy + lateral, mins.z + height * 0.80),
+            RagdollPartKind::LowerArmL => Vec3::new(cx, cy + lateral * 1.2, mins.z + height * 0.55),
+            RagdollPartKind::UpperArmR => Vec3::new(cx, cy - lateral, mins.z + height * 0.80),
+            RagdollPartKind::LowerArmR => Vec3::new(cx, cy - lateral * 1.2, mins.z + height * 0.55),
+            RagdollPartKind::UpperLegL => Vec3::new(cx, cy + lateral * 0.4, mins.z + height * 0.36),
+            RagdollPartKind::LowerLegL => Vec3::new(cx, cy + lateral * 0.4, mins.z + height * 0.14),
+            RagdollPartKind::UpperLegR => Vec3::new(cx, cy - lateral * 0.4, mins.z + height * 0.36),
+            RagdollPartKind::LowerLegR => Vec3::new(cx, cy - lateral * 0.4, mins.z + height * 0.14),
+        }
+    };
+    let mut centers = [Vec3::ZERO; RAGDOLL_PART_COUNT];
+    for kind in RagdollPartKind::ALL {
+        let index = kind.index();
+        centers[index] = if counts[index] > 0 {
+            sums[index] / counts[index] as f32
+        } else {
+            canonical(kind)
+        };
+    }
+    centers
+}
+
+/// Map every skeleton bone to a canonical ragdoll part: shipped-name
+/// classification first, nearest mapped-part centroid as positional fallback.
+fn map_bone_names_to_parts(names: &[&str], reference_world: &[Mat4]) -> Vec<u8> {
+    let positions: Vec<Vec3> = (0..names.len())
+        .map(|index| {
+            reference_world
+                .get(index)
+                .map(|matrix| matrix.w_axis.truncate())
+                .filter(|pos| pos.is_finite())
+                .unwrap_or(Vec3::ZERO)
+        })
+        .collect();
+    let matched: Vec<Option<RagdollPartKind>> =
+        names.iter().map(|name| classify_bone_part(name)).collect();
+    let mut sums = [Vec3::ZERO; RAGDOLL_PART_COUNT];
+    let mut counts = [0usize; RAGDOLL_PART_COUNT];
+    for (index, kind) in matched.iter().enumerate() {
+        let Some(kind) = kind else { continue };
+        if reference_world.get(index).is_some() && positions[index].is_finite() {
+            sums[kind.index()] += positions[index];
+            counts[kind.index()] += 1;
+        }
+    }
+    let centers = fallback_part_centers(&sums, &counts, &positions);
+    let mut out = Vec::with_capacity(names.len());
+    for (index, kind) in matched.into_iter().enumerate() {
+        let kind = kind.unwrap_or_else(|| {
+            let pos = positions[index];
+            if !pos.is_finite() {
+                return RagdollPartKind::Pelvis;
+            }
+            RagdollPartKind::ALL
+                .iter()
+                .copied()
+                .min_by(|a, b| {
+                    let da = centers[a.index()].distance_squared(pos);
+                    let db = centers[b.index()].distance_squared(pos);
+                    da.total_cmp(&db)
+                })
+                .unwrap_or(RagdollPartKind::Pelvis)
+        });
+        out.push(kind.index() as u8);
+    }
+    out
+}
+
+/// Held weapon draw state carried by a skinned ragdoll.
+struct RagdollWeaponDraw {
+    model_index: usize,
+    model_matrix: Mat4,
+}
+
+/// Per-frame skinned draw state for one dead ragdolled NPC.
+struct RagdollDrawState {
+    id: EntityId,
+    model_index: usize,
+    skin: u32,
+    bodygroups: Vec<u8>,
+    matrices: Vec<Mat4>,
+    weapon: Option<RagdollWeaponDraw>,
+}
+
 /// Cached skinned NPC models + per-NPC animation state for one gameplay map.
 #[derive(Default)]
 pub struct NpcSkinnedRuntime {
@@ -939,7 +1338,14 @@ pub struct NpcSkinnedRuntime {
     /// Parallel to `models`: bind-pose skinning matrices for weapon models
     /// (`None` for animated NPC models, which own an `AnimInstance`).
     model_bind_skinning: Vec<Option<Vec<Mat4>>>,
+    /// Per-model ragdoll bone mapping (`None` when the model cannot map).
+    ragdoll_mappings: Vec<Option<RagdollBoneMapping>>,
     states: HashMap<EntityId, NpcSkinState>,
+    /// Per-entity rigid bindings for active ragdolls (cleaned up when the
+    /// physics ragdoll record is removed).
+    ragdoll_rigs: HashMap<EntityId, RagdollSkinRig>,
+    /// Per-frame skinned draw state for active ragdolled NPCs.
+    ragdoll_draws: Vec<RagdollDrawState>,
 }
 
 impl NpcSkinnedRuntime {
@@ -998,14 +1404,20 @@ impl NpcSkinnedRuntime {
         let stats = model.stats.clone();
         let materials = gpu.materials.len();
         let meshes = gpu.meshes.len();
+        let ragdoll_mapping = RagdollBoneMapping::from_studio(&model);
+        let mapped_bones = ragdoll_mapping
+            .as_ref()
+            .map(|mapping| mapping.bone_parts.len())
+            .unwrap_or(0);
         let model = Arc::new(model);
         let index = self.models.len();
         self.models.push(gpu);
         self.studio_models.push(Some(model));
         self.model_bind_skinning.push(None);
+        self.ragdoll_mappings.push(ragdoll_mapping);
         self.model_indices.insert(key.clone(), Some(index));
         eprintln!(
-            "[npc-skinned] loaded {key}: bones={} seqs={} anims={} meshes={meshes} materials={materials} missing_tex={missing_textures} bad_tracks={}",
+            "[npc-skinned] loaded {key}: bones={} seqs={} anims={} meshes={meshes} materials={materials} missing_tex={missing_textures} bad_tracks={} ragdoll_bones={mapped_bones}",
             stats.num_bones, stats.num_sequences, stats.num_animations, stats.bad_tracks
         );
         true
@@ -1053,6 +1465,7 @@ impl NpcSkinnedRuntime {
         self.models.push(gpu);
         self.studio_models.push(None);
         self.model_bind_skinning.push(Some(bind));
+        self.ragdoll_mappings.push(None);
         self.weapon_model_indices.insert(key.clone(), Some(index));
         eprintln!(
             "[npc-skinned] loaded held weapon {key}: bones={} meshes={meshes} missing_tex={missing_textures}",
@@ -1267,9 +1680,187 @@ impl NpcSkinnedRuntime {
 
     /// True when this NPC will be drawn through the skinned world pass (and
     /// its static dynamic-model instance may therefore be skipped). Dead
-    /// ragdolled NPCs continue to render through the physics ragdoll proxies.
+    /// ragdolled NPCs are drawn by [`Self::build_ragdoll_draws`] when a
+    /// skinned ragdoll draw was prepared; otherwise proxies handle them.
     pub fn will_draw(&self, npc: &Npc, ragdolled: &HashSet<EntityId>) -> bool {
-        self.states.contains_key(&npc.id) && !(!npc.alive && ragdolled.contains(&npc.id))
+        if !self.states.contains_key(&npc.id) {
+            return false;
+        }
+        if !npc.alive && ragdolled.contains(&npc.id) {
+            return self.ragdoll_draws.iter().any(|draw| draw.id == npc.id);
+        }
+        true
+    }
+
+    /// Number of dead ragdolled NPCs currently prepared for skinned drawing.
+    #[allow(dead_code)]
+    pub fn ragdoll_skinned_count(&self) -> usize {
+        self.ragdoll_draws.len()
+    }
+
+    /// Prepare per-frame skinned matrices for active physics ragdolls.
+    ///
+    /// `poses` is the physics runtime's rest/current part snapshot. Bones are
+    /// bound to the ragdoll's rest parts once per entity using the cached
+    /// model mapping (entity model/skin/bodygroups come from the NPC's skin
+    /// state); rigs and draws for removed/evicted ragdolls are dropped.
+    /// Returns the entity ids that have a skinned ragdoll draw this frame so
+    /// callers can skip proxy-box parts for them while retaining the proxy
+    /// fallback for unmapped models.
+    pub fn prepare_ragdoll_draws(
+        &mut self,
+        npcs: &[Npc],
+        poses: &[RagdollRenderPose],
+    ) -> HashSet<EntityId> {
+        let pose_index: HashMap<EntityId, &RagdollRenderPose> =
+            poses.iter().map(|pose| (pose.id, pose)).collect();
+        let active_pose_ids: HashSet<EntityId> = pose_index.keys().copied().collect();
+        self.ragdoll_rigs
+            .retain(|id, _| active_pose_ids.contains(id));
+        self.ragdoll_draws.clear();
+        let Self {
+            states,
+            models,
+            model_bind_skinning,
+            ragdoll_mappings,
+            ragdoll_rigs,
+            ragdoll_draws,
+            ..
+        } = self;
+        let mut active = HashSet::new();
+        for npc in npcs {
+            if npc.alive {
+                continue;
+            }
+            let Some(pose) = pose_index.get(&npc.id).copied() else {
+                continue;
+            };
+            let Some(state) = states.get(&npc.id) else {
+                continue;
+            };
+            let Some(gpu) = models.get(state.model_index) else {
+                continue;
+            };
+            if gpu.meshes.is_empty() {
+                continue;
+            }
+            let Some(Some(mapping)) = ragdoll_mappings.get(state.model_index) else {
+                continue;
+            };
+            if let std::collections::hash_map::Entry::Vacant(entry) = ragdoll_rigs.entry(npc.id) {
+                let model_rest = npc_model_matrix(pose.origin, pose.yaw);
+                let Some(rig) = RagdollSkinRig::bind(
+                    &mapping.bone_parts,
+                    &mapping.reference_world,
+                    &mapping.pose_to_bone,
+                    model_rest,
+                    &pose.pose,
+                ) else {
+                    continue;
+                };
+                entry.insert(rig);
+            }
+            let Some(rig) = ragdoll_rigs.get(&npc.id) else {
+                continue;
+            };
+            let mut matrices = Vec::new();
+            rig.skinning_matrices(&pose.pose, &mut matrices);
+            if matrices.is_empty()
+                || !matrices
+                    .iter()
+                    .all(|m| m.to_cols_array().iter().all(|v| v.is_finite()))
+            {
+                continue;
+            }
+            let weapon = if state.weapon_spec.is_some()
+                && let Some(weapon_model) = state.weapon_model
+                && let Some(weapon_gpu) = models.get(weapon_model)
+                && !weapon_gpu.meshes.is_empty()
+                && model_bind_skinning
+                    .get(weapon_model)
+                    .and_then(Option::as_deref)
+                    .is_some_and(|bind| !bind.is_empty())
+                && let Some((bone, attachment_local)) = mapping.weapon_attachment
+                && let Some(skin_matrix) = matrices.get(bone).copied()
+                && let Some(pose_to_bone) = mapping.pose_to_bone.get(bone).copied()
+                && let Some(model_matrix) =
+                    ragdoll_weapon_attachment_matrix(skin_matrix, pose_to_bone, attachment_local)
+            {
+                Some(RagdollWeaponDraw {
+                    model_index: weapon_model,
+                    model_matrix,
+                })
+            } else {
+                None
+            };
+            ragdoll_draws.push(RagdollDrawState {
+                id: npc.id,
+                model_index: state.model_index,
+                skin: state.skin,
+                bodygroups: state.bodygroups.clone(),
+                matrices,
+                weapon,
+            });
+            active.insert(npc.id);
+        }
+        active
+    }
+
+    /// Build world-pass skinned draws for active dead ragdolled NPCs, in
+    /// deterministic NPC order. Bone matrices are already in world space
+    /// (`current_part * attachment`), so the draw model matrix is identity;
+    /// lighting/fog follow the live world NPC path with the darkened dead
+    /// tint.
+    pub fn build_ragdoll_draws(&self) -> Vec<SkinnedDraw<'_>> {
+        let tint = [
+            NPC_WORLD_TINT[0] * NPC_DEAD_TINT_SCALE,
+            NPC_WORLD_TINT[1] * NPC_DEAD_TINT_SCALE,
+            NPC_WORLD_TINT[2] * NPC_DEAD_TINT_SCALE,
+        ];
+        let mut draws = Vec::with_capacity(self.ragdoll_draws.len() * 2);
+        for state in &self.ragdoll_draws {
+            let Some(gpu) = self.models.get(state.model_index) else {
+                continue;
+            };
+            if gpu.meshes.is_empty() || state.matrices.is_empty() {
+                continue;
+            }
+            draws.push(SkinnedDraw {
+                model: state.model_index,
+                skin: state.skin,
+                bodygroups: state.bodygroups.as_slice(),
+                bone_matrices: state.matrices.as_slice(),
+                model_matrix: Mat4::IDENTITY,
+                clip_from_model: None,
+                pass: SkinnedPass::World,
+                tint,
+                sun_scale: NPC_WORLD_SUN_SCALE,
+                fog: true,
+            });
+            if let Some(weapon) = state.weapon.as_ref()
+                && let Some(weapon_gpu) = self.models.get(weapon.model_index)
+                && !weapon_gpu.meshes.is_empty()
+                && let Some(bind_matrices) = self
+                    .model_bind_skinning
+                    .get(weapon.model_index)
+                    .and_then(Option::as_deref)
+                && !bind_matrices.is_empty()
+            {
+                draws.push(SkinnedDraw {
+                    model: weapon.model_index,
+                    skin: 0,
+                    bodygroups: &[],
+                    bone_matrices: bind_matrices,
+                    model_matrix: weapon.model_matrix,
+                    clip_from_model: None,
+                    pass: SkinnedPass::World,
+                    tint,
+                    sun_scale: NPC_WORLD_SUN_SCALE,
+                    fog: true,
+                });
+            }
+        }
+        draws
     }
 
     /// Build world-pass skinned draws for all NPCs with cached models, in
@@ -1365,6 +1956,7 @@ impl NpcSkinnedRuntime {
         self.models.push(gpu);
         self.studio_models.push(None);
         self.model_bind_skinning.push(None);
+        self.ragdoll_mappings.push(None);
         self.model_indices.insert(key, Some(index));
         index
     }
@@ -1385,6 +1977,7 @@ impl NpcSkinnedRuntime {
         self.models.push(gpu);
         self.studio_models.push(None);
         self.model_bind_skinning.push(Some(bind_matrices));
+        self.ragdoll_mappings.push(None);
         self.weapon_model_indices.insert(key, Some(index));
         index
     }
@@ -1676,6 +2269,180 @@ mod tests {
         assert!(m.to_cols_array().iter().all(|v| v.is_finite()));
         let bad = npc_model_matrix(Vec3::new(f32::NAN, f32::INFINITY, 0.0), f32::NAN);
         assert!(bad.to_cols_array().iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn ragdoll_bone_mapping_and_skinning_matrices_are_finite_with_fallback() {
+        use engine_physics::ragdoll_skin::{RagdollPartPose, RagdollPose};
+
+        // Representative ValveBiped skeleton (facing +X, left = +Y, Z up)
+        // plus two unknown attachment bones that must use nearest-part
+        // fallback (one near the head, one near the left hand).
+        let names = [
+            "ValveBiped.Bip01_Pelvis",
+            "ValveBiped.Bip01_Spine2",
+            "ValveBiped.Bip01_Head1",
+            "ValveBiped.Bip01_L_UpperArm",
+            "ValveBiped.Bip01_L_Forearm",
+            "ValveBiped.Bip01_L_Hand",
+            "ValveBiped.Bip01_R_UpperArm",
+            "ValveBiped.Bip01_R_Forearm",
+            "ValveBiped.Bip01_L_Thigh",
+            "ValveBiped.Bip01_L_Calf",
+            "ValveBiped.Bip01_R_Thigh",
+            "ValveBiped.Bip01_R_Calf",
+            "ValveBiped.forward",
+            "ValveBiped.Anim_Attachment_LH",
+        ];
+        let positions = [
+            Vec3::new(0.0, 0.0, 38.0),
+            Vec3::new(0.0, 0.0, 49.0),
+            Vec3::new(0.0, 0.0, 65.0),
+            Vec3::new(0.0, 8.0, 58.0),
+            Vec3::new(0.0, 15.0, 49.0),
+            Vec3::new(0.0, 23.0, 40.0),
+            Vec3::new(0.0, -8.0, 58.0),
+            Vec3::new(0.0, -15.0, 49.0),
+            Vec3::new(0.0, 4.0, 38.0),
+            Vec3::new(0.0, 4.0, 20.0),
+            Vec3::new(0.0, -4.0, 38.0),
+            Vec3::new(0.0, -4.0, 20.0),
+            Vec3::new(1.0, 0.0, 66.0),
+            Vec3::new(0.0, 23.0, 38.0),
+        ];
+        let reference_world: Vec<Mat4> = positions
+            .iter()
+            .map(|position| Mat4::from_translation(*position))
+            .collect();
+        let bone_parts = map_bone_names_to_parts(&names, &reference_world);
+        assert_eq!(bone_parts.len(), names.len());
+        assert!(
+            bone_parts
+                .iter()
+                .all(|&part| usize::from(part) < RAGDOLL_PART_COUNT)
+        );
+        let expected = [
+            RagdollPartKind::Pelvis,
+            RagdollPartKind::Chest,
+            RagdollPartKind::Head,
+            RagdollPartKind::UpperArmL,
+            RagdollPartKind::LowerArmL,
+            RagdollPartKind::LowerArmL,
+            RagdollPartKind::UpperArmR,
+            RagdollPartKind::LowerArmR,
+            RagdollPartKind::UpperLegL,
+            RagdollPartKind::LowerLegL,
+            RagdollPartKind::UpperLegR,
+            RagdollPartKind::LowerLegR,
+            RagdollPartKind::Head,      // nearest-part fallback
+            RagdollPartKind::LowerArmL, // nearest-part fallback
+        ];
+        for (index, kind) in expected.iter().enumerate() {
+            assert_eq!(
+                bone_parts[index],
+                kind.index() as u8,
+                "bone {} mapped to wrong part",
+                names[index]
+            );
+        }
+
+        // Build a synthetic ragdoll part pose with matching rest transforms.
+        let mut rest_parts = RagdollPose::default();
+        let mut rest_part_kind = |kind: RagdollPartKind, center: Vec3| {
+            rest_parts.parts[kind.index()] = Some(RagdollPartPose {
+                rest_world: Mat4::from_translation(center),
+                current_world: Mat4::from_translation(center),
+            });
+        };
+        rest_part_kind(RagdollPartKind::Pelvis, Vec3::new(0.0, 0.0, 38.0));
+        rest_part_kind(RagdollPartKind::Chest, Vec3::new(0.0, 0.0, 49.0));
+        rest_part_kind(RagdollPartKind::Head, Vec3::new(0.0, 0.0, 65.0));
+        rest_part_kind(RagdollPartKind::UpperArmL, Vec3::new(0.0, 8.0, 58.0));
+        rest_part_kind(RagdollPartKind::LowerArmL, Vec3::new(0.0, 15.0, 49.0));
+        rest_part_kind(RagdollPartKind::UpperArmR, Vec3::new(0.0, -8.0, 58.0));
+        rest_part_kind(RagdollPartKind::LowerArmR, Vec3::new(0.0, -15.0, 49.0));
+        rest_part_kind(RagdollPartKind::UpperLegL, Vec3::new(0.0, 4.0, 38.0));
+        rest_part_kind(RagdollPartKind::LowerLegL, Vec3::new(0.0, 4.0, 20.0));
+        rest_part_kind(RagdollPartKind::UpperLegR, Vec3::new(0.0, -4.0, 38.0));
+        rest_part_kind(RagdollPartKind::LowerLegR, Vec3::new(0.0, -4.0, 20.0));
+
+        // Inverse bind matrices make the reference pose the identity skin.
+        let pose_to_bone: Vec<Mat4> = reference_world
+            .iter()
+            .map(|matrix| matrix.inverse())
+            .collect();
+        let rig = RagdollSkinRig::bind(
+            &bone_parts,
+            &reference_world,
+            &pose_to_bone,
+            Mat4::IDENTITY,
+            &rest_parts,
+        )
+        .expect("synthetic ragdoll bind");
+        assert_eq!(rig.bone_count(), names.len());
+
+        let mut matrices = Vec::new();
+        rig.skinning_matrices(&rest_parts, &mut matrices);
+        assert_eq!(matrices.len(), names.len());
+        for matrix in &matrices {
+            assert!(matrix.to_cols_array().iter().all(|v| v.is_finite()));
+            assert!((matrix.transform_point3(Vec3::ZERO) - Vec3::ZERO).length() < 1e-3);
+        }
+
+        // Move the pelvis +8 X: pelvis-bound bones inherit the motion, and
+        // everything stays finite with unit-scale rotations.
+        let mut moved = rest_parts;
+        if let Some(part) = moved.parts[RagdollPartKind::Pelvis.index()].as_mut() {
+            part.current_world = Mat4::from_translation(Vec3::new(8.0, 0.0, 38.0));
+        }
+        rig.skinning_matrices(&moved, &mut matrices);
+        let pelvis_point = matrices[0].transform_point3(Vec3::ZERO);
+        assert!(
+            (pelvis_point - Vec3::new(8.0, 0.0, 0.0)).length() < 1e-3,
+            "{pelvis_point:?}"
+        );
+        for matrix in &matrices {
+            assert!(matrix.to_cols_array().iter().all(|v| v.is_finite()));
+            for axis in [matrix.x_axis, matrix.y_axis, matrix.z_axis] {
+                assert!((axis.truncate().length() - 1.0).abs() < 1e-3);
+            }
+        }
+
+        // Torso-only ragdoll (legs absent): leg bones fall back to pelvis and
+        // still follow its motion; a non-finite part pose stays finite.
+        let mut torso = rest_parts;
+        torso.parts[RagdollPartKind::UpperLegL.index()] = None;
+        torso.parts[RagdollPartKind::LowerLegL.index()] = None;
+        torso.parts[RagdollPartKind::UpperLegR.index()] = None;
+        torso.parts[RagdollPartKind::LowerLegR.index()] = None;
+        torso.parts[RagdollPartKind::Pelvis.index()] = Some(RagdollPartPose {
+            rest_world: Mat4::from_translation(Vec3::new(0.0, 0.0, 38.0)),
+            current_world: Mat4::from_translation(Vec3::new(-6.0, 0.0, 38.0)),
+        });
+        let torso_rig = RagdollSkinRig::bind(
+            &bone_parts,
+            &reference_world,
+            &pose_to_bone,
+            Mat4::IDENTITY,
+            &torso,
+        )
+        .expect("torso bind falls back to pelvis");
+        torso_rig.skinning_matrices(&torso, &mut matrices);
+        assert_eq!(matrices.len(), names.len());
+        assert!(
+            (matrices[8].transform_point3(Vec3::ZERO) - Vec3::new(-6.0, 0.0, 0.0)).length() < 1e-3
+        );
+        let mut bad = torso;
+        bad.parts[RagdollPartKind::Pelvis.index()] = Some(RagdollPartPose {
+            rest_world: Mat4::from_translation(Vec3::new(0.0, 0.0, 38.0)),
+            current_world: Mat4::from_cols_array(&[f32::NAN; 16]),
+        });
+        torso_rig.skinning_matrices(&bad, &mut matrices);
+        assert!(
+            matrices
+                .iter()
+                .all(|matrix| matrix.to_cols_array().iter().all(|v| v.is_finite()))
+        );
     }
 
     fn hl2_dir() -> Option<std::path::PathBuf> {
@@ -2043,6 +2810,257 @@ mod tests {
                 "{map}: skinned animation did not advance ({before_sum} -> {after_sum})"
             );
 
+            // Kill an organic NPC on the real maps: the physics ragdoll must
+            // render as a darkened skinned world draw driven by its rigid
+            // part transforms (not proxy boxes), advance with simulation and
+            // produce a non-flat headless render.
+            if map != "background02" {
+                gameplay.init_physics(&collision);
+                let victim = gameplay
+                    .npc_world()
+                    .npcs()
+                    .iter()
+                    .filter(|npc| npc.alive && config_for(npc.class).ragdoll)
+                    .max_by(|a, b| {
+                        let ha = config_for(a.class).hull;
+                        let hb = config_for(b.class).hull;
+                        let a_height = (ha.maxs.z - ha.mins.z).abs();
+                        let b_height = (hb.maxs.z - hb.mins.z).abs();
+                        a_height.total_cmp(&b_height)
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        panic!("{map}: expected an alive organic NPC with a ragdoll")
+                    });
+                let info = engine_ai::DamageInfo {
+                    amount: 500.0,
+                    attacker: Some(engine_ai::PLAYER_ID),
+                    attacker_position: Some(victim.position + Vec3::new(100.0, 0.0, 40.0)),
+                    damage_type: 0,
+                    direction: Vec3::NEG_X,
+                };
+                gameplay
+                    .npc_world_mut()
+                    .damage_npc(victim.id, &info)
+                    .unwrap_or_else(|| panic!("{map}: lethal damage to victim"));
+                for _ in 0..20 {
+                    gameplay.step(1.0 / 60.0, view, &collision);
+                }
+                let physics = gameplay.physics().expect("physics runtime");
+                assert!(
+                    physics.ragdoll_count() >= 1,
+                    "{map}: killing {} should spawn a physics ragdoll",
+                    victim.class.label()
+                );
+                let poses = physics.ragdoll_poses();
+                let victim_pose = poses
+                    .iter()
+                    .find(|pose| pose.id == victim.id)
+                    .unwrap_or_else(|| panic!("{map}: victim ragdoll pose snapshot missing"));
+                let victim_height = {
+                    let config_hull = config_for(victim.class).hull;
+                    (config_hull.maxs.z - config_hull.mins.z).abs().max(16.0)
+                };
+                let expected_parts = if victim_height >= 40.0 { 11 } else { 7 };
+                let part_count = victim_pose
+                    .pose
+                    .parts
+                    .iter()
+                    .filter(|part| part.is_some())
+                    .count();
+                assert_eq!(
+                    part_count,
+                    expected_parts,
+                    "{map}: ragdoll part count for {}",
+                    victim.class.label()
+                );
+                assert!(
+                    victim_pose.pose.parts.iter().flatten().all(|part| {
+                        part.rest_world
+                            .to_cols_array()
+                            .iter()
+                            .chain(part.current_world.to_cols_array().iter())
+                            .all(|value| value.is_finite())
+                    }),
+                    "{map}: ragdoll part transforms must be finite"
+                );
+                let proxy_transforms: Vec<Mat4> = physics
+                    .ragdoll_render_parts()
+                    .into_iter()
+                    .map(|part| part.transform)
+                    .collect();
+                assert!(
+                    !proxy_transforms.is_empty(),
+                    "{map}: proxy fallback transforms should remain available"
+                );
+                let matrices_close = |a: Mat4, b: Mat4| {
+                    a.to_cols_array()
+                        .iter()
+                        .zip(b.to_cols_array().iter())
+                        .all(|(x, y)| (x - y).abs() < 1e-4)
+                };
+                // Frame the ragdoll with the empty-scene camera.
+                let mut center = Vec3::ZERO;
+                let mut part_samples = 0usize;
+                for part in victim_pose.pose.parts.iter().flatten() {
+                    let pos = part.current_world.w_axis.truncate();
+                    if pos.is_finite() {
+                        center += pos;
+                        part_samples += 1;
+                    }
+                }
+                center = if part_samples > 0 {
+                    center / part_samples as f32
+                } else {
+                    victim.position + Vec3::Z * 36.0
+                };
+                let mut ragdoll_extent = 0.0f32;
+                for part in victim_pose.pose.parts.iter().flatten() {
+                    ragdoll_extent =
+                        ragdoll_extent.max(part.current_world.w_axis.truncate().distance(center));
+                }
+                let ragdoll_extent = ragdoll_extent.max(24.0);
+                let ragdoll_direction = Vec3::new(-0.75, -0.55, 0.35).normalize();
+                let ragdoll_eye = center + ragdoll_direction * (ragdoll_extent * 2.2 + 30.0);
+                let ragdoll_camera = engine_core::scene::Camera {
+                    eye: ragdoll_eye,
+                    forward: (center - ragdoll_eye).normalize(),
+                    up: Vec3::Z,
+                    fov_y_deg: 60.0,
+                    aspect: width as f32 / height as f32,
+                    znear: 1.0,
+                    zfar: 30000.0,
+                };
+                let ragdoll_baseline = renderer
+                    .render_rgba_with_scene(
+                        &empty_scene,
+                        &ragdoll_camera,
+                        width,
+                        height,
+                        &particles,
+                        &engine_render::skinned::SkinnedFrame::default(),
+                        None,
+                    )
+                    .expect("ragdoll baseline render");
+                let dead_threshold = NPC_WORLD_TINT[0] * NPC_DEAD_TINT_SCALE + 0.05;
+                let (dead_draws, dead_sum, live_draws, ragdoll_rgba, ragdoll_stats) = gameplay
+                    .with_render_frames(true, |model_frame, skinned_frame| {
+                        assert!(
+                            !model_frame.instances.iter().any(|instance| {
+                                proxy_transforms
+                                    .iter()
+                                    .any(|proxy| matrices_close(instance.transform, *proxy))
+                            }),
+                            "{map}: mapped ragdoll should not render proxy boxes"
+                        );
+                        let mut dead_draws = 0usize;
+                        let mut dead_sum = 0.0f32;
+                        let mut live_draws = 0usize;
+                        for draw in skinned_frame.draws {
+                            assert_eq!(
+                                draw.pass,
+                                SkinnedPass::World,
+                                "{map}: skinned draw must be in the world pass"
+                            );
+                            let model = &skinned_frame.models[draw.model];
+                            assert!(!model.meshes.is_empty(), "{map}: empty skinned model");
+                            assert!(
+                                !draw.bone_matrices.is_empty()
+                                    && draw.bone_matrices.iter().all(|matrix| matrix
+                                        .to_cols_array()
+                                        .iter()
+                                        .all(|value| value.is_finite())),
+                                "{map}: non-finite ragdoll bone matrices"
+                            );
+                            assert!(
+                                draw.model_matrix
+                                    .to_cols_array()
+                                    .iter()
+                                    .all(|value| value.is_finite())
+                            );
+                            if draw.tint[0] < dead_threshold {
+                                dead_draws += 1;
+                                dead_sum += matrix_sum(draw.bone_matrices);
+                            } else {
+                                live_draws += 1;
+                            }
+                        }
+                        assert!(
+                            dead_draws >= 1,
+                            "{map}: killed {} should produce a darkened skinned ragdoll draw",
+                            victim.class.label()
+                        );
+                        assert!(
+                            live_draws >= 1,
+                            "{map}: live skinned NPC draws should remain"
+                        );
+                        let rgba = renderer
+                            .render_rgba_with_scene(
+                                &empty_scene,
+                                &ragdoll_camera,
+                                width,
+                                height,
+                                &particles,
+                                skinned_frame,
+                                None,
+                            )
+                            .expect("skinned ragdoll render");
+                        let stats = renderer.skinned_stats();
+                        (dead_draws, dead_sum, live_draws, rgba, stats)
+                    });
+                assert!(
+                    ragdoll_stats.draws_world > 0,
+                    "{map}: expected world skinned mesh draws, got {}",
+                    ragdoll_stats.draws_world
+                );
+                assert_eq!(
+                    ragdoll_stats.draws_viewmodel, 0,
+                    "{map}: no viewmodel in ragdoll probe"
+                );
+                let ragdoll_covered = pixel_diff(&ragdoll_baseline, &ragdoll_rgba);
+                assert!(
+                    ragdoll_covered > 50,
+                    "{map}: skinned ragdoll render must differ from flat clear ({ragdoll_covered} pixels)"
+                );
+                assert!(
+                    ragdoll_rgba
+                        .chunks_exact(4)
+                        .any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0),
+                    "{map}: skinned ragdoll render is black"
+                );
+                for _ in 0..30 {
+                    gameplay.step(1.0 / 60.0, view, &collision);
+                }
+                let after_sum = gameplay.with_render_frames(true, |_, skinned_frame| {
+                    let mut sum = 0.0f32;
+                    let mut count = 0usize;
+                    for draw in skinned_frame.draws {
+                        if draw.tint[0] >= dead_threshold {
+                            continue;
+                        }
+                        count += 1;
+                        assert!(
+                            draw.bone_matrices.iter().all(|matrix| matrix
+                                .to_cols_array()
+                                .iter()
+                                .all(|value| value.is_finite())),
+                            "{map}: non-finite ragdoll matrices after simulation"
+                        );
+                        sum += matrix_sum(draw.bone_matrices);
+                    }
+                    assert!(count >= 1, "{map}: ragdoll draw disappeared after stepping");
+                    sum
+                });
+                assert!(
+                    (after_sum - dead_sum).abs() > 1e-4,
+                    "{map}: ragdoll skinning did not advance ({dead_sum} -> {after_sum})"
+                );
+                eprintln!(
+                    "{map}: {} ragdoll -> {dead_draws} dead skinned draw(s), {live_draws} live draw(s), {part_count} part(s), covered={ragdoll_covered}px",
+                    victim.class.label()
+                );
+            }
+
             // Boss classes without ragdolls stay on the skinned death pose
             // (darkened tint) instead of disappearing or showing a broken
             // static pose.
@@ -2086,6 +3104,139 @@ mod tests {
                 );
                 assert!(finite, "{map}: dead skinned pose must stay finite");
             }
+        }
+    }
+
+    #[test]
+    fn hl2_default_npc_models_build_ragdoll_bone_mappings() {
+        let Some(root) = hl2_dir() else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let db = match AssetDb::open(&root) {
+            Ok(db) => db,
+            Err(error) => panic!("open HL2 content: {error}"),
+        };
+        let cases: [(&str, bool); 10] = [
+            ("models/zombie/classic.mdl", true),
+            ("models/combine_soldier.mdl", true),
+            ("models/police.mdl", true),
+            ("models/humans/group01/male_01.mdl", true),
+            ("models/vortigaunt.mdl", true),
+            ("models/zombie/fast.mdl", true),
+            ("models/zombie/poison.mdl", true),
+            ("models/headcrabclassic.mdl", true),
+            ("models/antlion.mdl", true),
+            ("models/zombie/classic_torso.mdl", false),
+        ];
+        for (path, expect_legs) in cases {
+            let model = load_studio_model(&db, path)
+                .unwrap_or_else(|error| panic!("{path}: load studio model: {error}"));
+            let mapping = RagdollBoneMapping::from_studio(&model)
+                .unwrap_or_else(|| panic!("{path}: no ragdoll bone mapping"));
+            let bone_count = model.bones().len();
+            assert_eq!(mapping.bone_parts.len(), bone_count, "{path}: bone count");
+            assert_eq!(
+                mapping.reference_world.len(),
+                bone_count,
+                "{path}: ref count"
+            );
+            assert_eq!(mapping.pose_to_bone.len(), bone_count, "{path}: bind count");
+            assert!(
+                mapping
+                    .reference_world
+                    .iter()
+                    .all(|m| m.to_cols_array().iter().all(|v| v.is_finite())),
+                "{path}: non-finite reference bone matrix"
+            );
+            assert!(
+                mapping.bone_parts.iter().all(|&part| {
+                    let kind = RagdollPartKind::from_index(usize::from(part));
+                    kind.is_some()
+                }),
+                "{path}: bone mapped to invalid part index"
+            );
+            let mut seen = [false; RAGDOLL_PART_COUNT];
+            for &part in &mapping.bone_parts {
+                seen[usize::from(part)] = true;
+            }
+            for kind in [
+                RagdollPartKind::Pelvis,
+                RagdollPartKind::Chest,
+                RagdollPartKind::Head,
+                RagdollPartKind::UpperArmL,
+                RagdollPartKind::LowerArmL,
+                RagdollPartKind::UpperArmR,
+                RagdollPartKind::LowerArmR,
+            ] {
+                assert!(
+                    seen[kind.index()],
+                    "{path}: no bone mapped to ragdoll part {:?}",
+                    kind
+                );
+            }
+            if expect_legs {
+                for kind in [
+                    RagdollPartKind::UpperLegL,
+                    RagdollPartKind::LowerLegL,
+                    RagdollPartKind::UpperLegR,
+                    RagdollPartKind::LowerLegR,
+                ] {
+                    assert!(
+                        seen[kind.index()],
+                        "{path}: no bone mapped to ragdoll part {:?}",
+                        kind
+                    );
+                }
+            }
+            // Bind the mapped skeleton against a synthetic ragdoll pose and
+            // confirm finite unit-scale world skinning matrices.
+            let mut pose = engine_physics::RagdollPose::default();
+            for (slot, kind) in RagdollPartKind::ALL.iter().enumerate() {
+                if !expect_legs
+                    && matches!(
+                        kind,
+                        RagdollPartKind::UpperLegL
+                            | RagdollPartKind::LowerLegL
+                            | RagdollPartKind::UpperLegR
+                            | RagdollPartKind::LowerLegR
+                    )
+                {
+                    continue;
+                }
+                let rest = Mat4::from_translation(Vec3::new(0.0, 0.0, 10.0 + slot as f32 * 4.0));
+                let current = Mat4::from_translation(Vec3::new(
+                    5.0 + slot as f32,
+                    1.0,
+                    10.0 + slot as f32 * 4.0,
+                )) * Mat4::from_rotation_z(0.2 * slot as f32);
+                pose.parts[kind.index()] = Some(engine_physics::RagdollPartPose {
+                    rest_world: rest,
+                    current_world: current,
+                });
+            }
+            let rig = RagdollSkinRig::bind(
+                &mapping.bone_parts,
+                &mapping.reference_world,
+                &mapping.pose_to_bone,
+                npc_model_matrix(Vec3::new(20.0, -30.0, 0.0), 25.0),
+                &pose,
+            )
+            .unwrap_or_else(|| panic!("{path}: bind ragdoll rig"));
+            assert_eq!(rig.bone_count(), bone_count);
+            let mut matrices = Vec::new();
+            rig.skinning_matrices(&pose, &mut matrices);
+            assert_eq!(matrices.len(), bone_count);
+            assert!(
+                matrices.iter().all(|matrix| {
+                    let finite = matrix.to_cols_array().iter().all(|value| value.is_finite());
+                    let unit_scale = [matrix.x_axis, matrix.y_axis, matrix.z_axis]
+                        .iter()
+                        .all(|axis| (axis.truncate().length() - 1.0).abs() < 1e-3);
+                    finite && unit_scale
+                }),
+                "{path}: non-finite or scaled ragdoll bone matrix"
+            );
         }
     }
 
@@ -2147,6 +3298,23 @@ mod tests {
         let fallback = npc_model_matrix_scaled(Vec3::splat(f32::NAN), f32::NAN, 0.0);
         assert!(fallback.to_cols_array().iter().all(|v| v.is_finite()));
         assert_eq!(fallback, Mat4::IDENTITY);
+
+        // Ragdoll hand attachment: skin * inverse(pose_to_bone) recovers the
+        // current bone world matrix before the local attachment transform.
+        let ragdoll_weapon = ragdoll_weapon_attachment_matrix(
+            Mat4::from_translation(Vec3::new(3.0, 0.0, 0.0)),
+            Mat4::from_translation(Vec3::new(-10.0, 0.0, 0.0)),
+            Mat4::from_translation(Vec3::new(0.0, 5.0, 0.0)),
+        )
+        .expect("ragdoll weapon matrix");
+        let weapon_origin = ragdoll_weapon.transform_point3(Vec3::ZERO);
+        assert!((weapon_origin - Vec3::new(13.0, 5.0, 0.0)).length() < 1e-4);
+        let degenerate = ragdoll_weapon_attachment_matrix(
+            Mat4::from_cols_array(&[f32::NAN; 16]),
+            Mat4::IDENTITY,
+            Mat4::IDENTITY,
+        );
+        assert!(degenerate.is_none());
 
         let catalog = TestCatalog {
             sequences: vec![
@@ -2491,6 +3659,17 @@ mod tests {
         assert!(
             (held_origin - shove_cop.position).length() > 10.0,
             "held stunstick should sit at the hand, not at the feet: {held_origin:?}"
+        );
+        // The same model exposes its hand attachment binding to the skinned
+        // ragdoll mapping, so ragdolls keep carrying the held weapon.
+        assert!(
+            gameplay
+                .npc_skinned_runtime()
+                .ragdoll_mappings
+                .get(cop_state.model_index)
+                .and_then(Option::as_ref)
+                .is_some_and(|mapping| mapping.weapon_attachment.is_some()),
+            "police ragdoll mapping should resolve the hand weapon attachment"
         );
 
         let (weapon_model_names, weapon_draws, total_draws, finite) =

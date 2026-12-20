@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use engine_core::collision::Hull;
 use engine_core::ids::EntityId;
-use engine_entities::{Entity, EntitySystem, Obb, PLAYER_ENTITY};
+use engine_entities::{Entity, EntitySystem, Obb, PLAYER_ENTITY, template_entity_names};
 use glam::Vec3;
 
 use crate::campaign::{
@@ -115,6 +115,28 @@ pub struct StoryNpc {
 pub struct StoryTickContext<'a> {
     pub player: Option<StoryPlayer>,
     pub npcs: &'a [StoryNpc],
+}
+
+/// Concrete template-spawn request emitted by `point_template` /
+/// `env_entity_maker` inputs. The host forwards it to
+/// `EntitySystem::spawn_template_from` so template source entities are cloned
+/// into the live entity world. `origin` / `angles` are the relocation anchor:
+/// the referenced `point_template` origin/angles map onto them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemplateSpawnRequest {
+    /// The entity that received the spawn input (point_template or maker).
+    pub caller: EntityId,
+    /// The `point_template` whose template slots should be cloned.
+    pub template_entity: Option<EntityId>,
+    /// Template slot names (may include trailing `*` wildcard patterns).
+    pub templates: Vec<String>,
+    /// Relocation target origin for the point_template origin.
+    pub origin: Vec3,
+    /// Relocation target angles for the point_template angles.
+    pub angles: [f32; 3],
+    pub activator: EntityId,
+    /// True when spawned through an `env_entity_maker` input.
+    pub by_maker: bool,
 }
 
 /// Output request queued by the story runtime; the host forwards it to
@@ -776,6 +798,7 @@ pub struct StoryRuntime {
     events_emitted: u64,
     outputs: Vec<StoryOutput>,
     outputs_fired: u64,
+    template_requests: Vec<TemplateSpawnRequest>,
     scheduled: Vec<ScheduledOutput>,
     dialogue: DialogueQueue,
     fade: FadeRuntime,
@@ -817,6 +840,7 @@ impl StoryRuntime {
             events_emitted: 0,
             outputs: Vec::new(),
             outputs_fired: 0,
+            template_requests: Vec::new(),
             scheduled: Vec::new(),
             dialogue: DialogueQueue::new(),
             fade: FadeRuntime::default(),
@@ -1196,6 +1220,33 @@ impl StoryRuntime {
     /// Drain output requests to forward back into `EntitySystem`.
     pub fn take_outputs(&mut self) -> Vec<StoryOutput> {
         std::mem::take(&mut self.outputs)
+    }
+
+    /// Drain concrete template spawn requests for the host to apply to the
+    /// entity world (after which `OnEntitySpawned` outputs can resolve clones).
+    pub fn take_template_spawn_requests(&mut self) -> Vec<TemplateSpawnRequest> {
+        std::mem::take(&mut self.template_requests)
+    }
+
+    /// Number of template spawn requests waiting to be consumed.
+    pub fn pending_template_spawn_requests(&self) -> usize {
+        self.template_requests.len()
+    }
+
+    /// Register a runtime-spawned entity in the story state map if its class
+    /// is owned by this runtime (used for template clones). Existing states
+    /// are left untouched; returns true when a new state was inserted.
+    pub fn register_entity(&mut self, entity: &Entity) -> bool {
+        if self.states.contains_key(&entity.id) {
+            return false;
+        }
+        match build_state(entity) {
+            Some(state) => {
+                self.states.insert(entity.id, state);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Whether output requests are waiting to be forwarded.
@@ -2283,36 +2334,94 @@ impl StoryRuntime {
                         return;
                     }
                     template.spawn_count += 1;
+                    let names =
+                        resolved_template_names(entities, Some(entity), template.names.clone());
+                    let origin = ent.world_origin;
+                    let angles = ent.angles;
                     self.emit(StoryEvent::TemplateSpawn {
                         entity,
-                        templates: template.names.clone(),
-                        origin: ent.world_origin,
-                        angles: ent.angles,
+                        templates: names.clone(),
+                        origin,
+                        angles,
                     });
-                    self.fire_output(
-                        entity,
-                        "OnEntitySpawned",
-                        Some(&template.names.join(",")),
+                    self.template_requests.push(TemplateSpawnRequest {
+                        caller: entity,
+                        template_entity: Some(entity),
+                        templates: names.clone(),
+                        origin,
+                        angles,
                         activator,
-                    );
+                        by_maker: false,
+                    });
+                    self.fire_output(entity, "OnEntitySpawned", Some(&names.join(",")), activator);
                 }
                 "kill" => template.killed = true,
                 _ => {}
             },
             StoryState::EntityMaker(maker) => match lower.as_str() {
-                "forcespawn" | "spawn" => {
+                "forcespawn" | "spawn" | "forcespawnatentity" | "forcespawnatposition" => {
                     if maker.killed {
                         return;
                     }
                     maker.spawn_count += 1;
-                    let names = template_names_for(entities, &maker.template);
+                    let template_id =
+                        entities
+                            .find_by_name(&maker.template)
+                            .into_iter()
+                            .find(|id| {
+                                entities.entity(*id).is_some_and(|e| {
+                                    e.classname.eq_ignore_ascii_case("point_template")
+                                })
+                            });
+                    let names = resolved_template_names(
+                        entities,
+                        template_id,
+                        template_names_for(entities, &maker.template),
+                    );
+                    let mut origin = ent.world_origin;
+                    let mut angles = ent.angles;
+                    if lower == "forcespawnatentity" && !param_trim.is_empty() {
+                        let target = entities
+                            .find_by_name(param_trim)
+                            .into_iter()
+                            .find(|id| !entities.is_template_source(*id))
+                            .or_else(|| entities.find_by_name(param_trim).first().copied());
+                        if let Some(target) = target.and_then(|id| entities.entity(id)) {
+                            origin = target.world_origin;
+                            angles = target.angles;
+                        }
+                    } else if lower == "forcespawnatposition"
+                        && let Some((pos, parsed_angles)) = parse_spawn_position_param(param_trim)
+                    {
+                        origin = pos;
+                        if let Some(parsed) = parsed_angles {
+                            angles = parsed;
+                        }
+                    }
                     self.emit(StoryEvent::TemplateSpawn {
                         entity,
-                        templates: names,
-                        origin: ent.world_origin,
-                        angles: ent.angles,
+                        templates: names.clone(),
+                        origin,
+                        angles,
+                    });
+                    self.template_requests.push(TemplateSpawnRequest {
+                        caller: entity,
+                        template_entity: template_id,
+                        templates: names.clone(),
+                        origin,
+                        angles,
+                        activator,
+                        by_maker: true,
                     });
                     self.fire_output(entity, "OnEntitySpawned", None, activator);
+                    if let Some(template_id) = template_id {
+                        self.fire_output(
+                            template_id,
+                            "OnEntitySpawned",
+                            Some(&names.join(",")),
+                            activator,
+                        );
+                    }
                 }
                 "kill" => maker.killed = true,
                 _ => {}
@@ -3578,27 +3687,12 @@ fn build_state(entity: &Entity) -> Option<StoryState> {
                 .unwrap_or_default()
                 .to_string(),
         }),
-        "point_template" => {
-            let mut names = Vec::new();
-            for i in 1..=16 {
-                for key in [format!("template{i:02}"), format!("Template{i:02}")] {
-                    if let Some(name) = entity
-                        .key_str(&key)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        names.push(name.to_string());
-                        break;
-                    }
-                }
-            }
-            StoryState::PointTemplate(PointTemplateState {
-                names,
-                spawn_flags,
-                spawn_count: 0,
-                killed: false,
-            })
-        }
+        "point_template" => StoryState::PointTemplate(PointTemplateState {
+            names: template_entity_names(entity),
+            spawn_flags,
+            spawn_count: 0,
+            killed: false,
+        }),
         "env_entity_maker" => StoryState::EntityMaker(EntityMakerState {
             template: key_str(entity, &["EntityTemplate", "entitytemplate"])
                 .unwrap_or_default()
@@ -3886,26 +3980,65 @@ fn first_origin(entities: &EntitySystem, name: &str) -> Option<Vec3> {
 fn template_names_for(entities: &EntitySystem, template_name: &str) -> Vec<String> {
     let Some(entity) = entities
         .find_by_name(template_name)
-        .first()
-        .copied()
+        .into_iter()
+        .find(|id| {
+            entities
+                .entity(*id)
+                .is_some_and(|e| e.classname.eq_ignore_ascii_case("point_template"))
+        })
+        .or_else(|| entities.find_by_name(template_name).first().copied())
         .and_then(|id| entities.entity(id))
     else {
         return Vec::new();
     };
-    let mut names = Vec::new();
-    for i in 1..=16 {
-        for key in [format!("template{i:02}"), format!("Template{i:02}")] {
-            if let Some(name) = entity
-                .key_str(&key)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                names.push(name.to_string());
-                break;
-            }
+    template_entity_names(entity)
+}
+
+/// Expand template slot names (including wildcard slots) to the concrete
+/// targetnames of the referenced source entities when the template exists in
+/// the map; otherwise keep the raw slot names for synthetic / missing data.
+fn resolved_template_names(
+    entities: &EntitySystem,
+    template_id: Option<EntityId>,
+    raw: Vec<String>,
+) -> Vec<String> {
+    let Some(template_id) = template_id else {
+        return raw;
+    };
+    let mut resolved: Vec<String> = Vec::new();
+    for entity in entities
+        .template_entity_ids(template_id)
+        .into_iter()
+        .filter_map(|id| entities.entity(id))
+    {
+        let name = entity.targetname.trim();
+        if name.is_empty()
+            || resolved
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            continue;
         }
+        resolved.push(name.to_string());
     }
-    names
+    if resolved.is_empty() { raw } else { resolved }
+}
+
+/// Parse an `env_entity_maker` `ForceSpawnAtPosition` parameter: whitespace
+/// or comma separated `x y z` with optional `pitch yaw roll` angles.
+fn parse_spawn_position_param(param: &str) -> Option<(Vec3, Option<[f32; 3]>)> {
+    let values: Vec<f32> = param
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .collect();
+    if values.len() < 3 {
+        return None;
+    }
+    let origin = Vec3::new(values[0], values[1], values[2]);
+    let angles = (values.len() >= 6).then(|| [values[3], values[4], values[5]]);
+    Some((origin, angles))
 }
 
 fn compute_viewcontrol_camera(

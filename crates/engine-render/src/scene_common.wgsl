@@ -102,6 +102,42 @@ fn apply_fog_scene(
     return mix(color, fog_target, factor);
 }
 
+// Player HEV flashlight: a forward-renderer dynamic spot light carried in the
+// camera uniform (uniform-only, so toggling never rebuilds scene caches).
+// `flashlight_pos_intensity` = world position + intensity (0 disables),
+// `flashlight_dir_range` = unit beam direction + range,
+// `flashlight_color_spot` = linear colour + outer cone cosine,
+// `flashlight_params.x` = inner cone cosine (smooth penumbra between cones).
+// Uses the shading normal, N·L, smooth cone falloff and a squared
+// (1 - dist/range) window. Returns incident light; multiply by albedo.
+fn flashlight_incident(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+    let intensity = uniforms.flashlight_pos_intensity.w;
+    if (intensity <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let to_light = uniforms.flashlight_pos_intensity.xyz - world_pos;
+    let dist = length(to_light);
+    let range = max(uniforms.flashlight_dir_range.w, 1.0e-3);
+    if (dist >= range || dist <= 1.0e-5) {
+        return vec3<f32>(0.0);
+    }
+    let light_dir = to_light / dist;
+    let ndl = max(dot(normal, light_dir), 0.0);
+    if (ndl <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let cos_angle = dot(uniforms.flashlight_dir_range.xyz, -light_dir);
+    let outer = uniforms.flashlight_color_spot.w;
+    let inner = max(uniforms.flashlight_params.x, outer + 1.0e-4);
+    let cone = smoothstep(outer, inner, cos_angle);
+    if (cone <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let falloff = clamp(1.0 - dist / range, 0.0, 1.0);
+    let attenuation = falloff * falloff;
+    return uniforms.flashlight_color_spot.rgb * (intensity * ndl * cone * attenuation);
+}
+
 // Detail-sprite vertical billboard expansion (SCREEN_ALIGNED_VERTICAL).
 // `corner_dims` = (corner_x, corner_y, half_width, height), matching the
 // location-11 vertex attribute and `billboards.rs`. The horizontal axis is

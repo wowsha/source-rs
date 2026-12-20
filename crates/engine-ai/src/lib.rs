@@ -673,6 +673,24 @@ impl NpcWorld {
         Some(result)
     }
 
+    /// Deterministic non-lethal knockback nudge for a live NPC (vehicle
+    /// impacts): shifts its feet position horizontally by at most 48 u.
+    /// Returns true when the NPC existed, was alive and actually moved.
+    pub fn shove_npc(&mut self, id: EntityId, delta: Vec3) -> bool {
+        let Some(npc) = self.npcs.iter_mut().find(|n| n.id == id && n.alive) else {
+            return false;
+        };
+        if !delta.is_finite() {
+            return false;
+        }
+        let horizontal = Vec3::new(delta.x, delta.y, 0.0).clamp_length_max(48.0);
+        if horizontal.length_squared() < 1e-6 {
+            return false;
+        }
+        npc.position += horizontal;
+        true
+    }
+
     /// Advance the AI simulation by `dt` seconds (clamped to <= 0.05s for
     /// fixed-step callers; non-finite/non-positive dt is a no-op).
     pub fn tick(&mut self, dt: f32, input: &AiTickInput<'_>) {

@@ -20,8 +20,8 @@ use engine_core::collision::{CollisionQuery, Hull, Trace};
 use engine_core::ids::EntityId;
 use engine_core::scene::TextureData;
 use engine_entities::{
-    DoorState, EntityEvent, EntityState, EntitySystem, NpcActor, PLAYER_ENTITY, PlayerActor,
-    TickContext,
+    DoorState, Entity, EntityEvent, EntityState, EntitySystem, NpcActor, PLAYER_ENTITY,
+    PlayerActor, TickContext,
 };
 use engine_interact::{InteractEvent, Vitals};
 use engine_render::skinned::SkinnedFrame;
@@ -409,6 +409,13 @@ pub struct Gameplay {
     app_story_events: Vec<StoryEvent>,
     story_log_lines: usize,
     story_player_forward: Vec3,
+    /// Dynamic-model palette indices preloaded for template-source entities
+    /// so runtime-spawned clones can render.
+    template_render_models: HashMap<EntityId, u32>,
+    /// NPC model path -> palette index cache (also covers template sources).
+    npc_model_by_path: HashMap<String, u32>,
+    /// Entity ids created by successful runtime template spawns.
+    spawned_template_entities: Vec<EntityId>,
     // Simulated weapon projectile visuals (placeholder dynamic models).
     projectile_model_indices: [u32; 4],
     projectile_instances: Vec<DynamicModelInstance>,
@@ -592,10 +599,10 @@ impl Gameplay {
 
         // Resolve the model for each spawned NPC (real MDL when content is
         // available, else its class placeholder).
-        let mut path_to_index: HashMap<String, u32> = HashMap::new();
+        let mut npc_model_by_path: HashMap<String, u32> = HashMap::new();
         for npc in npc_world.npcs() {
             let key = normalize_model_key(&npc.model);
-            if let Some(&index) = path_to_index.get(&key) {
+            if let Some(&index) = npc_model_by_path.get(&key) {
                 npc_model_indices.push(index);
                 continue;
             }
@@ -604,15 +611,48 @@ impl Gameplay {
                 Some(model) => {
                     let index = model_assets.len() as u32;
                     model_assets.push(model);
-                    path_to_index.insert(key, index);
+                    npc_model_by_path.insert(key, index);
                     loaded_real_models += 1;
                     npc_model_indices.push(index);
                 }
                 None => {
                     let placeholder = placeholder_indices[class_slot(npc.class)];
-                    path_to_index.insert(key, placeholder);
+                    npc_model_by_path.insert(key, placeholder);
                     placeholder_models_used += 1;
                     npc_model_indices.push(placeholder);
+                }
+            }
+        }
+        // Preload models for latent template-source NPCs so runtime clones
+        // can spawn with their real MDL (or class placeholder) immediately.
+        for entity in entities.entities() {
+            let Some(class) = NpcClass::from_classname(&entity.classname) else {
+                continue;
+            };
+            if !entities.is_template_source(entity.id) {
+                continue;
+            }
+            let model = entity
+                .key_str("model")
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| config_for(class).default_model.to_string());
+            let key = normalize_model_key(&model);
+            if npc_model_by_path.contains_key(&key) {
+                continue;
+            }
+            match db.and_then(|db| build_real_model(db, &model)) {
+                Some(real) => {
+                    let index = model_assets.len() as u32;
+                    model_assets.push(real);
+                    npc_model_by_path.insert(key, index);
+                    loaded_real_models += 1;
+                }
+                None => {
+                    let placeholder = placeholder_indices[class_slot(class)];
+                    npc_model_by_path.insert(key, placeholder);
+                    placeholder_models_used += 1;
                 }
             }
         }
@@ -752,6 +792,9 @@ impl Gameplay {
             app_story_events: Vec::new(),
             story_log_lines: 0,
             story_player_forward: Vec3::X,
+            template_render_models: HashMap::new(),
+            npc_model_by_path,
+            spawned_template_entities: Vec::new(),
             projectile_model_indices,
             projectile_instances: Vec::new(),
             physics: None,
@@ -770,6 +813,10 @@ impl Gameplay {
             physgun_viewmodel_index,
             external_instances: Vec::new(),
         };
+        // Preload dynamic brush/prop models (including latent template
+        // sources) before the initial OnNewGame/OnMapSpawn tick can spawn
+        // template clones that need to render.
+        game.build_dynamic_world_assets(map_bytes, db);
         game.collect_story_events();
         game.npc_skinned
             .refresh_scripted_poses(game.npc_world.npcs());
@@ -786,7 +833,6 @@ impl Gameplay {
         // destination inside intro_train_2 and drive the ride through the
         // map's actual logic_relay/path_track/func_door outputs.
         game.setup_train_intro(options.skip_intro);
-        game.build_dynamic_world_assets(map_bytes, db);
         game.rebuild_dynamic_colliders();
 
         eprintln!(
@@ -936,11 +982,12 @@ impl Gameplay {
         map_bytes: &[u8],
         db: Option<&engine_assets::AssetDb>,
     ) {
-        let candidates: Vec<(EntityId, String, Option<String>)> = self
+        let candidates: Vec<(EntityId, String, Option<String>, bool, bool)> = self
             .entities
             .entities()
             .iter()
             .filter_map(|entity| {
+                let is_template = self.entities.is_template_source(entity.id);
                 let is_train = matches!(entity.state, EntityState::TrackTrain(_));
                 let is_hinged = matches!(entity.state, EntityState::HingedBox(_));
                 let has_train_ancestor = self
@@ -950,19 +997,27 @@ impl Gameplay {
                     .model
                     .as_deref()
                     .is_some_and(|m| m.trim().starts_with('*'));
-                let take = is_train
+                let active_render = is_train
                     || is_hinged
                     || (has_train_ancestor && is_model)
                     || (entity.classname == "prop_dynamic" && has_train_ancestor);
-                if !take {
+                let preload_template = is_template
+                    && template_dynamic_renderable(&entity.classname, entity.model.as_deref());
+                if !active_render && !preload_template {
                     return None;
                 }
-                Some((entity.id, entity.classname.clone(), entity.model.clone()))
+                Some((
+                    entity.id,
+                    entity.classname.clone(),
+                    entity.model.clone(),
+                    active_render,
+                    preload_template,
+                ))
             })
             .collect();
         let mut brush_cache: HashMap<usize, Option<u32>> = HashMap::new();
         let mut prop_cache: HashMap<String, Option<u32>> = HashMap::new();
-        for (entity_id, _classname, model) in candidates {
+        for (entity_id, _classname, model, active_render, preload_template) in candidates {
             let Some(model) = model else {
                 continue;
             };
@@ -1044,15 +1099,21 @@ impl Gameplay {
                     Some(index)
                 });
                 if let Some(model_asset) = asset {
-                    self.dynamic_render_entities.push(DynamicRenderEntity {
-                        entity: entity_id,
-                        model: model_asset,
-                    });
+                    if preload_template {
+                        self.template_render_models.insert(entity_id, model_asset);
+                    }
+                    if active_render {
+                        self.dynamic_render_entities.push(DynamicRenderEntity {
+                            entity: entity_id,
+                            model: model_asset,
+                        });
+                    }
                 }
             } else if self
                 .entities
                 .entity(entity_id)
                 .is_some_and(|e| e.classname == "prop_dynamic")
+                || preload_template
             {
                 let key = normalize_model_key(model);
                 let asset = *prop_cache.entry(key).or_insert_with(|| {
@@ -1073,17 +1134,151 @@ impl Gameplay {
                     }
                 });
                 if let Some(model_asset) = asset {
-                    self.dynamic_render_entities.push(DynamicRenderEntity {
-                        entity: entity_id,
-                        model: model_asset,
-                    });
+                    if preload_template {
+                        self.template_render_models.insert(entity_id, model_asset);
+                    }
+                    if active_render {
+                        self.dynamic_render_entities.push(DynamicRenderEntity {
+                            entity: entity_id,
+                            model: model_asset,
+                        });
+                    }
                 }
             }
         }
     }
 
+    /// Clone entities requested by `point_template` / `env_entity_maker`
+    /// story inputs into the entity world and register them with NPC,
+    /// interactable, dynamic-render and story subsystems.
+    fn apply_template_spawn_requests(&mut self) {
+        let requests = self.story.take_template_spawn_requests();
+        if requests.is_empty() {
+            return;
+        }
+        for request in requests {
+            let Some(template_id) = request.template_entity else {
+                eprintln!(
+                    "[gameplay] template spawn skipped: no point_template for caller #{}",
+                    request.caller.0
+                );
+                continue;
+            };
+            let spawned =
+                self.entities
+                    .spawn_template_from(template_id, request.origin, request.angles);
+            for clone_id in &spawned {
+                self.register_spawned_template_entity(*clone_id);
+            }
+            if !spawned.is_empty() {
+                eprintln!(
+                    "[gameplay] template spawn [{}] -> {} entities at ({:.1},{:.1},{:.1}) from caller #{}",
+                    request.templates.join(","),
+                    spawned.len(),
+                    request.origin.x,
+                    request.origin.y,
+                    request.origin.z,
+                    request.caller.0
+                );
+                self.spawned_template_entities.extend(spawned);
+            }
+        }
+    }
+
+    fn register_spawned_template_entity(&mut self, clone_id: EntityId) {
+        let Some(entity) = self.entities.entity(clone_id).cloned() else {
+            return;
+        };
+        let source_id = self.entities.template_source_of(clone_id);
+        if let Some(source_id) = source_id
+            && let Some(model) = self.template_render_models.get(&source_id).copied()
+            && !self
+                .dynamic_render_entities
+                .iter()
+                .any(|render| render.entity == clone_id)
+        {
+            self.dynamic_render_entities.push(DynamicRenderEntity {
+                entity: clone_id,
+                model,
+            });
+        }
+        if let Some(interact) = self.interact.as_mut() {
+            interact.register_entity(&entity);
+        }
+        if NpcClass::from_classname(&entity.classname).is_some() {
+            self.spawn_npc_from_template_entity(&entity);
+        }
+        self.story.register_entity(&entity);
+    }
+
+    fn spawn_npc_from_template_entity(&mut self, entity: &Entity) -> bool {
+        let Some(class) = NpcClass::from_classname(&entity.classname) else {
+            return false;
+        };
+        if self.npc_world.npc(entity.id).is_some() {
+            return false;
+        }
+        let model = entity
+            .key_str("model")
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| config_for(class).default_model.to_string());
+        if let Some(equipment) = entity
+            .key_str("additionalequipment")
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+        {
+            self.npc_equipment
+                .insert(entity.id, equipment.to_ascii_lowercase());
+        }
+        if let Some(scale) = entity
+            .key_str("modelscale")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|s| s.is_finite() && *s > 0.0)
+        {
+            self.npc_scales.insert(entity.id, scale);
+        }
+        if let Some(skin) = entity.key_i64("skin") {
+            self.npc_skins
+                .insert(entity.id, skin.clamp(0, u32::MAX as i64) as u32);
+        }
+        if let Some(body) = entity.key_str("body") {
+            let parsed = parse_bodygroup_selection(body);
+            if !parsed.is_empty() {
+                self.npc_bodygroups.insert(entity.id, parsed);
+            }
+        }
+        let model_index = self
+            .npc_model_by_path
+            .get(&normalize_model_key(&model))
+            .copied()
+            .unwrap_or(self.placeholder_indices[class_slot(class)]);
+        if self
+            .npc_world
+            .spawn_from_classname(
+                entity.id,
+                &entity.classname,
+                entity.world_origin,
+                entity.angles[1],
+                Some(&model),
+                &entity.targetname,
+            )
+            .is_none()
+        {
+            return false;
+        }
+        self.npc_model_indices.push(model_index);
+        self.animators.push(NpcAnimator::new());
+        true
+    }
     pub fn time(&self) -> f32 {
         self.entities.time()
+    }
+
+    /// Entity ids created by runtime template spawns since map load.
+    pub fn spawned_template_entities(&self) -> &[EntityId] {
+        &self.spawned_template_entities
     }
 
     pub fn entities(&self) -> &EntitySystem {
@@ -1283,6 +1478,40 @@ impl Gameplay {
 
     pub fn physics_mut(&mut self) -> Option<&mut PhysicsRuntime> {
         self.physics.as_mut()
+    }
+
+    /// Step the vehicle runtime with dynamic props/NPCs as obstacles and
+    /// route vehicle impacts through this gameplay's existing physics,
+    /// interact and NPC state. Kept in `gameplay` so the physics / NPC /
+    /// interact borrows stay disjoint.
+    pub fn step_vehicles_fixed(
+        &mut self,
+        vehicles: &mut crate::vehicle::VehicleRuntime,
+        dt: f32,
+        active_input: engine_vehicle::VehicleInput,
+        collision: &CollisionWorld,
+        player: &mut engine_player::PlayerController,
+    ) -> Vec<engine_vehicle::VehicleEvent> {
+        let Gameplay {
+            physics,
+            npc_world,
+            interact,
+            ..
+        } = self;
+        let mut fallback_interact = engine_interact::InteractWorld::default();
+        let interact_world = match interact.as_mut() {
+            Some(runtime) => runtime.world_mut(),
+            None => &mut fallback_interact,
+        };
+        vehicles.step_fixed_with_physics(
+            dt,
+            active_input,
+            collision,
+            player,
+            physics.as_mut(),
+            npc_world,
+            interact_world,
+        )
     }
 
     /// View forward used by the gravity-gun hold controller (set by the app
@@ -1741,56 +1970,13 @@ impl Gameplay {
                     damage,
                     source,
                 } => {
-                    // Ragdolls + props get radial physics impulses from the
-                    // full physics world.
-                    if let Some(physics) = self.physics.as_mut() {
-                        physics.apply_explosion(position, radius, physics::EXPLOSION_STRENGTH);
-                    }
-                    // NPCs in the blast radius take radial damage too.
-                    let victims: Vec<(EntityId, Vec3)> = self
-                        .npc_world
-                        .npcs()
-                        .iter()
-                        .filter(|npc| npc.alive)
-                        .filter_map(|npc| {
-                            let center = npc.position + Vec3::Z * 36.0;
-                            let dist = (center - position).length();
-                            (dist < radius).then_some((npc.id, center - position))
-                        })
-                        .collect();
-                    for (victim, delta) in victims {
-                        let dist = delta.length();
-                        let falloff = (1.0 - dist / radius).clamp(0.0, 1.0);
-                        let amount = damage * falloff.max(0.25);
-                        let dir = delta.normalize_or_zero();
-                        let info = DamageInfo {
-                            amount,
-                            attacker: Some(engine_ai::PLAYER_ID),
-                            attacker_position: Some(position),
-                            damage_type: 0,
-                            direction: dir,
-                        };
-                        let _ = self.npc_world.damage_npc(victim, &info);
-                    }
-                    let center = player.position + Vec3::Z * 36.0;
-                    let distance = (center - position).length();
-                    if distance < radius {
-                        let falloff = (1.0 - distance / radius).clamp(0.0, 1.0);
-                        let amount = damage * falloff.max(0.25);
-                        self.apply_player_damage(amount);
-                        eprintln!(
-                            "[gameplay] explosion at ({:.1},{:.1},{:.1}) hits player for {:.1} (source #{}) -> health {:.1}",
-                            position.x,
-                            position.y,
-                            position.z,
-                            amount,
-                            source.0,
-                            self.player_health
-                        );
-                        self.push_event(GameplayEvent::Interact {
-                            text: format!("explosion hit for {amount:.0}"),
-                        });
-                    }
+                    self.apply_radial_explosion(
+                        position,
+                        radius,
+                        damage,
+                        player.position,
+                        source.0,
+                    );
                 }
                 other @ (InteractEvent::PickupRequest { .. }
                 | InteractEvent::StationPulse { .. }
@@ -1804,6 +1990,84 @@ impl Gameplay {
                     self.app_interact_events.push(other);
                 }
             }
+        }
+    }
+
+    /// Apply a vehicle destruction blast through the same radial physics /
+    /// NPC / player damage path as interactable explosions.
+    pub fn apply_vehicle_explosion(
+        &mut self,
+        position: Vec3,
+        radius: f32,
+        damage: f32,
+        player_position: Vec3,
+    ) {
+        self.apply_radial_explosion(position, radius, damage, player_position, 0);
+        self.push_event(GameplayEvent::Interact {
+            text: "vehicle exploded".to_string(),
+        });
+    }
+
+    fn apply_radial_explosion(
+        &mut self,
+        position: Vec3,
+        radius: f32,
+        damage: f32,
+        player_position: Vec3,
+        source: u32,
+    ) {
+        if !position.is_finite()
+            || !radius.is_finite()
+            || radius <= 0.0
+            || !damage.is_finite()
+            || damage <= 0.0
+        {
+            return;
+        }
+        // Ragdolls + props get radial physics impulses from the full physics
+        // world.
+        if let Some(physics) = self.physics.as_mut() {
+            physics.apply_explosion(position, radius, physics::EXPLOSION_STRENGTH);
+        }
+        // NPCs in the blast radius take radial damage too.
+        let victims: Vec<(EntityId, Vec3)> = self
+            .npc_world
+            .npcs()
+            .iter()
+            .filter(|npc| npc.alive)
+            .filter_map(|npc| {
+                let center = npc.position + Vec3::Z * 36.0;
+                let dist = (center - position).length();
+                (dist < radius).then_some((npc.id, center - position))
+            })
+            .collect();
+        for (victim, delta) in victims {
+            let dist = delta.length();
+            let falloff = (1.0 - dist / radius).clamp(0.0, 1.0);
+            let amount = damage * falloff.max(0.25);
+            let dir = delta.normalize_or_zero();
+            let info = DamageInfo {
+                amount,
+                attacker: Some(engine_ai::PLAYER_ID),
+                attacker_position: Some(position),
+                damage_type: 0,
+                direction: dir,
+            };
+            let _ = self.npc_world.damage_npc(victim, &info);
+        }
+        let center = player_position + Vec3::Z * 36.0;
+        let distance = (center - position).length();
+        if distance < radius {
+            let falloff = (1.0 - distance / radius).clamp(0.0, 1.0);
+            let amount = damage * falloff.max(0.25);
+            self.apply_player_damage(amount);
+            eprintln!(
+                "[gameplay] explosion at ({:.1},{:.1},{:.1}) hits player for {:.1} (source #{}) -> health {:.1}",
+                position.x, position.y, position.z, amount, source, self.player_health
+            );
+            self.push_event(GameplayEvent::Interact {
+                text: format!("explosion hit for {amount:.0}"),
+            });
         }
     }
 
@@ -1983,6 +2247,9 @@ impl Gameplay {
     /// Forward story outputs back into the entity system and collect story
     /// events for the app/HUD/log.
     fn flush_story(&mut self) {
+        // Spawn template clones before forwarding OnEntitySpawned outputs so
+        // outputs targeting spawned entities resolve to the new live clones.
+        self.apply_template_spawn_requests();
         loop {
             let outputs = self.story.take_outputs();
             if outputs.is_empty() {
@@ -2616,7 +2883,8 @@ impl Gameplay {
     /// instance; [`Self::with_render_frames`] skips static NPCs whose skinned
     /// draw is actually supplied.
     pub fn dynamic_frame(&mut self) -> DynamicModelFrame<'_> {
-        self.build_dynamic_instances(false, false);
+        let no_skinned_ragdolls = HashSet::new();
+        self.build_dynamic_instances(false, false, &no_skinned_ragdolls);
         DynamicModelFrame {
             models: &self.model_assets,
             instances: &self.model_instances,
@@ -2628,7 +2896,8 @@ impl Gameplay {
     /// instances (physics props, pickups, stations, break debris) from the
     /// shared dynamic-model palette. Used by the viewer and screenshots.
     pub fn dynamic_frame_with_interact(&mut self) -> DynamicModelFrame<'_> {
-        self.build_dynamic_instances(true, false);
+        let no_skinned_ragdolls = HashSet::new();
+        self.build_dynamic_instances(true, false, &no_skinned_ragdolls);
         DynamicModelFrame {
             models: &self.model_assets,
             instances: &self.model_instances,
@@ -2638,7 +2907,9 @@ impl Gameplay {
 
     /// Build both render frames for the live map: the dynamic-model frame
     /// (skipping static NPC instances whose skinned equivalent is present in
-    /// the skinned frame) and the world NPC skinned frame. The callback runs
+    /// the skinned frame) and the world NPC skinned frame (live animated NPCs
+    /// plus dead ragdolled NPCs whose model maps onto the physics ragdoll;
+    /// proxy boxes remain for unmapped/no-content ragdolls). The callback runs
     /// while both borrows are live so hosts can combine the skinned world
     /// draws with the viewmodel pass and render a single frame.
     pub fn with_render_frames<R>(
@@ -2647,11 +2918,25 @@ impl Gameplay {
         f: impl FnOnce(&DynamicModelFrame<'_>, &SkinnedFrame<'_>) -> R,
     ) -> R {
         self.sync_npc_skinned();
-        self.build_dynamic_instances(include_interact, true);
+        let ragdoll_poses = self
+            .physics
+            .as_ref()
+            .map(|physics| physics.ragdoll_poses())
+            .unwrap_or_default();
+        let skinned_ragdolls = {
+            let Gameplay {
+                npc_skinned,
+                npc_world,
+                ..
+            } = self;
+            npc_skinned.prepare_ragdoll_draws(npc_world.npcs(), &ragdoll_poses)
+        };
+        self.build_dynamic_instances(include_interact, true, &skinned_ragdolls);
         let fade = self.intro_fade();
-        let draws = self
+        let mut draws = self
             .npc_skinned
             .build_draws(self.npc_world.npcs(), &self.ragdolled);
+        draws.extend(self.npc_skinned.build_ragdoll_draws());
         let model_frame = DynamicModelFrame {
             models: &self.model_assets,
             instances: &self.model_instances,
@@ -2684,7 +2969,12 @@ impl Gameplay {
         npc_skinned.refresh_scripted_poses(npc_world.npcs());
     }
 
-    fn build_dynamic_instances(&mut self, include_interact: bool, skip_skinned_npcs: bool) {
+    fn build_dynamic_instances(
+        &mut self,
+        include_interact: bool,
+        skip_skinned_npcs: bool,
+        skinned_ragdolls: &HashSet<EntityId>,
+    ) {
         self.model_instances.clear();
         for (index, npc) in self.npc_world.npcs().iter().enumerate() {
             if !npc.alive && self.ragdolled.contains(&npc.id) {
@@ -2777,7 +3067,12 @@ impl Gameplay {
         }
         if let Some(physics) = &self.physics {
             let cube = self.cube_model_index;
-            for part in physics.ragdoll_render_parts() {
+            let proxy_parts = if skinned_ragdolls.is_empty() {
+                physics.ragdoll_render_parts()
+            } else {
+                physics.ragdoll_render_parts_excluding(skinned_ragdolls)
+            };
+            for part in proxy_parts {
                 self.model_instances.push(DynamicModelInstance {
                     model: cube,
                     transform: part.transform,
@@ -3283,6 +3578,30 @@ fn count_entities(system: &EntitySystem) -> EntityCounts {
 // ---------------------------------------------------------------------------
 // Dynamic NPC model assets
 // ---------------------------------------------------------------------------
+
+fn template_dynamic_renderable(classname: &str, model: Option<&str>) -> bool {
+    let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return false;
+    };
+    if classname == "prop_dynamic" {
+        return true;
+    }
+    if model.starts_with('*') {
+        return matches!(
+            classname,
+            "func_door"
+                | "func_door_rotating"
+                | "func_button"
+                | "func_tracktrain"
+                | "func_physbox"
+                | "func_brush"
+                | "func_wall"
+                | "func_movelinear"
+                | "func_rotating"
+        );
+    }
+    false
+}
 
 fn normalize_model_key(model: &str) -> String {
     model.trim().replace('\\', "/").to_ascii_lowercase()

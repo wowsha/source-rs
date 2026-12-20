@@ -5,8 +5,10 @@
 //! / `asset-vpk`), built-in fallback tuning, the inventory/ammo/fire/reload/
 //! switch state machine, deterministic spread + recoil, hitscan/melee
 //! tracing against `engine_world::CollisionWorld` (or any [`WorldTrace`]),
-//! the [`CombatTargets`] damage interface for NPCs, thrown grenades, and
-//! player health/armor/death/respawn state.
+//! the [`CombatTargets`] damage interface for NPCs, thrown grenades,
+//! player health/armor/death/respawn state, and the HEV suit resource
+//! (`SuitState`: separate `0..=100` auxiliary power, flashlight toggle,
+//! sprint/breather drains and idle recharge — see `docs/HEV_SUIT.md`).
 //!
 //! # Controls modeled
 //!
@@ -39,6 +41,7 @@
 
 pub mod rng;
 pub mod state;
+pub mod suit;
 pub mod trace;
 pub mod vitals;
 pub mod weapon;
@@ -49,6 +52,11 @@ pub use state::{
     GRENADE_FRICTION, GRENADE_GRAVITY, GRENADE_RESTITUTION, Grenade, HIT_MARKER_TIME,
     KILL_MARKER_TIME, MAX_CATCHUP_DT, MAX_GRENADES, MAX_PROJECTILES, RPG_HOMING_TURN_RATE,
     WeaponSound,
+};
+pub use suit::{
+    AUX_CHARGE_PER_SEC, BREATHER_DRAIN_PER_SEC, DEVICE_OFF_DRAIN_SECS, FLASHLIGHT_DRAIN_PER_SEC,
+    FLASHLIGHT_MIN_AUX, FlashlightToggle, MAX_AUX_POWER, RECHARGE_DELAY_SECS, SPRINT_DRAIN_PER_SEC,
+    SPRINT_MIN_AUX, SuitInput, SuitState, SuitStep,
 };
 pub use trace::{
     CombatTargets, DamageEvent, DamageResult, DamageType, NoTargets, NoWorld, SurfaceKind,

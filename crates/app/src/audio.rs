@@ -1882,9 +1882,42 @@ impl AudioSystem {
                         .reason("combat.respawn"),
                 );
             }
+            CombatEvent::FlashlightToggled { on } => {
+                let name = if on {
+                    "HL2Player.FlashLightOn"
+                } else {
+                    "HL2Player.FlashLightOff"
+                };
+                self.play_sound_event(&SoundEvent::new(name).reason(if on {
+                    "suit.flashlight_on"
+                } else {
+                    "suit.flashlight_off"
+                }));
+            }
+            CombatEvent::SprintStarted => {
+                self.play_sound_event(
+                    &SoundEvent::new("HL2Player.SprintStart").reason("suit.sprint_start"),
+                );
+            }
+            CombatEvent::SprintDenied => {
+                self.play_sound_event(
+                    &SoundEvent::new("HL2Player.SprintNoPower").reason("suit.sprint_denied"),
+                );
+            }
+            CombatEvent::UnderwaterEntered => {
+                self.play_sound_event(
+                    &SoundEvent::new("Player.AmbientUnderWater").reason("suit.underwater_enter"),
+                );
+            }
+            CombatEvent::BreatherDepleted => {
+                self.play_sound_event(
+                    &SoundEvent::new("Player.DrownStart").reason("suit.breather_depleted"),
+                );
+            }
             CombatEvent::ProjectileFired { .. }
             | CombatEvent::ScopeToggled { .. }
-            | CombatEvent::PhysicsGunPulse { .. } => {}
+            | CombatEvent::PhysicsGunPulse { .. }
+            | CombatEvent::UnderwaterLeft => {}
         }
     }
 
@@ -3065,6 +3098,54 @@ mod tests {
             },
             "weapons/slam/throw.wav",
             "combat.grenade_throw",
+        );
+    }
+
+    #[test]
+    fn suit_and_flashlight_events_map_to_shipped_soundscripts() {
+        let mut audio = AudioSystem::new(None, AudioOptions::offline());
+        let catalog = WeaponCatalog::builtin();
+        check_combat_event(
+            &mut audio,
+            &catalog,
+            CombatEvent::FlashlightToggled { on: true },
+            "HL2Player.FlashLightOn",
+            "suit.flashlight_on",
+        );
+        check_combat_event(
+            &mut audio,
+            &catalog,
+            CombatEvent::FlashlightToggled { on: false },
+            "HL2Player.FlashLightOff",
+            "suit.flashlight_off",
+        );
+        check_combat_event(
+            &mut audio,
+            &catalog,
+            CombatEvent::SprintStarted,
+            "HL2Player.SprintStart",
+            "suit.sprint_start",
+        );
+        check_combat_event(
+            &mut audio,
+            &catalog,
+            CombatEvent::SprintDenied,
+            "HL2Player.SprintNoPower",
+            "suit.sprint_denied",
+        );
+        check_combat_event(
+            &mut audio,
+            &catalog,
+            CombatEvent::UnderwaterEntered,
+            "Player.AmbientUnderWater",
+            "suit.underwater_enter",
+        );
+        check_combat_event(
+            &mut audio,
+            &catalog,
+            CombatEvent::BreatherDepleted,
+            "Player.DrownStart",
+            "suit.breather_depleted",
         );
     }
 
