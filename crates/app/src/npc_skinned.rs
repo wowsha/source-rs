@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use engine_ai::{Npc, NpcActivity, NpcClass, NpcState, config_for};
-use engine_anim::{AnimInstance, StudioModel, normalize_asset_path};
+use engine_anim::{AnimInstance, StudioModel, mat4_from_matrix3x4, normalize_asset_path};
 use engine_assets::AssetDb;
 use engine_core::ids::EntityId;
 use engine_physics::ragdoll_skin::{RAGDOLL_PART_COUNT, RagdollPartKind, RagdollSkinRig};
@@ -72,6 +72,99 @@ pub(crate) fn parse_bodygroup_selection(value: &str) -> Vec<u8> {
         out.push(parsed as u8);
     }
     out
+}
+
+/// Shipped weapon world-model kind carried by an NPC. Stunstick carriers use
+/// the shipped `w_stunbaton.mdl` asset (there is no `w_stunstick.mdl`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum HeldWeaponKind {
+    Stunstick,
+    Pistol,
+    Smg1,
+    Shotgun,
+    Crowbar,
+    Ar2,
+    Crossbow,
+    Rpg,
+}
+
+impl HeldWeaponKind {
+    /// Shipped world-model path for this weapon on an NPC hand attachment.
+    pub(crate) fn model_path(self) -> &'static str {
+        match self {
+            HeldWeaponKind::Stunstick => "models/weapons/w_stunbaton.mdl",
+            HeldWeaponKind::Pistol => "models/weapons/w_pistol.mdl",
+            HeldWeaponKind::Smg1 => "models/weapons/w_smg1.mdl",
+            HeldWeaponKind::Shotgun => "models/weapons/w_shotgun.mdl",
+            HeldWeaponKind::Crowbar => "models/weapons/w_crowbar.mdl",
+            HeldWeaponKind::Ar2 => "models/weapons/w_irifle.mdl",
+            HeldWeaponKind::Crossbow => "models/weapons/w_crossbow.mdl",
+            HeldWeaponKind::Rpg => "models/weapons/w_rocket_launcher.mdl",
+        }
+    }
+
+    /// Matching player-facing pickup dropped on death, when supported by the
+    /// current weapon roster. The stunstick is NPC-only and drops nothing.
+    pub(crate) fn pickup_weapon(self) -> Option<engine_combat::WeaponId> {
+        use engine_combat::WeaponId;
+        match self {
+            HeldWeaponKind::Stunstick => None,
+            HeldWeaponKind::Pistol => Some(WeaponId::Pistol),
+            HeldWeaponKind::Smg1 => Some(WeaponId::Smg1),
+            HeldWeaponKind::Shotgun => Some(WeaponId::Shotgun),
+            HeldWeaponKind::Crowbar => Some(WeaponId::Crowbar),
+            HeldWeaponKind::Ar2 => Some(WeaponId::Ar2),
+            HeldWeaponKind::Crossbow => Some(WeaponId::Crossbow),
+            HeldWeaponKind::Rpg => Some(WeaponId::Rpg),
+        }
+    }
+}
+
+/// Resolve the held weapon for an NPC from its `additionalequipment` key
+/// (`None` when the key is absent) or class default. An explicit `"0"` means
+/// the NPC carries nothing, matching the FGD choices.
+pub(crate) fn npc_held_weapon(class: NpcClass, equipment: Option<&str>) -> Option<HeldWeaponKind> {
+    if let Some(equipment) = equipment {
+        let lower = equipment.trim().to_ascii_lowercase();
+        if lower.is_empty()
+            || matches!(
+                lower.as_str(),
+                "0" | "none" | "nothing" | "weapon_none" | "false"
+            )
+        {
+            return None;
+        }
+        if lower.contains("stunstick") || lower.contains("stunbaton") || lower.contains("baton") {
+            return Some(HeldWeaponKind::Stunstick);
+        }
+        if lower.contains("smg") {
+            return Some(HeldWeaponKind::Smg1);
+        }
+        if lower.contains("ar2") || lower.contains("irifle") {
+            return Some(HeldWeaponKind::Ar2);
+        }
+        if lower.contains("shotgun") {
+            return Some(HeldWeaponKind::Shotgun);
+        }
+        if lower.contains("pistol") {
+            return Some(HeldWeaponKind::Pistol);
+        }
+        if lower.contains("crowbar") {
+            return Some(HeldWeaponKind::Crowbar);
+        }
+        if lower.contains("crossbow") {
+            return Some(HeldWeaponKind::Crossbow);
+        }
+        if lower.contains("rpg") || lower.contains("rocket") {
+            return Some(HeldWeaponKind::Rpg);
+        }
+        return None;
+    }
+    match class {
+        NpcClass::Combine => Some(HeldWeaponKind::Smg1),
+        NpcClass::Metropolice => Some(HeldWeaponKind::Pistol),
+        _ => None,
+    }
 }
 
 fn normalize_activity_key(name: &str) -> String {
@@ -321,6 +414,7 @@ trait SequenceCatalog {
     fn len(&self) -> usize;
     fn activity_name(&self, idx: usize) -> &str;
     fn label(&self, idx: usize) -> &str;
+    fn sequence_by_name(&self, name: &str) -> Option<usize>;
     fn sequence_by_any_activity(&self, activities: &[&str]) -> Option<usize>;
 }
 
@@ -345,6 +439,10 @@ impl SequenceCatalog for StudioCatalog<'_> {
             .get(idx)
             .map(|seq| seq.label.as_str())
             .unwrap_or("")
+    }
+
+    fn sequence_by_name(&self, name: &str) -> Option<usize> {
+        self.0.sequence_by_name(name)
     }
 
     fn sequence_by_any_activity(&self, activities: &[&str]) -> Option<usize> {
@@ -443,6 +541,177 @@ fn fallback_sequence(model: &StudioModel) -> Option<usize> {
         .or(Some(0))
 }
 
+/// Select the studio sequence for a `scripted_sequence` pose request:
+/// exact sequence label, activity name, token/keyword match, sit-specific
+/// fallback, then the class's nearest idle sequence.
+fn select_scripted_sequence_from_catalog(
+    catalog: &dyn SequenceCatalog,
+    class: NpcClass,
+    request: &str,
+) -> Option<usize> {
+    let trimmed = request.trim();
+    if trimmed.is_empty() {
+        return select_sequence_from_catalog(catalog, class, NpcActivity::Idle, NpcState::Idle);
+    }
+    if let Some(seq) = catalog.sequence_by_name(trimmed) {
+        return Some(seq);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for idx in 0..catalog.len() {
+        if catalog.label(idx).trim().eq_ignore_ascii_case(trimmed) {
+            return Some(idx);
+        }
+    }
+    if let Some(seq) = catalog.sequence_by_any_activity(&[trimmed]) {
+        return Some(seq);
+    }
+    let activity_key = normalize_activity_key(trimmed);
+    if !activity_key.is_empty() {
+        for idx in 0..catalog.len() {
+            if normalize_activity_key(catalog.activity_name(idx)) == activity_key {
+                return Some(idx);
+            }
+        }
+    }
+    // Exact substring / token score against labels and activities.
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| token.len() >= 3)
+        .collect();
+    let mut best: Option<(usize, usize)> = None;
+    for idx in 0..catalog.len() {
+        let label = catalog.label(idx).to_ascii_lowercase();
+        let activity = normalize_activity_key(catalog.activity_name(idx));
+        if label == lower {
+            return Some(idx);
+        }
+        let score = tokens
+            .iter()
+            .filter(|token| label.contains(**token) || activity.contains(**token))
+            .count();
+        if score > 0 && best.is_none_or(|(_, best_score)| score > best_score) {
+            best = Some((idx, score));
+        }
+    }
+    if let Some((idx, _)) = best {
+        return Some(idx);
+    }
+    // Sit requests without an exact shipped label still land on a sitting
+    // pose when the model has one, rather than a standing idle.
+    if lower.contains("sit")
+        || lower.contains("chair")
+        || lower.contains("couch")
+        || lower.contains("bench")
+    {
+        if let Some(seq) = catalog.sequence_by_any_activity(&[
+            "ACT_BUSY_SIT_CHAIR",
+            "ACT_BUSY_SIT_GROUND",
+            "ACT_BUSY_SIT_CHAIR_ENTRY",
+        ]) {
+            return Some(seq);
+        }
+        for idx in 0..catalog.len() {
+            if catalog.label(idx).to_ascii_lowercase().contains("sit") {
+                return Some(idx);
+            }
+        }
+    }
+    // Nearest idle fallback via normal activity selection keywords.
+    let idle_candidates = activity_candidates(NpcActivity::Idle, class, NpcState::Idle);
+    if let Some(seq) = catalog.sequence_by_any_activity(&idle_candidates) {
+        return Some(seq);
+    }
+    for idx in 0..catalog.len() {
+        let key = normalize_activity_key(catalog.activity_name(idx));
+        if !key.is_empty()
+            && activity_keywords(NpcActivity::Idle)
+                .iter()
+                .any(|k| key.contains(k))
+        {
+            return Some(idx);
+        }
+    }
+    for idx in 0..catalog.len() {
+        let label = catalog.label(idx).to_ascii_lowercase();
+        if label.contains("idle") {
+            return Some(idx);
+        }
+    }
+    (catalog.len() > 0).then_some(0)
+}
+
+fn select_scripted_sequence(model: &StudioModel, class: NpcClass, request: &str) -> Option<usize> {
+    let catalog = StudioCatalog(model);
+    select_scripted_sequence_from_catalog(&catalog, class, request)
+        .or_else(|| select_sequence(model, class, NpcActivity::Idle, NpcState::Idle))
+        .or_else(|| fallback_sequence(model))
+}
+
+/// Compose the NPC model→world matrix with the hand attachment transform for
+/// a held weapon world model. This preserves the NPC's rotation and scale.
+fn weapon_model_matrix(npc_model_matrix: Mat4, attachment_model_matrix: Mat4) -> Mat4 {
+    npc_model_matrix * attachment_model_matrix
+}
+
+const WEAPON_ATTACHMENT_NAMES: &[&str] = &[
+    "anim_attachment_RH",
+    "RHand",
+    "rhand",
+    "hand_R",
+    "hand1_R",
+    "right_hand",
+    "anim_attachment_LH",
+    "LHand",
+    "lhand",
+    "hand_L",
+    "hand1_L",
+    "left_hand",
+];
+
+const WEAPON_FALLBACK_BONES: &[&str] = &[
+    "ValveBiped.Bip01_R_Hand",
+    "ValveBiped.Bip01_L_Hand",
+    "ValveBiped.hand1_R",
+    "ValveBiped.hand1_L",
+];
+
+fn finite_matrix(m: Mat4) -> Option<Mat4> {
+    m.to_cols_array().iter().all(|v| v.is_finite()).then_some(m)
+}
+
+/// Locate the NPC's right-hand weapon attachment in model space: named
+/// attachment first (`anim_attachment_RH` / `RHand` on HL2 humanoids), then a
+/// fallback hand bone world matrix.
+fn weapon_attachment_matrix(anim: &AnimInstance) -> Option<Mat4> {
+    for name in WEAPON_ATTACHMENT_NAMES {
+        if let Some(matrix) = anim.attachment_matrix(name)
+            && let Some(matrix) = finite_matrix(matrix)
+        {
+            return Some(matrix);
+        }
+    }
+    let world = anim.world_bones();
+    let model = anim.model();
+    for bone_name in WEAPON_FALLBACK_BONES {
+        if let Some(index) = model.bone_index(bone_name)
+            && let Some(matrix) = world.get(index).copied()
+            && let Some(matrix) = finite_matrix(matrix)
+        {
+            return Some(matrix);
+        }
+    }
+    for (index, bone) in model.bones().iter().enumerate() {
+        let name = bone.name.to_ascii_lowercase();
+        if (name.contains("r_hand") || name.contains("hand1_r") || name.contains("rightclaw"))
+            && let Some(matrix) = world.get(index).copied()
+            && let Some(matrix) = finite_matrix(matrix)
+        {
+            return Some(matrix);
+        }
+    }
+    None
+}
+
 fn effective_activity_policy(
     class: NpcClass,
     alive: bool,
@@ -473,14 +742,25 @@ fn effective_activity_policy(
     }
 }
 
-fn npc_model_matrix(position: Vec3, yaw_deg: f32) -> Mat4 {
+fn npc_model_matrix_scaled(position: Vec3, yaw_deg: f32, scale: f32) -> Mat4 {
     let position = if position.is_finite() {
         position
     } else {
         Vec3::ZERO
     };
     let yaw = if yaw_deg.is_finite() { yaw_deg } else { 0.0 };
-    Mat4::from_translation(position) * Mat4::from_rotation_z(yaw.to_radians())
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    Mat4::from_translation(position)
+        * Mat4::from_rotation_z(yaw.to_radians())
+        * Mat4::from_scale(Vec3::splat(scale))
+}
+
+fn npc_model_matrix(position: Vec3, yaw_deg: f32) -> Mat4 {
+    npc_model_matrix_scaled(position, yaw_deg, 1.0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -488,16 +768,29 @@ enum NpcOneShot {
     Pain,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PoseSelection {
+    Activity(NpcActivity, NpcState),
+    Scripted {
+        owner: EntityId,
+        request: String,
+        looping: bool,
+    },
+}
+
 struct NpcSkinState {
     model_index: usize,
     skin: u32,
     bodygroups: Vec<u8>,
+    scale: f32,
     anim: AnimInstance,
-    last_selection: Option<(NpcActivity, NpcState)>,
+    last_selection: Option<PoseSelection>,
     one_shot: Option<NpcOneShot>,
     pain_pending: bool,
     dead_sequence_applied: bool,
     has_deploy_sequence: bool,
+    weapon_spec: Option<HeldWeaponKind>,
+    weapon_model: Option<usize>,
 }
 
 /// Per-actor skinned idle state for map `cycler_actor` entities (e.g. the
@@ -553,6 +846,38 @@ fn apply_activity_sequence(
     }
 }
 
+fn apply_scripted_sequence(
+    state: &mut NpcSkinState,
+    model: &StudioModel,
+    class: NpcClass,
+    request: &str,
+    force_loop: bool,
+) {
+    let selected =
+        select_scripted_sequence(model, class, request).or_else(|| fallback_sequence(model));
+    let Some(seq) = selected else {
+        return;
+    };
+    let sequence_loops = model
+        .sequences()
+        .get(seq)
+        .is_some_and(|desc| desc.is_looping());
+    let looping = force_loop || sequence_loops;
+    if state.anim.sequence() == Some(seq) {
+        state.anim.set_looping(looping);
+        if state.anim.is_finished() && looping {
+            state.anim.play(seq, true);
+        }
+    } else {
+        let fade = if state.anim.sequence().is_some() {
+            ACTIVITY_FADE_SECS
+        } else {
+            0.0
+        };
+        state.anim.crossfade_to_looping(seq, looping, fade);
+    }
+}
+
 fn apply_dead_pose(state: &mut NpcSkinState, model: &StudioModel, class: NpcClass) {
     state.one_shot = None;
     state.pain_pending = false;
@@ -574,6 +899,24 @@ fn advance_alive_state(state: &mut NpcSkinState, model: &StudioModel, npc: &Npc,
         state.last_selection = None;
         state.one_shot = None;
     }
+    if let Some(scripted) = npc.scripted.as_ref() {
+        let request = scripted.pose_request().to_string();
+        let looping = scripted.pose_loops();
+        let selection = PoseSelection::Scripted {
+            owner: scripted.sequence_entity,
+            request: request.clone(),
+            looping,
+        };
+        if state.last_selection.as_ref() != Some(&selection) {
+            apply_scripted_sequence(state, model, npc.class, &request, looping);
+            state.last_selection = Some(selection);
+        }
+        state.one_shot = None;
+        state.pain_pending = false;
+        state.anim.advance(dt);
+        let _ = state.anim.take_events();
+        return;
+    }
     if state.one_shot == Some(NpcOneShot::Pain) && state.anim.is_finished() {
         state.one_shot = None;
         state.last_selection = None;
@@ -586,9 +929,9 @@ fn advance_alive_state(state: &mut NpcSkinState, model: &StudioModel, npc: &Npc,
         npc.state,
         state.has_deploy_sequence,
     );
-    let selection = (activity, npc.state);
+    let selection = PoseSelection::Activity(activity, npc.state);
     let pain_active = state.one_shot.is_some();
-    if state.last_selection != Some(selection) {
+    if state.last_selection.as_ref() != Some(&selection) {
         if pain_active {
             state.last_selection = None;
         } else {
@@ -620,6 +963,9 @@ struct RagdollBoneMapping {
     reference_world: Vec<Mat4>,
     /// Inverse bind matrices (`pose_to_bone`) per model bone.
     pose_to_bone: Vec<Mat4>,
+    /// Hand bone + local attachment transform used to keep held weapons on
+    /// skinned ragdolls.
+    weapon_attachment: Option<(usize, Mat4)>,
 }
 
 impl RagdollBoneMapping {
@@ -632,12 +978,60 @@ impl RagdollBoneMapping {
         let names: Vec<&str> = bones.iter().map(|bone| bone.name.as_str()).collect();
         let bone_parts = map_bone_names_to_parts(&names, &reference_world);
         let pose_to_bone = model.pose_to_bone_matrices().to_vec();
+        let weapon_attachment = weapon_attachment_binding(model);
         Some(Self {
             bone_parts,
             reference_world,
             pose_to_bone,
+            weapon_attachment,
         })
     }
+}
+
+/// Resolve the hand attachment descriptor (bone index + local transform)
+/// once per model for ragdoll held-weapon draws.
+fn weapon_attachment_binding(model: &StudioModel) -> Option<(usize, Mat4)> {
+    for name in WEAPON_ATTACHMENT_NAMES {
+        let Some(index) = model.attachment_index(name) else {
+            continue;
+        };
+        let Some(attachment) = model.attachments().get(index) else {
+            continue;
+        };
+        let Ok(bone) = usize::try_from(attachment.local_bone) else {
+            continue;
+        };
+        if bone < model.bones().len() {
+            return Some((bone, mat4_from_matrix3x4(&attachment.local)));
+        }
+    }
+    for bone_name in WEAPON_FALLBACK_BONES {
+        if let Some(index) = model.bone_index(bone_name) {
+            return Some((index, Mat4::IDENTITY));
+        }
+    }
+    for (index, bone) in model.bones().iter().enumerate() {
+        let name = bone.name.to_ascii_lowercase();
+        if name.contains("r_hand") || name.contains("hand1_r") || name.contains("rightclaw") {
+            return Some((index, Mat4::IDENTITY));
+        }
+    }
+    None
+}
+
+/// World transform for a held weapon attached to a ragdoll hand bone.
+/// `skin_matrix` maps bind-space vertices to world (`current_part * ... *
+/// reference * pose_to_bone`), so removing `pose_to_bone` gives the current
+/// world-from-bone matrix; applying the attachment local transform then yields
+/// the weapon model→world matrix.
+fn ragdoll_weapon_attachment_matrix(
+    skin_matrix: Mat4,
+    pose_to_bone: Mat4,
+    attachment_local: Mat4,
+) -> Option<Mat4> {
+    let inverse_bind = finite_matrix(pose_to_bone.inverse())?;
+    let bone_world = finite_matrix(skin_matrix * inverse_bind)?;
+    finite_matrix(bone_world * attachment_local)
 }
 
 /// Model-space world-from-bone matrices of a reference pose used to bind the
@@ -934,6 +1328,12 @@ fn map_bone_names_to_parts(names: &[&str], reference_world: &[Mat4]) -> Vec<u8> 
     out
 }
 
+/// Held weapon draw state carried by a skinned ragdoll.
+struct RagdollWeaponDraw {
+    model_index: usize,
+    model_matrix: Mat4,
+}
+
 /// Per-frame skinned draw state for one dead ragdolled NPC.
 struct RagdollDrawState {
     id: EntityId,
@@ -941,6 +1341,7 @@ struct RagdollDrawState {
     skin: u32,
     bodygroups: Vec<u8>,
     matrices: Vec<Mat4>,
+    weapon: Option<RagdollWeaponDraw>,
 }
 
 /// Cached skinned NPC models + per-NPC animation state for one gameplay map.
@@ -948,8 +1349,13 @@ struct RagdollDrawState {
 pub struct NpcSkinnedRuntime {
     /// Normalized path -> model slot (`None` caches a failed/absent load).
     model_indices: HashMap<String, Option<usize>>,
+    /// Normalized held-weapon model path -> shared skinned model slot.
+    weapon_model_indices: HashMap<String, Option<usize>>,
     models: Vec<SkinnedModelData>,
     studio_models: Vec<Option<Arc<StudioModel>>>,
+    /// Parallel to `models`: bind-pose skinning matrices for weapon models
+    /// (`None` for animated NPC models, which own an `AnimInstance`).
+    model_bind_skinning: Vec<Option<Vec<Mat4>>>,
     /// Per-model ragdoll bone mapping (`None` when the model cannot map).
     ragdoll_mappings: Vec<Option<RagdollBoneMapping>>,
     states: HashMap<EntityId, NpcSkinState>,
@@ -1099,6 +1505,7 @@ impl NpcSkinnedRuntime {
         let index = self.models.len();
         self.models.push(gpu);
         self.studio_models.push(Some(model));
+        self.model_bind_skinning.push(None);
         self.ragdoll_mappings.push(ragdoll_mapping);
         self.model_indices.insert(key.clone(), Some(index));
         eprintln!(
@@ -1108,6 +1515,80 @@ impl NpcSkinnedRuntime {
         true
     }
 
+    /// Load/cache a shipped weapon world model used by NPC hand attachments.
+    /// Failures are cached so repeated carriers only log once and fall back to
+    /// drawing the NPC without a held weapon.
+    pub(crate) fn ensure_weapon_model_from_db(
+        &mut self,
+        db: &AssetDb,
+        kind: HeldWeaponKind,
+    ) -> bool {
+        let key = npc_model_cache_key(kind.model_path());
+        if let Some(cached) = self.weapon_model_indices.get(&key) {
+            return cached.is_some();
+        }
+        let model = match load_studio_model(db, &key) {
+            Ok(model) => model,
+            Err(error) => {
+                eprintln!(
+                    "[npc-skinned] held weapon model {key} unavailable ({error}); skipping attachment"
+                );
+                self.weapon_model_indices.insert(key, None);
+                return false;
+            }
+        };
+        let mut missing_textures = 0usize;
+        let mut gpu = build_skinned_model_logged(&model, Some(db), |_name| {
+            missing_textures += 1;
+        });
+        if gpu.meshes.is_empty() {
+            eprintln!(
+                "[npc-skinned] held weapon model {key} produced no skinned meshes; skipping attachment"
+            );
+            self.weapon_model_indices.insert(key, None);
+            return false;
+        }
+        gpu.name = format!("weapon:{key}:{}", gpu.name);
+        let bind = AnimInstance::new(Arc::new(model))
+            .skinning_matrices()
+            .to_vec();
+        let index = self.models.len();
+        let meshes = gpu.meshes.len();
+        self.models.push(gpu);
+        self.studio_models.push(None);
+        self.model_bind_skinning.push(Some(bind));
+        self.ragdoll_mappings.push(None);
+        self.weapon_model_indices.insert(key.clone(), Some(index));
+        eprintln!(
+            "[npc-skinned] loaded held weapon {key}: bones={} meshes={meshes} missing_tex={missing_textures}",
+            self.model_bind_skinning[index].as_ref().map_or(0, Vec::len)
+        );
+        true
+    }
+
+    /// Held weapon kind assigned to `id`, if any (debug/tests).
+    #[cfg(test)]
+    pub(crate) fn held_weapon_for(&self, id: EntityId) -> Option<HeldWeaponKind> {
+        self.states.get(&id).and_then(|state| state.weapon_spec)
+    }
+
+    /// Number of distinct loaded held-weapon skinned models (cache probe).
+    pub(crate) fn loaded_weapon_model_count(&self) -> usize {
+        self.weapon_model_indices
+            .values()
+            .filter(|slot| slot.is_some())
+            .count()
+    }
+
+    /// Current selected studio sequence label for an NPC's skinned state.
+    #[cfg(test)]
+    pub(crate) fn pose_sequence_label(&self, id: EntityId) -> Option<String> {
+        let state = self.states.get(&id)?;
+        let studio = self.studio_models.get(state.model_index)?.as_ref()?;
+        let seq = state.anim.sequence()?;
+        studio.sequences().get(seq).map(|s| s.label.clone())
+    }
+
     /// Create per-NPC animation states for any newly spawned NPCs whose
     /// model path is already cached (existing states keep their playback).
     pub fn sync_npcs(
@@ -1115,6 +1596,8 @@ impl NpcSkinnedRuntime {
         npcs: &[Npc],
         skins: &HashMap<EntityId, u32>,
         bodygroups: &HashMap<EntityId, Vec<u8>>,
+        scales: &HashMap<EntityId, f32>,
+        equipment: &HashMap<EntityId, String>,
     ) {
         for npc in npcs {
             if self.states.contains_key(&npc.id) {
@@ -1134,6 +1617,19 @@ impl NpcSkinnedRuntime {
             };
             let skin = skins.get(&npc.id).copied().unwrap_or(0);
             let bodygroups = bodygroups.get(&npc.id).cloned().unwrap_or_default();
+            let scale = scales
+                .get(&npc.id)
+                .copied()
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .unwrap_or(1.0);
+            let weapon_spec =
+                npc_held_weapon(npc.class, equipment.get(&npc.id).map(String::as_str));
+            let weapon_model = weapon_spec.and_then(|kind| {
+                self.weapon_model_indices
+                    .get(&npc_model_cache_key(kind.model_path()))
+                    .copied()
+                    .flatten()
+            });
             let has_deploy_sequence = config_for(npc.class).deploys
                 && select_sequence(studio.as_ref(), npc.class, NpcActivity::Deploy, npc.state)
                     .is_some();
@@ -1141,16 +1637,28 @@ impl NpcSkinnedRuntime {
                 model_index,
                 skin,
                 bodygroups,
+                scale,
                 anim: AnimInstance::new(Arc::clone(&studio)),
                 last_selection: None,
                 one_shot: None,
                 pain_pending: false,
                 dead_sequence_applied: false,
                 has_deploy_sequence,
+                weapon_spec,
+                weapon_model,
             };
             if !npc.alive {
                 apply_dead_pose(&mut state, studio.as_ref(), npc.class);
                 state.dead_sequence_applied = true;
+            } else if let Some(scripted) = npc.scripted.as_ref() {
+                let request = scripted.pose_request().to_string();
+                let looping = scripted.pose_loops();
+                apply_scripted_sequence(&mut state, studio.as_ref(), npc.class, &request, looping);
+                state.last_selection = Some(PoseSelection::Scripted {
+                    owner: scripted.sequence_entity,
+                    request,
+                    looping,
+                });
             } else {
                 let activity = effective_activity_policy(
                     npc.class,
@@ -1167,7 +1675,7 @@ impl NpcSkinnedRuntime {
                     activity,
                     npc.state,
                 );
-                state.last_selection = Some((activity, npc.state));
+                state.last_selection = Some(PoseSelection::Activity(activity, npc.state));
             }
             self.states.insert(npc.id, state);
         }
@@ -1217,6 +1725,51 @@ impl NpcSkinnedRuntime {
         }
     }
 
+    /// Immediately apply/clear scripted pose selections for already-created
+    /// NPC states (used after story events arrive before the next tick/frame).
+    pub(crate) fn refresh_scripted_poses(&mut self, npcs: &[Npc]) {
+        let Self {
+            states,
+            studio_models,
+            ..
+        } = self;
+        for npc in npcs {
+            if !npc.alive {
+                continue;
+            }
+            let Some(state) = states.get_mut(&npc.id) else {
+                continue;
+            };
+            let Some(Some(studio)) = studio_models.get(state.model_index) else {
+                continue;
+            };
+            if let Some(scripted) = npc.scripted.as_ref() {
+                let request = scripted.pose_request().to_string();
+                let looping = scripted.pose_loops();
+                let selection = PoseSelection::Scripted {
+                    owner: scripted.sequence_entity,
+                    request: request.clone(),
+                    looping,
+                };
+                if state.last_selection.as_ref() != Some(&selection) {
+                    apply_scripted_sequence(state, studio.as_ref(), npc.class, &request, looping);
+                    state.last_selection = Some(selection);
+                }
+            } else if matches!(state.last_selection, Some(PoseSelection::Scripted { .. })) {
+                let activity = effective_activity_policy(
+                    npc.class,
+                    true,
+                    npc.deployed,
+                    npc.activity,
+                    npc.state,
+                    state.has_deploy_sequence,
+                );
+                apply_activity_sequence(state, studio.as_ref(), npc.class, activity, npc.state);
+                state.last_selection = Some(PoseSelection::Activity(activity, npc.state));
+            }
+        }
+    }
+
     /// True when this NPC will be drawn through the skinned world pass (and
     /// its static dynamic-model instance may therefore be skipped). Dead
     /// ragdolled NPCs are drawn by [`Self::build_ragdoll_draws`] when a
@@ -1260,6 +1813,7 @@ impl NpcSkinnedRuntime {
         let Self {
             states,
             models,
+            model_bind_skinning,
             ragdoll_mappings,
             ragdoll_rigs,
             ragdoll_draws,
@@ -1310,12 +1864,34 @@ impl NpcSkinnedRuntime {
             {
                 continue;
             }
+            let weapon = if state.weapon_spec.is_some()
+                && let Some(weapon_model) = state.weapon_model
+                && let Some(weapon_gpu) = models.get(weapon_model)
+                && !weapon_gpu.meshes.is_empty()
+                && model_bind_skinning
+                    .get(weapon_model)
+                    .and_then(Option::as_deref)
+                    .is_some_and(|bind| !bind.is_empty())
+                && let Some((bone, attachment_local)) = mapping.weapon_attachment
+                && let Some(skin_matrix) = matrices.get(bone).copied()
+                && let Some(pose_to_bone) = mapping.pose_to_bone.get(bone).copied()
+                && let Some(model_matrix) =
+                    ragdoll_weapon_attachment_matrix(skin_matrix, pose_to_bone, attachment_local)
+            {
+                Some(RagdollWeaponDraw {
+                    model_index: weapon_model,
+                    model_matrix,
+                })
+            } else {
+                None
+            };
             ragdoll_draws.push(RagdollDrawState {
                 id: npc.id,
                 model_index: state.model_index,
                 skin: state.skin,
                 bodygroups: state.bodygroups.clone(),
                 matrices,
+                weapon,
             });
             active.insert(npc.id);
         }
@@ -1333,27 +1909,50 @@ impl NpcSkinnedRuntime {
             NPC_WORLD_TINT[1] * NPC_DEAD_TINT_SCALE,
             NPC_WORLD_TINT[2] * NPC_DEAD_TINT_SCALE,
         ];
-        self.ragdoll_draws
-            .iter()
-            .filter_map(|state| {
-                let gpu = self.models.get(state.model_index)?;
-                if gpu.meshes.is_empty() || state.matrices.is_empty() {
-                    return None;
-                }
-                Some(SkinnedDraw {
-                    model: state.model_index,
-                    skin: state.skin,
-                    bodygroups: state.bodygroups.as_slice(),
-                    bone_matrices: state.matrices.as_slice(),
-                    model_matrix: Mat4::IDENTITY,
+        let mut draws = Vec::with_capacity(self.ragdoll_draws.len() * 2);
+        for state in &self.ragdoll_draws {
+            let Some(gpu) = self.models.get(state.model_index) else {
+                continue;
+            };
+            if gpu.meshes.is_empty() || state.matrices.is_empty() {
+                continue;
+            }
+            draws.push(SkinnedDraw {
+                model: state.model_index,
+                skin: state.skin,
+                bodygroups: state.bodygroups.as_slice(),
+                bone_matrices: state.matrices.as_slice(),
+                model_matrix: Mat4::IDENTITY,
+                clip_from_model: None,
+                pass: SkinnedPass::World,
+                tint,
+                sun_scale: NPC_WORLD_SUN_SCALE,
+                fog: true,
+            });
+            if let Some(weapon) = state.weapon.as_ref()
+                && let Some(weapon_gpu) = self.models.get(weapon.model_index)
+                && !weapon_gpu.meshes.is_empty()
+                && let Some(bind_matrices) = self
+                    .model_bind_skinning
+                    .get(weapon.model_index)
+                    .and_then(Option::as_deref)
+                && !bind_matrices.is_empty()
+            {
+                draws.push(SkinnedDraw {
+                    model: weapon.model_index,
+                    skin: 0,
+                    bodygroups: &[],
+                    bone_matrices: bind_matrices,
+                    model_matrix: weapon.model_matrix,
                     clip_from_model: None,
                     pass: SkinnedPass::World,
                     tint,
                     sun_scale: NPC_WORLD_SUN_SCALE,
                     fog: true,
-                })
-            })
-            .collect()
+                });
+            }
+        }
+        draws
     }
 
     /// Build world-pass skinned draws for all NPCs with cached models, in
@@ -1376,7 +1975,7 @@ impl NpcSkinnedRuntime {
         ragdolled: &HashSet<EntityId>,
         actors: &[MapActorPose],
     ) -> Vec<SkinnedDraw<'a>> {
-        let mut draws = Vec::with_capacity(npcs.len() + actors.len());
+        let mut draws = Vec::with_capacity(npcs.len() * 2 + actors.len());
         for actor in actors {
             let Some(state) = self.cycler_states.get(&actor.id) else {
                 continue;
@@ -1422,18 +2021,49 @@ impl NpcSkinnedRuntime {
                     NPC_WORLD_TINT[2] * NPC_DEAD_TINT_SCALE,
                 ]
             };
+            let npc_matrix = npc_model_matrix_scaled(npc.position, npc.yaw, state.scale);
             draws.push(SkinnedDraw {
                 model: state.model_index,
                 skin: state.skin,
                 bodygroups: state.bodygroups.as_slice(),
                 bone_matrices: state.anim.skinning_matrices(),
-                model_matrix: npc_model_matrix(npc.position, npc.yaw),
+                model_matrix: npc_matrix,
                 clip_from_model: None,
                 pass: SkinnedPass::World,
                 tint,
                 sun_scale: NPC_WORLD_SUN_SCALE,
                 fog: true,
             });
+            // Held weapon world model attached to the current animated hand
+            // attachment. Uses the NPC model matrix (including scale) so the
+            // weapon follows scripted/live/death poses and remains consistent
+            // with dropped pickup spawns after ragdoll death.
+            if state.weapon_spec.is_some()
+                && let Some(weapon_model) = state.weapon_model
+                && let Some(weapon_gpu) = self.models.get(weapon_model)
+                && !weapon_gpu.meshes.is_empty()
+                && let Some(bind_matrices) = self
+                    .model_bind_skinning
+                    .get(weapon_model)
+                    .and_then(Option::as_deref)
+                && let Some(attachment) = weapon_attachment_matrix(&state.anim)
+            {
+                let model_matrix = weapon_model_matrix(npc_matrix, attachment);
+                if finite_matrix(model_matrix).is_some() {
+                    draws.push(SkinnedDraw {
+                        model: weapon_model,
+                        skin: 0,
+                        bodygroups: &[],
+                        bone_matrices: bind_matrices,
+                        model_matrix,
+                        clip_from_model: None,
+                        pass: SkinnedPass::World,
+                        tint,
+                        sun_scale: NPC_WORLD_SUN_SCALE,
+                        fog: true,
+                    });
+                }
+            }
         }
         draws
     }
@@ -1452,8 +2082,30 @@ impl NpcSkinnedRuntime {
         let index = self.models.len();
         self.models.push(gpu);
         self.studio_models.push(None);
+        self.model_bind_skinning.push(None);
         self.ragdoll_mappings.push(None);
         self.model_indices.insert(key, Some(index));
+        index
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_synthetic_weapon_model(
+        &mut self,
+        model_path: &str,
+        mut gpu: SkinnedModelData,
+        bind_matrices: Vec<Mat4>,
+    ) -> usize {
+        let key = npc_model_cache_key(model_path);
+        if let Some(Some(index)) = self.weapon_model_indices.get(&key).copied() {
+            return index;
+        }
+        gpu.name = format!("weapon:{key}:{}", gpu.name);
+        let index = self.models.len();
+        self.models.push(gpu);
+        self.studio_models.push(None);
+        self.model_bind_skinning.push(Some(bind_matrices));
+        self.ragdoll_mappings.push(None);
+        self.weapon_model_indices.insert(key, Some(index));
         index
     }
 }
@@ -1477,6 +2129,12 @@ mod tests {
 
         fn label(&self, idx: usize) -> &str {
             self.sequences.get(idx).map(|seq| seq.1).unwrap_or("")
+        }
+
+        fn sequence_by_name(&self, name: &str) -> Option<usize> {
+            self.sequences
+                .iter()
+                .position(|(_, label)| label.eq_ignore_ascii_case(name))
         }
 
         fn sequence_by_any_activity(&self, activities: &[&str]) -> Option<usize> {
@@ -2750,5 +3408,462 @@ mod tests {
             "no skinned equivalent => keep all static/placeholder NPC instances"
         );
         assert!(valid_models, "fallback model instances must have geometry");
+    }
+
+    #[test]
+    fn synthetic_weapon_attachment_matrix_and_scripted_pose_fallback() {
+        let npc_matrix = npc_model_matrix_scaled(Vec3::new(10.0, 20.0, 30.0), 90.0, 2.0);
+        let attachment = Mat4::from_translation(Vec3::new(0.0, 5.0, 1.0));
+        let weapon_matrix = weapon_model_matrix(npc_matrix, attachment);
+        let origin = weapon_matrix.transform_point3(Vec3::ZERO);
+        // NPC origin + yaw 90 rotation * scale 2 applied to local (0,5,1).
+        let expected = Vec3::new(10.0 - 10.0, 20.0, 30.0 + 2.0);
+        assert!((origin - expected).length() < 1e-4, "{origin:?}");
+        assert!(weapon_matrix.to_cols_array().iter().all(|v| v.is_finite()));
+        assert!((weapon_matrix.determinant() - 8.0).abs() < 1e-3);
+        // Degenerate scale is sanitized, NaN yaw/position stay finite.
+        let fallback = npc_model_matrix_scaled(Vec3::splat(f32::NAN), f32::NAN, 0.0);
+        assert!(fallback.to_cols_array().iter().all(|v| v.is_finite()));
+        assert_eq!(fallback, Mat4::IDENTITY);
+
+        // Ragdoll hand attachment: skin * inverse(pose_to_bone) recovers the
+        // current bone world matrix before the local attachment transform.
+        let ragdoll_weapon = ragdoll_weapon_attachment_matrix(
+            Mat4::from_translation(Vec3::new(3.0, 0.0, 0.0)),
+            Mat4::from_translation(Vec3::new(-10.0, 0.0, 0.0)),
+            Mat4::from_translation(Vec3::new(0.0, 5.0, 0.0)),
+        )
+        .expect("ragdoll weapon matrix");
+        let weapon_origin = ragdoll_weapon.transform_point3(Vec3::ZERO);
+        assert!((weapon_origin - Vec3::new(13.0, 5.0, 0.0)).length() < 1e-4);
+        let degenerate = ragdoll_weapon_attachment_matrix(
+            Mat4::from_cols_array(&[f32::NAN; 16]),
+            Mat4::IDENTITY,
+            Mat4::IDENTITY,
+        );
+        assert!(degenerate.is_none());
+
+        let catalog = TestCatalog {
+            sequences: vec![
+                ("ACT_IDLE", "Idle_Relaxed"),
+                ("ACT_BUSY_SIT_CHAIR", "Sit_Chair"),
+                ("", "sweep_idle"),
+                ("", "d1_t01_TrainRide_Sit_Idle"),
+                ("", "d1_t01_Luggage_Drop"),
+            ],
+        };
+        assert_eq!(
+            select_scripted_sequence_from_catalog(
+                &catalog,
+                NpcClass::Citizen,
+                "d1_t01_TrainRide_Sit_Idle"
+            ),
+            Some(3)
+        );
+        assert_eq!(
+            select_scripted_sequence_from_catalog(
+                &catalog,
+                NpcClass::Citizen,
+                "ACT_BUSY_SIT_CHAIR"
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            select_scripted_sequence_from_catalog(&catalog, NpcClass::Citizen, "sweep_idle"),
+            Some(2)
+        );
+        let sit_fallback = select_scripted_sequence_from_catalog(
+            &catalog,
+            NpcClass::Citizen,
+            "missing_scripted_sit_pose",
+        )
+        .expect("sit fallback");
+        assert!(
+            catalog
+                .label(sit_fallback)
+                .to_ascii_lowercase()
+                .contains("sit"),
+            "unexpected label {}",
+            catalog.label(sit_fallback)
+        );
+        assert_eq!(
+            select_scripted_sequence_from_catalog(&catalog, NpcClass::Citizen, "no_such_pose"),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn held_weapon_mapping_and_model_cache() {
+        use engine_combat::WeaponId;
+        assert_eq!(
+            npc_held_weapon(NpcClass::Metropolice, Some("weapon_stunstick")),
+            Some(HeldWeaponKind::Stunstick)
+        );
+        assert_eq!(
+            HeldWeaponKind::Stunstick.model_path(),
+            "models/weapons/w_stunbaton.mdl"
+        );
+        assert_eq!(HeldWeaponKind::Stunstick.pickup_weapon(), None);
+        assert_eq!(
+            npc_held_weapon(NpcClass::Metropolice, None),
+            Some(HeldWeaponKind::Pistol)
+        );
+        assert_eq!(npc_held_weapon(NpcClass::Metropolice, Some("0")), None);
+        assert_eq!(
+            npc_held_weapon(NpcClass::Combine, None),
+            Some(HeldWeaponKind::Smg1)
+        );
+        assert_eq!(
+            npc_held_weapon(NpcClass::Combine, Some("weapon_stunstick")),
+            Some(HeldWeaponKind::Stunstick)
+        );
+        assert_eq!(
+            npc_held_weapon(NpcClass::Citizen, Some("weapon_pistol")),
+            Some(HeldWeaponKind::Pistol)
+        );
+        assert_eq!(npc_held_weapon(NpcClass::Citizen, None), None);
+        assert_eq!(
+            HeldWeaponKind::Pistol.pickup_weapon(),
+            Some(WeaponId::Pistol)
+        );
+        assert_eq!(
+            HeldWeaponKind::Smg1.model_path(),
+            "models/weapons/w_smg1.mdl"
+        );
+
+        let mut runtime = NpcSkinnedRuntime::new();
+        let gpu = SkinnedModelData {
+            name: "weapon_mesh".to_string(),
+            num_skins: 1,
+            ..Default::default()
+        };
+        let first = runtime.insert_synthetic_weapon_model(
+            "models/weapons/w_pistol.mdl",
+            gpu.clone(),
+            vec![Mat4::IDENTITY],
+        );
+        let cached = runtime.insert_synthetic_weapon_model(
+            "MODELS\\WEAPONS\\W_PISTOL.MDL",
+            gpu,
+            vec![Mat4::IDENTITY],
+        );
+        assert_eq!(first, cached);
+        assert_eq!(runtime.loaded_weapon_model_count(), 1);
+        assert_eq!(
+            runtime.models()[first].name,
+            "weapon:models/weapons/w_pistol.mdl:weapon_mesh"
+        );
+    }
+
+    #[test]
+    fn hl2_trainstation_scripted_sequence_lock_pose_and_held_weapons() {
+        let Some(root) = hl2_dir() else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let Some(bytes) = map_bytes(&root, "d1_trainstation_01") else {
+            println!("SKIP: d1_trainstation_01 missing");
+            return;
+        };
+        let db = match AssetDb::open(&root) {
+            Ok(db) => db,
+            Err(error) => panic!("open HL2 content: {error}"),
+        };
+        use crate::gameplay::{Gameplay, GameplayOptions, PlayerView};
+        use engine_core::collision::Hull;
+        use engine_entities::PLAYER_ENTITY;
+        use engine_world::CollisionWorld;
+
+        let find_npc = |gameplay: &Gameplay, name: &str| {
+            gameplay
+                .npc_world()
+                .npcs()
+                .iter()
+                .find(|npc| npc.targetname == name)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing NPC {name}"))
+        };
+        let mut gameplay = Gameplay::new_with_options(
+            &bytes,
+            Some(&db),
+            "d1_trainstation_01",
+            GameplayOptions { skip_intro: true },
+        )
+        .expect("gameplay with content");
+
+        // Start-on-spawn scripted_sequence actors are locked immediately and
+        // select their shipped train-ride sit/stand sequences.
+        let sit_actor = find_npc(&gameplay, "citizen_train_2_intro");
+        let stand_actor = find_npc(&gameplay, "citizen_train_1_intro");
+        assert!(
+            sit_actor.is_scripted(),
+            "train intro sitter must be scripted"
+        );
+        assert!(
+            stand_actor.is_scripted(),
+            "train intro stander must be scripted"
+        );
+        assert_eq!(
+            sit_actor.scripted_pose_request(),
+            Some("d1_t01_TrainRide_Sit_Idle")
+        );
+        assert_eq!(
+            stand_actor.scripted_pose_request(),
+            Some("d1_t01_TrainRide_Stand")
+        );
+        assert_eq!(
+            gameplay
+                .npc_skinned_runtime()
+                .pose_sequence_label(sit_actor.id)
+                .as_deref(),
+            Some("d1_t01_TrainRide_Sit_Idle")
+        );
+        assert_eq!(
+            gameplay
+                .npc_skinned_runtime()
+                .pose_sequence_label(stand_actor.id)
+                .as_deref(),
+            Some("d1_t01_TrainRide_Stand")
+        );
+
+        // Player proximity must not make scripted sitting/standing actors
+        // walk or leave their authored positions.
+        let near_player = PlayerView {
+            position: sit_actor.position + Vec3::new(24.0, 0.0, 0.0),
+            velocity: Vec3::ZERO,
+            eye: sit_actor.position + Vec3::new(24.0, 0.0, 64.0),
+            hull: Hull {
+                mins: Vec3::new(-16.0, -16.0, 0.0),
+                maxs: Vec3::new(16.0, 16.0, 72.0),
+            },
+        };
+        let collision = CollisionWorld::empty();
+        for _ in 0..120 {
+            gameplay.step(1.0 / 60.0, near_player, &collision);
+        }
+        let sit_after = gameplay
+            .npc_world()
+            .npc(sit_actor.id)
+            .expect("sitting actor");
+        assert!(
+            (sit_after.position - sit_actor.position).length() < 0.01,
+            "scripted sitting actor moved: {:?} -> {:?}",
+            sit_actor.position,
+            sit_after.position
+        );
+        assert_eq!(
+            sit_after.scripted_pose_request(),
+            Some("d1_t01_TrainRide_Sit_Idle")
+        );
+        assert_eq!(sit_after.velocity, Vec3::ZERO);
+
+        // Choreographed scene locks and releases a metro cop actor while the
+        // player stands next to it.
+        let cop = find_npc(&gameplay, "razortrain_gate_cop_2");
+        let scene = gameplay
+            .entities()
+            .find_by_name("security_freeze")
+            .into_iter()
+            .next()
+            .expect("security_freeze scene");
+        gameplay
+            .entities_mut()
+            .accept_input(scene, "Start", "", PLAYER_ENTITY, PLAYER_ENTITY);
+        for _ in 0..12 {
+            gameplay.step(1.0 / 60.0, near_player, &collision);
+        }
+        let locked_cop = gameplay.npc_world().npc(cop.id).expect("cop");
+        assert!(locked_cop.is_scripted());
+        assert_eq!(locked_cop.scripted_pose_request(), Some("ACT_IDLE"));
+        let cop_pos = locked_cop.position;
+        for _ in 0..60 {
+            gameplay.step(1.0 / 60.0, near_player, &collision);
+        }
+        assert!(
+            (gameplay.npc_world().npc(cop.id).expect("cop").position - cop_pos).length() < 0.01
+        );
+        gameplay
+            .entities_mut()
+            .accept_input(scene, "Cancel", "", PLAYER_ENTITY, PLAYER_ENTITY);
+        gameplay.step(1.0 / 60.0, near_player, &collision);
+        assert!(!gameplay.npc_world().npc(cop.id).expect("cop").is_scripted());
+
+        // Map MoveToPosition + BeginSequence inputs flow through the story
+        // runtime into the NPC world: both ss_luggageShove actors teleport to
+        // their sequence spots and play the scripted luggage-shove pose.
+        let shove_sequences = gameplay.entities().find_by_name("ss_luggageShove");
+        assert_eq!(shove_sequences.len(), 2);
+        for seq in &shove_sequences {
+            gameplay.entities_mut().accept_input(
+                *seq,
+                "MoveToPosition",
+                "",
+                PLAYER_ENTITY,
+                PLAYER_ENTITY,
+            );
+        }
+        gameplay.step(1.0 / 60.0, near_player, &collision);
+        let shove_cop_id = find_npc(&gameplay, "luggage_cop").id;
+        let shove_citizen_id = find_npc(&gameplay, "luggage_citizen").id;
+        let shove_cop = gameplay
+            .npc_world()
+            .npc(shove_cop_id)
+            .cloned()
+            .expect("luggage cop");
+        assert!(shove_cop.is_scripted());
+        assert_eq!(shove_cop.scripted_pose_request(), Some("batonidle1"));
+        assert!((shove_cop.position - Vec3::new(-4023.0, -1673.0, -31.0)).length() < 0.2);
+        let shove_citizen = gameplay
+            .npc_world()
+            .npc(shove_citizen_id)
+            .expect("luggage citizen");
+        assert!(shove_citizen.is_scripted());
+        assert_eq!(shove_citizen.scripted_pose_request(), Some("luggageidle"));
+        for seq in &shove_sequences {
+            gameplay.entities_mut().accept_input(
+                *seq,
+                "BeginSequence",
+                "",
+                PLAYER_ENTITY,
+                PLAYER_ENTITY,
+            );
+        }
+        gameplay.step(1.0 / 60.0, near_player, &collision);
+        assert_eq!(
+            gameplay
+                .npc_world()
+                .npc(shove_cop_id)
+                .expect("luggage cop")
+                .scripted_pose_request(),
+            Some("ts_luggageShove_All")
+        );
+
+        // Held weapon mapping on the shipped trainstation cast: stunstick
+        // carriers use the real w_stunbaton asset, pistol carriers w_pistol,
+        // explicit "0" carriers hold nothing.
+        let runtime = gameplay.npc_skinned_runtime();
+        assert_eq!(
+            runtime.held_weapon_for(shove_cop_id),
+            Some(HeldWeaponKind::Stunstick)
+        );
+        assert_eq!(
+            runtime.held_weapon_for(find_npc(&gameplay, "customs_director").id),
+            Some(HeldWeaponKind::Stunstick)
+        );
+        assert_eq!(
+            runtime.held_weapon_for(find_npc(&gameplay, "razor_train_cop_1").id),
+            Some(HeldWeaponKind::Pistol)
+        );
+        assert_eq!(
+            runtime.held_weapon_for(find_npc(&gameplay, "razor_train_cop_2").id),
+            None,
+            "explicit additionalequipment 0 must not receive a default weapon"
+        );
+        assert_eq!(
+            runtime.held_weapon_for(find_npc(&gameplay, "citizen_train_2").id),
+            None
+        );
+        assert_eq!(runtime.loaded_weapon_model_count(), 2);
+
+        // The stunstick carrier's current scripted pose exposes a real hand
+        // attachment matrix; composing it with the NPC body transform moves
+        // the weapon origin away from the feet to the animated hand.
+        let cop_state = gameplay
+            .npc_skinned_runtime()
+            .states
+            .get(&shove_cop_id)
+            .expect("skinned state for stunstick cop");
+        let attachment =
+            weapon_attachment_matrix(&cop_state.anim).expect("police hand attachment matrix");
+        assert!(
+            attachment
+                .to_cols_array()
+                .iter()
+                .all(|value| value.is_finite())
+        );
+        let body = npc_model_matrix_scaled(shove_cop.position, shove_cop.yaw, cop_state.scale);
+        let held_origin = weapon_model_matrix(body, attachment).transform_point3(Vec3::ZERO);
+        assert!(
+            (held_origin - shove_cop.position).length() > 10.0,
+            "held stunstick should sit at the hand, not at the feet: {held_origin:?}"
+        );
+        // The same model exposes its hand attachment binding to the skinned
+        // ragdoll mapping, so ragdolls keep carrying the held weapon.
+        assert!(
+            gameplay
+                .npc_skinned_runtime()
+                .ragdoll_mappings
+                .get(cop_state.model_index)
+                .and_then(Option::as_ref)
+                .is_some_and(|mapping| mapping.weapon_attachment.is_some()),
+            "police ragdoll mapping should resolve the hand weapon attachment"
+        );
+
+        let (weapon_model_names, weapon_draws, total_draws, finite) =
+            gameplay.with_render_frames(true, |_, frame| {
+                let weapon_model_names: Vec<String> = frame
+                    .models
+                    .iter()
+                    .filter(|model| model.name.starts_with("weapon:"))
+                    .map(|model| model.name.clone())
+                    .collect();
+                let mut weapon_draws = 0usize;
+                let mut finite = true;
+                for draw in frame.draws {
+                    let model = &frame.models[draw.model];
+                    if model.name.starts_with("weapon:") {
+                        weapon_draws += 1;
+                        finite &= draw
+                            .model_matrix
+                            .to_cols_array()
+                            .iter()
+                            .all(|value| value.is_finite());
+                        finite &= draw.bone_matrices.iter().all(|matrix| {
+                            matrix.to_cols_array().iter().all(|value| value.is_finite())
+                        });
+                    } else {
+                        assert!(model.name.starts_with("npc:"));
+                    }
+                }
+                (weapon_model_names, weapon_draws, frame.draws.len(), finite)
+            });
+        assert!(
+            weapon_model_names
+                .iter()
+                .any(|name| name.contains("models/weapons/w_stunbaton.mdl")),
+            "missing stunstick held weapon model: {weapon_model_names:?}"
+        );
+        assert!(
+            weapon_model_names
+                .iter()
+                .any(|name| name.contains("models/weapons/w_pistol.mdl")),
+            "missing pistol held weapon model: {weapon_model_names:?}"
+        );
+        assert!(
+            weapon_model_names
+                .iter()
+                .filter(|name| name.contains("w_stunbaton"))
+                .count()
+                == 1,
+            "shared weapon models must be cached once: {weapon_model_names:?}"
+        );
+        let armed_live = gameplay
+            .npc_world()
+            .npcs()
+            .iter()
+            .filter(|npc| {
+                npc.alive
+                    && gameplay
+                        .npc_skinned_runtime()
+                        .held_weapon_for(npc.id)
+                        .is_some()
+            })
+            .count();
+        assert!(
+            weapon_draws >= armed_live,
+            "expected one held weapon draw per armed NPC: draws={weapon_draws} armed={armed_live}"
+        );
+        assert!(total_draws > weapon_draws);
+        assert!(finite, "held weapon draw transforms must be finite");
     }
 }
