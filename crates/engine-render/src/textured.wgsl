@@ -522,9 +522,16 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     var diffuse_lighting = max(input.light, vec3<f32>(0.0));
     if (unlit) {
         // UnlitGeneric / UnlitTwoTexture / SolidEnergy: no lightmap or
-        // sun shading, but the per-vertex tint/light modulation still
-        // applies (sprites and unlit props rely on it).
-        out_linear = raw_albedo * max(input.light, vec3<f32>(0.0));
+        // sun shading. Additive volumetric materials (`$additive`, fog
+        // policy code 2) are fullbright light/glow volumes and must not
+        // be darkened by prop ambient vertex light; other unlit chunks
+        // keep the per-vertex tint/light modulation (sprites rely on it).
+        let unlit_light = select(
+            max(input.light, vec3<f32>(0.0)),
+            vec3<f32>(1.0),
+            input.fog_mode > 1.5,
+        );
+        out_linear = raw_albedo * unlit_light;
         if (unlit_two_texture) {
             let second = textureSample(base_texture2, base_sampler, input.uv);
             out_linear *= second.rgb;

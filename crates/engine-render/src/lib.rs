@@ -49,6 +49,7 @@ use wgpu::util::DeviceExt;
 
 mod billboards;
 mod dynamic;
+mod impact_decals;
 mod material_fx;
 pub mod particles;
 mod post;
@@ -56,7 +57,10 @@ pub mod skinned;
 mod sky3d;
 mod water_fx;
 
-pub use dynamic::{DynamicModel, DynamicModelFrame, DynamicModelInstance, DynamicModelMesh};
+pub use dynamic::{
+    DynamicModel, DynamicModelFrame, DynamicModelInstance, DynamicModelLighting, DynamicModelMesh,
+};
+pub use impact_decals::ImpactDecalRenderer;
 pub use post::HISTOGRAM_BUCKETS;
 
 use material_fx::{
@@ -788,6 +792,8 @@ pub struct Renderer {
     /// Dynamic model pass (NPCs / movable meshes); separate from the static
     /// scene cache.
     dynamic: dynamic::DynamicModelRenderer,
+    /// Runtime impact decal pass (bullet holes / scorch marks).
+    impact_decals: impact_decals::ImpactDecalRenderer,
     /// HDR post-processing state (bloom, auto-exposure histogram, 3D LUT).
     post: post::PostProcessor,
     /// Opt-in auto-exposure adaptation (default off: fixed deterministic
@@ -875,6 +881,10 @@ struct BuiltPipelines {
     /// Textured translucent pass: same fragment as opaque textured
     /// (alpha from texel, alpha test honoured), alpha blend + `LessEqual`.
     textured_translucent_pipeline: wgpu::RenderPipeline,
+    /// Additive translucent variants for `$additive` materials (unlit
+    /// light shafts / glows): same entry points with `One/One` blending.
+    flat_additive_pipeline: wgpu::RenderPipeline,
+    textured_additive_pipeline: wgpu::RenderPipeline,
     /// `DecalModulate` decal pass: multiplicative blend (`Dst * Src`),
     /// no depth write, `LessEqual`.
     decal_pipeline: wgpu::RenderPipeline,
@@ -1466,6 +1476,28 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
         false,
         wgpu::CompareFunction::LessEqual,
     );
+    let flat_additive_pipeline = make_pipeline(
+        device,
+        "engine-render:flat-additive-pipeline",
+        &flat_layout,
+        &flat_shader,
+        color_format,
+        "fs_translucent",
+        Some(ADDITIVE_BLEND),
+        false,
+        wgpu::CompareFunction::LessEqual,
+    );
+    let textured_additive_pipeline = make_pipeline(
+        device,
+        "engine-render:textured-additive-pipeline",
+        &textured_layout,
+        &textured_shader,
+        color_format,
+        "fs_main",
+        Some(ADDITIVE_BLEND),
+        false,
+        wgpu::CompareFunction::LessEqual,
+    );
     let decal_pipeline = make_pipeline(
         device,
         "engine-render:decal-pipeline",
@@ -1534,6 +1566,8 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
         textured_pipeline,
         flat_translucent_pipeline,
         textured_translucent_pipeline,
+        flat_additive_pipeline,
+        textured_additive_pipeline,
         decal_pipeline,
         refract_pipeline,
         flat_water_pipeline,
@@ -4381,6 +4415,7 @@ fn encode_scene(
     cache: &SceneCache,
     particles: &particles::ParticleRenderer,
     dynamic: &dynamic::DynamicModelRenderer,
+    impact_decals: &impact_decals::ImpactDecalRenderer,
     skinned: &skinned::SkinnedRenderer,
     color_texture: &wgpu::Texture,
     color_view: &wgpu::TextureView,
@@ -4655,6 +4690,13 @@ fn encode_scene(
     }
 
     skinned.encode_world_pass(encoder, color_view, depth_view, &uniforms.bind_group);
+    impact_decals::encode_decal_pass(
+        encoder,
+        color_view,
+        depth_view,
+        &uniforms.bind_group,
+        impact_decals,
+    );
     particles::encode_particle_pass(
         encoder,
         color_view,
@@ -4959,11 +5001,21 @@ fn draw_one_chunk(
             }
         }
         (false, true, Some(bind_group)) => {
-            pass.set_pipeline(&pipelines.textured_translucent_pipeline);
+            let additive = chunk.fog_mode == FogMode::Additive;
+            pass.set_pipeline(if additive {
+                &pipelines.textured_additive_pipeline
+            } else {
+                &pipelines.textured_translucent_pipeline
+            });
             pass.set_bind_group(1, bind_group, &[]);
         }
         (false, true, None) => {
-            pass.set_pipeline(&pipelines.flat_translucent_pipeline);
+            let additive = chunk.fog_mode == FogMode::Additive;
+            pass.set_pipeline(if additive {
+                &pipelines.flat_additive_pipeline
+            } else {
+                &pipelines.flat_translucent_pipeline
+            });
         }
         (false, false, Some(bind_group)) => {
             pass.set_pipeline(&pipelines.textured_pipeline);
@@ -5025,6 +5077,12 @@ impl Renderer {
         let ui = engine_ui::UiRenderer::new(&device, &queue, COLOR_FORMAT);
         let dynamic =
             dynamic::DynamicModelRenderer::new(&device, post::HDR_COLOR_FORMAT, &uniform_layout);
+        let impact_decals = impact_decals::ImpactDecalRenderer::new(
+            &device,
+            &queue,
+            post::HDR_COLOR_FORMAT,
+            &uniform_layout,
+        );
         let post = post::PostProcessor::new(&device, &queue, COLOR_FORMAT);
 
         Ok(Self {
@@ -5041,6 +5099,7 @@ impl Renderer {
             skinned,
             ui,
             dynamic,
+            impact_decals,
             post,
             auto_exposure: false,
             frame_dt: 1.0 / 60.0,
@@ -5505,6 +5564,8 @@ impl Renderer {
             self.particles
                 .prepare_frame(&device, &queue, particle_frame, camera);
             self.dynamic.prepare_frame(&device, &queue, model_frame);
+            self.impact_decals
+                .prepare_frame(&device, &queue, &scene.impact_decals);
             self.skinned
                 .prepare_frame(&device, &queue, skinned_frame, camera);
         }
@@ -5629,6 +5690,7 @@ impl Renderer {
                 &self.cache,
                 &self.particles,
                 &self.dynamic,
+                &self.impact_decals,
                 &self.skinned,
                 &hdr_texture,
                 &hdr_view,
@@ -5932,6 +5994,8 @@ impl Renderer {
                     .prepare_frame(&device, &queue, particle_frame, camera);
                 self.dynamic
                     .prepare_frame(&device, &queue, &DynamicModelFrame::default());
+                self.impact_decals
+                    .prepare_frame(&device, &queue, &scene.impact_decals);
                 self.skinned.prepare_frame(
                     &device,
                     &queue,
@@ -5976,6 +6040,7 @@ impl Renderer {
                     &self.cache,
                     &self.particles,
                     &self.dynamic,
+                    &self.impact_decals,
                     &self.skinned,
                     &hdr_texture,
                     &hdr_view,
@@ -6115,6 +6180,8 @@ pub struct WindowRenderer {
     ui: engine_ui::UiRenderer,
     /// Dynamic model pass (NPCs / movable meshes).
     dynamic: dynamic::DynamicModelRenderer,
+    /// Runtime impact decal pass (bullet holes / scorch marks).
+    impact_decals: impact_decals::ImpactDecalRenderer,
     /// HDR post-processing state (bloom, auto-exposure histogram, 3D LUT).
     post: post::PostProcessor,
     /// Opt-in auto-exposure adaptation (the app enables it for live maps
@@ -6253,6 +6320,12 @@ impl WindowRenderer {
         let ui = engine_ui::UiRenderer::new(&device, &queue, format);
         let dynamic =
             dynamic::DynamicModelRenderer::new(&device, post::HDR_COLOR_FORMAT, &uniform_layout);
+        let impact_decals = impact_decals::ImpactDecalRenderer::new(
+            &device,
+            &queue,
+            post::HDR_COLOR_FORMAT,
+            &uniform_layout,
+        );
         let post = post::PostProcessor::new(&device, &queue, format);
         let depth_texture = make_depth_texture(&device, width, height);
         let hdr_texture =
@@ -6274,6 +6347,7 @@ impl WindowRenderer {
             skinned,
             ui,
             dynamic,
+            impact_decals,
             post,
             auto_exposure: false,
             frame_dt: 1.0 / 60.0,
@@ -6918,6 +6992,8 @@ impl WindowRenderer {
             self.particles
                 .prepare_frame(&device, &queue, particle_frame, camera);
             self.dynamic.prepare_frame(&device, &queue, model_frame);
+            self.impact_decals
+                .prepare_frame(&device, &queue, &scene.impact_decals);
             self.skinned
                 .prepare_frame(&device, &queue, skinned_frame, camera);
         }
@@ -7008,6 +7084,7 @@ impl WindowRenderer {
                 &self.cache,
                 &self.particles,
                 &self.dynamic,
+                &self.impact_decals,
                 &self.skinned,
                 self.hdr_texture.as_ref().expect("HDR target ensured above"),
                 &hdr_view,
@@ -7070,7 +7147,7 @@ mod tests {
     use super::*;
     use engine_core::scene::{
         BumpParams, Camera, DetailParams, DynamicLight, DynamicLights, EnvmapParams, FogParams,
-        FogVolume, LightmapPage, MeshChunk, PhongParams, RefractParams, RenderScene,
+        FogVolume, ImpactDecal, LightmapPage, MeshChunk, PhongParams, RefractParams, RenderScene,
         SelfIllumParams, SkyDesc, SunDesc, SurfaceKind, TextureData, TextureLevel, TonemapDesc,
         UnderwaterVolume, WaterParams, detail_mode,
     };
@@ -12585,6 +12662,7 @@ mod tests {
         let model_frame = DynamicModelFrame {
             models: &models,
             instances: &instances,
+            lighting: &[],
             fade: 0.0,
         };
         let image = renderer
@@ -12653,6 +12731,234 @@ mod tests {
         assert!(
             !(px[0] > 120 && px[1] < 70 && px[2] < 70),
             "dynamic model must not persist into an empty frame: {px:?}"
+        );
+    }
+
+    /// GPU: dynamic models sample the map lighting cube and P6 world-light
+    /// cache. A dark shadowed ambient cube renders far darker than a bright
+    /// sunlit one, and a black-ambient model lit by a red point light at
+    /// distance 5 (intensity 10, 1/d²) adds 0.4 linear red (~171 sRGB).
+    #[test]
+    fn dynamic_model_map_lighting_ambient_and_world_light_probes() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let models = vec![DynamicModel {
+            key: "probe-dynamic-light-white".to_string(),
+            revision: 1,
+            meshes: vec![DynamicModelMesh {
+                material: "probe".to_string(),
+                positions: vec![
+                    [0.0, -0.5, -0.5],
+                    [0.0, 0.5, -0.5],
+                    [0.0, 0.5, 0.5],
+                    [0.0, -0.5, 0.5],
+                ],
+                normals: vec![[-1.0, 0.0, 0.0]; 4],
+                uv: vec![[0.0, 0.0]; 4],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                texture: None,
+                color: [1.0, 1.0, 1.0],
+            }],
+        }];
+        let instances = vec![DynamicModelInstance {
+            model: 0,
+            transform: Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+            tint: [1.0, 1.0, 1.0],
+        }];
+        let render = |renderer: &mut Renderer, lighting: &[DynamicModelLighting]| {
+            let frame = DynamicModelFrame {
+                models: &models,
+                instances: &instances,
+                lighting,
+                fade: 0.0,
+            };
+            renderer
+                .render_rgba_with_particles_and_models(
+                    &RenderScene::default(),
+                    &camera,
+                    SIZE,
+                    SIZE,
+                    &particles::ParticleFrame::default(),
+                    &frame,
+                )
+                .expect("map-lit dynamic model render")
+        };
+
+        let dark = DynamicModelLighting {
+            ambient: [[0.04, 0.04, 0.06]; 6],
+            ..Default::default()
+        };
+        let bright = DynamicModelLighting {
+            ambient: [[0.8, 0.8, 0.8]; 6],
+            ..Default::default()
+        };
+        let dark_px = center(&render(&mut renderer, std::slice::from_ref(&dark)));
+        let bright_px = center(&render(&mut renderer, std::slice::from_ref(&bright)));
+        println!("dynamic map-lit ambient probe: dark={dark_px:?} bright={bright_px:?}");
+        assert!(
+            dark_px[0] < 100 && bright_px[0] > 210 && bright_px[0] > dark_px[0] + 100,
+            "shadowed dynamic prop must be much darker than sunlit: dark={dark_px:?} bright={bright_px:?}"
+        );
+
+        let point = DynamicLight {
+            position: [5.0, 0.0, 0.0],
+            color: [10.0, 0.0, 0.0],
+            direction: [0.0; 3],
+            attenuation: [0.0, 0.0, 1.0],
+            kind: 1.0,
+            exponent: 1.0,
+            stopdot: 1.0,
+            stopdot2: 0.0,
+        };
+        let world_lit = DynamicModelLighting {
+            ambient: [[0.0; 3]; 6],
+            dynamic_lights: DynamicLights {
+                lights: [
+                    point,
+                    DynamicLight::default(),
+                    DynamicLight::default(),
+                    DynamicLight::default(),
+                ],
+            },
+            ..Default::default()
+        };
+        let lit_px = center(&render(&mut renderer, std::slice::from_ref(&world_lit)));
+        let expected = linear_to_srgb_byte(0.4).round() as u8;
+        println!("dynamic P6 point-light probe: {lit_px:?} expected R~{expected}");
+        assert_pixel_close(
+            lit_px,
+            [expected, 0, 0],
+            4,
+            "dynamic model P6 point light 10/25",
+        );
+    }
+
+    /// GPU: runtime impact decals darken the surface under them, are
+    /// depth-tested behind closer opaque geometry, and support both alpha
+    /// and multiplicative `DecalModulate` blending.
+    #[test]
+    fn impact_decal_gpu_alpha_modulate_and_depth_probes() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let green_wall = || RenderScene {
+            chunks: vec![quad_at(10.0, 5.0, [0.0, 1.0, 0.0], Vec::new(), None)],
+            ..Default::default()
+        };
+        let base = renderer
+            .render_rgba(&green_wall(), &camera, SIZE, SIZE)
+            .expect("baseline wall render");
+        let base_px = center(&base);
+        assert!(base_px[1] > 180, "green wall baseline: {base_px:?}");
+
+        let mut decal_scene = green_wall();
+        decal_scene.impact_decals.push(ImpactDecal {
+            position: [10.0, 0.0, 0.0],
+            normal: [-1.0, 0.0, 0.0],
+            tangent: [0.0, 0.0, 1.0],
+            size: 3.5,
+            rotation: 0.0,
+            color: [1.0, 1.0, 1.0],
+            alpha: 1.0,
+            kind: engine_core::scene::ImpactDecalKind::Bullet,
+            blend: engine_core::scene::ImpactDecalBlend::Alpha,
+        });
+        let with_hole = renderer
+            .render_rgba(&decal_scene, &camera, SIZE, SIZE)
+            .expect("decal render");
+        let hole_px = center(&with_hole);
+        assert_eq!(renderer.impact_decals.draw_count(), 1);
+        assert!(
+            hole_px[0] < 80 && hole_px[1] < 80,
+            "bullet hole must darken the wall centre: base={base_px:?} hole={hole_px:?}"
+        );
+
+        // The same decal placed behind the wall must fail the depth test.
+        let mut behind = green_wall();
+        behind.impact_decals.push(ImpactDecal {
+            position: [12.0, 0.0, 0.0],
+            normal: [-1.0, 0.0, 0.0],
+            tangent: [0.0, 0.0, 1.0],
+            size: 3.5,
+            color: [0.0, 0.0, 0.0],
+            alpha: 1.0,
+            ..Default::default()
+        });
+        let behind_px = center(
+            &renderer
+                .render_rgba(&behind, &camera, SIZE, SIZE)
+                .expect("occluded decal render"),
+        );
+        assert_eq!(
+            behind_px, base_px,
+            "decal behind opaque wall must be occluded"
+        );
+
+        // Multiplicative scorch decal on a white wall.
+        let white_wall = RenderScene {
+            chunks: vec![quad_at(10.0, 5.0, [1.0, 1.0, 1.0], Vec::new(), None)],
+            ..Default::default()
+        };
+        let white_px = center(
+            &renderer
+                .render_rgba(&white_wall, &camera, SIZE, SIZE)
+                .expect("white wall"),
+        );
+        assert!(white_px[0] > 240, "white wall: {white_px:?}");
+        let mut scorch = white_wall;
+        scorch.impact_decals.push(ImpactDecal {
+            position: [10.0, 0.0, 0.0],
+            normal: [-1.0, 0.0, 0.0],
+            tangent: [0.0, 1.0, 0.0],
+            size: 5.0,
+            rotation: 0.0,
+            color: [1.0, 1.0, 1.0],
+            alpha: 1.0,
+            kind: engine_core::scene::ImpactDecalKind::Scorch,
+            blend: engine_core::scene::ImpactDecalBlend::Modulate,
+        });
+        let scorch_px = center(
+            &renderer
+                .render_rgba(&scorch, &camera, SIZE, SIZE)
+                .expect("scorch render"),
+        );
+        assert!(
+            scorch_px[0] < 220,
+            "modulate scorch must darken white wall: {white_px:?} -> {scorch_px:?}"
+        );
+    }
+
+    /// GPU: `$additive` unlit chunks blend additively in the translucent
+    /// pass even with black prop vertex light (volumetric light shafts no
+    /// longer render as opaque black geometry).
+    #[test]
+    fn additive_unlit_chunk_blends_additively_without_darkening() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let backdrop = quad_at(12.0, 6.0, [0.0, 1.0, 0.0], Vec::new(), None);
+        let mut shaft = quad_at(10.0, 2.5, [0.0, 0.0, 0.0], quad_uvs(), Some(0));
+        shaft.unlit = true;
+        shaft.translucent = true;
+        shaft.fog_mode = FogMode::Additive;
+        shaft.vertex_light = vec![[0.0, 0.0, 0.0]; 4];
+        let scene = RenderScene {
+            chunks: vec![backdrop, shaft],
+            textures: vec![solid_color_texture("additive-red", [255, 0, 0, 255])],
+            ..Default::default()
+        };
+        let image = renderer
+            .render_rgba(&scene, &camera, SIZE, SIZE)
+            .expect("additive shaft render");
+        let px = center(&image);
+        println!("additive unlit shaft probe: {px:?}");
+        assert!(
+            px[0] > 200 && px[1] > 200 && px[2] < 20,
+            "additive red over green backdrop should read yellow, got {px:?}"
         );
     }
 

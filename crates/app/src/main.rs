@@ -1918,7 +1918,10 @@ where
             } else if chunk.alpha_test.is_some() {
                 stats.sprite_alpha_chunks += 1;
             }
-            if cached.translucent {
+            // `$additive` materials (volumetric god-ray shafts, glows)
+            // blend additively in the translucent pass; never draw them
+            // as opaque geometry.
+            if cached.translucent || cached.additive {
                 chunk.translucent = true;
             }
             // P7: material fog policy (`$nofog` wins over additive-black,
@@ -3958,6 +3961,7 @@ fn run_screenshot(
     let mut scene = scene_with_exposure(&loaded.scene, args.exposure);
     loaded.lighting.apply_time(&mut scene, args.particle_time);
     loaded.fx.advance_to(args.particle_time);
+    loaded.fx.sync_decals(&mut scene);
     let (materials, draws) = loaded.fx.frame(camera.eye);
     let particle_frame = engine_render::particles::ParticleFrame { materials, draws };
     // First-person viewmodel: shown in walk-mode screenshots unless
@@ -5556,6 +5560,7 @@ impl ApplicationHandler for App {
                     self.sync_projectile_visuals();
                     self.poll_campaign_credits();
                     self.fx.advance_sim(dt.clamp(0.0, MAX_ACCUMULATED_DT));
+                    self.fx.sync_decals(&mut self.scene);
                     self.ui.hud.tick(dt);
                     camera = self.current_camera();
                     status_mode = if self.vehicles.is_driving() {
@@ -6421,7 +6426,7 @@ fn main() {
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use engine_render::RenderError;
+    use engine_render::{DynamicModelFrame, RenderError};
 
     use super::*;
 
@@ -8667,6 +8672,349 @@ mod tests {
             ppm.len(),
             "P6\n640 360\n255\n".len() + (width * height * 3) as usize
         );
+    }
+
+    /// HL2_DIR-gated: `d1_trainstation_01` `prop_dynamic` volumetric
+    /// god-ray models (`models/effects/vol_light*.mdl` with `$additive`
+    /// `UnlitGeneric` VMTs) must classify as translucent + additive
+    /// (`FogMode::Additive`, unlit, resolved texture) instead of opaque
+    /// geometry. Rendering the concourse skylight pose with those chunks
+    /// removed must not be brighter than the full scene, proving the
+    /// additive shafts add light rather than occlude the view with black
+    /// hanging polygons.
+    #[test]
+    fn hl2_trainstation_volumetric_light_props_are_additive_translucent() {
+        let Some(hl2_dir) = std::env::var_os("HL2_DIR") else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let content = PathBuf::from(hl2_dir);
+        let path = resolve_map(Some(&content), "d1_trainstation_01")
+            .expect("d1_trainstation_01 resolves under HL2_DIR");
+        let loaded = load_map(
+            &path,
+            Some(&content),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect("trainstation loads");
+        let is_volumetric = |chunk: &MeshChunk| {
+            chunk.material.as_deref().is_some_and(|m| {
+                let lower = m.to_ascii_lowercase();
+                lower.contains("vol_light")
+            })
+        };
+        let volumetric: Vec<&MeshChunk> = loaded
+            .scene
+            .chunks
+            .iter()
+            .filter(|c| is_volumetric(c))
+            .collect();
+        assert!(
+            !volumetric.is_empty(),
+            "expected prop_dynamic vol_light god-ray chunks in d1_trainstation_01"
+        );
+        for chunk in &volumetric {
+            assert!(
+                chunk.translucent,
+                "vol_light chunk {:?} must be translucent (additive shafts cannot be opaque)",
+                chunk.material
+            );
+            assert!(
+                chunk.unlit,
+                "vol_light chunk {:?} must use the unlit shader",
+                chunk.material
+            );
+            assert_eq!(
+                chunk.fog_mode,
+                FogMode::Additive,
+                "vol_light chunk {:?} must use additive fog/blend policy",
+                chunk.material
+            );
+            assert!(
+                chunk.texture.is_some(),
+                "vol_light chunk {:?} must resolve its base texture",
+                chunk.material
+            );
+        }
+
+        let mut renderer = match Renderer::new_headless() {
+            Ok(renderer) => renderer,
+            Err(RenderError::NoAdapter) => {
+                println!("SKIP: no GPU adapter available");
+                return;
+            }
+            Err(e) => panic!("headless renderer creation failed: {e}"),
+        };
+        let mut with_shafts = loaded.scene.clone();
+        let mut without_shafts = loaded.scene.clone();
+        without_shafts.chunks.retain(|c| !is_volumetric(c));
+        // Sanity: both scenes have the same static geometry minus the
+        // volumetric shafts; clear decal list regardless.
+        with_shafts.impact_decals.clear();
+        without_shafts.impact_decals.clear();
+        let camera = Camera {
+            eye: Vec3::new(-5200.0, -1186.0, 60.0),
+            forward: Vec3::new(-1.0, 0.0, 0.0), // yaw 180
+            up: Vec3::Z,
+            fov_y_deg: 90.0,
+            aspect: 640.0 / 360.0,
+            znear: 1.0,
+            zfar: 30000.0,
+        };
+        // Look up at the skylights (pitch -40 deg = up).
+        let pitch = (-40.0f32).to_radians();
+        let camera = Camera {
+            forward: Vec3::new(camera.forward.x * pitch.cos(), 0.0, -pitch.sin()),
+            ..camera
+        };
+        let _ = &mut with_shafts;
+        let image_with = renderer
+            .render_rgba(&with_shafts, &camera, 640, 360)
+            .expect("with-shafts render");
+        let image_without = renderer
+            .render_rgba(&without_shafts, &camera, 640, 360)
+            .expect("without-shafts render");
+        let sum = |image: &[u8]| -> u64 {
+            image
+                .chunks_exact(4)
+                .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
+                .sum()
+        };
+        let sum_with = sum(&image_with);
+        let sum_without = sum(&image_without);
+        println!(
+            "volumetric shaft render probe: with={sum_with} without={sum_without} ({} chunks)",
+            volumetric.len()
+        );
+        assert!(
+            sum_with > sum_without,
+            "additive volumetric light shafts must brighten, not darken/occlude the concourse \
+             (with={sum_with}, without={sum_without})"
+        );
+    }
+
+    /// HL2_DIR-gated: render a shadowed concourse dynamic interact prop
+    /// (`prop_physics`) alone on an empty scene twice: once with map-sampled
+    /// ambient/world-light data and once with the legacy lighting fallback.
+    /// The map-lit pixels must be visibly darker, proving dynamic props
+    /// respond to shadowed map lighting rather than staying flat/bright.
+    #[test]
+    fn hl2_trainstation_dynamic_prop_pixels_darker_with_map_lighting() {
+        let Some(hl2_dir) = std::env::var_os("HL2_DIR") else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let content = PathBuf::from(hl2_dir);
+        let path = resolve_map(Some(&content), "d1_trainstation_01")
+            .expect("d1_trainstation_01 resolves under HL2_DIR");
+        let mut loaded = load_map(
+            &path,
+            Some(&content),
+            false,
+            false,
+            true,
+            true,
+            true,
+            false,
+            false,
+        )
+        .expect("trainstation loads");
+        let mut renderer = match Renderer::new_headless() {
+            Ok(renderer) => renderer,
+            Err(RenderError::NoAdapter) => {
+                println!("SKIP: no GPU adapter available");
+                return;
+            }
+            Err(e) => panic!("headless renderer creation failed: {e}"),
+        };
+        let empty_scene = RenderScene::default();
+        let particle_frame = engine_render::particles::ParticleFrame::default();
+        let gameplay = loaded.gameplay.as_mut().expect("gameplay present");
+        gameplay.with_render_frames(true, |model_frame, _| {
+            assert_eq!(
+                model_frame.lighting.len(),
+                model_frame.instances.len(),
+                "dynamic frame lighting parallel"
+            );
+            let mut candidates = Vec::new();
+            for (index, instance) in model_frame.instances.iter().enumerate() {
+                let model = &model_frame.models[instance.model as usize];
+                let lower = model.key.to_ascii_lowercase();
+                if !(lower.contains("pushcart")
+                    || lower.contains("cafeteria_table")
+                    || lower.contains("garbage")
+                    || lower.contains("props_junk")
+                    || lower.contains("props_c17")
+                    || lower.contains("props_interiors"))
+                {
+                    continue;
+                }
+                if lower.contains("proj_") || lower.contains("debris") {
+                    continue;
+                }
+                let mut diag = 0.0f32;
+                for mesh in &model.meshes {
+                    if let Some((mins, maxs)) =
+                        model_mesh_bounds(&mesh.positions)
+                    {
+                        let d = (maxs - mins).length();
+                        diag = diag.max(d);
+                    }
+                }
+                let light = model_frame.lighting[index];
+                let luma: f32 = light
+                    .ambient
+                    .iter()
+                    .map(|f| 0.299 * f[0] + 0.587 * f[1] + 0.114 * f[2])
+                    .sum::<f32>()
+                    / 6.0;
+                if diag >= 30.0 {
+                    candidates.push((luma, index, diag, instance.transform.w_axis.truncate()));
+                }
+            }
+            candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (luma, index, diag, pos) in candidates.iter().take(12) {
+                println!(
+                    "  candidate idx={} key={} luma={luma:.4} diag={diag:.1} pos={pos:?}",
+                    index,
+                    model_frame.models[model_frame.instances[*index].model as usize].key
+                );
+            }
+            let &(_, index, diag, pos) = candidates.first().expect("large interact prop instance");
+            let instance = model_frame.instances[index];
+            let lighting = model_frame.lighting[index];
+            let avg_luma: f32 = lighting
+                .ambient
+                .iter()
+                .map(|f| 0.299 * f[0] + 0.587 * f[1] + 0.114 * f[2])
+                .sum::<f32>()
+                / 6.0;
+            println!(
+                "dynamic prop render probe: key={} pos={pos:?} diag={diag:.1} ambient_luma={avg_luma:.4} sun={:.2}",
+                model_frame.models[instance.model as usize].key, lighting.sun_scale
+            );
+            assert!(
+                avg_luma < 0.25,
+                "selected concourse prop should be in shadowed ambient leaf, got {avg_luma}"
+            );
+            let dist = (diag * 1.8).clamp(90.0, 600.0);
+            let eye = pos + Vec3::new(dist * 0.9, dist * 0.25, dist * 0.45);
+            let camera = Camera {
+                eye,
+                forward: (pos - eye).normalize(),
+                up: Vec3::Z,
+                fov_y_deg: 90.0,
+                aspect: 1.0,
+                znear: 1.0,
+                zfar: 30000.0,
+            };
+            let size = 128u32;
+            let empty = renderer
+                .render_rgba_with_particles_and_models(
+                    &empty_scene,
+                    &camera,
+                    size,
+                    size,
+                    &particle_frame,
+                    &DynamicModelFrame::default(),
+                )
+                .expect("empty render");
+            let chosen_instances = [instance];
+            let chosen_lighting = [lighting];
+            let lit_frame = DynamicModelFrame {
+                models: model_frame.models,
+                instances: &chosen_instances,
+                lighting: &chosen_lighting,
+                fade: 0.0,
+            };
+            let legacy_frame = DynamicModelFrame {
+                models: model_frame.models,
+                instances: &chosen_instances,
+                lighting: &[],
+                fade: 0.0,
+            };
+            let map_image = renderer
+                .render_rgba_with_particles_and_models(
+                    &empty_scene,
+                    &camera,
+                    size,
+                    size,
+                    &particle_frame,
+                    &lit_frame,
+                )
+                .expect("map-lit dynamic prop render");
+            let legacy_image = renderer
+                .render_rgba_with_particles_and_models(
+                    &empty_scene,
+                    &camera,
+                    size,
+                    size,
+                    &particle_frame,
+                    &legacy_frame,
+                )
+                .expect("legacy dynamic prop render");
+            let sum = |image: &[u8]| -> u64 {
+                image
+                    .chunks_exact(4)
+                    .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
+                    .sum()
+            };
+            let (empty_sum, map_sum, legacy_sum) =
+                (sum(&empty), sum(&map_image), sum(&legacy_image));
+            let changed = |a: &[u8], b: &[u8]| -> u64 {
+                a.chunks_exact(3)
+                    .zip(b.chunks_exact(3))
+                    .map(|(x, y)| {
+                        u64::from(x[0].abs_diff(y[0]))
+                            + u64::from(x[1].abs_diff(y[1]))
+                            + u64::from(x[2].abs_diff(y[2]))
+                    })
+                    .sum()
+            };
+            let legacy_visible = changed(&legacy_image, &empty);
+            let map_darkening = legacy_sum.saturating_sub(map_sum);
+            let relative = map_darkening as f32 / legacy_sum.max(1) as f32;
+            println!(
+                "dynamic prop pixel luminance sums: empty={empty_sum} map_lit={map_sum} legacy={legacy_sum} \
+                 visible_delta={legacy_visible} darkening={map_darkening} ({:.2}%)",
+                relative * 100.0
+            );
+            assert!(
+                legacy_visible > 2_000,
+                "legacy prop must cover visible pixels (empty {empty_sum}, legacy {legacy_sum}, changed {legacy_visible})"
+            );
+            assert!(
+                map_sum < legacy_sum && map_sum < empty_sum,
+                "shadowed map-lit dynamic prop must be darker than legacy flat shading and clear \
+                 (empty {empty_sum}, map {map_sum}, legacy {legacy_sum})"
+            );
+            assert!(
+                relative > 0.01,
+                "shadowed concourse prop must darken substantially with map lighting, relative {relative:.4}"
+            );
+        });
+    }
+
+    fn model_mesh_bounds(positions: &[[f32; 3]]) -> Option<(Vec3, Vec3)> {
+        let mut mins = Vec3::splat(f32::INFINITY);
+        let mut maxs = Vec3::splat(f32::NEG_INFINITY);
+        let mut seen = false;
+        for p in positions {
+            let v = Vec3::from_array(*p);
+            if !v.is_finite() {
+                continue;
+            }
+            mins = mins.min(v);
+            maxs = maxs.max(v);
+            seen = true;
+        }
+        seen.then_some((mins, maxs))
     }
 
     /// HL2_DIR-gated (W1 prop lighting): every spawned prop chunk

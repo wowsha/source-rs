@@ -1,7 +1,7 @@
 # STATUS - autonomous session summary
 
 **Status:** living document
-**Last updated:** 2026-12-20 (visuals wave 2 + vehicles landed)
+**Last updated:** 2026-12-20 (visuals wave 2 + vehicles + prop lighting/FX landed)
 **Purpose:** what changed, what it measures, what is still wrong.
 
 ---
@@ -38,6 +38,7 @@
 | **Post-processing** | `wave-postfx` | HDR `Rgba16Float` scene target + post pass, GPU luminance-histogram auto-exposure (`TonemapDesc`/`env_tonemap_controller` live limits, percent target, rate; fixed exposure remains deterministic for headless screenshots/tests), HDR-gated quarter-res bloom (`bloom_scale`), Source 32³ RGB888 `.raw` colour-correction LUT decode/weighted apply (identity fallback; static entities + runtime events); UI stays LDR after tonemap |
 | **Vehicles** | `wave-vehicles-w10` | New `engine-vehicle` crate (deterministic jeep/airboat physics: throttle/steer/brake/handbrake, gravity + slope tangent/terrain following via `engine_world::CollisionWorld` sweeps, obstacle/wall collision response, airboat water buoyancy/drag/thrust from water scene chunks, jeep boost meter, health/damage, driver seats, entity parsing, bit-identical replay tests) + `app/vehicle.rs` bridge (content-gated `models/buggy.mdl`/`models/airboat.mdl` models in the shared dynamic palette, proximity `E` prompt enter/exit with safe player restore, chase camera + mouse orbit, HUD status, F2/F4 logs, soundscript events via existing `AudioSystem`); APC-model `prop_vehicle_jeep` entries skipped. See `docs/VEHICLES.md` for controls/limitations. |
 | **Visuals wave 2** | `wave-visuals2` | HDR-compressed sky decode + per-face fallback (P20), 3D-sky brush/prop/entity routing (P21), planar water reflection RT + flowmap alignment (P18), leaf-water underwater / `fog_volume` behavior (P39), runtime light-style animation via in-place lightmap repack (P1), top-4 dynamic world lights for props (P6); evidence in §6 |
+| **Prop lighting / visual FX** | `wave-prop-lighting` | Dynamic props/pickups/debris/vehicles sample leaf ambient cubes, top-4 P6 world lights and occlusion-folded sun shading; `$additive` materials render as additive translucent shafts (fixes trainstation concourse `vol_light*` geometry); runtime impact decal pass (bullet/shotgun/crossbow/AR2 holes + modulate scorch, bounded pool/lifetime); visible projectile models/trails for all projectile kinds with crossbow bolt fly visuals and deterministic explosion bursts; evidence in §7 |
 | **Docs cleanup** | `ca37da7` | Generic documentation without machine-specific paths or operational notes |
 
 **Test/CI:** workspace tests green, `clippy -D warnings` clean, `fmt` clean at every commit.
@@ -227,3 +228,66 @@ brake/handbrake, `Shift` jeep boost, mouse orbits the chase camera. Flags:
   ambient cube, surface lights map to an omni point); planar reflections
   omit 3D-sky/dynamic-model content; flowmap uses blend exponent 1.0; 3D-sky
   material coverage remains the existing textured/flat pipeline subset.
+
+## 7. Prop lighting, volumetric-light prop classification and combat visual FX (2026-12-20)
+
+- **Dynamic prop lighting**: `DynamicModelFrame` optionally carries a
+  per-instance `DynamicModelLighting` slice. `engine-world` exposes
+  `MapLighting` (owned BSP bytes + pre-parsed world-lights lump),
+  `PropLighting` and `dynamic_lights_at`; the app samples each dynamic
+  instance's world position for the leaf ambient cube, clamped `prop_tint`
+  fallback and top-4 P6 world lights, folding a rough ambient-luminance
+  occlusion factor into `sun_scale`. `dynamic_model.wgsl` evaluates the same
+  squared-weight ambient-cube blend, direct sun diffuse (Lambert or
+  half-Lambert), world-light attenuation/cone terms and emissive override as
+  the static-prop path, preserving tint/alpha. Empty lighting slices retain
+  the legacy shader fallback for synthetic callers.
+- **GPU probes**: dynamic map-lit quad ambient `0.04..0.06` renders sRGB
+  `(56,56,69)` vs bright `0.8` `(231,231,231)`; a red P6 point light
+  (intensity 10, `1/d^2`, distance 5) adds linear 0.4 red -> sRGB red 170.
+- **Content probes**: `d1_trainstation_01` dynamic frame has lighting
+  parallel to every instance; shadowed concourse physics props sample very
+  dark ambient cubes (darkest large prop `ambient_luma ~0.0008`). Rendering a
+  shadowed `wood_crate002a` interact prop alone against the clear scene shows
+  map-lit pixels darker than legacy flat shading (3.12% luminance drop on a
+  dark wood texture, 49,728-channel visible delta), and all four projectile
+  kinds plus a crossbow bolt appear at their true world positions with +X
+  aligned to velocity and emissive lighting.
+- **Volumetric light props / concourse ceiling**: the large black jagged
+  sheets in `d1_trainstation_01` were `prop_dynamic` volumetric light-shaft
+  models (`models/effects/vol_light*.mdl` using `UnlitGeneric` + `$additive`)
+  drawn as opaque unlit geometry because `$additive` did not enter the
+  translucent pass. `$additive` chunks are now translucent, use additive
+  (`One/One`) textured/flat pipelines and fullbright additive unlit sampling;
+  all 42 `vol_light` chunks on the map classify translucent + unlit +
+  `FogMode::Additive` with resolved textures. Rendering the concourse
+  skylight pose with the shafts removed is darker (44,089,231 vs 62,064,844
+  summed RGB), proving they add light instead of occluding the view.
+- **Runtime impact decals**: a per-frame `engine-render::impact_decals` pass
+  expands `RenderScene::impact_decals` into surface-oriented quads lifted
+  `0.35u` along the hit normal, samples a procedural 5-kind decal atlas
+  (bullet, shotgun cluster, crossbow puncture, AR2 energy burn, scorch) and
+  draws with depth test/no write in alpha or `DecalModulate` blend passes.
+  `WorldFx` owns the bounded pool (128 decals, 45s lifetime with fade),
+  maps weapon/surface events and mirrors active decals into the scene each
+  frame. GPU probes cover alpha darkening, depth occlusion behind walls,
+  modulate scorch and draw counts; HL2 content probe confirms all four
+  runtime combat FX materials resolve and combat events mirror independently
+  from audio events.
+- **Projectile visuals and effects**: fixed projectile transform order
+  (`translation * rotation` instead of rotating the world position), added
+  distinct placeholder models per kind (frag grenade, SMG grenade, elongated
+  RPG rocket, AR2 energy orb, crossbow bolt), emissive lighting for
+  projectile/effect instances, and a transient crossbow bolt that flies from
+  hitscan fired/impact events along the trace. `WorldFx` emits deterministic
+  bounded sprite-card trails (rocket/grenade smoke, energy glow/sparks) and
+  explosion bursts (additive flash, fire, smoke, sparks) from combat events.
+- **Limitations**: dynamic model lighting is per-frame CPU sampling of the
+  load-time world-light cache (no shadow maps/projected shadows, no
+  light-style animation on dynamic props); dynamic models remain an opaque
+  alpha-tested pass (per-mesh translucent material splitting is not wired);
+  projectile visual models are deterministic placeholders rather than shipped
+  weapon world MDLs; crossbow bolts are visual-only (the underlying damage is
+  hitscan); decals use the procedural atlas rather than per-surface shipped
+  decal VMTs and explosion scorch decals are not projected (no hit normal on
+  radial explosion events).

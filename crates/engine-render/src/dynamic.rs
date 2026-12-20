@@ -10,9 +10,11 @@
 //! and sort among themselves by depth.
 
 use bytemuck::{Pod, Zeroable};
-use engine_core::scene::TextureData;
+use engine_core::scene::{DynamicLights, TextureData};
 use glam::Mat4;
 use wgpu::util::DeviceExt;
+
+use super::material_fx::DynamicLightsUniform;
 
 /// One material submesh of a dynamic model.
 #[derive(Debug, Clone)]
@@ -60,11 +62,63 @@ impl Default for DynamicModelInstance {
     }
 }
 
+/// Map-sampled per-instance lighting for one dynamic model instance.
+///
+/// Matches the static-prop lighting path: `ambient` is the leaf ambient
+/// light cube in face order `+x, -x, +y, -y, +z, -z` (evaluated per
+/// fragment along the model normal with the same squared-weight blend as
+/// `engine_world::lighting::AmbientCube::directional`), `dynamic_lights`
+/// is the top-4 P6 world-light cache at the instance origin, and
+/// `sun_scale` scales direct `env_sun` diffuse (callers fold a rough
+/// interior/occlusion factor into it from the ambient cube). `emissive`
+/// adds `albedo * emissive` after lighting for self-lit effect props
+/// (projectiles, etc.). `Default` is a zero-light (black) entry; frames
+/// with an empty `lighting` slice keep the legacy shader fallback.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DynamicModelLighting {
+    pub ambient: [[f32; 3]; 6],
+    pub dynamic_lights: DynamicLights,
+    pub sun_scale: f32,
+    pub half_lambert: bool,
+    pub emissive: f32,
+}
+
+impl Default for DynamicModelLighting {
+    fn default() -> Self {
+        Self {
+            ambient: [[0.0; 3]; 6],
+            dynamic_lights: DynamicLights::default(),
+            sun_scale: 0.0,
+            half_lambert: false,
+            emissive: 0.0,
+        }
+    }
+}
+
+impl DynamicModelLighting {
+    /// Uniform emissive lighting for projectiles / explosion effect props
+    /// that must stay visible regardless of the ambient level.
+    pub fn emissive(scale: f32) -> Self {
+        Self {
+            emissive: if scale.is_finite() {
+                scale.clamp(0.0, 4.0)
+            } else {
+                1.0
+            },
+            ..Self::default()
+        }
+    }
+}
+
 /// All dynamic model content for one frame.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DynamicModelFrame<'a> {
     pub models: &'a [DynamicModel],
     pub instances: &'a [DynamicModelInstance],
+    /// Optional per-instance lighting parallel to `instances`. Empty (or
+    /// missing entries) keeps the legacy ambient-constant shader path for
+    /// that instance; entries enable map ambient-cube + P6 light shading.
+    pub lighting: &'a [DynamicModelLighting],
     /// Black fade overlay alpha (`0.0` = none, `1.0` = full black), drawn
     /// after all scene/particle passes. Used by intro/cinematic sequences.
     pub fade: f32,
@@ -98,6 +152,20 @@ struct InstanceGpu {
 struct MaterialUniform {
     color: [f32; 4],
 }
+
+/// Per-instance map lighting GPU record (matches the WGSL `InstanceLight`
+/// struct in `dynamic_model.wgsl`, group 2 binding 0): 6 ambient faces,
+/// the top-4 P6 world lights and `params = (has_lighting, sun_scale,
+/// half_lambert, emissive)`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct InstanceLightGpu {
+    ambient: [[f32; 4]; 6],
+    lights: DynamicLightsUniform,
+    params: [f32; 4],
+}
+
+const INSTANCE_LIGHT_BYTES: u64 = size_of::<InstanceLightGpu>() as u64;
 
 struct UploadedMesh {
     vertex_buffer: wgpu::Buffer,
@@ -169,6 +237,7 @@ fn model_signatures(models: &[DynamicModel]) -> Vec<ModelSignature> {
 
 pub struct DynamicModelRenderer {
     material_layout: wgpu::BindGroupLayout,
+    lighting_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
     fade_pipeline: wgpu::RenderPipeline,
     fade_uniform: wgpu::Buffer,
@@ -180,6 +249,9 @@ pub struct DynamicModelRenderer {
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
     instances_gpu: Vec<InstanceGpu>,
+    lighting_buffer: wgpu::Buffer,
+    lighting_bind_group: wgpu::BindGroup,
+    lighting_capacity: usize,
     batches: Vec<DrawBatch>,
     white_texture: TextureData,
 }
@@ -221,9 +293,26 @@ impl DynamicModelRenderer {
                 },
             ],
         });
+        let lighting_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("engine-render:dynamic-lighting-layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("engine-render:dynamic-pipeline-layout"),
-            bind_group_layouts: &[Some(uniform_layout), Some(&material_layout)],
+            bind_group_layouts: &[
+                Some(uniform_layout),
+                Some(&material_layout),
+                Some(&lighting_layout),
+            ],
             immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -418,8 +507,24 @@ impl DynamicModelRenderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let lighting_capacity = 64usize;
+        let lighting_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("engine-render:dynamic-lighting"),
+            size: lighting_capacity as u64 * INSTANCE_LIGHT_BYTES,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let lighting_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("engine-render:dynamic-lighting-bind-group"),
+            layout: &lighting_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: lighting_buffer.as_entire_binding(),
+            }],
+        });
         Self {
             material_layout,
+            lighting_layout,
             pipeline,
             fade_pipeline,
             fade_uniform,
@@ -431,6 +536,9 @@ impl DynamicModelRenderer {
             instance_buffer,
             instance_capacity,
             instances_gpu: Vec::new(),
+            lighting_buffer,
+            lighting_bind_group,
+            lighting_capacity,
             batches: Vec::new(),
             white_texture: TextureData {
                 name: "dynamic-white".to_string(),
@@ -439,6 +547,36 @@ impl DynamicModelRenderer {
                 rgba8: vec![255, 255, 255, 255],
                 mips: Vec::new(),
             },
+        }
+    }
+
+    fn instance_light_gpu(lighting: Option<&DynamicModelLighting>) -> InstanceLightGpu {
+        let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        let Some(lighting) = lighting else {
+            return InstanceLightGpu {
+                ambient: [[0.0; 4]; 6],
+                lights: DynamicLightsUniform::disabled(),
+                params: [0.0; 4],
+            };
+        };
+        let mut ambient = [[0.0f32; 4]; 6];
+        for (dst, face) in ambient.iter_mut().zip(lighting.ambient.iter()) {
+            *dst = [
+                finite(face[0], 0.0).max(0.0),
+                finite(face[1], 0.0).max(0.0),
+                finite(face[2], 0.0).max(0.0),
+                0.0,
+            ];
+        }
+        InstanceLightGpu {
+            ambient,
+            lights: DynamicLightsUniform::from_lights(Some(&lighting.dynamic_lights)),
+            params: [
+                1.0,
+                finite(lighting.sun_scale, 0.0).clamp(0.0, 8.0),
+                if lighting.half_lambert { 1.0 } else { 0.0 },
+                finite(lighting.emissive, 0.0).clamp(0.0, 8.0),
+            ],
         }
     }
 
@@ -610,6 +748,7 @@ impl DynamicModelRenderer {
             }
             order[model_index].push(index);
         }
+        let mut lighting_gpu: Vec<InstanceLightGpu> = Vec::new();
         for (model_index, indices) in order.iter().enumerate() {
             if indices.is_empty() {
                 continue;
@@ -632,6 +771,7 @@ impl DynamicModelRenderer {
                         cols: matrix_cols,
                         tint,
                     });
+                    lighting_gpu.push(Self::instance_light_gpu(frame.lighting.get(instance_index)));
                 }
                 let count = self.instances_gpu.len() as u32 - start;
                 if count > 0 {
@@ -662,6 +802,29 @@ impl DynamicModelRenderer {
             0,
             bytemuck::cast_slice(&self.instances_gpu),
         );
+        if lighting_gpu.len() > self.lighting_capacity {
+            let capacity = lighting_gpu.len().next_power_of_two().max(64);
+            self.lighting_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("engine-render:dynamic-lighting"),
+                size: capacity as u64 * INSTANCE_LIGHT_BYTES,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.lighting_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("engine-render:dynamic-lighting-bind-group"),
+                layout: &self.lighting_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.lighting_buffer.as_entire_binding(),
+                }],
+            });
+            self.lighting_capacity = capacity;
+        }
+        queue.write_buffer(
+            &self.lighting_buffer,
+            0,
+            bytemuck::cast_slice(&lighting_gpu),
+        );
     }
 
     fn draw<'a>(
@@ -674,6 +837,7 @@ impl DynamicModelRenderer {
         }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, uniform_bind_group, &[]);
+        pass.set_bind_group(2, &self.lighting_bind_group, &[]);
         pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
         for batch in &self.batches {
             let Some(model) = self.models.get(batch.model) else {

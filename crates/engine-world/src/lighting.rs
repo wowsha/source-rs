@@ -591,6 +591,86 @@ pub(crate) fn select_dynamic_world_lights(
     out
 }
 
+/// Entity / dynamic-prop lighting sampled from the map at a world point:
+/// the leaf ambient cube (when the containing leaf has baked samples) and
+/// the top-4 dynamic world-light cache (when any light is in range).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PropLighting {
+    pub ambient: Option<AmbientCube>,
+    pub dynamic_lights: Option<DynamicLights>,
+}
+
+/// Minimal map-owned lighting description used by runtime dynamic props:
+/// owns the parsed BSP bytes once and pre-parses the world-lights lump so
+/// per-frame sampling only walks the node tree and ambient sample tables.
+pub struct MapLighting {
+    bsp: BspFile<'static>,
+    world_lights: Vec<DWorldLight>,
+    min_light_value: f32,
+}
+
+impl MapLighting {
+    /// Build from raw BSP bytes. `None` when the file is not a parseable
+    /// BSP; maps without ambient/world-light data still return `Some` so
+    /// callers can use the standard `prop_tint` fallback floor.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let bsp = BspFile::parse_owned(bytes.to_vec()).ok()?;
+        let world_lights = bsp.world_lights().unwrap_or_default();
+        let min_light_value = if bsp.lighting_hdr().map(|l| !l.is_empty()).unwrap_or(false) {
+            0.015
+        } else {
+            0.03
+        };
+        Some(Self {
+            bsp,
+            world_lights,
+            min_light_value,
+        })
+    }
+
+    /// Sample the ambient cube and top-4 dynamic world lights at `pos`.
+    pub fn sample(&self, pos: [f32; 3]) -> PropLighting {
+        let ambient = ambient_at(&self.bsp, pos);
+        let dynamic_lights = if self.world_lights.is_empty() {
+            None
+        } else {
+            let selected = select_dynamic_world_lights(
+                &self.world_lights,
+                pos,
+                ambient.is_some(),
+                self.min_light_value,
+            );
+            selected.any_enabled().then_some(selected)
+        };
+        PropLighting {
+            ambient,
+            dynamic_lights,
+        }
+    }
+
+    /// Clamped flat fallback tint (see [`prop_tint`]) at `pos`.
+    pub fn prop_tint_at(&self, pos: [f32; 3]) -> [f32; 3] {
+        prop_tint(&self.bsp, pos)
+    }
+}
+
+/// Top-4 dynamic world lights for an arbitrary point (same selection and
+/// fixups as [`apply_dynamic_world_lights`]).
+pub fn dynamic_lights_at(bsp: &BspFile, pos: [f32; 3]) -> Option<DynamicLights> {
+    let lights = bsp.world_lights().ok()?;
+    if lights.is_empty() {
+        return None;
+    }
+    let min_light_value = if bsp.lighting_hdr().map(|l| !l.is_empty()).unwrap_or(false) {
+        0.015
+    } else {
+        0.03
+    };
+    let has_ambient = ambient_at(bsp, pos).is_some();
+    let selected = select_dynamic_world_lights(&lights, pos, has_ambient, min_light_value);
+    selected.any_enabled().then_some(selected)
+}
+
 /// Populate `MeshChunk::dynamic_lights` for every prop/entity chunk with
 /// a lighting origin (`lighting_origin`), using the map's world-lights
 /// lump (HDR preferred). World/lightmapped chunks and environment
@@ -1000,6 +1080,23 @@ mod tests {
         assert_eq!(leaf_at(&bsp, [10.0, 0.0, 0.0]), Some(0));
         let cube = ambient_at(&bsp, [10.0, 0.0, 0.0]).expect("inline cube");
         assert_cube_close(cube, expected_sample_cube());
+    }
+
+    #[test]
+    fn synthetic_map_lighting_owned_sampler_matches_bsp_queries() {
+        let bytes = make_v1_bsp((1, 0), ambient_sample(sample_faces(), [0, 0, 0]), None);
+        let lighting = MapLighting::from_bytes(&bytes).expect("map lighting parses");
+        let sample = lighting.sample([10.0, 0.0, 0.0]);
+        let cube = ambient_at(&BspFile::parse(&bytes).unwrap(), [10.0, 0.0, 0.0]);
+        assert_eq!(sample.ambient, cube);
+        assert_eq!(sample.dynamic_lights, None);
+        assert_eq!(
+            lighting.prop_tint_at([-10.0, 0.0, 0.0]),
+            prop_tint(&BspFile::parse(&bytes).unwrap(), [-10.0, 0.0, 0.0])
+        );
+        let bsp = BspFile::parse(&bytes).unwrap();
+        assert_eq!(dynamic_lights_at(&bsp, [10.0, 0.0, 0.0]), None);
+        assert!(MapLighting::from_bytes(b"not a bsp").is_none());
     }
 
     #[test]

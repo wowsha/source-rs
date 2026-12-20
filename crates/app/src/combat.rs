@@ -43,6 +43,10 @@ pub struct AppCombat {
     /// Events mirrored for the audio director (app `audio` module drains
     /// them each frame; bounded so standalone tests cannot grow unbounded).
     sound_events: Vec<CombatEvent>,
+    /// Events mirrored for the visual lane (impact decals, explosions,
+    /// crossbow bolt visuals). Drained separately from `sound_events` so
+    /// audio and visuals both observe every event once.
+    visual_events: Vec<CombatEvent>,
 }
 
 impl AppCombat {
@@ -65,6 +69,7 @@ impl AppCombat {
             spawn: None,
             respawn_pending: false,
             sound_events: Vec::new(),
+            visual_events: Vec::new(),
         }
     }
 
@@ -72,6 +77,11 @@ impl AppCombat {
     #[allow(dead_code)] // consumed by the app audio module
     pub fn drain_sound_events(&mut self) -> Vec<CombatEvent> {
         std::mem::take(&mut self.sound_events)
+    }
+
+    /// Drain combat events mirrored for the visual lane (oldest first).
+    pub fn drain_visual_events(&mut self) -> Vec<CombatEvent> {
+        std::mem::take(&mut self.visual_events)
     }
 
     /// HUD/console snapshot (weapon, clip/reserve, health/armor, spread,
@@ -268,6 +278,10 @@ impl AppCombat {
                 self.sound_events.remove(0);
             }
             self.sound_events.push(event.clone());
+            if self.visual_events.len() >= 256 {
+                self.visual_events.remove(0);
+            }
+            self.visual_events.push(event.clone());
             let description = event.description();
             match event {
                 CombatEvent::Impact { .. } => tracing::debug!("combat: {description}"),
@@ -409,6 +423,41 @@ mod tests {
         assert!(line.contains("clip=17/18"), "{line}");
         assert!(line.contains("health=100/100"), "{line}");
         assert!(line.contains("last=\"impact"), "{line}");
+    }
+
+    #[test]
+    fn visual_event_queue_mirrors_impact_events_independently_of_sound_events() {
+        let world = synthetic_world();
+        let mut combat = AppCombat::new(WeaponCatalog::builtin(), true, false);
+        let origin = Vec3::new(0.0, 0.0, 50.0);
+        let forward = Vec3::X;
+        combat.select_slot(2);
+        step_until_ready(&mut combat, &world, origin, forward);
+        let _ = combat.drain_sound_events();
+        let _ = combat.drain_visual_events();
+        combat.set_primary_held(true);
+        combat.update_world(1.0 / 120.0, origin, forward, &world);
+        combat.set_primary_held(false);
+        let visual = combat.drain_visual_events();
+        assert!(
+            visual.iter().any(|event| matches!(
+                event,
+                CombatEvent::Impact {
+                    weapon: WeaponId::Pistol,
+                    ..
+                }
+            )),
+            "pistol wall hit must be mirrored to the visual event queue: {visual:?}"
+        );
+        assert!(combat.drain_visual_events().is_empty(), "drained once");
+        // Sound events are mirrored independently and are still available.
+        assert!(
+            combat
+                .drain_sound_events()
+                .iter()
+                .any(|event| matches!(event, CombatEvent::Impact { .. })),
+            "audio event queue remains independent of visual draining"
+        );
     }
 
     #[test]

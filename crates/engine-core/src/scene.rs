@@ -822,6 +822,68 @@ pub struct SkyDesc {
     pub chunks: Vec<MeshChunk>,
 }
 
+/// Runtime surface decal shape (selects one tile of the renderer's
+/// procedural decal atlas; see `engine-render::impact_decals`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImpactDecalKind {
+    #[default]
+    Bullet,
+    Shotgun,
+    Crossbow,
+    Energy,
+    Scorch,
+}
+
+/// Blend mode for a runtime impact decal. `Alpha` is standard source-alpha
+/// blending; `Modulate` multiplies the destination (Source `DecalModulate`
+/// / scorch marks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImpactDecalBlend {
+    #[default]
+    Alpha,
+    Modulate,
+}
+
+/// One runtime impact decal quad (bullet hole / scorch mark) rendered in
+/// the decal pass after opaque/translucent geometry with depth testing and
+/// no depth writes. Positions are Hammer units in world space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImpactDecal {
+    pub position: [f32; 3],
+    /// Unit surface normal (decal faces along this direction).
+    pub normal: [f32; 3],
+    /// Surface tangent hint used to orient the quad (projected onto the
+    /// plane perpendicular to `normal`; falls back to an arbitrary
+    /// perpendicular when degenerate).
+    pub tangent: [f32; 3],
+    /// Quad half-extent in world units.
+    pub size: f32,
+    /// In-plane rotation in radians.
+    pub rotation: f32,
+    /// Linear RGB multiplier.
+    pub color: [f32; 3],
+    /// Opacity multiplier in `[0, 1]`.
+    pub alpha: f32,
+    pub kind: ImpactDecalKind,
+    pub blend: ImpactDecalBlend,
+}
+
+impl Default for ImpactDecal {
+    fn default() -> Self {
+        Self {
+            position: [0.0; 3],
+            normal: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0],
+            size: 4.0,
+            rotation: 0.0,
+            color: [1.0, 1.0, 1.0],
+            alpha: 1.0,
+            kind: ImpactDecalKind::Bullet,
+            blend: ImpactDecalBlend::Alpha,
+        }
+    }
+}
+
 /// Everything the renderer needs for one frame.
 #[derive(Debug, Clone, Default)]
 pub struct RenderScene {
@@ -854,6 +916,10 @@ pub struct RenderScene {
     /// (runtime light-style repacks, P1). The renderer re-uploads page
     /// textures when this changes without rebuilding geometry/bind groups.
     pub lightmap_revision: u64,
+    /// Runtime impact decals (bullet holes / scorch marks) drawn in a
+    /// per-frame decal pass after the static world. Kept outside the scene
+    /// cache signature: changing this list never rebuilds cached geometry.
+    pub impact_decals: Vec<ImpactDecal>,
 }
 
 impl RenderScene {

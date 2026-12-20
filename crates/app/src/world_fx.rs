@@ -10,19 +10,69 @@
 //! This module keeps all app-side particle/sprite logic in one file so the
 //! main viewer integration stays small.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use asset_bsp::{BspFile, EntityEntry};
 use asset_vmt::VmtMaterial;
 use engine_assets::AssetDb;
-use engine_core::scene::TextureData;
+use engine_combat::{CombatEvent, Grenade, ProjectileKind, SurfaceKind, WeaponId};
+use engine_core::scene::{
+    ImpactDecal, ImpactDecalBlend, ImpactDecalKind, RenderScene, TextureData,
+};
 use engine_particles::{
     ControlPoints, ParticleDatabase, ParticleSystemDef, ParticleSystemInstance, Sheet,
     SpriteCardInstance, SystemResources, parse_particles_manifest,
 };
 use engine_render::particles::{SpriteCardMaterial, SpriteCardMaterialSet, SpriteCardParams};
 use glam::{Mat4, Vec3};
+
+/// Bounded runtime impact decal pool size and lifetime (seconds).
+pub const MAX_IMPACT_DECALS: usize = 128;
+pub const IMPACT_DECAL_LIFETIME: f32 = 45.0;
+const IMPACT_DECAL_FADE_START: f32 = 38.0;
+const MAX_RUNTIME_PARTICLES: usize = 1024;
+
+/// Runtime sprite-card material indices for combat/projectile effects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RuntimeFxMaterials {
+    flash: u32,
+    smoke: u32,
+    fire: u32,
+    spark: u32,
+}
+
+impl RuntimeFxMaterials {
+    const NONE: Self = Self {
+        flash: u32::MAX,
+        smoke: u32::MAX,
+        fire: u32::MAX,
+        spark: u32::MAX,
+    };
+}
+
+struct RuntimeParticle {
+    pos: Vec3,
+    vel: Vec3,
+    life: f32,
+    lifetime: f32,
+    start_size: f32,
+    end_size: f32,
+    color: [f32; 3],
+    alpha: f32,
+    fade_power: f32,
+    gravity: f32,
+    drag: f32,
+    rotation: f32,
+    rotation_speed: f32,
+    material: u32,
+}
+
+struct ActiveDecal {
+    decal: ImpactDecal,
+    age: f32,
+}
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FxStats {
@@ -50,6 +100,10 @@ pub struct WorldFx {
     stats: FxStats,
     particles_enabled: bool,
     sprites_enabled: bool,
+    runtime_materials: RuntimeFxMaterials,
+    runtime_particles: Vec<RuntimeParticle>,
+    fx_rng: Rng,
+    decals: Vec<ActiveDecal>,
 }
 
 struct ActiveSystem {
@@ -70,6 +124,10 @@ impl WorldFx {
             stats: FxStats::default(),
             particles_enabled: false,
             sprites_enabled: false,
+            runtime_materials: RuntimeFxMaterials::NONE,
+            runtime_particles: Vec::new(),
+            fx_rng: Rng::new(0x5eed_c0de_4711),
+            decals: Vec::new(),
         }
     }
 
@@ -139,6 +197,24 @@ impl WorldFx {
         for spark in &mut self.sparks {
             spark.update(dt);
         }
+        for p in &mut self.runtime_particles {
+            p.life += dt;
+            if p.gravity != 0.0 {
+                p.vel.z -= p.gravity * dt;
+            }
+            if p.drag > 0.0 {
+                p.vel *= (1.0 - p.drag * dt).max(0.0);
+            }
+            p.pos += p.vel * dt;
+            p.rotation += p.rotation_speed * dt;
+        }
+        self.runtime_particles
+            .retain(|p| p.life < p.lifetime && p.pos.is_finite());
+        for decal in &mut self.decals {
+            decal.age += dt;
+        }
+        self.decals
+            .retain(|decal| decal.age < IMPACT_DECAL_LIFETIME);
     }
 
     /// Advance deterministically in fixed 1/60 s steps up to `time` seconds.
@@ -175,6 +251,36 @@ impl WorldFx {
                 sprite.collect_draws(self.sim_time, camera_eye, &mut self.draws);
             }
         }
+        for p in &self.runtime_particles {
+            if p.material == u32::MAX || self.materials.get(p.material as usize).is_none() {
+                continue;
+            }
+            let life_t = if p.lifetime > 0.0 {
+                (p.life / p.lifetime).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let alpha = p.alpha * (1.0 - life_t).powf(p.fade_power.max(0.05));
+            if alpha <= 0.002 {
+                continue;
+            }
+            let size = p.start_size + (p.end_size - p.start_size) * life_t;
+            if size <= 0.0 {
+                continue;
+            }
+            self.draws.push(SpriteCardInstance {
+                material: p.material,
+                pos: p.pos.to_array(),
+                size,
+                rotation: p.rotation,
+                color: p.color,
+                alpha: alpha.clamp(0.0, 1.0),
+                uv: SpriteCardInstance::full_uv(),
+                blend0: 0.0,
+                blend1: 0.0,
+                orientation_type: 0,
+            });
+        }
         &self.draws
     }
 
@@ -183,6 +289,502 @@ impl WorldFx {
     pub fn frame(&mut self, camera_eye: Vec3) -> (&[SpriteCardMaterial], &[SpriteCardInstance]) {
         self.collect_draws(camera_eye);
         (&self.materials, &self.draws)
+    }
+
+    // -----------------------------------------------------------------------
+    // Runtime combat / projectile effects (decals, trails, explosions)
+    // -----------------------------------------------------------------------
+
+    #[cfg(test)]
+    pub fn runtime_particle_count(&self) -> usize {
+        self.runtime_particles.len()
+    }
+
+    #[cfg(test)]
+    pub fn decal_count(&self) -> usize {
+        self.decals.len()
+    }
+
+    fn push_runtime_particle(&mut self, particle: RuntimeParticle) {
+        if !particle.pos.is_finite() || !particle.vel.is_finite() {
+            return;
+        }
+        if self.runtime_particles.len() >= MAX_RUNTIME_PARTICLES {
+            let excess = self.runtime_particles.len() + 1 - MAX_RUNTIME_PARTICLES;
+            self.runtime_particles.drain(0..excess);
+        }
+        self.runtime_particles.push(particle);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_particle(
+        &mut self,
+        material: u32,
+        pos: Vec3,
+        vel: Vec3,
+        lifetime: f32,
+        start_size: f32,
+        end_size: f32,
+        color: [f32; 3],
+        alpha: f32,
+        gravity: f32,
+        drag: f32,
+        fade_power: f32,
+        rotation_speed: f32,
+    ) {
+        let rotation = self.fx_rng.range(0.0, std::f32::consts::TAU);
+        self.push_runtime_particle(RuntimeParticle {
+            pos,
+            vel,
+            life: 0.0,
+            lifetime: lifetime.max(0.02),
+            start_size: start_size.max(0.05),
+            end_size: end_size.max(0.05),
+            color,
+            alpha: alpha.clamp(0.0, 1.0),
+            fade_power,
+            gravity,
+            drag,
+            rotation,
+            rotation_speed,
+            material,
+        });
+    }
+
+    fn random_unit(&self) -> Vec3 {
+        let z = self.fx_rng.range(-1.0, 1.0);
+        let theta = self.fx_rng.range(0.0, std::f32::consts::TAU);
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        Vec3::new(r * theta.cos(), r * theta.sin(), z)
+    }
+
+    /// Emit deterministic smoke/ember/glow trail particles for the live
+    /// simulated projectiles (called once per app frame).
+    pub fn emit_projectile_trails(&mut self, projectiles: &[Grenade]) {
+        let mats = self.runtime_materials;
+        for projectile in projectiles {
+            if !projectile.position.is_finite() || !projectile.velocity.is_finite() {
+                continue;
+            }
+            let speed = projectile.velocity.length();
+            let dir = if speed > 1.0 {
+                projectile.velocity / speed
+            } else {
+                Vec3::Z
+            };
+            match projectile.kind {
+                ProjectileKind::Rocket => {
+                    let jitter = self.random_unit() * 2.5;
+                    let pos = projectile.position - dir * 10.0 + jitter;
+                    let vel = -dir * 35.0 + self.random_unit() * 18.0 + Vec3::Z * 26.0;
+                    self.spawn_particle(
+                        mats.smoke,
+                        pos,
+                        vel,
+                        self.fx_rng.range(0.65, 1.05),
+                        7.0,
+                        26.0,
+                        [0.60, 0.58, 0.55],
+                        0.55,
+                        -12.0,
+                        1.6,
+                        1.2,
+                        0.6,
+                    );
+                    self.spawn_particle(
+                        mats.fire,
+                        projectile.position - dir * 9.0 + self.random_unit() * 1.5,
+                        -dir * 55.0 + self.random_unit() * 22.0,
+                        self.fx_rng.range(0.10, 0.18),
+                        7.0,
+                        15.0,
+                        [1.0, 0.62, 0.22],
+                        0.95,
+                        0.0,
+                        0.5,
+                        1.4,
+                        2.0,
+                    );
+                }
+                ProjectileKind::SmgGrenade | ProjectileKind::FragGrenade => {
+                    let airborne = speed > 80.0;
+                    if airborne && self.fx_rng.next_f32() < 0.75 {
+                        let pos = projectile.position
+                            - dir
+                                * (if projectile.kind == ProjectileKind::SmgGrenade {
+                                    3.0
+                                } else {
+                                    5.0
+                                })
+                            + self.random_unit() * 1.5;
+                        let vel = -dir * 18.0 + self.random_unit() * 14.0 + Vec3::Z * 12.0;
+                        self.spawn_particle(
+                            mats.smoke,
+                            pos,
+                            vel,
+                            self.fx_rng.range(0.45, 0.8),
+                            2.5,
+                            10.0,
+                            [0.58, 0.58, 0.56],
+                            if projectile.kind == ProjectileKind::SmgGrenade {
+                                0.42
+                            } else {
+                                0.34
+                            },
+                            -8.0,
+                            1.8,
+                            1.3,
+                            0.9,
+                        );
+                    }
+                }
+                ProjectileKind::EnergyOrb => {
+                    let pos = projectile.position + self.random_unit() * 1.5;
+                    self.spawn_particle(
+                        mats.flash,
+                        pos,
+                        -dir * 25.0 + self.random_unit() * 18.0,
+                        self.fx_rng.range(0.12, 0.22),
+                        9.0,
+                        3.0,
+                        [0.45, 0.78, 1.0],
+                        0.9,
+                        0.0,
+                        2.0,
+                        1.5,
+                        1.5,
+                    );
+                    if self.fx_rng.next_f32() < 0.5 {
+                        self.spawn_particle(
+                            mats.spark,
+                            pos,
+                            self.random_unit() * 80.0,
+                            self.fx_rng.range(0.15, 0.30),
+                            1.6,
+                            0.6,
+                            [0.6, 0.85, 1.0],
+                            0.9,
+                            100.0,
+                            1.0,
+                            1.0,
+                            3.0,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Spawn a visible explosion burst: additive flash, fire, smoke puffs
+    /// and sparks (energy orbs use blue-white tones and no fire).
+    pub fn spawn_explosion(&mut self, position: Vec3, radius: f32, kind: ProjectileKind) {
+        if !position.is_finite() {
+            return;
+        }
+        let mats = self.runtime_materials;
+        let radius = if radius.is_finite() {
+            radius.clamp(60.0, 900.0)
+        } else {
+            250.0
+        };
+        let scale = (radius / 200.0).clamp(0.6, 2.4);
+        let energy = kind == ProjectileKind::EnergyOrb;
+        let flash_color = if energy {
+            [0.55, 0.82, 1.0]
+        } else {
+            [1.0, 0.9, 0.65]
+        };
+        for _ in 0..2 {
+            self.spawn_particle(
+                mats.flash,
+                position + self.random_unit() * 4.0,
+                self.random_unit() * (20.0 * scale),
+                self.fx_rng.range(0.12, 0.24),
+                14.0 * scale,
+                if energy { 42.0 } else { 62.0 } * scale,
+                flash_color,
+                1.0,
+                0.0,
+                0.5,
+                1.4,
+                0.5,
+            );
+        }
+        if !energy {
+            for _ in 0..9 {
+                let dir = self.random_unit();
+                let vel = dir * self.fx_rng.range(60.0, 240.0) * scale + Vec3::Z * 55.0;
+                self.spawn_particle(
+                    mats.fire,
+                    position + dir * self.fx_rng.range(0.0, 12.0 * scale),
+                    vel,
+                    self.fx_rng.range(0.32, 0.70),
+                    11.0 * scale,
+                    28.0 * scale,
+                    [
+                        1.0,
+                        self.fx_rng.range(0.38, 0.62),
+                        self.fx_rng.range(0.08, 0.2),
+                    ],
+                    0.92,
+                    -40.0,
+                    1.6,
+                    1.1,
+                    1.2,
+                );
+            }
+        }
+        let smoke_count = if energy { 7 } else { 14 };
+        for _ in 0..smoke_count {
+            let dir = self.random_unit();
+            let vel = dir * self.fx_rng.range(35.0, 150.0) * scale + Vec3::Z * 38.0;
+            self.spawn_particle(
+                mats.smoke,
+                position + dir * self.fx_rng.range(2.0, 18.0 * scale),
+                vel,
+                self.fx_rng.range(0.9, 1.9),
+                14.0 * scale,
+                self.fx_rng.range(46.0, 74.0) * scale,
+                if energy {
+                    [0.40, 0.46, 0.54]
+                } else {
+                    [0.38, 0.37, 0.35]
+                },
+                0.68,
+                -18.0,
+                1.7,
+                1.15,
+                0.5,
+            );
+        }
+        let spark_count = if energy { 12 } else { 14 };
+        for _ in 0..spark_count {
+            let dir = self.random_unit();
+            let vel = dir * self.fx_rng.range(180.0, 480.0) * scale;
+            self.spawn_particle(
+                mats.spark,
+                position,
+                vel,
+                self.fx_rng.range(0.28, 0.62),
+                2.0,
+                0.7,
+                if energy {
+                    [0.55, 0.82, 1.0]
+                } else {
+                    [1.0, 0.72, 0.32]
+                },
+                0.95,
+                420.0,
+                0.5,
+                1.0,
+                2.0,
+            );
+        }
+    }
+
+    /// Small impact puffs/sparks alongside the surface decal.
+    pub fn spawn_impact_sparks(&mut self, weapon: WeaponId, point: Vec3, normal: Vec3) {
+        if !point.is_finite() || !normal.is_finite() || normal.length_squared() < 1e-8 {
+            return;
+        }
+        let mats = self.runtime_materials;
+        let normal = normal.normalize();
+        let energy = weapon == WeaponId::Ar2;
+        let bolt = weapon == WeaponId::Crossbow;
+        let sparks = match weapon {
+            WeaponId::Crowbar | WeaponId::GravityGun | WeaponId::Rpg | WeaponId::FragGrenade => 0,
+            WeaponId::Shotgun => 2,
+            _ => 3,
+        };
+        for _ in 0..sparks {
+            let dir = (normal + self.random_unit() * 0.75).normalize_or_zero();
+            let vel = dir * self.fx_rng.range(90.0, 280.0);
+            self.spawn_particle(
+                mats.spark,
+                point + normal * 0.5,
+                vel,
+                self.fx_rng.range(0.12, 0.30),
+                1.4,
+                0.4,
+                if energy {
+                    [0.5, 0.8, 1.0]
+                } else if bolt {
+                    [0.85, 0.9, 1.0]
+                } else {
+                    [1.0, 0.82, 0.45]
+                },
+                0.9,
+                320.0,
+                0.5,
+                1.0,
+                2.5,
+            );
+        }
+        if !matches!(
+            weapon,
+            WeaponId::Crowbar | WeaponId::GravityGun | WeaponId::Rpg | WeaponId::FragGrenade
+        ) {
+            let puff = if energy { 4 } else { 1 };
+            for _ in 0..puff {
+                let vel = normal * self.fx_rng.range(20.0, 65.0) + self.random_unit() * 18.0;
+                self.spawn_particle(
+                    mats.smoke,
+                    point + normal * 1.0,
+                    vel,
+                    self.fx_rng.range(0.18, 0.36),
+                    2.0,
+                    7.5,
+                    if energy {
+                        [0.45, 0.55, 0.72]
+                    } else {
+                        [0.56, 0.54, 0.5]
+                    },
+                    if energy { 0.45 } else { 0.32 },
+                    -10.0,
+                    1.2,
+                    1.2,
+                    0.8,
+                );
+            }
+        }
+    }
+
+    /// Spawn a small surface impact decal at a weapon hit point.
+    pub fn spawn_impact_decal(
+        &mut self,
+        weapon: WeaponId,
+        point: Vec3,
+        normal: Vec3,
+        _surface: SurfaceKind,
+    ) {
+        if !point.is_finite() || !normal.is_finite() {
+            return;
+        }
+        let nlen = normal.length();
+        if nlen <= 1e-6 {
+            return;
+        }
+        let (kind, base_size, color, alpha, blend) = match weapon {
+            WeaponId::Pistol => (
+                ImpactDecalKind::Bullet,
+                3.2,
+                [1.0, 1.0, 1.0],
+                0.96,
+                ImpactDecalBlend::Alpha,
+            ),
+            WeaponId::Mag357 => (
+                ImpactDecalKind::Bullet,
+                4.4,
+                [1.0, 1.0, 1.0],
+                0.98,
+                ImpactDecalBlend::Alpha,
+            ),
+            WeaponId::Smg1 => (
+                ImpactDecalKind::Bullet,
+                2.8,
+                [1.0, 1.0, 1.0],
+                0.9,
+                ImpactDecalBlend::Alpha,
+            ),
+            WeaponId::Ar2 => (
+                ImpactDecalKind::Energy,
+                4.2,
+                [1.0, 1.0, 1.0],
+                0.92,
+                ImpactDecalBlend::Alpha,
+            ),
+            WeaponId::Shotgun => (
+                ImpactDecalKind::Shotgun,
+                4.8,
+                [1.0, 1.0, 1.0],
+                0.95,
+                ImpactDecalBlend::Alpha,
+            ),
+            WeaponId::Crossbow => (
+                ImpactDecalKind::Crossbow,
+                3.8,
+                [1.0, 1.0, 1.0],
+                0.96,
+                ImpactDecalBlend::Alpha,
+            ),
+            WeaponId::Crowbar | WeaponId::Rpg | WeaponId::FragGrenade | WeaponId::GravityGun => {
+                return;
+            }
+        };
+        let normal = normal / nlen;
+        let helper = if normal.z.abs() > 0.9 {
+            Vec3::X
+        } else {
+            Vec3::Z
+        };
+        let mut tangent = helper.cross(normal).normalize_or_zero();
+        if tangent.length_squared() < 1e-6 {
+            tangent = Vec3::Y;
+        }
+        let rotation = self.fx_rng.range(0.0, std::f32::consts::TAU);
+        let size = base_size * self.fx_rng.range(0.88, 1.12);
+        let decal = ImpactDecal {
+            position: point.to_array(),
+            normal: normal.to_array(),
+            tangent: tangent.to_array(),
+            size,
+            rotation,
+            color,
+            alpha,
+            kind,
+            blend,
+        };
+        if self.decals.len() >= MAX_IMPACT_DECALS {
+            let excess = self.decals.len() + 1 - MAX_IMPACT_DECALS;
+            self.decals.drain(0..excess);
+        }
+        self.decals.push(ActiveDecal { decal, age: 0.0 });
+    }
+
+    /// Apply combat events to runtime decals/particles/explosions.
+    pub fn handle_combat_events(&mut self, events: &[CombatEvent]) {
+        for event in events {
+            match event {
+                CombatEvent::Impact {
+                    weapon,
+                    point,
+                    normal,
+                    surface,
+                    ..
+                } => {
+                    self.spawn_impact_decal(*weapon, *point, *normal, *surface);
+                    self.spawn_impact_sparks(*weapon, *point, *normal);
+                }
+                CombatEvent::GrenadeExploded {
+                    position,
+                    radius,
+                    kind,
+                    ..
+                } => {
+                    self.spawn_explosion(*position, *radius, *kind);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Mirror the active bounded decal pool into the render scene's
+    /// per-frame decal list (with end-of-life alpha fade).
+    pub fn sync_decals(&self, scene: &mut RenderScene) {
+        scene.impact_decals.clear();
+        scene.impact_decals.reserve(self.decals.len());
+        for active in &self.decals {
+            let fade = if active.age <= IMPACT_DECAL_FADE_START {
+                1.0
+            } else {
+                ((IMPACT_DECAL_LIFETIME - active.age)
+                    / (IMPACT_DECAL_LIFETIME - IMPACT_DECAL_FADE_START))
+                    .clamp(0.0, 1.0)
+            };
+            let mut decal = active.decal;
+            decal.alpha *= fade;
+            scene.impact_decals.push(decal);
+        }
     }
 
     /// Load particle definitions, build sprite-card materials and spawn map
@@ -464,7 +1066,7 @@ impl WorldFx {
                     let magnitude = parse_i32(ent.get_str("magnitude"), 1).clamp(1, 8);
                     let trail = parse_i32(ent.get_str("traillength"), 1).clamp(0, 8);
                     let max_delay = parse_f32(ent.get_str("maxdelay"), 0.0).max(0.0);
-                    let mut rng = Rng::new(fx_seed(ent_idx as u64, "spark"));
+                    let rng = Rng::new(fx_seed(ent_idx as u64, "spark"));
                     let next_delay = 0.1 + rng.next_f32() * 1.5;
                     pending_sparks.push(SparkEmitter {
                         origin,
@@ -541,6 +1143,15 @@ impl WorldFx {
             }
         }
 
+        // Pre-resolve runtime combat/projectile effect materials through the
+        // same sprite-card material loader (additive flash/spark/fire, alpha
+        // smoke). Missing materials simply disable those runtime draws.
+        fx.runtime_materials = RuntimeFxMaterials {
+            flash: loader.ensure_sprite("sprites/light_glow02_add.vmt", None, Some(true)),
+            smoke: loader.ensure_sprite("particle/particle_smokegrenade.vmt", None, Some(false)),
+            fire: loader.ensure_sprite("particle/fire.vmt", None, Some(true)),
+            spark: loader.ensure_sprite("effects/spark.vmt", None, Some(true)),
+        };
         material_stats.missing_materials = missing_materials;
         fx.materials = std::mem::take(&mut material_set.materials);
         fx.systems = pending_systems;
@@ -832,7 +1443,7 @@ impl SystemResources for FxResources<'_, '_> {
 
 #[derive(Debug, Clone)]
 struct Rng {
-    state: u32,
+    state: Cell<u32>,
 }
 
 impl Rng {
@@ -842,19 +1453,23 @@ impl Rng {
         if s == 0 {
             s = 1;
         }
-        Self { state: s }
+        Self {
+            state: Cell::new(s),
+        }
     }
-    fn next_u32(&mut self) -> u32 {
-        self.state = self
+    fn next_u32(&self) -> u32 {
+        let next = self
             .state
+            .get()
             .wrapping_mul(1_664_525)
             .wrapping_add(1_013_904_223);
-        self.state
+        self.state.set(next);
+        next
     }
-    fn next_f32(&mut self) -> f32 {
+    fn next_f32(&self) -> f32 {
         self.next_u32() as f32 / u32::MAX as f32
     }
-    fn range(&mut self, min: f32, max: f32) -> f32 {
+    fn range(&self, min: f32, max: f32) -> f32 {
         min + (max - min) * self.next_f32()
     }
 }
@@ -1392,5 +2007,311 @@ mod tests {
         assert!(p.additive);
         assert!(!p.blend_frames);
         assert!(p.nofog);
+    }
+
+    fn runtime_test_fx() -> WorldFx {
+        let tex = |name: &str| TextureData {
+            name: name.to_string(),
+            width: 1,
+            height: 1,
+            rgba8: vec![255, 255, 255, 255],
+            mips: Vec::new(),
+        };
+        let material = |name: &str| SpriteCardMaterial {
+            name: name.to_string(),
+            texture: tex(name),
+            params: SpriteCardParams {
+                blend_frames: false,
+                ..Default::default()
+            },
+        };
+        let mut fx = WorldFx::empty();
+        fx.materials = vec![
+            material("flash"),
+            material("smoke"),
+            material("fire"),
+            material("spark"),
+        ];
+        fx.runtime_materials = RuntimeFxMaterials {
+            flash: 0,
+            smoke: 1,
+            fire: 2,
+            spark: 3,
+        };
+        fx.particles_enabled = true;
+        fx.sprites_enabled = true;
+        fx
+    }
+
+    fn grenade(kind: ProjectileKind, pos: Vec3, vel: Vec3) -> Grenade {
+        Grenade {
+            kind,
+            position: pos,
+            velocity: vel,
+            fuse_remaining: 2.0,
+            blast_radius: 250.0,
+            blast_damage: 100.0,
+            direct_damage: 0.0,
+            weapon: WeaponId::Rpg,
+            bounces: 0,
+            guided: false,
+            age: 0.0,
+        }
+    }
+
+    #[test]
+    fn combat_impact_events_spawn_bounded_decals_with_kind_blend_and_lifetime() {
+        let mut fx = WorldFx::empty();
+        for weapon in [
+            WeaponId::Pistol,
+            WeaponId::Mag357,
+            WeaponId::Smg1,
+            WeaponId::Ar2,
+            WeaponId::Shotgun,
+            WeaponId::Crossbow,
+        ] {
+            let before = fx.decal_count();
+            fx.spawn_impact_decal(
+                weapon,
+                Vec3::new(10.0, 0.0, 0.0),
+                Vec3::X,
+                SurfaceKind::Brush,
+            );
+            assert_eq!(fx.decal_count(), before + 1, "{weapon:?} spawns a decal");
+        }
+        let before_crowbar = fx.decal_count();
+        fx.spawn_impact_decal(
+            WeaponId::Crowbar,
+            Vec3::new(10.0, 0.0, 0.0),
+            Vec3::X,
+            SurfaceKind::Brush,
+        );
+        assert_eq!(
+            fx.decal_count(),
+            before_crowbar,
+            "melee leaves no bullet hole"
+        );
+
+        let mut scene = RenderScene::default();
+        fx.sync_decals(&mut scene);
+        assert_eq!(scene.impact_decals.len(), before_crowbar);
+        assert!(
+            scene
+                .impact_decals
+                .iter()
+                .any(|d| d.kind == ImpactDecalKind::Energy && d.blend == ImpactDecalBlend::Alpha)
+        );
+        assert!(
+            scene
+                .impact_decals
+                .iter()
+                .any(|d| d.kind == ImpactDecalKind::Crossbow)
+        );
+        assert!(scene.impact_decals.iter().all(|d| d.alpha > 0.8));
+
+        // Pool is bounded: flooding keeps the newest MAX_IMPACT_DECALS.
+        for i in 0..(MAX_IMPACT_DECALS * 3) {
+            fx.spawn_impact_decal(
+                WeaponId::Pistol,
+                Vec3::new(i as f32, 1.0, 2.0),
+                Vec3::Z,
+                SurfaceKind::Brush,
+            );
+        }
+        assert_eq!(fx.decal_count(), MAX_IMPACT_DECALS);
+        fx.sync_decals(&mut scene);
+        assert_eq!(scene.impact_decals.len(), MAX_IMPACT_DECALS);
+        assert_eq!(
+            scene.impact_decals.last().unwrap().position[0] as usize,
+            MAX_IMPACT_DECALS * 3 - 1
+        );
+
+        // Lifetime expiry clears both the pool and the scene mirror.
+        for _ in 0..500 {
+            fx.advance_sim(0.1);
+        }
+        assert_eq!(fx.decal_count(), 0, "decals expire after lifetime");
+        fx.sync_decals(&mut scene);
+        assert!(scene.impact_decals.is_empty());
+    }
+
+    #[test]
+    fn projectile_trails_and_explosions_emit_deterministic_bounded_sprite_draws() {
+        let mut fx = runtime_test_fx();
+        let projectiles = [
+            grenade(
+                ProjectileKind::Rocket,
+                Vec3::new(100.0, 0.0, 50.0),
+                Vec3::new(900.0, 0.0, 0.0),
+            ),
+            grenade(
+                ProjectileKind::SmgGrenade,
+                Vec3::new(20.0, 10.0, 30.0),
+                Vec3::new(400.0, 50.0, 0.0),
+            ),
+            grenade(
+                ProjectileKind::FragGrenade,
+                Vec3::new(-30.0, 4.0, 20.0),
+                Vec3::new(250.0, 0.0, 100.0),
+            ),
+            grenade(
+                ProjectileKind::EnergyOrb,
+                Vec3::new(10.0, -20.0, 60.0),
+                Vec3::new(700.0, 0.0, 0.0),
+            ),
+        ];
+        for _ in 0..4 {
+            fx.emit_projectile_trails(&projectiles);
+        }
+        assert!(
+            fx.runtime_particle_count() > 0,
+            "projectile trails emit particles"
+        );
+        let before = fx.runtime_particle_count();
+        fx.handle_combat_events(&[
+            CombatEvent::Impact {
+                weapon: WeaponId::Pistol,
+                secondary: false,
+                point: Vec3::new(10.0, 0.0, 5.0),
+                normal: Vec3::Z,
+                surface: SurfaceKind::Brush,
+                distance: 100.0,
+            },
+            CombatEvent::GrenadeExploded {
+                position: Vec3::new(50.0, 0.0, 10.0),
+                radius: 260.0,
+                targets_hit: 1,
+                total_damage: 50.0,
+                kind: ProjectileKind::Rocket,
+            },
+            CombatEvent::GrenadeExploded {
+                position: Vec3::new(80.0, 0.0, 10.0),
+                radius: 180.0,
+                targets_hit: 0,
+                total_damage: 0.0,
+                kind: ProjectileKind::EnergyOrb,
+            },
+        ]);
+        assert!(
+            fx.runtime_particle_count() > before + 30,
+            "explosion bursts add flash/fire/smoke/sparks: {} -> {}",
+            before,
+            fx.runtime_particle_count()
+        );
+        assert_eq!(fx.decal_count(), 1, "pistol impact added a decal");
+        let material_count = fx.materials.len();
+        let draws = fx.collect_draws(Vec3::ZERO);
+        assert!(!draws.is_empty());
+        assert!(
+            draws.iter().all(|d| (d.material as usize) < material_count),
+            "runtime draws reference valid sprite-card materials"
+        );
+
+        // Determinism: replaying the same sequence with a fresh WorldFx
+        // produces the same first draw tuple.
+        let mut replay = runtime_test_fx();
+        for _ in 0..4 {
+            replay.emit_projectile_trails(&projectiles);
+        }
+        replay.handle_combat_events(&[
+            CombatEvent::Impact {
+                weapon: WeaponId::Pistol,
+                secondary: false,
+                point: Vec3::new(10.0, 0.0, 5.0),
+                normal: Vec3::Z,
+                surface: SurfaceKind::Brush,
+                distance: 100.0,
+            },
+            CombatEvent::GrenadeExploded {
+                position: Vec3::new(50.0, 0.0, 10.0),
+                radius: 260.0,
+                targets_hit: 1,
+                total_damage: 50.0,
+                kind: ProjectileKind::Rocket,
+            },
+            CombatEvent::GrenadeExploded {
+                position: Vec3::new(80.0, 0.0, 10.0),
+                radius: 180.0,
+                targets_hit: 0,
+                total_damage: 0.0,
+                kind: ProjectileKind::EnergyOrb,
+            },
+        ]);
+        let replay_draws = replay.collect_draws(Vec3::ZERO);
+        let f = |d: &SpriteCardInstance| (d.pos, d.size, d.color, d.alpha, d.material);
+        assert_eq!(f(&draws[0]), f(&replay_draws[0]), "deterministic FX draws");
+
+        // Bounded pool + effects die out after their lifetimes.
+        for _ in 0..200 {
+            fx.spawn_explosion(Vec3::ZERO, 250.0, ProjectileKind::FragGrenade);
+        }
+        assert!(
+            fx.runtime_particle_count() <= MAX_RUNTIME_PARTICLES,
+            "runtime particle pool stays bounded ({} <= {})",
+            fx.runtime_particle_count(),
+            MAX_RUNTIME_PARTICLES
+        );
+        for _ in 0..500 {
+            fx.advance_sim(0.1);
+        }
+        assert_eq!(fx.runtime_particle_count(), 0, "effects expire");
+    }
+
+    /// HL2_DIR-gated: shipped content resolves the four runtime combat FX
+    /// materials and produces valid sprite-card draws for impacts/explosions.
+    #[test]
+    fn hl2_trainstation_runtime_combat_fx_materials_resolve() {
+        let Some(root) = std::env::var_os("HL2_DIR").map(std::path::PathBuf::from) else {
+            eprintln!("HL2_DIR unset: skipping runtime combat FX content probe");
+            return;
+        };
+        let path = crate::resolve_map(Some(&root), "d1_trainstation_01")
+            .expect("d1_trainstation_01 resolves");
+        let bytes = std::fs::read(&path).expect("read map");
+        let db = AssetDb::open(&root).expect("open content db");
+        let mut fx = WorldFx::load(Some(&db), &bytes, false, false, false);
+        assert_ne!(
+            fx.runtime_materials.flash,
+            u32::MAX,
+            "flash material resolved"
+        );
+        assert_ne!(
+            fx.runtime_materials.smoke,
+            u32::MAX,
+            "smoke material resolved"
+        );
+        assert_ne!(
+            fx.runtime_materials.fire,
+            u32::MAX,
+            "fire material resolved"
+        );
+        assert_ne!(
+            fx.runtime_materials.spark,
+            u32::MAX,
+            "spark material resolved"
+        );
+        fx.handle_combat_events(&[
+            CombatEvent::Impact {
+                weapon: WeaponId::Ar2,
+                secondary: false,
+                point: Vec3::new(0.0, 0.0, 0.0),
+                normal: Vec3::Z,
+                surface: SurfaceKind::Brush,
+                distance: 10.0,
+            },
+            CombatEvent::GrenadeExploded {
+                position: Vec3::new(30.0, 0.0, 0.0),
+                radius: 250.0,
+                targets_hit: 0,
+                total_damage: 0.0,
+                kind: ProjectileKind::FragGrenade,
+            },
+        ]);
+        let material_count = fx.materials.len();
+        let runtime_materials = fx.runtime_materials;
+        let draws = fx.collect_draws(Vec3::ZERO);
+        assert!(!draws.is_empty(), "explosion/impact produce sprite draws");
+        assert!(draws.iter().all(|d| (d.material as usize) < material_count));
+        assert!(runtime_materials.flash != runtime_materials.smoke);
     }
 }

@@ -3,6 +3,7 @@
 //! camera, overlays and campaign flow; queries the runtime for camera
 //! overrides, screen fades/flashes, shake and subtitles.
 
+use engine_combat::{CombatEvent, WeaponId};
 use engine_story::StoryEvent;
 use engine_ui::draw::{Color, DrawList, Rect};
 use glam::Vec3;
@@ -98,9 +99,50 @@ impl App {
     }
 
     /// Sync simulated weapon projectiles into the gameplay dynamic-model
-    /// frame so rockets/grenades/energy orbs are visible in the world.
+    /// frame so rockets/grenades/energy orbs are visible in the world, and
+    /// route combat events into runtime impact decals, explosion bursts,
+    /// projectile trails and hitscan crossbow-bolt visuals.
     pub fn sync_projectile_visuals(&mut self) {
         let projectiles = self.combat.projectiles().to_vec();
+        let events = self.combat.drain_visual_events();
+        let mut pending_bolt: Option<(Vec3, Vec3)> = None;
+        for event in &events {
+            match event {
+                CombatEvent::Fired {
+                    weapon: WeaponId::Crossbow,
+                    origin,
+                    direction,
+                    ..
+                } => {
+                    pending_bolt = Some((*origin, *direction));
+                }
+                CombatEvent::Impact {
+                    weapon: WeaponId::Crossbow,
+                    point,
+                    ..
+                }
+                | CombatEvent::TargetHit {
+                    weapon: WeaponId::Crossbow,
+                    point,
+                    ..
+                } => {
+                    if let Some((origin, direction)) = pending_bolt.take()
+                        && let Some(gameplay) = self.gameplay.as_mut()
+                    {
+                        let distance = (*point - origin).dot(direction).max(8.0);
+                        gameplay.spawn_crossbow_bolt(origin, direction, distance);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some((origin, direction)) = pending_bolt
+            && let Some(gameplay) = self.gameplay.as_mut()
+        {
+            gameplay.spawn_crossbow_bolt(origin, direction, 4000.0);
+        }
+        self.fx.handle_combat_events(&events);
+        self.fx.emit_projectile_trails(&projectiles);
         if let Some(gameplay) = self.gameplay.as_mut() {
             gameplay.sync_combat_projectiles(&projectiles);
         }

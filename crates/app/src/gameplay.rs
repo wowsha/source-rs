@@ -25,7 +25,9 @@ use engine_entities::{
 };
 use engine_interact::{InteractEvent, Vitals};
 use engine_render::skinned::SkinnedFrame;
-use engine_render::{DynamicModel, DynamicModelFrame, DynamicModelInstance, DynamicModelMesh};
+use engine_render::{
+    DynamicModel, DynamicModelFrame, DynamicModelInstance, DynamicModelLighting, DynamicModelMesh,
+};
 use engine_story::{StoryEvent, StoryNpc, StoryPlayer, StoryRuntime, StoryTickContext};
 use engine_world::CollisionWorld;
 use glam::{Mat4, Vec3};
@@ -228,6 +230,15 @@ struct DynamicRenderEntity {
     model: u32,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct VisualBolt {
+    origin: Vec3,
+    dir: Vec3,
+    distance: f32,
+    speed: f32,
+    age: f32,
+}
+
 struct TrainIntro {
     phase: IntroPhase,
     time: f32,
@@ -386,6 +397,11 @@ pub struct Gameplay {
     npc_model_indices: Vec<u32>,
     dynamic_render_entities: Vec<DynamicRenderEntity>,
     model_instances: Vec<DynamicModelInstance>,
+    /// Per-instance map lighting parallel to `model_instances` (leaf
+    /// ambient cube + top-4 P6 world lights + occlusion-folded sun scale).
+    model_lightings: Vec<DynamicModelLighting>,
+    /// Owned BSP lighting sampler (ambient cubes + world-lights lump).
+    map_lighting: Option<engine_world::lighting::MapLighting>,
     loaded_real_models: usize,
     placeholder_models_used: usize,
     startup_outputs_fired: usize,
@@ -407,9 +423,11 @@ pub struct Gameplay {
     app_story_events: Vec<StoryEvent>,
     story_log_lines: usize,
     story_player_forward: Vec3,
-    // Simulated weapon projectile visuals (placeholder dynamic models).
-    projectile_model_indices: [u32; 4],
+    // Simulated weapon projectile visuals (placeholder dynamic models) plus
+    // transient hitscan crossbow-bolt visual flies.
+    projectile_model_indices: [u32; 5],
     projectile_instances: Vec<DynamicModelInstance>,
+    visual_bolts: Vec<VisualBolt>,
     // Full physics + gravity gun + ragdolls (engine-physics bridge).
     physics: Option<PhysicsRuntime>,
     pending_player_support: Option<engine_physics::SupportInfo>,
@@ -650,17 +668,45 @@ impl Gameplay {
             story.objective(),
         );
 
-        // Placeholder dynamic models for simulated weapon projectiles.
-        let projectile_specs: [(&str, [f32; 3], f32); 4] = [
-            ("placeholder:proj_grenade", [0.36, 0.42, 0.30], 5.0),
-            ("placeholder:proj_rocket", [0.78, 0.46, 0.20], 6.0),
-            ("placeholder:proj_energy_orb", [0.25, 0.72, 1.0], 8.0),
-            ("placeholder:proj_smg_grenade", [0.42, 0.44, 0.30], 4.0),
+        // Placeholder dynamic models for simulated weapon projectiles:
+        // distinct size/colour silhouettes along +X (rocket body, grenades,
+        // AR2 energy orb, crossbow bolt). Transform/emissive lighting keeps
+        // them readable while flying.
+        let projectile_specs: [(&str, [f32; 3], Vec3, Vec3); 5] = [
+            (
+                "placeholder:proj_grenade",
+                [0.34, 0.42, 0.26],
+                Vec3::new(-4.5, -4.5, -4.5),
+                Vec3::new(4.5, 4.5, 4.5),
+            ),
+            (
+                "placeholder:proj_rocket",
+                [0.78, 0.42, 0.20],
+                Vec3::new(-11.0, -2.6, -2.6),
+                Vec3::new(11.0, 2.6, 2.6),
+            ),
+            (
+                "placeholder:proj_energy_orb",
+                [0.25, 0.72, 1.0],
+                Vec3::new(-6.0, -6.0, -6.0),
+                Vec3::new(6.0, 6.0, 6.0),
+            ),
+            (
+                "placeholder:proj_smg_grenade",
+                [0.42, 0.44, 0.30],
+                Vec3::new(-4.0, -4.0, -4.0),
+                Vec3::new(4.0, 4.0, 4.0),
+            ),
+            (
+                "placeholder:proj_crossbow_bolt",
+                [0.78, 0.88, 1.0],
+                Vec3::new(-15.0, -1.1, -1.1),
+                Vec3::new(15.0, 1.1, 1.1),
+            ),
         ];
-        let mut projectile_model_indices = [0u32; 4];
-        for (slot, (key, color, half)) in projectile_specs.iter().enumerate() {
-            let (positions, normals, uv, indices) =
-                box_mesh(Vec3::splat(-*half), Vec3::splat(*half));
+        let mut projectile_model_indices = [0u32; 5];
+        for (slot, (key, color, mins, maxs)) in projectile_specs.iter().enumerate() {
+            let (positions, normals, uv, indices) = box_mesh(*mins, *maxs);
             projectile_model_indices[slot] = model_assets.len() as u32;
             model_assets.push(DynamicModel {
                 key: (*key).to_string(),
@@ -689,6 +735,7 @@ impl Gameplay {
             Some(index)
         });
         let animators = vec![NpcAnimator::new(); npc_count];
+        let map_lighting = engine_world::lighting::MapLighting::from_bytes(map_bytes);
         let mut game = Self {
             entities,
             npc_world,
@@ -704,6 +751,8 @@ impl Gameplay {
             npc_model_indices,
             dynamic_render_entities: Vec::new(),
             model_instances: Vec::new(),
+            model_lightings: Vec::new(),
+            map_lighting,
             loaded_real_models,
             placeholder_models_used,
             startup_outputs_fired: 0,
@@ -725,6 +774,7 @@ impl Gameplay {
             story_player_forward: Vec3::X,
             projectile_model_indices,
             projectile_instances: Vec::new(),
+            visual_bolts: Vec::new(),
             physics: None,
             pending_player_support: None,
             view_forward: Vec3::X,
@@ -1150,7 +1200,7 @@ impl Gameplay {
     pub fn sync_combat_projectiles(&mut self, projectiles: &[engine_combat::Grenade]) {
         self.projectile_instances.clear();
         for projectile in projectiles {
-            if !projectile.position.is_finite() {
+            if !projectile.position.is_finite() || !projectile.velocity.is_finite() {
                 continue;
             }
             let slot = match projectile.kind {
@@ -1160,15 +1210,17 @@ impl Gameplay {
                 engine_combat::ProjectileKind::SmgGrenade => 3,
             };
             let tint = match projectile.kind {
-                engine_combat::ProjectileKind::EnergyOrb => [0.75, 0.92, 1.0],
-                engine_combat::ProjectileKind::Rocket => [1.0, 0.9, 0.8],
+                engine_combat::ProjectileKind::EnergyOrb => [0.85, 0.95, 1.15],
+                engine_combat::ProjectileKind::Rocket => [1.0, 0.95, 0.9],
                 _ => [1.0, 1.0, 1.0],
             };
+            // Translate first, then orient the local +X axis along velocity;
+            // the previous `rotation * translation` order rotated the world
+            // position itself and put projectiles far off their true path.
             let mut transform = Mat4::from_translation(projectile.position);
             if projectile.velocity.length_squared() > 1.0 {
                 let dir = projectile.velocity.normalize();
-                transform =
-                    Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::X, dir)) * transform;
+                transform *= Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::X, dir));
             }
             self.projectile_instances.push(DynamicModelInstance {
                 model: self.projectile_model_indices[slot],
@@ -1176,6 +1228,47 @@ impl Gameplay {
                 tint,
             });
         }
+    }
+
+    /// Spawn a transient visual crossbow bolt along a hitscan shot. The
+    /// engine-combat crossbow is hitscan; this moves a visible bolt model
+    /// from `origin` along `direction` over `distance` so shots read as
+    /// physical bolts in flight.
+    pub fn spawn_crossbow_bolt(&mut self, origin: Vec3, direction: Vec3, distance: f32) {
+        if !origin.is_finite() || !direction.is_finite() {
+            return;
+        }
+        let dir = direction.normalize_or_zero();
+        if dir.length_squared() < 0.5 {
+            return;
+        }
+        let distance = if distance.is_finite() {
+            distance.clamp(8.0, 6000.0)
+        } else {
+            4000.0
+        };
+        if self.visual_bolts.len() >= 16 {
+            self.visual_bolts.remove(0);
+        }
+        self.visual_bolts.push(VisualBolt {
+            origin,
+            dir,
+            distance,
+            speed: 2600.0,
+            age: 0.0,
+        });
+    }
+
+    pub fn visual_bolt_count(&self) -> usize {
+        self.visual_bolts.len()
+    }
+
+    fn advance_visual_bolts(&mut self, dt: f32) {
+        for bolt in &mut self.visual_bolts {
+            bolt.age += dt;
+        }
+        self.visual_bolts
+            .retain(|bolt| bolt.age * bolt.speed < bolt.distance);
     }
 
     /// `E` hold state for wall chargers / ammo crates.
@@ -1452,6 +1545,7 @@ impl Gameplay {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
+        self.advance_visual_bolts(dt);
         // Apply collision removal for any brush broken since the last step
         // before movement/physics/collision queries run this tick.
         self.sync_breakable_brush_collision(collision);
@@ -2434,6 +2528,7 @@ impl Gameplay {
         DynamicModelFrame {
             models: &self.model_assets,
             instances: &self.model_instances,
+            lighting: &self.model_lightings,
             fade: self.intro_fade(),
         }
     }
@@ -2446,6 +2541,7 @@ impl Gameplay {
         DynamicModelFrame {
             models: &self.model_assets,
             instances: &self.model_instances,
+            lighting: &self.model_lightings,
             fade: self.intro_fade(),
         }
     }
@@ -2469,6 +2565,7 @@ impl Gameplay {
         let model_frame = DynamicModelFrame {
             models: &self.model_assets,
             instances: &self.model_instances,
+            lighting: &self.model_lightings,
             fade,
         };
         let skinned_frame = SkinnedFrame {
@@ -2613,9 +2710,46 @@ impl Gameplay {
         if include_interact {
             self.model_instances
                 .extend(self.projectile_instances.iter().copied());
+            let bolt_model = self.projectile_model_indices[4];
+            for index in 0..self.visual_bolts.len() {
+                let bolt = self.visual_bolts[index];
+                let travelled = (bolt.age * bolt.speed).min(bolt.distance);
+                let pos = bolt.origin + bolt.dir * travelled;
+                let transform = Mat4::from_translation(pos)
+                    * Mat4::from_quat(glam::Quat::from_rotation_arc(Vec3::X, bolt.dir));
+                self.model_instances.push(DynamicModelInstance {
+                    model: bolt_model,
+                    transform,
+                    tint: [0.9, 0.95, 1.1],
+                });
+            }
         }
         self.model_instances
             .extend_from_slice(&self.external_instances);
+        self.rebuild_model_lightings();
+    }
+
+    /// Sample map lighting for every dynamic instance from the owned BSP
+    /// ambient-cube/world-light data. Projectile placeholders/effect props
+    /// stay emissive so they remain visible in dark interiors.
+    fn rebuild_model_lightings(&mut self) {
+        self.model_lightings.clear();
+        let Some(map) = &self.map_lighting else {
+            return;
+        };
+        self.model_lightings.reserve(self.model_instances.len());
+        for instance in &self.model_instances {
+            if self.projectile_model_indices.contains(&instance.model) {
+                self.model_lightings
+                    .push(DynamicModelLighting::emissive(1.0));
+                continue;
+            }
+            let origin = instance.transform.w_axis.truncate().to_array();
+            let sample = map.sample(origin);
+            let fallback = map.prop_tint_at(origin);
+            self.model_lightings
+                .push(dynamic_lighting_from_prop_lighting(sample, fallback));
+        }
     }
 
     /// Snapshot for HUD / console / tests.
@@ -3104,6 +3238,51 @@ fn model_companion_paths(model: &str) -> Option<(String, String, Vec<String>)> {
         .map(|suffix| format!("{stem}{suffix}"))
         .collect();
     Some((format!("{stem}.mdl"), format!("{stem}.vvd"), vtx))
+}
+
+/// Convert a map lighting sample into the renderer's per-instance dynamic
+/// model lighting: the leaf ambient cube (falling back to the clamped flat
+/// prop tint as six identical faces when the leaf has no ambient samples),
+/// the top-4 world-light cache, and a rough sun-occlusion factor folded from
+/// the cube's average luminance so interior/shadowed props do not receive
+/// full direct sunlight.
+pub(crate) fn dynamic_lighting_from_prop_lighting(
+    sample: engine_world::lighting::PropLighting,
+    fallback_tint: [f32; 3],
+) -> DynamicModelLighting {
+    let finite_or = |v: f32, fallback: f32| if v.is_finite() { v.max(0.0) } else { fallback };
+    let fallback_tint = fallback_tint.map(|v| finite_or(v, 0.03));
+    let has_ambient = sample.ambient.is_some();
+    let faces = match sample.ambient {
+        Some(cube) => cube.faces.map(|face| {
+            [
+                finite_or(face[0], 0.0),
+                finite_or(face[1], 0.0),
+                finite_or(face[2], 0.0),
+            ]
+        }),
+        None => [fallback_tint; 6],
+    };
+    let mut sum = [0.0f32; 3];
+    for face in &faces {
+        for (acc, v) in sum.iter_mut().zip(face.iter()) {
+            *acc += *v;
+        }
+    }
+    let avg = sum.map(|v| v / 6.0);
+    let luma = 0.299 * avg[0] + 0.587 * avg[1] + 0.114 * avg[2];
+    let sun_scale = if has_ambient {
+        ((luma - 0.03) / 0.09).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    DynamicModelLighting {
+        ambient: faces,
+        dynamic_lights: sample.dynamic_lights.unwrap_or_default(),
+        sun_scale,
+        half_lambert: false,
+        emissive: 0.0,
+    }
 }
 
 pub(crate) fn build_real_model(db: &engine_assets::AssetDb, model: &str) -> Option<DynamicModel> {
@@ -4551,6 +4730,217 @@ mod tests {
                 e,
                 GameplayEvent::NpcDied { npc, .. } if *npc == boss.id
             )));
+        }
+    }
+
+    #[test]
+    fn dynamic_lighting_from_prop_sample_falls_back_and_folds_sun_occlusion() {
+        use engine_core::scene::DynamicLights;
+        use engine_world::lighting::{AmbientCube, PropLighting};
+
+        let dark = dynamic_lighting_from_prop_lighting(
+            PropLighting {
+                ambient: Some(AmbientCube {
+                    faces: [[0.02, 0.02, 0.02]; 6],
+                }),
+                dynamic_lights: Some(DynamicLights::default()),
+            },
+            [0.4, 0.4, 0.4],
+        );
+        assert_eq!(dark.ambient[0], [0.02, 0.02, 0.02]);
+        assert_eq!(dark.sun_scale, 0.0, "dark interior leaf occludes sun");
+        assert_eq!(dark.emissive, 0.0);
+
+        let bright = dynamic_lighting_from_prop_lighting(
+            PropLighting {
+                ambient: Some(AmbientCube {
+                    faces: [[0.30, 0.28, 0.25]; 6],
+                }),
+                dynamic_lights: None,
+            },
+            [0.4, 0.4, 0.4],
+        );
+        assert!(bright.sun_scale > 0.95, "exterior cube allows direct sun");
+        assert_eq!(bright.ambient[3], [0.30, 0.28, 0.25]);
+
+        let no_ambient = dynamic_lighting_from_prop_lighting(
+            PropLighting {
+                ambient: None,
+                dynamic_lights: None,
+            },
+            [0.25, 0.5, 0.75],
+        );
+        assert_eq!(no_ambient.ambient, [[0.25, 0.5, 0.75]; 6]);
+        assert_eq!(no_ambient.sun_scale, 0.0);
+        assert_eq!(no_ambient.emissive, 0.0);
+    }
+
+    #[test]
+    fn hl2_trainstation_dynamic_props_use_shadowed_map_lighting_and_projectiles_render() {
+        let Some((_path, bytes)) = load_map_bytes("d1_trainstation_01") else {
+            eprintln!("HL2_DIR unset: skipping dynamic prop lighting content test");
+            return;
+        };
+        let mut gameplay = Gameplay::new(&bytes, None, "d1_trainstation_01").expect("gameplay");
+        let (instance_count, lighting_len, shadowed_props, finite, dark_luma) = {
+            let frame = gameplay.dynamic_frame_with_interact();
+            let count = frame.instances.len();
+            assert!(count >= 100, "dynamic frame instances {count}");
+            assert_eq!(
+                frame.lighting.len(),
+                count,
+                "lighting must be parallel to dynamic instances"
+            );
+            let mut shadowed = 0usize;
+            let mut finite = true;
+            let mut darkest = f32::INFINITY;
+            for (instance, light) in frame.instances.iter().zip(frame.lighting.iter()) {
+                let model = &frame.models[instance.model as usize];
+                if !light.ambient.iter().flatten().all(|v| v.is_finite())
+                    || !light.sun_scale.is_finite()
+                    || !light.emissive.is_finite()
+                {
+                    finite = false;
+                }
+                let is_prop = model.key.contains("props_junk")
+                    || model.key.contains("props_c17")
+                    || model.key.contains("props_trainstation")
+                    || model.key.contains("props_wasteland");
+                if is_prop {
+                    let luma: f32 = light
+                        .ambient
+                        .iter()
+                        .map(|f| 0.299 * f[0] + 0.587 * f[1] + 0.114 * f[2])
+                        .sum::<f32>()
+                        / 6.0;
+                    darkest = darkest.min(luma);
+                    if luma < 0.1 {
+                        shadowed += 1;
+                    }
+                }
+            }
+            (count, frame.lighting.len(), shadowed, finite, darkest)
+        };
+        assert_eq!(instance_count, lighting_len);
+        assert!(finite, "map lighting must be finite");
+        assert!(
+            shadowed_props > 0 && dark_luma < 0.08,
+            "concourse dynamic props must sample dark ambient cubes (shadowed={shadowed_props}, darkest={dark_luma:.4})"
+        );
+
+        // All four simulated projectile kinds append visible model instances
+        // at their true world positions with +X aligned to velocity, and the
+        // emissive lighting entry keeps them readable in dark interiors.
+        let projectiles = [
+            grenade_for_test(
+                engine_combat::ProjectileKind::FragGrenade,
+                Vec3::new(11.0, 2.0, 3.0),
+                Vec3::new(300.0, 0.0, 0.0),
+            ),
+            grenade_for_test(
+                engine_combat::ProjectileKind::Rocket,
+                Vec3::new(40.0, 10.0, 20.0),
+                Vec3::new(0.0, 1200.0, 0.0),
+            ),
+            grenade_for_test(
+                engine_combat::ProjectileKind::EnergyOrb,
+                Vec3::new(-30.0, 5.0, 60.0),
+                Vec3::new(0.0, 0.0, 900.0),
+            ),
+            grenade_for_test(
+                engine_combat::ProjectileKind::SmgGrenade,
+                Vec3::new(-7.0, -8.0, 9.0),
+                Vec3::new(-500.0, 0.0, 0.0),
+            ),
+        ];
+        gameplay.sync_combat_projectiles(&projectiles);
+        {
+            let frame = gameplay.dynamic_frame_with_interact();
+            let start = frame.instances.len() - 4;
+            let expected_keys = [
+                "proj_grenade",
+                "proj_rocket",
+                "proj_energy_orb",
+                "proj_smg_grenade",
+            ];
+            for (i, projectile) in projectiles.iter().enumerate() {
+                let instance = &frame.instances[start + i];
+                let model = &frame.models[instance.model as usize];
+                assert!(
+                    model.key.contains(expected_keys[i]),
+                    "projectile {i} model {} expected {}",
+                    model.key,
+                    expected_keys[i]
+                );
+                let translation = instance.transform.w_axis.truncate();
+                assert!(
+                    (translation - projectile.position).length() < 1e-3,
+                    "projectile {i} at {translation:?}, expected {:?} (transform order bug)",
+                    projectile.position
+                );
+                let dir = projectile.velocity.normalize();
+                let axis = instance.transform.x_axis.truncate().normalize();
+                assert!(
+                    (axis - dir).length() < 1e-3,
+                    "projectile {i} +X axis {axis:?} must align with velocity {dir:?}"
+                );
+                let light = &frame.lighting[start + i];
+                assert!(
+                    light.emissive >= 0.5,
+                    "projectile {i} should be emissive, got {}",
+                    light.emissive
+                );
+            }
+        }
+
+        // Crossbow hitscan visuals: a bolt flies from origin along the shot
+        // direction and expires at the recorded hit distance.
+        gameplay.spawn_crossbow_bolt(Vec3::new(1.0, 2.0, 3.0), Vec3::X, 260.0);
+        assert_eq!(gameplay.visual_bolt_count(), 1);
+        {
+            let frame = gameplay.dynamic_frame_with_interact();
+            let instance = frame.instances.last().expect("bolt instance");
+            let model = &frame.models[instance.model as usize];
+            assert!(model.key.contains("proj_crossbow_bolt"), "{}", model.key);
+            let translation = instance.transform.w_axis.truncate();
+            assert!((translation - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-3);
+        }
+        let view = player_view_at(Vec3::ZERO);
+        gameplay.step(0.05, view, &CollisionWorld::empty());
+        {
+            let frame = gameplay.dynamic_frame_with_interact();
+            let instance = frame.instances.last().expect("flying bolt instance");
+            let translation = instance.transform.w_axis.truncate();
+            assert!(
+                translation.x > 100.0 && translation.x < 160.0,
+                "crossbow bolt should advance ~130u in 0.05s: {translation:?}"
+            );
+        }
+        gameplay.step(0.2, view, &CollisionWorld::empty());
+        assert_eq!(
+            gameplay.visual_bolt_count(),
+            0,
+            "bolt expires at hit distance"
+        );
+    }
+
+    fn grenade_for_test(
+        kind: engine_combat::ProjectileKind,
+        position: Vec3,
+        velocity: Vec3,
+    ) -> engine_combat::Grenade {
+        engine_combat::Grenade {
+            kind,
+            position,
+            velocity,
+            fuse_remaining: 2.0,
+            blast_radius: 250.0,
+            blast_damage: 100.0,
+            direct_damage: 0.0,
+            weapon: engine_combat::WeaponId::Rpg,
+            bounces: 0,
+            guided: false,
+            age: 0.0,
         }
     }
 
