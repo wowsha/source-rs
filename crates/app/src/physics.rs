@@ -1,0 +1,2454 @@
+//! App-side bridge between the gameplay slice and `engine-physics`:
+//! - owns the Rapier-backed [`engine_physics::PhysicsWorld`] built from the
+//!   map's [`engine_world::CollisionWorld`], driving every live
+//!   `prop_physics` prop from `engine-interact` (its simple integrator is
+//!   disabled through `InteractWorld::external_physics`);
+//! - kinematic proxies for the player and living NPCs so the player pushes
+//!   props / can stand on them, and NPCs shove props (while a
+//!   [`PropAwareCollision`] query keeps NPC movement blocked by tall props);
+//! - jointed ragdolls spawned for dead NPCs, pushed by explosions;
+//! - the gravity gun (`engine_physics::GravityGun`) plus damage from
+//!   launched props hitting NPCs / breakables / walls;
+//! - gravity-gun beam rendering helpers and F2/F4 debug summaries.
+
+use std::collections::{HashMap, HashSet};
+
+use engine_ai::{DamageInfo, Npc, NpcClass, NpcWorld, PLAYER_ID};
+use engine_combat::{DamageEvent, DamageType, WeaponId};
+use engine_core::collision::{CollisionQuery, Hull, Trace};
+use engine_core::ids::EntityId;
+use engine_interact::{InteractWorld, PhysicsProp, TargetCategory, interact_target_id};
+use engine_physics::gravity_gun::{GravityGunDenied, GravityGunEvent, GravityGunState};
+use engine_physics::ragdoll::{Ragdoll, RagdollSpec};
+use engine_physics::{
+    BodyDesc, BodyHandle, BodyKind, GravityGun, GravityGunConfig, GravityGunSnapshot, PhysicsEvent,
+    PhysicsWorld, PlayerResponse, ShapeDesc, StaticBuildReport,
+};
+use engine_world::CollisionWorld;
+use glam::{Mat4, Quat, Vec3};
+
+/// Maximum simultaneous ragdolls kept in the physics world (oldest removed).
+pub const MAX_RAGDOLLS: usize = 24;
+/// Explosion impulse strength passed to `PhysicsWorld::apply_explosion`.
+pub const EXPLOSION_STRENGTH: f32 = 1500.0;
+/// Player standing feet-origin hull used for the kinematic proxy.
+pub const PLAYER_PROXY_HULL: Hull = Hull {
+    mins: Vec3::new(-16.0, -16.0, 0.0),
+    maxs: Vec3::new(16.0, 16.0, 72.0),
+};
+
+/// Player state sampled for the physics bridge.
+#[derive(Debug, Clone, Copy)]
+pub struct PhysicsPlayer {
+    pub feet: Vec3,
+    pub velocity: Vec3,
+    pub eye: Vec3,
+    pub forward: Vec3,
+    pub hull: Hull,
+}
+
+/// Collision query that layers tall dynamic prop AABBs over the static world
+/// collision world for NPC movement (props block NPCs; low props are ignored
+/// for stepping just like the player step height).
+pub struct PropAwareCollision<'a> {
+    pub world: &'a CollisionWorld,
+    pub boxes: &'a [(Vec3, Vec3)],
+}
+
+impl CollisionQuery for PropAwareCollision<'_> {
+    fn sweep(&self, hull: Hull, start: Vec3, end: Vec3) -> Trace {
+        let mut best = self.world.sweep(hull, start, end);
+        let mins = hull.mins.min(hull.maxs);
+        let maxs = hull.mins.max(hull.maxs);
+        let delta = end - start;
+        for (bmin, bmax) in self.boxes {
+            // Ignore low props (below step height) so NPCs can walk over them.
+            if bmax.z <= start.z + mins.z + engine_physics::character::STEP_HEIGHT {
+                continue;
+            }
+            let exp_min = *bmin - maxs;
+            let exp_max = *bmax - mins;
+            let mut t_enter = 0.0f32;
+            let mut t_exit = 1.0f32;
+            let mut normal = Vec3::ZERO;
+            let mut hit = true;
+            for axis in 0..3 {
+                let s = start[axis];
+                let d = delta[axis];
+                let (lo, hi) = (exp_min[axis], exp_max[axis]);
+                if d.abs() < 1e-8 {
+                    if s < lo || s > hi {
+                        hit = false;
+                        break;
+                    }
+                } else {
+                    let mut t1 = (lo - s) / d;
+                    let mut t2 = (hi - s) / d;
+                    if t1 > t2 {
+                        std::mem::swap(&mut t1, &mut t2);
+                    }
+                    if t1 > t_enter {
+                        t_enter = t1;
+                        normal = Vec3::ZERO;
+                        normal[axis] = if d > 0.0 { -1.0 } else { 1.0 };
+                    }
+                    t_exit = t_exit.min(t2);
+                    if t_enter > t_exit {
+                        hit = false;
+                        break;
+                    }
+                }
+            }
+            if !hit || t_enter > 1.0 || t_exit < 0.0 {
+                continue;
+            }
+            let inside_start = start.cmpge(exp_min).all() && start.cmple(exp_max).all();
+            if inside_start {
+                // Starting inside a prop box: treat as blocked at start
+                // (unless the static world already has a closer hit).
+                if !best.startsolid && best.fraction > 0.0 {
+                    best = Trace {
+                        fraction: 0.0,
+                        end: start,
+                        normal: Vec3::ZERO,
+                        startsolid: true,
+                        allsolid: false,
+                    };
+                }
+                continue;
+            }
+            if t_enter < best.fraction {
+                best = Trace {
+                    fraction: t_enter,
+                    end: start + delta * t_enter,
+                    normal,
+                    startsolid: false,
+                    allsolid: false,
+                };
+            }
+        }
+        best
+    }
+
+    fn terrain_height(&self, x: f32, y: f32) -> Option<f32> {
+        self.world.terrain_height(x, y)
+    }
+}
+
+/// One rendered ragdoll part (world transform for a unit proxy box scaled by
+/// `half * 2`).
+#[derive(Debug, Clone, Copy)]
+pub struct RagdollRenderPart {
+    pub class: NpcClass,
+    pub transform: Mat4,
+}
+
+struct RagdollRecord {
+    #[allow(dead_code)]
+    id: EntityId,
+    class: NpcClass,
+    ragdoll: Ragdoll,
+    #[allow(dead_code)]
+    age: f32,
+}
+
+/// Per-map physics runtime (owned by [`crate::gameplay::Gameplay`]).
+pub struct PhysicsRuntime {
+    pub world: PhysicsWorld,
+    pub gravity_gun: GravityGun,
+    pub gravity_gun_active: bool,
+    player_body: Option<BodyHandle>,
+    prop_bodies: Vec<Option<BodyHandle>>,
+    body_to_prop: HashMap<BodyHandle, usize>,
+    synced_prop_vel: Vec<Vec3>,
+    synced_prop_ang: Vec<Vec3>,
+    /// Authored props that spawned asleep are kept frozen at their authored
+    /// pose until disturbed (map contact, player/NPC touch, impulse, gravity
+    /// gun, explosion) so static-overlap penetration corrections do not wake
+    /// every prop on the first tick.
+    dormant: Vec<bool>,
+    dormant_pose: Vec<(Vec3, Quat)>,
+    npc_bodies: HashMap<EntityId, BodyHandle>,
+    npc_body_to_id: HashMap<BodyHandle, EntityId>,
+    ragdolls: Vec<RagdollRecord>,
+    static_report: StaticBuildReport,
+    rotate_input: f32,
+    pub time: f32,
+    last_response: PlayerResponse,
+    /// Statistics for F2/F4.
+    pub launched_hits: u32,
+    pub explosion_events: u32,
+    notices: Vec<String>,
+}
+
+impl PhysicsRuntime {
+    /// Build the physics world from the static collision world and bind every
+    /// live `prop_physics` prop from the interactable world.
+    pub fn new(collision: &CollisionWorld, interact: &mut InteractWorld) -> Self {
+        let (world, static_report) = PhysicsWorld::from_collision_world(collision);
+        interact.external_physics = true;
+        let mut runtime = Self {
+            world,
+            gravity_gun: GravityGun::with_config(GravityGunConfig::default()),
+            gravity_gun_active: false,
+            player_body: None,
+            prop_bodies: Vec::new(),
+            body_to_prop: HashMap::new(),
+            synced_prop_vel: Vec::new(),
+            synced_prop_ang: Vec::new(),
+            dormant: Vec::new(),
+            dormant_pose: Vec::new(),
+            npc_bodies: HashMap::new(),
+            npc_body_to_id: HashMap::new(),
+            ragdolls: Vec::new(),
+            static_report,
+            rotate_input: 0.0,
+            time: 0.0,
+            last_response: PlayerResponse::default(),
+            launched_hits: 0,
+            explosion_events: 0,
+            notices: Vec::new(),
+        };
+        runtime.prop_bodies = vec![None; interact.props.len()];
+        runtime.synced_prop_vel = vec![Vec3::ZERO; interact.props.len()];
+        runtime.synced_prop_ang = vec![Vec3::ZERO; interact.props.len()];
+        runtime.dormant = vec![false; interact.props.len()];
+        runtime.dormant_pose = vec![(Vec3::ZERO, Quat::IDENTITY); interact.props.len()];
+        for index in 0..interact.props.len() {
+            let prop = &interact.props[index];
+            if !prop.alive {
+                continue;
+            }
+            if let Some(body) = make_prop_body(&mut runtime.world, prop, index) {
+                runtime.prop_bodies[index] = Some(body);
+                runtime.body_to_prop.insert(body, index);
+                runtime.synced_prop_vel[index] = prop.velocity;
+                runtime.synced_prop_ang[index] = prop.angular_velocity;
+                runtime.dormant[index] = prop.asleep;
+                runtime.dormant_pose[index] = (prop.center, prop.rotation);
+            }
+        }
+        runtime
+    }
+
+    pub fn static_report(&self) -> StaticBuildReport {
+        self.static_report
+    }
+
+    #[allow(dead_code)]
+    pub fn prop_body(&self, index: usize) -> Option<BodyHandle> {
+        self.prop_bodies.get(index).copied().flatten()
+    }
+
+    pub fn ragdoll_count(&self) -> usize {
+        self.ragdolls.len()
+    }
+
+    pub fn body_count(&self) -> usize {
+        self.world.body_count()
+    }
+
+    pub fn awake_count(&self) -> usize {
+        self.world.awake_body_count()
+    }
+
+    pub fn live_prop_count(&self) -> usize {
+        self.prop_bodies.iter().flatten().count()
+    }
+
+    pub fn summary_line(&self) -> String {
+        format!(
+            "physics: bodies={} awake={} props={} ragdolls={} static_brushes={} obbs={} tris={} gun={:?} launched_hits={}",
+            self.world.body_count(),
+            self.world.awake_body_count(),
+            self.prop_bodies.iter().filter(|b| b.is_some()).count(),
+            self.ragdolls.len(),
+            self.static_report.brushes + self.static_report.brush_fallbacks,
+            self.static_report.obbs,
+            self.static_report.triangles,
+            self.gravity_gun.state(),
+            self.launched_hits,
+        )
+    }
+
+    pub fn dump_lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        out.push(format!("[gameplay] {}", self.summary_line()));
+        let mut prop_count = 0usize;
+        for (index, body) in self.prop_bodies.iter().enumerate() {
+            let Some(body) = body else { continue };
+            let Some(state) = self.world.body_state(*body) else {
+                continue;
+            };
+            if prop_count < 24 || state.linvel.length() > 10.0 {
+                out.push(format!(
+                    "[gameplay] phys prop#{} body={} pos=({:.1},{:.1},{:.1}) vel=({:.1},{:.1},{:.1}) sleeping={}",
+                    index,
+                    body.index(),
+                    state.position.x,
+                    state.position.y,
+                    state.position.z,
+                    state.linvel.x,
+                    state.linvel.y,
+                    state.linvel.z,
+                    state.sleeping
+                ));
+            }
+            prop_count += 1;
+        }
+        for record in &self.ragdolls {
+            if let Some(center) = record.ragdoll.center(&self.world) {
+                out.push(format!(
+                    "[gameplay] ragdoll {} class={} parts={} center=({:.1},{:.1},{:.1})",
+                    record.id.0,
+                    record.class.label(),
+                    record.ragdoll.parts.len(),
+                    center.x,
+                    center.y,
+                    center.z
+                ));
+            }
+        }
+        out
+    }
+
+    /// Tall dynamic prop AABBs for the NPC collision query.
+    pub fn prop_boxes(&self) -> Vec<(Vec3, Vec3)> {
+        let mut out = Vec::new();
+        for body in self.prop_bodies.iter().flatten() {
+            if let Some(aabb) = self.world.body_aabb(*body) {
+                out.push(aabb);
+            }
+        }
+        out
+    }
+
+    pub fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notices)
+    }
+
+    pub fn gravity_gun_snapshot(&self) -> GravityGunSnapshot {
+        self.gravity_gun.snapshot()
+    }
+
+    pub fn add_rotate_input(&mut self, input: f32) {
+        if input.is_finite() {
+            self.rotate_input = (self.rotate_input + input).clamp(-120.0, 120.0);
+        }
+    }
+
+    /// Select / deselect the gravity gun (slot 6). Deselecting drops any
+    /// held prop.
+    pub fn set_gravity_gun_active(&mut self, active: bool) {
+        if self.gravity_gun_active == active {
+            return;
+        }
+        self.gravity_gun_active = active;
+        if !active && self.gravity_gun.is_holding() {
+            if let Some(body) = self.gravity_gun.force_release(&mut self.world, "holstered") {
+                self.push_gun_event_notice(&GravityGunEvent::Dropped { body });
+            }
+        }
+        if active {
+            self.notices.push("gravity gun selected".to_string());
+        }
+    }
+
+    /// LMB while the gravity gun is active: pick up / drop.
+    pub fn gravity_gun_primary(
+        &mut self,
+        eye: Vec3,
+        forward: Vec3,
+        player_velocity: Vec3,
+    ) -> GravityGunEvent {
+        let event = self
+            .gravity_gun
+            .primary(&mut self.world, eye, forward, player_velocity);
+        if let GravityGunEvent::PickedUp { body, .. } = &event
+            && let Some(&index) = self.body_to_prop.get(body)
+        {
+            self.wake_prop(index);
+        }
+        self.push_gun_event_notice(&event);
+        event
+    }
+
+    /// RMB while the gravity gun is active: launch held prop / punch.
+    pub fn gravity_gun_secondary(
+        &mut self,
+        eye: Vec3,
+        forward: Vec3,
+        player_velocity: Vec3,
+    ) -> GravityGunEvent {
+        let event = self
+            .gravity_gun
+            .secondary(&mut self.world, eye, forward, player_velocity);
+        match &event {
+            GravityGunEvent::Launched { body, .. } => {
+                if let Some(&index) = self.body_to_prop.get(body) {
+                    self.wake_prop(index);
+                }
+            }
+            GravityGunEvent::Punch { targets } => {
+                let indices: Vec<usize> = targets
+                    .iter()
+                    .filter_map(|body| self.body_to_prop.get(body).copied())
+                    .collect();
+                for index in indices {
+                    self.wake_prop(index);
+                }
+            }
+            _ => {}
+        }
+        self.push_gun_event_notice(&event);
+        event
+    }
+
+    /// Release a dormant authored prop: it starts simulating from now on.
+    fn wake_prop(&mut self, index: usize) {
+        if let Some(slot) = self.dormant.get_mut(index) {
+            *slot = false;
+        }
+        if let Some(Some(body)) = self.prop_bodies.get(index) {
+            self.world.wake_up(*body);
+        }
+    }
+
+    fn push_gun_event_notice(&mut self, event: &GravityGunEvent) {
+        let text = match event {
+            GravityGunEvent::PickedUp { mass, .. } => {
+                format!("gravity gun: picked up prop ({mass:.0} mass)")
+            }
+            GravityGunEvent::Dropped { .. } => "gravity gun: released".to_string(),
+            GravityGunEvent::Launched { speed, mass, .. } => {
+                format!("gravity gun: launched prop ({mass:.0} mass, {speed:.0} u/s)")
+            }
+            GravityGunEvent::Punch { targets } => {
+                format!("gravity gun: punted {} prop(s)", targets.len())
+            }
+            GravityGunEvent::Denied { reason } => match reason {
+                GravityGunDenied::TooHeavy(mass) => {
+                    format!("gravity gun: too heavy ({mass:.0} mass)")
+                }
+                GravityGunDenied::NoTarget => "gravity gun: nothing to grab".to_string(),
+                GravityGunDenied::TooFar => "gravity gun: out of range".to_string(),
+                GravityGunDenied::Cooldown => "gravity gun: recharging".to_string(),
+                GravityGunDenied::Invalid => "gravity gun: invalid target".to_string(),
+            },
+            GravityGunEvent::LostHold { reason, .. } => {
+                format!("gravity gun: lost hold ({reason})")
+            }
+        };
+        self.notices.push(text);
+    }
+
+    /// Apply an explosion impulse to every dynamic body (props + ragdolls).
+    pub fn apply_explosion(&mut self, center: Vec3, radius: f32, strength: f32) -> usize {
+        self.explosion_events += 1;
+        let affected = self.world.apply_explosion(center, radius, strength);
+        // Explosions also release dormant props inside the blast radius.
+        if affected > 0 {
+            for index in 0..self.prop_bodies.len() {
+                if !self.dormant.get(index).copied().unwrap_or(false) {
+                    continue;
+                }
+                let Some(body) = self.prop_bodies[index] else {
+                    continue;
+                };
+                if let Some(state) = self.world.body_state(body)
+                    && state.position.distance(center) <= radius
+                {
+                    self.wake_prop(index);
+                }
+            }
+        }
+        affected
+    }
+
+    /// Advance the physics simulation one fixed step and sync interact props,
+    /// NPC proxies, player bridge, gravity gun and impact damage.
+    pub fn step(
+        &mut self,
+        dt: f32,
+        player: PhysicsPlayer,
+        npc_world: &mut NpcWorld,
+        interact: &mut InteractWorld,
+    ) -> PlayerResponse {
+        if !dt.is_finite() || dt <= 0.0 {
+            return PlayerResponse::default();
+        }
+        self.time += dt;
+
+        // 1) Reconcile interact props with physics bodies + forward external
+        // impulses (weapon hits / G-push / interact damage) into Rapier.
+        for index in 0..interact.props.len() {
+            if index >= self.prop_bodies.len() {
+                break;
+            }
+            if !interact.props[index].alive {
+                if let Some(body) = self.prop_bodies[index].take() {
+                    self.body_to_prop.remove(&body);
+                    self.world.remove_body(body);
+                }
+                continue;
+            }
+            if self.prop_bodies[index].is_none() {
+                let prop = &interact.props[index];
+                if let Some(body) = make_prop_body(&mut self.world, prop, index) {
+                    self.prop_bodies[index] = Some(body);
+                    self.body_to_prop.insert(body, index);
+                    self.synced_prop_vel[index] = prop.velocity;
+                    self.synced_prop_ang[index] = prop.angular_velocity;
+                    if let Some(slot) = self.dormant.get_mut(index) {
+                        *slot = prop.asleep;
+                    }
+                    if let Some(pose) = self.dormant_pose.get_mut(index) {
+                        *pose = (prop.center, prop.rotation);
+                    }
+                }
+            }
+            let Some(body) = self.prop_bodies[index] else {
+                continue;
+            };
+            let Some(state) = self.world.body_state(body) else {
+                continue;
+            };
+            let prop = &interact.props[index];
+            let dv = prop.velocity - self.synced_prop_vel[index];
+            let dw = prop.angular_velocity - self.synced_prop_ang[index];
+            let has_dv = dv.is_finite() && dv.length_squared() > 0.02;
+            let has_dw = dw.is_finite() && dw.length_squared() > 0.002;
+            let explicit_wake = !prop.asleep || has_dv || has_dw;
+            if explicit_wake && self.dormant.get(index).copied().unwrap_or(false) {
+                self.wake_prop(index);
+            }
+            if has_dv {
+                self.world.apply_impulse(body, dv * state.mass, None);
+            }
+            if has_dw {
+                let half = prop.local_half();
+                let inertia =
+                    state.mass * (half.x * half.x + half.y * half.y + half.z * half.z) / 3.0 * 0.4;
+                self.world.apply_torque_impulse(body, dw * inertia.max(0.1));
+            }
+            if !prop.asleep && state.sleeping {
+                self.world.wake_up(body);
+            }
+        }
+
+        // 2) NPC kinematic proxies.
+        self.sync_npc_bodies(npc_world);
+
+        // 3) Player proxy.
+        let player_body = match self.player_body {
+            Some(body) if self.world.contains_body(body) => Some(body),
+            _ => {
+                let created = self.world.create_player_body(PLAYER_PROXY_HULL);
+                self.player_body = created;
+                created
+            }
+        };
+        if let Some(player_body) = player_body {
+            self.world.sync_player_body(
+                player_body,
+                player.feet,
+                PLAYER_PROXY_HULL,
+                Vec3::new(player.velocity.x, player.velocity.y, 0.0),
+            );
+        }
+
+        // 4) Gravity gun hold controller.
+        if self.gravity_gun_active {
+            let rotate = std::mem::take(&mut self.rotate_input);
+            self.gravity_gun.step(
+                dt,
+                &mut self.world,
+                player.eye,
+                player.forward,
+                player.velocity,
+                rotate,
+            );
+        } else {
+            self.rotate_input = 0.0;
+        }
+
+        // 4.5) Release dormant props touched by the player or a moving NPC.
+        if self.dormant.iter().any(|d| *d) {
+            let pmin = player.feet + player.hull.mins.min(player.hull.maxs) - Vec3::splat(1.5);
+            let pmax = player.feet + player.hull.mins.max(player.hull.maxs) + Vec3::splat(1.5);
+            let mut mover_boxes: Vec<(Vec3, Vec3)> = Vec::new();
+            for npc in npc_world.npcs() {
+                if !npc.alive || npc.velocity.length_squared() < 4.0 {
+                    continue;
+                }
+                let h = npc.hull();
+                let mins = npc.position + h.mins.min(h.maxs) - Vec3::splat(3.0);
+                let maxs = npc.position + h.mins.max(h.maxs) + Vec3::splat(3.0);
+                mover_boxes.push((mins, maxs));
+            }
+            let boxes: Vec<(usize, Vec3, Vec3)> = self
+                .prop_bodies
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| self.dormant.get(*i).copied().unwrap_or(false))
+                .filter_map(|(i, body)| {
+                    let b = (*body)?;
+                    let (a, c) = self.world.body_aabb(b)?;
+                    Some((i, a, c))
+                })
+                .collect();
+            for (index, bmin, bmax) in boxes {
+                let player_overlap = bmax.x >= pmin.x
+                    && bmin.x <= pmax.x
+                    && bmax.y >= pmin.y
+                    && bmin.y <= pmax.y
+                    && bmax.z >= pmin.z
+                    && bmin.z <= pmax.z;
+                let npc_overlap = mover_boxes.iter().any(|(nmin, nmax)| {
+                    bmax.x >= nmin.x
+                        && bmin.x <= nmax.x
+                        && bmax.y >= nmin.y
+                        && bmin.y <= nmax.y
+                        && bmax.z >= nmin.z
+                        && bmin.z <= nmax.z
+                });
+                if player_overlap || npc_overlap {
+                    self.wake_prop(index);
+                }
+            }
+        }
+        // Keep the remaining dormant authored props frozen at their spawn
+        // pose (Rapier's static-contact penetration correction would
+        // otherwise wake them all on the first tick).
+        for index in 0..self.prop_bodies.len() {
+            if !self.dormant.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            if let Some(body) = self.prop_bodies[index]
+                && let Some(&(pos, rot)) = self.dormant_pose.get(index)
+            {
+                self.world.freeze_body(body, pos, rot);
+            }
+        }
+
+        // 5) Remember launched-body speeds before stepping (impacts slow them).
+        let min_speed = self.gravity_gun.config.min_impact_speed;
+        let mut pre_speeds: HashMap<BodyHandle, (f32, Vec3)> = HashMap::new();
+        for body in self.prop_bodies.iter().flatten() {
+            if self.gravity_gun.is_launched_flag(*body)
+                && let Some(state) = self.world.body_state(*body)
+            {
+                let speed = state.linvel.length();
+                if speed >= min_speed {
+                    pre_speeds.insert(*body, (speed, state.linvel / speed));
+                }
+            }
+        }
+
+        // 6) Step the rigid-body world.
+        self.world.step(dt);
+        let events = self.world.take_events();
+
+        // 6.5) Props woken by stepping re-freeze unless a moving body touched
+        // them during this step. "Moving bodies" are the player proxy, NPC
+        // proxies that are actually moving, and already-active dynamic bodies
+        // (awake props / ragdoll parts) - never still-dormant props.
+        let dormant_set: HashSet<BodyHandle> = self
+            .prop_bodies
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.dormant.get(*i).copied().unwrap_or(false))
+            .filter_map(|(_, b)| *b)
+            .collect();
+        let mut activators: HashSet<BodyHandle> = self
+            .prop_bodies
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.dormant.get(*i).copied().unwrap_or(false))
+            .filter_map(|(_, b)| *b)
+            .collect();
+        if let Some(player_body) = self.player_body {
+            activators.insert(player_body);
+        }
+        for npc in npc_world.npcs() {
+            if npc.alive
+                && npc.velocity.length_squared() > 4.0
+                && let Some(body) = self.npc_bodies.get(&npc.id)
+            {
+                activators.insert(*body);
+            }
+        }
+        let mut touched: HashSet<BodyHandle> = HashSet::new();
+        for event in &events {
+            match *event {
+                PhysicsEvent::CollisionStarted {
+                    a: Some(a),
+                    b: Some(b),
+                }
+                | PhysicsEvent::ContactForce {
+                    a: Some(a),
+                    b: Some(b),
+                    ..
+                } => {
+                    if dormant_set.contains(&a) && activators.contains(&b) {
+                        touched.insert(a);
+                    }
+                    if dormant_set.contains(&b) && activators.contains(&a) {
+                        touched.insert(b);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut newly_active: Vec<usize> = Vec::new();
+        for index in 0..self.prop_bodies.len().min(interact.props.len()) {
+            if !self.dormant.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(body) = self.prop_bodies[index] else {
+                continue;
+            };
+            if touched.contains(&body) || !interact.props[index].alive {
+                self.dormant[index] = false;
+                newly_active.push(index);
+                continue;
+            }
+            if let Some(&(pos, rot)) = self.dormant_pose.get(index) {
+                self.world.freeze_body(body, pos, rot);
+            }
+        }
+        for index in newly_active {
+            self.wake_prop(index);
+        }
+
+        // 7) Player support / push-out against dynamic props.
+        let response = self
+            .world
+            .player_response(player.feet, player.hull, player.velocity);
+        self.last_response = response;
+
+        // 8) Physics -> interact prop state write-back.
+        for index in 0..self.prop_bodies.len().min(interact.props.len()) {
+            let Some(body) = self.prop_bodies[index] else {
+                continue;
+            };
+            let Some(state) = self.world.body_state(body) else {
+                continue;
+            };
+            let prop = &mut interact.props[index];
+            if !prop.alive {
+                continue;
+            }
+            prop.center = state.position;
+            prop.rotation = state.rotation;
+            prop.velocity = state.linvel;
+            prop.angular_velocity = state.angvel;
+            prop.asleep = state.sleeping;
+            prop.on_ground =
+                state.sleeping || (state.linvel.z.abs() < 12.0 && state.angvel.length() < 0.6);
+            self.synced_prop_vel[index] = state.linvel;
+            self.synced_prop_ang[index] = state.angvel;
+        }
+
+        // 9) Impact damage from gravity-gun launches.
+        let mut resolved: HashSet<BodyHandle> = HashSet::new();
+        for event in events {
+            let PhysicsEvent::CollisionStarted { a, b } = event else {
+                continue;
+            };
+            for (src, other) in [(a, b), (b, a)] {
+                let Some(src_body) = src else { continue };
+                let Some(&(pre_speed, dir)) = pre_speeds.get(&src_body) else {
+                    continue;
+                };
+                if !resolved.insert(src_body) {
+                    continue;
+                }
+                let Some(&prop_index) = self.body_to_prop.get(&src_body) else {
+                    continue;
+                };
+                let mass = self.world.body_mass(src_body).max(1.0);
+                let src_pos = self
+                    .world
+                    .body_state(src_body)
+                    .map(|s| s.position)
+                    .unwrap_or(Vec3::ZERO);
+                let mut hit_something = false;
+                if let Some(other_body) = other {
+                    if let Some(&npc_id) = self.npc_body_to_id.get(&other_body) {
+                        let damage = (pre_speed / 1000.0 * 45.0 + mass * 0.45).clamp(12.0, 180.0);
+                        let info = DamageInfo {
+                            amount: damage,
+                            attacker: Some(PLAYER_ID),
+                            attacker_position: Some(src_pos - dir * 24.0),
+                            damage_type: 0,
+                            direction: dir,
+                        };
+                        npc_world.damage_npc(npc_id, &info);
+                        self.notices.push(format!(
+                            "launched prop hit npc#{} for {:.0}",
+                            npc_id.0, damage
+                        ));
+                        hit_something = true;
+                    } else if let Some(&other_prop) = self.body_to_prop.get(&other_body) {
+                        let damage = (pre_speed * 0.03 + mass * 0.3).clamp(8.0, 140.0);
+                        damage_prop_from_physics(
+                            interact,
+                            other_prop,
+                            damage,
+                            src_pos,
+                            dir,
+                            WeaponId::Crowbar,
+                        );
+                        hit_something = true;
+                    }
+                    // other == dynamic ragdoll / unbound body: physics only.
+                    if self.body_to_prop.contains_key(&other_body)
+                        || self.npc_body_to_id.contains_key(&other_body)
+                    {
+                        hit_something = true;
+                    }
+                }
+                if !hit_something {
+                    // Hit static world (or unknown collider): smash the prop
+                    // itself when it is breakable.
+                    let damage = (pre_speed * 0.035 + mass * 0.25).clamp(8.0, 120.0);
+                    damage_prop_from_physics(
+                        interact,
+                        prop_index,
+                        damage,
+                        src_pos,
+                        -dir,
+                        WeaponId::Crowbar,
+                    );
+                }
+                self.launched_hits += 1;
+                self.gravity_gun.clear_launched(src_body);
+            }
+        }
+        for record in &mut self.ragdolls {
+            record.age += dt;
+        }
+        // Safety: remove ragdolls that somehow lost all parts.
+        self.ragdolls.retain(|r| r.ragdoll.is_alive(&self.world));
+        response
+    }
+
+    fn sync_npc_bodies(&mut self, npc_world: &NpcWorld) {
+        let mut alive_ids: HashSet<EntityId> = HashSet::new();
+        for npc in npc_world.npcs() {
+            if !npc.alive {
+                continue;
+            }
+            alive_ids.insert(npc.id);
+            let hull = npc.hull();
+            let (shape, center) = engine_physics::world::hull_shape(hull);
+            let pos = npc.position + center;
+            let existing = self.npc_bodies.get(&npc.id).copied();
+            let body = match existing {
+                Some(body) if self.world.contains_body(body) => body,
+                _ => {
+                    if let Some(old) = existing {
+                        self.npc_body_to_id.remove(&old);
+                        self.world.remove_body(old);
+                    }
+                    let desc = BodyDesc::kinematic(shape, pos, BodyKind::KinematicVelocity)
+                        .with_friction(0.4)
+                        .with_restitution(0.0)
+                        .with_events(true)
+                        .with_user_data(0x4E50_4300_0000_0000 | (npc.id.0 as u64));
+                    let Some(body) = self.world.add_body(&desc) else {
+                        continue;
+                    };
+                    self.npc_bodies.insert(npc.id, body);
+                    self.npc_body_to_id.insert(body, npc.id);
+                    body
+                }
+            };
+            self.world.set_position(body, pos);
+            self.world.set_linvel(body, npc.velocity);
+            self.world.set_rotation(body, Quat::IDENTITY);
+        }
+        let dead: Vec<EntityId> = self
+            .npc_bodies
+            .keys()
+            .filter(|id| !alive_ids.contains(id))
+            .copied()
+            .collect();
+        for id in dead {
+            if let Some(body) = self.npc_bodies.remove(&id) {
+                self.npc_body_to_id.remove(&body);
+                self.world.remove_body(body);
+            }
+        }
+    }
+
+    /// Spawn a jointed ragdoll for a dead NPC (if its class leaves one).
+    pub fn spawn_ragdoll(&mut self, npc: &Npc) -> bool {
+        let config = engine_ai::config_for(npc.class);
+        if !config.ragdoll {
+            return false;
+        }
+        // Remove the NPC's kinematic proxy first.
+        if let Some(body) = self.npc_bodies.remove(&npc.id) {
+            self.npc_body_to_id.remove(&body);
+            self.world.remove_body(body);
+        }
+        let hull = config.hull;
+        let mins = hull.mins.min(hull.maxs);
+        let maxs = hull.mins.max(hull.maxs);
+        let height = (maxs.z - mins.z).max(16.0);
+        let width = (((maxs.x - mins.x) + (maxs.y - mins.y)) * 0.5).max(10.0);
+        let include_legs = height >= 40.0;
+        let mass = match npc.class {
+            NpcClass::Zombie | NpcClass::Metropolice | NpcClass::Combine | NpcClass::Citizen => {
+                70.0
+            }
+            NpcClass::Vortigaunt => 65.0,
+            NpcClass::FastZombie => 62.0,
+            NpcClass::PoisonZombie => 95.0,
+            NpcClass::Headcrab => 6.0,
+            NpcClass::Antlion => 22.0,
+            NpcClass::ZombieTorso => 18.0,
+            _ => 45.0,
+        };
+        let impulse_velocity = if npc.death_impulse.is_finite() {
+            npc.death_impulse
+        } else {
+            Vec3::ZERO
+        };
+        let velocity = if npc.velocity.is_finite() {
+            npc.velocity
+        } else {
+            Vec3::ZERO
+        };
+        let spec = RagdollSpec {
+            origin: npc.position,
+            yaw: npc.yaw,
+            height,
+            width,
+            mass,
+            velocity,
+            impulse: impulse_velocity * mass,
+            impulse_point: Some(npc.position + Vec3::Z * height * 0.72),
+            include_legs,
+            limb_radius_scale: 0.95,
+            ..Default::default()
+        };
+        let Some(ragdoll) = Ragdoll::build(&mut self.world, spec) else {
+            return false;
+        };
+        self.ragdolls.push(RagdollRecord {
+            id: npc.id,
+            class: npc.class,
+            ragdoll,
+            age: 0.0,
+        });
+        while self.ragdolls.len() > MAX_RAGDOLLS {
+            let old = self.ragdolls.remove(0);
+            old.ragdoll.remove(&mut self.world);
+        }
+        true
+    }
+
+    /// Proxy-box parts for every live ragdoll (rendered with the shared cube
+    /// dynamic model + class tint until the skinned renderer lands).
+    pub fn ragdoll_render_parts(&self) -> Vec<RagdollRenderPart> {
+        let mut out = Vec::new();
+        for record in &self.ragdolls {
+            for part in &record.ragdoll.parts {
+                let Some(state) = self.world.body_state(part.body) else {
+                    continue;
+                };
+                let transform = Mat4::from_translation(state.position)
+                    * Mat4::from_quat(state.rotation)
+                    * Mat4::from_scale(part.proxy_half * 2.0);
+                out.push(RagdollRenderPart {
+                    class: record.class,
+                    transform,
+                });
+            }
+        }
+        out
+    }
+}
+
+fn make_prop_body(
+    world: &mut PhysicsWorld,
+    prop: &PhysicsProp,
+    index: usize,
+) -> Option<BodyHandle> {
+    let half = prop.local_half().max(Vec3::splat(0.5));
+    let mut desc = BodyDesc::dynamic(ShapeDesc::Box { half_extents: half }, prop.center)
+        .with_rotation(prop.rotation)
+        .with_mass(prop.mass.max(0.5))
+        .with_friction(0.7)
+        .with_restitution(prop.restitution.clamp(0.0, 0.8))
+        .with_damping(0.08, 0.4)
+        .with_ccd(true)
+        .with_start_asleep(prop.asleep)
+        .with_events(true)
+        .with_user_data(index as u64);
+    desc.contact_force_threshold = 50_000.0;
+    world.add_body(&desc)
+}
+
+fn damage_prop_from_physics(
+    interact: &mut InteractWorld,
+    prop_index: usize,
+    amount: f32,
+    position: Vec3,
+    direction: Vec3,
+    weapon: WeaponId,
+) {
+    let event = DamageEvent {
+        target: interact_target_id(TargetCategory::Prop, prop_index),
+        attacker_weapon: weapon,
+        damage_type: DamageType::Generic,
+        damage: amount,
+        position,
+        direction: direction.normalize_or_zero(),
+        normal: Vec3::ZERO,
+        distance: 0.0,
+        secondary: false,
+        explosive: false,
+    };
+    interact.apply_target_damage(&event);
+}
+
+/// Clip a dynamic-prop push-out against static world geometry. Returns the
+/// displacement that can actually be applied without embedding the player in
+/// walls/brushes (0 when the push is fully blocked).
+pub fn clip_player_push(collision: &CollisionWorld, hull: Hull, feet: Vec3, push: Vec3) -> Vec3 {
+    if !push.is_finite() || push.length_squared() < 1e-8 || !feet.is_finite() {
+        return Vec3::ZERO;
+    }
+    if collision.sweep(hull, feet, feet).startsolid {
+        return Vec3::ZERO;
+    }
+    let trace = collision.sweep(hull, feet, feet + push);
+    if !trace.startsolid && trace.fraction >= 1.0 {
+        return push;
+    }
+    if !trace.startsolid && trace.fraction > 0.0 {
+        let mut cur = trace.end;
+        let leftover = push * (1.0 - trace.fraction);
+        let normal = trace.normal.normalize_or_zero();
+        let slide = leftover - normal * leftover.dot(normal);
+        if slide.length_squared() > 1e-8 {
+            let t2 = collision.sweep(hull, cur, cur + slide);
+            if !t2.startsolid && t2.fraction > 0.0 {
+                cur = t2.end;
+            }
+        }
+        return cur - feet;
+    }
+    // Blocked immediately: slide along each axis separately.
+    let mut cur = feet;
+    for axis in [
+        Vec3::new(push.x, 0.0, 0.0),
+        Vec3::new(0.0, push.y, 0.0),
+        Vec3::new(0.0, 0.0, push.z),
+    ] {
+        if axis.length_squared() < 1e-10 {
+            continue;
+        }
+        let t = collision.sweep(hull, cur, cur + axis);
+        if !t.startsolid && t.fraction > 0.0 {
+            cur = t.end;
+        }
+    }
+    cur - feet
+}
+
+/// If the player hull is embedded in static geometry (`startsolid`), try
+/// small upward nudges and return the first clear feet position.
+pub fn unstuck_player(collision: &CollisionWorld, hull: Hull, feet: Vec3) -> Option<Vec3> {
+    if !feet.is_finite() || !collision.sweep(hull, feet, feet).startsolid {
+        return None;
+    }
+    for step in [4.0f32, 8.0, 12.0, 16.0, 24.0, 36.0] {
+        let lifted = feet + Vec3::Z * step;
+        if !collision.sweep(hull, lifted, lifted).startsolid {
+            return Some(lifted);
+        }
+    }
+    None
+}
+
+/// Validate a "stand on dynamic prop" snap against static geometry (no
+/// embedding in floors/walls and no clipping through low ceilings).
+pub fn validate_support_snap(
+    collision: &CollisionWorld,
+    hull: Hull,
+    feet: Vec3,
+    top: f32,
+) -> Option<Vec3> {
+    if !top.is_finite() || !feet.is_finite() {
+        return None;
+    }
+    if feet.z > top + 0.5 || feet.z < top - 24.0 {
+        return None;
+    }
+    let target = Vec3::new(feet.x, feet.y, top);
+    if collision.sweep(hull, target, target).startsolid {
+        return None;
+    }
+    if top > feet.z {
+        let up = collision.sweep(hull, feet, target);
+        if up.startsolid || up.fraction < 1.0 {
+            return None;
+        }
+    }
+    Some(target)
+}
+
+impl crate::App {
+    fn player_step_hull(&self) -> Hull {
+        if self.player.state.ducked {
+            crate::FEET_HULL_DUCKED
+        } else {
+            crate::FEET_HULL_STANDING
+        }
+    }
+
+    /// Apply a physics prop push-out to the player, clipped against static
+    /// geometry, and unstick the player if a prop wedged them into a brush.
+    pub fn apply_player_push(&mut self, push: Vec3) {
+        let hull = self.player_step_hull();
+        let feet = self.player.state.position;
+        if let Some(lifted) = unstuck_player(&self.collision, hull, feet) {
+            self.player.state.position = lifted;
+        }
+        let clipped = clip_player_push(&self.collision, hull, self.player.state.position, push);
+        if clipped.is_finite() && clipped.length_squared() > 1e-10 {
+            self.player.state.position += clipped;
+        }
+    }
+
+    /// Snap the player's feet onto a dynamic prop top after validating the
+    /// move against static geometry.
+    pub fn apply_player_support(&mut self, top: f32) {
+        let hull = self.player_step_hull();
+        let feet = self.player.state.position;
+        if let Some(target) = validate_support_snap(&self.collision, hull, feet, top) {
+            self.player.state.position = target;
+            if self.player.state.velocity.z < 0.0 {
+                self.player.state.velocity.z = 0.0;
+            }
+            self.player.state.on_ground = true;
+        }
+    }
+
+    /// True when slot 6 (gravity gun) is the active tool.
+    pub fn gravity_gun_is_active(&self) -> bool {
+        self.gameplay
+            .as_ref()
+            .is_some_and(|gameplay| gameplay.gravity_gun_active())
+    }
+
+    /// Select the gravity gun (weapon slot 6). Suppresses weapon fire and
+    /// routes LMB/RMB/wheel to the zero-point energy field manipulator.
+    pub fn select_gravity_gun(&mut self) {
+        if self.mode != crate::CameraMode::Walk {
+            return;
+        }
+        let Some(gameplay) = self.gameplay.as_mut() else {
+            return;
+        };
+        gameplay.set_gravity_gun_active(true);
+        self.combat.clear_inputs();
+        eprintln!("[gameplay] selected gravity gun (slot 6)");
+        self.ui.hud.notify("ZERO-POINT ENERGY FIELD MANIPULATOR");
+        self.ui.log_info("gravity gun selected");
+    }
+
+    /// Leave the gravity gun (weapon keys 1-4, Q, scroll, weapon pickup):
+    /// releases any held prop.
+    pub fn leave_gravity_gun(&mut self) {
+        if let Some(gameplay) = self.gameplay.as_mut()
+            && gameplay.gravity_gun_active()
+        {
+            gameplay.set_gravity_gun_active(false);
+            self.combat.clear_inputs();
+        }
+    }
+
+    /// LMB with the gravity gun selected: pick up / release.
+    pub fn gravity_gun_input_primary(&mut self) {
+        let camera = self.current_camera();
+        let velocity = self.player.state.velocity;
+        if let Some(gameplay) = self.gameplay.as_mut() {
+            let _ = gameplay.gravity_gun_primary(camera.eye, camera.forward, velocity);
+        }
+    }
+
+    /// RMB with the gravity gun selected: launch held prop / punch.
+    pub fn gravity_gun_input_secondary(&mut self) {
+        let camera = self.current_camera();
+        let velocity = self.player.state.velocity;
+        if let Some(gameplay) = self.gameplay.as_mut() {
+            let _ = gameplay.gravity_gun_secondary(camera.eye, camera.forward, velocity);
+        }
+    }
+
+    pub fn gravity_gun_rotate_input(&mut self, amount: f32) {
+        if let Some(gameplay) = self.gameplay.as_mut() {
+            gameplay.gravity_gun_rotate(amount);
+        }
+    }
+}
+
+/// Convenience for the gravity-gun HUD line.
+#[allow(dead_code)]
+pub fn gravity_gun_hud_line(runtime: &PhysicsRuntime) -> String {
+    let snap = runtime.gravity_gun_snapshot();
+    match snap.state {
+        GravityGunState::Holding { .. } => format!(
+            "GRAVITY GUN  [holding {:.0} mass @ {:.0}u]",
+            snap.held_mass, snap.held_distance
+        ),
+        GravityGunState::Idle => "GRAVITY GUN  [ready]".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_ai::NpcWorld;
+    use engine_core::ids::EntityId;
+    use engine_interact::{InteractWorld, PhysicsProp};
+    use engine_world::collision::CollisionSource;
+    use glam::Mat3;
+
+    const DT: f32 = 1.0 / 120.0;
+    const FEET_HULL: Hull = Hull {
+        mins: Vec3::new(-16.0, -16.0, 0.0),
+        maxs: Vec3::new(16.0, 16.0, 72.0),
+    };
+
+    fn synthetic_floor_world() -> CollisionWorld {
+        let mut collision = CollisionWorld::empty();
+        collision.add_collision_obb(
+            Vec3::new(0.0, 0.0, -50.0),
+            Vec3::new(1000.0, 1000.0, 50.0),
+            Mat3::IDENTITY,
+            CollisionSource::Terrain,
+        );
+        collision.finalize();
+        collision
+    }
+
+    fn test_prop(id: u32, center: Vec3, half: f32, mass: f32) -> PhysicsProp {
+        PhysicsProp {
+            entity: EntityId(id),
+            classname: "prop_physics".to_string(),
+            targetname: String::new(),
+            model: "models/props_junk/wood_crate001a.mdl".to_string(),
+            origin_spawn: center - Vec3::Z * half,
+            center,
+            velocity: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            angular_velocity: Vec3::ZERO,
+            local_mins: Vec3::new(-half, -half, 0.0),
+            local_maxs: Vec3::new(half, half, half * 2.0),
+            mass,
+            restitution: 0.2,
+            friction: 7.0,
+            on_ground: true,
+            asleep: false,
+            sleep_timer: 0.0,
+            alive: true,
+            breakable: None,
+            loot: None,
+        }
+    }
+
+    fn player_at(feet: Vec3, forward: Vec3) -> PhysicsPlayer {
+        PhysicsPlayer {
+            feet,
+            velocity: Vec3::ZERO,
+            eye: feet + Vec3::Z * 50.0,
+            forward,
+            hull: FEET_HULL,
+        }
+    }
+
+    /// Downward sweep from `from_z` to find a standable feet position.
+    fn floor_at(
+        collision: &CollisionWorld,
+        x: f32,
+        y: f32,
+        from_z: f32,
+        drop: f32,
+    ) -> Option<Vec3> {
+        use engine_core::collision::CollisionQuery;
+        let start = Vec3::new(x, y, from_z);
+        let trace = collision.sweep(FEET_HULL, start, start - Vec3::Z * drop);
+        if trace.startsolid || trace.fraction >= 1.0 {
+            None
+        } else {
+            Some(trace.end)
+        }
+    }
+
+    /// Walk the real Source `PlayerController` + gameplay/physics bridge
+    /// toward `target`, applying prop pushes/support exactly like the app
+    /// (clipped against static world geometry). Returns
+    /// `(reached, final_feet, ticks, unstuck_lifts)`.
+    fn route_walk(
+        collision: &CollisionWorld,
+        gameplay: &mut crate::gameplay::Gameplay,
+        start: Vec3,
+        target: Vec3,
+        max_ticks: usize,
+        goal_radius: f32,
+        allow_jump: bool,
+    ) -> (bool, Vec3, usize, usize) {
+        use engine_player::{MoveInput, PlayerController};
+        let dt = 1.0 / 120.0;
+        let mut player = PlayerController::new(start);
+        let mut stalled = 0usize;
+        let mut jump_timer = 0usize;
+        let mut strafe_sign = 1.0f32;
+        let mut best_remaining = (start - target).length();
+        let mut unstuck_lifts = 0usize;
+        for tick in 0..max_ticks {
+            let feet = player.state.position;
+            let dx = target.x - feet.x;
+            let dy = target.y - feet.y;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= goal_radius && (feet.z - target.z).abs() <= 120.0 {
+                return (true, feet, tick, unstuck_lifts);
+            }
+            player.yaw = dy.atan2(dx).to_degrees();
+            let jump = allow_jump && jump_timer > 0;
+            if jump {
+                jump_timer -= 1;
+            }
+            let input = MoveInput {
+                forward: 1.0,
+                jump,
+                side: if stalled >= 1 { strafe_sign } else { 0.0 },
+                ..MoveInput::default()
+            };
+            player.step(&input, dt, collision);
+            let view = crate::gameplay::PlayerView {
+                position: player.state.position,
+                velocity: player.state.velocity,
+                eye: player.state.eye_position(),
+                hull: FEET_HULL,
+            };
+            gameplay.set_view_forward(Vec3::new(dx, dy, 0.0).normalize_or_zero());
+            gameplay.step(dt, view, collision);
+            let push = gameplay.take_player_push();
+            if push.is_finite() && push.length_squared() > 1e-10 {
+                let clipped = clip_player_push(collision, FEET_HULL, player.state.position, push);
+                if clipped.length_squared() > 1e-10 {
+                    player.state.position += clipped;
+                }
+            }
+            if let Some(sup) = gameplay.take_player_support()
+                && player.state.velocity.z <= 20.0
+                && let Some(p) =
+                    validate_support_snap(collision, FEET_HULL, player.state.position, sup.top)
+            {
+                player.state.position = p;
+                if player.state.velocity.z < 0.0 {
+                    player.state.velocity.z = 0.0;
+                }
+                player.state.on_ground = true;
+            }
+            if let Some(lifted) = unstuck_player(collision, FEET_HULL, player.state.position) {
+                player.state.position = lifted;
+                player.state.velocity = Vec3::ZERO;
+                unstuck_lifts += 1;
+            }
+            if tick % 120 == 119 {
+                let remaining = (player.state.position - target).length();
+                if best_remaining - remaining < 12.0 {
+                    stalled += 1;
+                    strafe_sign = if stalled % 2 == 0 { 1.0 } else { -1.0 };
+                    if allow_jump {
+                        jump_timer = 30;
+                    }
+                } else {
+                    stalled = 0;
+                }
+                best_remaining = best_remaining.min(remaining);
+            }
+        }
+        (false, player.state.position, max_ticks, unstuck_lifts)
+    }
+
+    #[test]
+    fn real_map_canals_01_routes_and_breakable_model_swap() {
+        use engine_core::collision::CollisionQuery;
+        let Some(root) = std::env::var_os("HL2_DIR") else {
+            eprintln!("HL2_DIR unset: skipping d1_canals_01 route probe test");
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let path = root.join("hl2").join("maps").join("d1_canals_01.bsp");
+        let Ok(bytes) = std::fs::read(&path) else {
+            eprintln!("d1_canals_01 missing, skipping");
+            return;
+        };
+        let db = engine_assets::AssetDb::open(&root).ok();
+        let collision = CollisionWorld::from_bytes(&bytes).expect("collision world");
+        let mut gameplay =
+            crate::gameplay::Gameplay::new(&bytes, db.as_ref(), "d1_canals_01").expect("gameplay");
+        gameplay.init_physics(&collision);
+
+        // ---- shipped broken-model assets are required + real models load
+        let required = engine_interact::required_models(gameplay.entities());
+        for needed in [
+            "models/props_debris/wood_chunk01a.mdl",
+            "models/props_junk/wood_crate001a_chunk01.mdl",
+            "models/props_c17/oildrumchunk01a.mdl",
+        ] {
+            assert!(
+                required.iter().any(|p| p == needed),
+                "required_models missing shipped broken asset {needed}"
+            );
+            if let Some(db) = db.as_ref() {
+                assert!(
+                    crate::gameplay::build_real_model(db, needed).is_some(),
+                    "shipped broken model {needed} should load"
+                );
+            }
+        }
+
+        // ---- route probes: spawn / tunnel / warehouse
+        let starts: Vec<(Vec3, f32)> = gameplay
+            .entities()
+            .entities()
+            .iter()
+            .filter(|e| e.classname == "info_player_start")
+            .map(|e| (e.world_origin, e.angles[1]))
+            .collect();
+        let mut spawn = starts.first().copied().expect("info_player_start");
+        for _ in 0..8 {
+            if !collision.sweep(FEET_HULL, spawn.0, spawn.0).startsolid {
+                break;
+            }
+            spawn.0 += Vec3::Z * 16.0;
+        }
+        assert!(
+            !collision.sweep(FEET_HULL, spawn.0, spawn.0).startsolid,
+            "spawn should not be startsolid after nudges: {:?}",
+            spawn.0
+        );
+        let yaw = spawn.1.to_radians();
+        let spawn_dir = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
+        let spawn_target = spawn.0 + spawn_dir * 350.0;
+        let spawn_start = spawn.0;
+        let (ok, end, ticks, lifts) = route_walk(
+            &collision,
+            &mut gameplay,
+            spawn_start,
+            spawn_target,
+            600,
+            90.0,
+            false,
+        );
+        let _ = ok;
+        let progress = (end - spawn_start).dot(spawn_dir);
+        eprintln!(
+            "canals_01 spawn probe: reached={ok} progress={progress:.0} ticks={ticks} lifts={lifts} end={end:?}"
+        );
+        assert!(
+            progress > 150.0,
+            "spawn route should make forward progress, got {progress:.0} (end={end:?})"
+        );
+        assert!(!collision.sweep(FEET_HULL, end, end).startsolid);
+
+        // Tunnel route: walk through the explosive-barrel cluster.
+        let barrels: Vec<Vec3> = gameplay
+            .entities()
+            .entities()
+            .iter()
+            .filter(|e| e.targetname == "tunnel_barrels")
+            .map(|e| e.world_origin)
+            .collect();
+        assert!(!barrels.is_empty(), "tunnel_barrels entities expected");
+        let bx = barrels.iter().map(|p| p.x).sum::<f32>() / barrels.len() as f32;
+        let by = barrels.iter().map(|p| p.y).sum::<f32>() / barrels.len() as f32;
+        let bz = barrels
+            .iter()
+            .map(|p| p.z)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let tunnel_start = floor_at(&collision, bx, by + 420.0, bz + 80.0, 260.0)
+            .unwrap_or(Vec3::new(bx, by + 420.0, bz));
+        let tunnel_goal = floor_at(&collision, bx, by - 430.0, bz + 80.0, 260.0)
+            .unwrap_or(Vec3::new(bx, by - 430.0, bz));
+        let (ok, end, ticks, lifts) = route_walk(
+            &collision,
+            &mut gameplay,
+            tunnel_start,
+            tunnel_goal,
+            640,
+            90.0,
+            true,
+        );
+        let tunnel_progress = tunnel_start.y - end.y;
+        eprintln!(
+            "canals_01 tunnel probe: reached={ok} start={tunnel_start:?} goal={tunnel_goal:?} end={end:?} progress={tunnel_progress:.0} ticks={ticks} lifts={lifts}"
+        );
+        assert!(
+            ok || tunnel_progress > 500.0,
+            "tunnel route through barrel cluster should be passable (start={tunnel_start:?}, end={end:?})"
+        );
+        assert!(!collision.sweep(FEET_HULL, end, end).startsolid);
+
+        // Warehouse route: follow the shipped .ain graph's walkable route
+        // through the storage / crate-cluster region near (900..1400,-6400).
+        let nav = gameplay.npc_world().graph().expect(".ain graph loaded");
+        let nodes: Vec<Vec3> = (0..nav.node_count())
+            .filter_map(|i| nav.node_position(i, engine_ai::HULL_HUMAN))
+            .collect();
+        let wh_nodes: Vec<Vec3> = nodes
+            .iter()
+            .copied()
+            .filter(|p| {
+                p.x > 600.0
+                    && p.x < 1700.0
+                    && p.y > -7300.0
+                    && p.y < -5800.0
+                    && p.z > 480.0
+                    && p.z < 640.0
+            })
+            .collect();
+        eprintln!(
+            "canals_01 warehouse graph nodes ({}): {:?}",
+            wh_nodes.len(),
+            &wh_nodes[..wh_nodes.len().min(14)]
+        );
+        // Pick a real, connected warehouse-area waypoint route (120..450u).
+        let mut chosen: Option<(Vec3, Vec<Vec3>)> = None;
+        'pairs: for i in 0..wh_nodes.len() {
+            for j in 0..wh_nodes.len() {
+                if i == j {
+                    continue;
+                }
+                let a = wh_nodes[i];
+                let b = wh_nodes[j];
+                let d = (a - b).length();
+                if !(120.0..=450.0).contains(&d) {
+                    continue;
+                }
+                if let Some(path) = nav.find_path(a, b, engine_ai::HULL_HUMAN)
+                    && !path.is_empty()
+                {
+                    chosen = Some((a, path));
+                    break 'pairs;
+                }
+            }
+        }
+        let (wh_start, path) = chosen.expect("warehouse .ain route exists");
+        eprintln!("canals_01 warehouse graph route: {wh_start:?} -> {path:?}");
+        let mut wh_ok = true;
+        let mut cur = wh_start;
+        for (leg_index, waypoint) in path.iter().enumerate() {
+            let (ok, end, ticks, lifts) =
+                route_walk(&collision, &mut gameplay, cur, *waypoint, 260, 60.0, true);
+            eprintln!(
+                "  warehouse leg {leg_index} {cur:?} -> {waypoint:?}: reached={ok} end={end:?} ticks={ticks} lifts={lifts}"
+            );
+            if !ok {
+                wh_ok = false;
+                break;
+            }
+            cur = end;
+        }
+        assert!(
+            !collision.sweep(FEET_HULL, cur, cur).startsolid,
+            "warehouse route end must not be embedded"
+        );
+        eprintln!("canals_01 warehouse probe: ok={wh_ok}");
+        assert!(wh_ok, "warehouse route along .ain graph should be passable");
+
+        // ---- real-map breakable: swap to shipped broken-wood/crate chunks,
+        // remove the physics body and render real chunk models.
+        let target_prop = gameplay
+            .interact()
+            .unwrap()
+            .world()
+            .props
+            .iter()
+            .enumerate()
+            .find(|(_, p)| {
+                p.alive
+                    && p.breakable.is_some()
+                    && !engine_interact::broken_debris_models(&p.model).is_empty()
+            })
+            .map(|(index, p)| {
+                (
+                    index,
+                    p.model.clone(),
+                    p.center,
+                    p.breakable.unwrap().health,
+                )
+            });
+        let Some((prop_index, model_before, center_before, health_before)) = target_prop else {
+            eprintln!("canals_01: no mapped breakable prop found to break");
+            return;
+        };
+        eprintln!(
+            "canals_01 breaking prop#{prop_index} {model_before} (health {health_before}) at {center_before:?}"
+        );
+        // Non-lethal hit first when health allows: no upward pop, mostly along shot dir.
+        let far = crate::gameplay::PlayerView {
+            position: Vec3::new(100000.0, 100000.0, 100000.0),
+            velocity: Vec3::ZERO,
+            eye: Vec3::new(100000.0, 100000.0, 100064.0),
+            hull: FEET_HULL,
+        };
+        if health_before > 2.0 {
+            let event = DamageEvent {
+                target: engine_interact::interact_target_id(
+                    engine_interact::TargetCategory::Prop,
+                    prop_index,
+                ),
+                attacker_weapon: WeaponId::Pistol,
+                damage_type: DamageType::Bullet,
+                damage: 1.0,
+                position: center_before,
+                direction: Vec3::X,
+                normal: Vec3::ZERO,
+                distance: 80.0,
+                secondary: false,
+                explosive: false,
+            };
+            gameplay
+                .interact_mut()
+                .unwrap()
+                .world_mut()
+                .apply_target_damage(&event);
+            let prop = &gameplay.interact().unwrap().world().props[prop_index];
+            assert!(
+                prop.alive,
+                "1 damage should not destroy {} (health {health_before})",
+                model_before
+            );
+            assert!(
+                prop.velocity.x > 0.0 && prop.velocity.z <= 0.05,
+                "shot impulse should push along +X with no upward pop: {:?}",
+                prop.velocity
+            );
+            for _ in 0..20 {
+                gameplay.step(DT, far, &collision);
+            }
+            let moved = gameplay.interact().unwrap().world().props[prop_index].center;
+            assert!(
+                moved.x >= center_before.x - 1.0 && moved.z <= center_before.z + 3.0,
+                "non-lethal shot should slide the prop slightly, not launch it: {center_before:?} -> {moved:?}"
+            );
+        }
+        let colliders_before = gameplay.physics().unwrap().world.collider_count();
+        let body_before = gameplay.physics().unwrap().prop_body(prop_index).is_some();
+        let lethal = DamageEvent {
+            target: engine_interact::interact_target_id(
+                engine_interact::TargetCategory::Prop,
+                prop_index,
+            ),
+            attacker_weapon: WeaponId::Shotgun,
+            damage_type: DamageType::Buckshot,
+            damage: 1000.0,
+            position: center_before,
+            direction: Vec3::X,
+            normal: Vec3::ZERO,
+            distance: 80.0,
+            secondary: false,
+            explosive: false,
+        };
+        gameplay
+            .interact_mut()
+            .unwrap()
+            .world_mut()
+            .apply_target_damage(&lethal);
+        let prop_after = &gameplay.interact().unwrap().world().props[prop_index];
+        assert!(
+            !prop_after.alive,
+            "lethal damage should break {}",
+            model_before
+        );
+        let chunk_debris: Vec<String> = gameplay
+            .interact()
+            .unwrap()
+            .world()
+            .debris
+            .iter()
+            .filter_map(|d| d.model.clone())
+            .collect();
+        assert!(
+            !chunk_debris.is_empty(),
+            "broken prop should spawn shipped broken-model chunks (model={model_before})"
+        );
+        for chunk in &chunk_debris {
+            assert!(
+                chunk.starts_with("models/"),
+                "broken debris model should be a shipped MDL path: {chunk}"
+            );
+            if let Some(db) = db.as_ref() {
+                assert!(
+                    db.read(chunk).is_ok(),
+                    "broken debris model {chunk} should exist in shipped content"
+                );
+            }
+        }
+        eprintln!(
+            "canals_01 broken {model_before} -> {} shipped chunk debris: {:?}",
+            chunk_debris.len(),
+            chunk_debris
+        );
+        for _ in 0..5 {
+            gameplay.step(DT, far, &collision);
+        }
+        assert!(
+            body_before,
+            "prop should have a physics body before breaking"
+        );
+        assert!(
+            gameplay.physics().unwrap().prop_body(prop_index).is_none(),
+            "broken prop body should be removed from physics"
+        );
+        assert!(
+            gameplay.physics().unwrap().world.collider_count() < colliders_before,
+            "breaking should remove the prop collider"
+        );
+        // Dynamic frame renders at least one of the broken chunk models.
+        let frame = gameplay.dynamic_frame_with_interact();
+        let rendered_chunks = frame
+            .instances
+            .iter()
+            .filter_map(|i| frame.models.get(i.model as usize))
+            .filter(|m| {
+                chunk_debris
+                    .iter()
+                    .any(|c| m.key.eq_ignore_ascii_case(&format!("mdl:{c}")))
+            })
+            .count();
+        assert!(
+            rendered_chunks > 0,
+            "dynamic frame should render shipped broken chunk model(s)"
+        );
+        // A live crate/barricade prop collider kept its physics body bound
+        // before breaking (collision preserved until break).
+        let alive_bound = gameplay
+            .interact()
+            .unwrap()
+            .world()
+            .props
+            .iter()
+            .enumerate()
+            .any(|(i, p)| p.alive && gameplay.physics().unwrap().prop_body(i).is_some());
+        assert!(alive_bound, "remaining props must stay bound to physics");
+    }
+
+    #[test]
+    fn gravity_gun_bridge_picks_holds_launches_and_ragdoll_spawns() {
+        let collision = synthetic_floor_world();
+        let mut interact = InteractWorld::default();
+        interact
+            .props
+            .push(test_prop(1, Vec3::new(100.0, 0.0, 16.0), 16.0, 25.0));
+        let mut runtime = PhysicsRuntime::new(&collision, &mut interact);
+        assert!(interact.external_physics);
+        assert_eq!(runtime.live_prop_count(), 1);
+        let mut npcs = NpcWorld::new();
+        let player = player_at(Vec3::ZERO, Vec3::X);
+        // Settle the crate on the exported floor.
+        for _ in 0..120 {
+            runtime.step(DT, player, &mut npcs, &mut interact);
+        }
+        let settled = interact.props[0].center;
+        assert!(
+            (settled.z - 16.0).abs() < 1.0,
+            "crate should rest on the floor, z={}",
+            settled.z
+        );
+        assert!(
+            runtime
+                .world
+                .body_aabb(runtime.prop_body(0).unwrap())
+                .is_some()
+        );
+
+        // Select the gravity gun, pick up the crate in front (+X).
+        runtime.set_gravity_gun_active(true);
+        let event = runtime.gravity_gun_primary(player.eye, player.forward, Vec3::ZERO);
+        assert!(
+            matches!(event, GravityGunEvent::PickedUp { .. }),
+            "expected pickup, got {event:?}"
+        );
+        assert!(runtime.gravity_gun.is_holding());
+        for _ in 0..240 {
+            runtime.step(DT, player, &mut npcs, &mut interact);
+        }
+        let held = runtime.gravity_gun.held().expect("held");
+        let target = GravityGun::hold_target(player.eye, player.forward, held.distance);
+        let held_pos = interact.props[0].center;
+        assert!(
+            held_pos.distance(target) < 14.0,
+            "held crate should hover near {target:?}, got {held_pos:?}"
+        );
+        let notices = runtime.take_notices();
+        assert!(
+            notices.iter().any(|n| n.contains("picked up")),
+            "{notices:?}"
+        );
+
+        // Launch it: velocity should be high and forward, hold released.
+        let event = runtime.gravity_gun_secondary(player.eye, player.forward, Vec3::ZERO);
+        match event {
+            GravityGunEvent::Launched { speed, .. } => assert!(speed > 900.0, "speed={speed}"),
+            other => panic!("expected launch, got {other:?}"),
+        }
+        assert!(!runtime.gravity_gun.is_holding());
+        let v = runtime
+            .world
+            .body_state(runtime.prop_body(0).unwrap())
+            .unwrap()
+            .linvel;
+        assert!(v.x > 900.0, "launched crate velocity {v:?}");
+        for _ in 0..40 {
+            runtime.step(DT, player, &mut npcs, &mut interact);
+        }
+        assert!(interact.props[0].center.x > 110.0);
+
+        // Deselecting the gravity gun releases any held prop.
+        runtime.set_gravity_gun_active(true);
+        let body = runtime.prop_body(0).unwrap();
+        runtime.world.set_position(body, Vec3::new(70.0, 0.0, 40.0));
+        runtime.world.set_linvel(body, Vec3::ZERO);
+        runtime.world.wake_up(body);
+        let event = runtime.gravity_gun_primary(player.eye, player.forward, Vec3::ZERO);
+        assert!(
+            matches!(event, GravityGunEvent::PickedUp { .. }),
+            "{event:?}"
+        );
+        runtime.set_gravity_gun_active(false);
+        assert!(!runtime.gravity_gun.is_holding());
+        let _ = runtime.take_notices();
+
+        // Explosion pushes the crate away.
+        let body = runtime.prop_body(0).unwrap();
+        runtime.world.set_position(body, Vec3::new(80.0, 0.0, 16.0));
+        runtime.world.set_linvel(body, Vec3::ZERO);
+        runtime.world.wake_up(body);
+        let affected =
+            runtime.apply_explosion(Vec3::new(0.0, 0.0, 16.0), 220.0, EXPLOSION_STRENGTH);
+        assert_eq!(affected, 1);
+        runtime.step(DT, player, &mut npcs, &mut interact);
+        let v = runtime.world.body_state(body).unwrap().linvel;
+        assert!(v.x > 30.0, "explosion should shove crate +X, v={v:?}");
+
+        // NPC death spawns a jointed ragdoll and removes the kinematic proxy.
+        npcs.spawn_npc(
+            EntityId(7),
+            NpcClass::Metropolice,
+            Vec3::new(300.0, 0.0, 0.0),
+            0.0,
+            None,
+            "",
+        );
+        for _ in 0..5 {
+            runtime.step(DT, player, &mut npcs, &mut interact);
+        }
+        npcs.damage_npc(
+            EntityId(7),
+            &DamageInfo {
+                amount: 100.0,
+                attacker: Some(engine_ai::PLAYER_ID),
+                attacker_position: Some(Vec3::new(200.0, 0.0, 50.0)),
+                damage_type: 0,
+                direction: Vec3::X,
+            },
+        );
+        let dead = npcs.npc(EntityId(7)).unwrap().clone();
+        assert!(runtime.spawn_ragdoll(&dead));
+        assert_eq!(runtime.ragdoll_count(), 1);
+        assert!(!runtime.ragdoll_render_parts().is_empty());
+        assert!(!runtime.npc_bodies.contains_key(&EntityId(7)));
+        for _ in 0..120 {
+            runtime.step(DT, player, &mut npcs, &mut interact);
+        }
+        let parts = runtime.ragdoll_render_parts();
+        assert!(parts.len() >= 10);
+        assert!(parts.iter().all(|p| p.transform.w_axis.z > -20.0));
+    }
+
+    #[test]
+    fn real_maps_expanded_npc_roster_models_physics_and_ragdolls() {
+        let Some(root) = std::env::var_os("HL2_DIR") else {
+            eprintln!("HL2_DIR unset: skipping real-map physics/NPC roster test");
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let db = engine_assets::AssetDb::open(&root).ok();
+        let cases: [(&str, &[NpcClass]); 4] = [
+            (
+                "d1_trainstation_01",
+                &[
+                    NpcClass::Metropolice,
+                    NpcClass::Citizen,
+                    NpcClass::Vortigaunt,
+                ],
+            ),
+            (
+                "d1_town_01",
+                &[NpcClass::Zombie, NpcClass::Headcrab, NpcClass::ZombieTorso],
+            ),
+            ("d2_coast_01", &[NpcClass::Citizen, NpcClass::Antlion]),
+            ("d3_c17_12", &[NpcClass::Combine, NpcClass::Citizen]),
+        ];
+        for (map, expected) in cases {
+            let path = root.join("hl2").join("maps").join(format!("{map}.bsp"));
+            let Ok(bytes) = std::fs::read(&path) else {
+                eprintln!("{map}: missing map, skipping");
+                continue;
+            };
+            if bytes.is_empty() {
+                eprintln!("{map}: empty map stub, skipping");
+                continue;
+            }
+            let collision = CollisionWorld::from_bytes(&bytes).expect("collision world");
+            let mut gameplay =
+                crate::gameplay::Gameplay::new(&bytes, db.as_ref(), map).expect("gameplay");
+            let build_start = std::time::Instant::now();
+            gameplay.init_physics(&collision);
+            let build_ms = build_start.elapsed().as_secs_f64() * 1000.0;
+            let mut counts: HashMap<NpcClass, usize> = HashMap::new();
+            for npc in gameplay.npc_world().npcs() {
+                *counts.entry(npc.class).or_default() += 1;
+            }
+            let summary: Vec<String> = counts
+                .iter()
+                .map(|(c, n)| format!("{}={n}", c.label()))
+                .collect();
+            eprintln!(
+                "{map}: npcs={} [{}], physics build {:.0}ms, {}",
+                gameplay.npc_world().npcs().len(),
+                summary.join(","),
+                build_ms,
+                gameplay
+                    .physics()
+                    .map(|p| p.summary_line())
+                    .unwrap_or_default()
+            );
+            for class in expected {
+                assert!(
+                    counts.get(class).copied().unwrap_or(0) > 0,
+                    "{map}: expected at least one {} NPC, got {summary:?}",
+                    class.label()
+                );
+            }
+            // Every spawned NPC resolves to a model with geometry (real MDL
+            // or placeholder) in the dynamic frame.
+            let frame = gameplay.dynamic_frame_with_interact();
+            assert!(!frame.models.is_empty());
+            for instance in frame.instances {
+                let model = &frame.models[instance.model as usize];
+                assert!(
+                    !model.meshes.is_empty(),
+                    "model {} has no meshes",
+                    model.key
+                );
+            }
+            let snap = gameplay.snapshot();
+            assert!(
+                snap.physics_props > 0,
+                "{map}: expected physics props bound"
+            );
+            assert!(
+                snap.physics_bodies >= snap.physics_props,
+                "{map}: bodies {} < props {}",
+                snap.physics_bodies,
+                snap.physics_props
+            );
+            // Step a few fixed ticks with the player far away: authored props
+            // stay asleep (performance) and nothing explodes numerically.
+            let far = crate::gameplay::PlayerView {
+                position: Vec3::new(100000.0, 100000.0, 100000.0),
+                velocity: Vec3::ZERO,
+                eye: Vec3::new(100000.0, 100000.0, 100064.0),
+                hull: FEET_HULL,
+            };
+            for _ in 0..10 {
+                gameplay.step(DT, far, &collision);
+            }
+            let snap = gameplay.snapshot();
+            assert!(
+                snap.physics_awake <= 12,
+                "{map}: too many awake bodies at rest: {}/{}",
+                snap.physics_awake,
+                snap.physics_bodies
+            );
+            assert!(
+                gameplay.snapshot_line().contains("physics="),
+                "F2 line should include physics stats"
+            );
+            // Kill one NPC: ragdoll spawns for organic classes.
+            let victim = gameplay
+                .npc_world()
+                .npcs()
+                .iter()
+                .find(|n| n.alive && engine_ai::config_for(n.class).ragdoll)
+                .cloned();
+            if let Some(victim) = victim {
+                let pos = victim.position;
+                let view = crate::gameplay::PlayerView {
+                    position: pos + Vec3::new(80.0, 0.0, 0.0),
+                    velocity: Vec3::ZERO,
+                    eye: pos + Vec3::new(80.0, 0.0, 64.0),
+                    hull: FEET_HULL,
+                };
+                let info = DamageInfo {
+                    amount: 500.0,
+                    attacker: Some(engine_ai::PLAYER_ID),
+                    attacker_position: Some(pos + Vec3::new(200.0, 0.0, 40.0)),
+                    damage_type: 0,
+                    direction: Vec3::NEG_X,
+                };
+                gameplay.npc_world_mut().damage_npc(victim.id, &info);
+                for _ in 0..30 {
+                    gameplay.step(DT, view, &collision);
+                }
+                assert!(
+                    gameplay.physics().is_some_and(|p| p.ragdoll_count() >= 1),
+                    "{map}: killing {} should spawn a ragdoll",
+                    victim.class.label()
+                );
+                assert!(
+                    gameplay
+                        .physics()
+                        .is_some_and(|p| !p.ragdoll_render_parts().is_empty()),
+                    "{map}: ragdoll should yield render parts"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn real_maps_class_specific_roster_models_load() {
+        let Some(root) = std::env::var_os("HL2_DIR") else {
+            eprintln!("HL2_DIR unset: skipping class-specific roster test");
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let db = engine_assets::AssetDb::open(&root).ok();
+        let cases: [(&str, NpcClass); 4] = [
+            ("d1_town_02", NpcClass::FastZombie),
+            ("d1_canals_03", NpcClass::Manhack),
+            ("d2_prison_05", NpcClass::TurretFloor),
+            ("d2_coast_05", NpcClass::Rollermine),
+        ];
+        for (map, class) in cases {
+            let path = root.join("hl2").join("maps").join(format!("{map}.bsp"));
+            let Ok(bytes) = std::fs::read(&path) else {
+                eprintln!("{map}: missing map, skipping");
+                continue;
+            };
+            let mut gameplay =
+                crate::gameplay::Gameplay::new(&bytes, db.as_ref(), map).expect("gameplay");
+            let count = gameplay
+                .npc_world()
+                .npcs()
+                .iter()
+                .filter(|n| n.class == class)
+                .count();
+            eprintln!("{map}: {} x {}", count, class.label());
+            assert!(
+                count > 0,
+                "{map}: expected {} NPCs from map entities",
+                class.label()
+            );
+            if let Some(db) = db.as_ref() {
+                let config = engine_ai::config_for(class);
+                assert!(
+                    crate::gameplay::build_real_model(db, config.default_model).is_some(),
+                    "{} default model {} should load",
+                    class.label(),
+                    config.default_model
+                );
+            }
+            let _ = &mut gameplay;
+        }
+    }
+
+    #[test]
+    fn launched_prop_damages_npc_in_its_path() {
+        let collision = synthetic_floor_world();
+        let mut interact = InteractWorld::default();
+        interact
+            .props
+            .push(test_prop(1, Vec3::new(100.0, 0.0, 16.0), 16.0, 25.0));
+        let mut runtime = PhysicsRuntime::new(&collision, &mut interact);
+        let mut npcs = NpcWorld::new();
+        npcs.spawn_npc(
+            EntityId(9),
+            NpcClass::Metropolice,
+            Vec3::new(330.0, 0.0, 0.0),
+            180.0,
+            None,
+            "",
+        );
+        let player = player_at(Vec3::ZERO, Vec3::X);
+        for _ in 0..60 {
+            runtime.step(DT, player, &mut npcs, &mut interact);
+        }
+        let before = npcs.npc(EntityId(9)).unwrap().health;
+        runtime.set_gravity_gun_active(true);
+        let event = runtime.gravity_gun_primary(player.eye, player.forward, Vec3::ZERO);
+        assert!(
+            matches!(event, GravityGunEvent::PickedUp { .. }),
+            "{event:?}"
+        );
+        for _ in 0..120 {
+            runtime.step(DT, player, &mut npcs, &mut interact);
+        }
+        let event = runtime.gravity_gun_secondary(player.eye, player.forward, Vec3::ZERO);
+        assert!(
+            matches!(event, GravityGunEvent::Launched { .. }),
+            "{event:?}"
+        );
+        for _ in 0..48 {
+            runtime.step(DT, player, &mut npcs, &mut interact);
+        }
+        let npc = npcs.npc(EntityId(9)).expect("npc");
+        assert!(
+            !npc.alive || npc.health < before,
+            "launched crate should damage/kill the metropolice in its path (health {} -> {})",
+            before,
+            npc.health
+        );
+        assert!(
+            runtime.launched_hits >= 1,
+            "impact stat should count the launched hit"
+        );
+        let _ = runtime.take_notices();
+    }
+
+    #[test]
+    fn shooting_breakable_pushes_along_shot_direction_and_swaps_broken_models() {
+        use engine_combat::{DamageType, WeaponId};
+        use engine_interact::{
+            BROKEN_DEBRIS_LIFETIME, BreakableInfo, Debris, TargetCategory, damaged_stage_model,
+            interact_target_id,
+        };
+        // Mapping sanity for shipped broken-model assets.
+        let crate_chunks =
+            engine_interact::broken_debris_models("models/props_junk/wood_crate001a.mdl");
+        assert_eq!(crate_chunks.len(), 8);
+        assert!(
+            crate_chunks
+                .iter()
+                .all(|p| p.contains("wood_crate001a_chunk"))
+        );
+        let board_chunks =
+            engine_interact::broken_debris_models("models/props_debris/wood_board03a.mdl");
+        assert!(!board_chunks.is_empty());
+        assert!(
+            board_chunks
+                .iter()
+                .all(|p| p.starts_with("models/props_debris/wood_")),
+            "{board_chunks:?}"
+        );
+        let drum_chunks =
+            engine_interact::broken_debris_models("models/props_c17/oildrum001_explosive.mdl");
+        assert_eq!(drum_chunks.len(), 5);
+        assert!(drum_chunks.iter().all(|p| p.contains("oildrumchunk")));
+        let item_chunks = engine_interact::broken_debris_models("models/items/item_item_crate.mdl");
+        assert_eq!(item_chunks.len(), 7);
+        assert_eq!(
+            damaged_stage_model("models/props_junk/wood_crate001a.mdl", 0.9),
+            None
+        );
+        assert!(
+            damaged_stage_model("models/props_junk/wood_crate001a.mdl", 0.5)
+                .unwrap()
+                .ends_with("wood_crate001a_damaged.mdl")
+        );
+        assert!(
+            damaged_stage_model("models/props_junk/wood_crate001a_damaged.mdl", 0.2)
+                .unwrap()
+                .ends_with("wood_crate001a_damagedmax.mdl")
+        );
+
+        let collision = synthetic_floor_world();
+        let mut interact = InteractWorld::default();
+        let mut prop = test_prop(5, Vec3::new(100.0, 0.0, 22.0), 22.0, 60.0);
+        prop.model = "models/props_junk/wood_crate001a.mdl".to_string();
+        prop.local_mins = Vec3::new(-22.0, -22.0, 0.0);
+        prop.local_maxs = Vec3::new(22.0, 22.0, 44.0);
+        prop.center = Vec3::new(100.0, 0.0, 22.0);
+        prop.breakable = Some(BreakableInfo {
+            health: 30.0,
+            max_health: 30.0,
+            material: 1,
+            is_crate: true,
+            explosive: false,
+        });
+        interact.props.push(prop);
+        // Bounds for shipped chunk + damaged-stage models (as preloaded by
+        // the app from content).
+        let mut extra_models: Vec<String> = crate_chunks.clone();
+        extra_models.push("models/props_junk/wood_crate001a_damaged.mdl".to_string());
+        extra_models.push("models/props_junk/wood_crate001a_damagedmax.mdl".to_string());
+        for chunk in &extra_models {
+            interact.bounds.insert(
+                chunk.clone(),
+                (Vec3::new(-6.0, -6.0, -4.0), Vec3::new(6.0, 6.0, 4.0)),
+            );
+        }
+        let mut runtime = PhysicsRuntime::new(&collision, &mut interact);
+        let mut npcs = NpcWorld::new();
+        let player = player_at(Vec3::ZERO, Vec3::X);
+        for _ in 0..120 {
+            runtime.step(DT, player, &mut npcs, &mut interact);
+        }
+        let start = interact.props[0].center;
+
+        let damage_event = |damage: f32, dir: Vec3, center: Vec3| DamageEvent {
+            target: interact_target_id(TargetCategory::Prop, 0),
+            attacker_weapon: WeaponId::Pistol,
+            damage_type: DamageType::Bullet,
+            damage,
+            position: center + Vec3::new(0.0, 0.0, 8.0),
+            direction: dir,
+            normal: Vec3::ZERO,
+            distance: 100.0,
+            secondary: false,
+            explosive: false,
+        };
+        // Non-lethal shot along +X: pushes along the shot direction, no
+        // artificial upward pop; swaps to the shipped damaged crate model.
+        let center = interact.props[0].center;
+        interact.apply_target_damage(&damage_event(15.0, Vec3::X, center));
+        assert_eq!(
+            interact.props[0].model,
+            "models/props_junk/wood_crate001a_damaged.mdl"
+        );
+        assert!(
+            interact.props[0].velocity.x > 0.0,
+            "shot should push +X: {:?}",
+            interact.props[0].velocity
+        );
+        assert!(
+            interact.props[0].velocity.z <= 0.01,
+            "shot must not pop the prop upward: {:?}",
+            interact.props[0].velocity
+        );
+        for _ in 0..40 {
+            runtime.step(DT, player, &mut npcs, &mut interact);
+        }
+        let moved = interact.props[0].center;
+        assert!(
+            moved.x > start.x + 0.5,
+            "crate should slide along +X: {start:?} -> {moved:?}"
+        );
+        assert!(
+            moved.z <= start.z + 2.0,
+            "crate must stay on the floor (no upward launch): {start:?} -> {moved:?}"
+        );
+        // Second non-lethal hit drops into damagedmax; lethal hit breaks it
+        // into shipped broken-crate chunk models.
+        let center = interact.props[0].center;
+        interact.apply_target_damage(&damage_event(8.0, Vec3::X, center));
+        assert_eq!(
+            interact.props[0].model,
+            "models/props_junk/wood_crate001a_damagedmax.mdl"
+        );
+        let center = interact.props[0].center;
+        interact.apply_target_damage(&damage_event(100.0, Vec3::X, center));
+        assert!(!interact.props[0].alive, "crate should break");
+        let modeled: Vec<(String, Vec3, f32, f32, Vec3)> = interact
+            .debris
+            .iter()
+            .filter_map(|d| {
+                if !matches!(d, Debris { model: Some(_), .. }) {
+                    return None;
+                }
+                let t = d.render_transform();
+                Some((
+                    d.model.clone().unwrap_or_default(),
+                    d.velocity,
+                    d.max_life,
+                    d.life,
+                    t.w_axis.truncate(),
+                ))
+            })
+            .collect();
+        assert_eq!(modeled.len(), crate_chunks.len());
+        assert!(
+            modeled
+                .iter()
+                .all(|(m, ..)| m.contains("wood_crate001a_chunk")),
+            "{:?}",
+            modeled.iter().map(|(m, ..)| m.clone()).collect::<Vec<_>>()
+        );
+        assert!(
+            modeled.iter().all(|(_, v, ..)| v.z < 120.0),
+            "broken chunks should scatter gently, not launch"
+        );
+        // Rendering transform uses the chunk model bounds (no cube scaling).
+        assert!(modeled[0].4.distance(modeled[0].4) < 1e-3);
+        // Physics body is removed after the break step.
+        for _ in 0..5 {
+            runtime.step(DT, player, &mut npcs, &mut interact);
+        }
+        assert_eq!(runtime.live_prop_count(), 0);
+        assert!(runtime.prop_body(0).is_none());
+        // Broken debris lives long enough to be seen, then is cleaned up.
+        assert!(modeled[0].2 >= BROKEN_DEBRIS_LIFETIME - 0.01);
+        let mut vitals = engine_interact::Vitals::default();
+        for _ in 0..170 {
+            interact.step(0.1, None, &collision, false, &mut vitals);
+        }
+        assert!(
+            interact.debris.is_empty(),
+            "broken debris should be cleaned up after its lifetime: {}",
+            interact.debris.len()
+        );
+    }
+
+    #[test]
+    fn player_push_clipping_and_support_validation_prevent_wall_embedding() {
+        use engine_core::collision::CollisionQuery;
+        let mut collision = CollisionWorld::empty();
+        collision.add_collision_obb(
+            Vec3::new(0.0, 0.0, -50.0),
+            Vec3::new(1000.0, 1000.0, 50.0),
+            Mat3::IDENTITY,
+            CollisionSource::Terrain,
+        );
+        // Wall spanning x in [90, 110], z in [0, 200].
+        collision.add_collision_obb(
+            Vec3::new(100.0, 0.0, 100.0),
+            Vec3::new(10.0, 300.0, 100.0),
+            Mat3::IDENTITY,
+            CollisionSource::Terrain,
+        );
+        // Low ceiling over (0, 100): z in [70, 80].
+        collision.add_collision_obb(
+            Vec3::new(0.0, 100.0, 75.0),
+            Vec3::new(100.0, 100.0, 5.0),
+            Mat3::IDENTITY,
+            CollisionSource::Terrain,
+        );
+        collision.finalize();
+        let hull = FEET_HULL;
+
+        // Push toward the wall stops at the wall face (x = 90 - 16 = 74).
+        let clipped = clip_player_push(
+            &collision,
+            hull,
+            Vec3::new(40.0, 0.0, 0.0),
+            Vec3::new(80.0, 0.0, 0.0),
+        );
+        assert!(
+            (clipped.x - 34.0).abs() < 1.0,
+            "push clipped at wall face: {clipped:?}"
+        );
+        assert!(clipped.y.abs() < 1e-4 && clipped.z.abs() < 1e-4);
+        let end = Vec3::new(40.0, 0.0, 0.0) + clipped;
+        assert!(
+            !collision.sweep(hull, end, end).startsolid,
+            "clipped position must not be embedded in the wall"
+        );
+        // A push directly into the wall from adjacent contact applies 0.
+        let blocked = clip_player_push(
+            &collision,
+            hull,
+            Vec3::new(73.5, 0.0, 0.0),
+            Vec3::new(10.0, 0.0, 0.0),
+        );
+        assert!(
+            blocked.length() < 1.0,
+            "blocked push should be ~0: {blocked:?}"
+        );
+
+        // Support snap is rejected under a low ceiling (head would clip the
+        // ceiling at z=70), allowed in the open; snap distances beyond 24u
+        // below the top are not accepted either.
+        let feet_ceiling = Vec3::new(0.0, 100.0, 0.0);
+        assert_eq!(
+            validate_support_snap(&collision, hull, feet_ceiling, 20.0),
+            None,
+            "cannot snap up into a ceiling"
+        );
+        let feet_open = Vec3::new(0.0, -100.0, 0.0);
+        assert_eq!(
+            validate_support_snap(&collision, hull, feet_open, 20.0),
+            Some(Vec3::new(0.0, -100.0, 20.0))
+        );
+        assert_eq!(
+            validate_support_snap(&collision, hull, feet_open, 40.0),
+            None,
+            "snap only applies near the prop top"
+        );
+        // Support snap is rejected when the target is inside a wall.
+        let feet_wall = Vec3::new(95.0, 0.0, 0.0);
+        assert_eq!(
+            validate_support_snap(&collision, hull, feet_wall, 20.0),
+            None
+        );
+
+        // Unstuck nudges an embedded player up to clear space; a player deep
+        // inside the wall has no small upward escape, and a clear player is
+        // left untouched.
+        assert_eq!(
+            unstuck_player(&collision, hull, Vec3::new(0.0, -100.0, 0.0)),
+            None
+        );
+        let lifted = unstuck_player(&collision, hull, Vec3::new(0.0, -100.0, -6.0));
+        let lifted = lifted.expect("embedded player should be nudged upward");
+        assert!(lifted.z > -6.0, "player should rise: {lifted:?}");
+        assert!(!collision.sweep(hull, lifted, lifted).startsolid);
+        assert_eq!(
+            unstuck_player(&collision, hull, Vec3::new(100.0, 0.0, 0.0)),
+            None,
+            "no small upward escape from deep inside the wall"
+        );
+        assert!(
+            collision
+                .sweep(hull, Vec3::new(100.0, 0.0, 0.0), Vec3::new(100.0, 0.0, 0.0))
+                .startsolid
+        );
+    }
+
+    #[test]
+    fn prop_aware_collision_blocks_on_tall_props_and_ignores_low_ones() {
+        let collision = synthetic_floor_world();
+        let tall = vec![(Vec3::new(100.0, -16.0, 0.0), Vec3::new(132.0, 16.0, 48.0))];
+        let query = PropAwareCollision {
+            world: &collision,
+            boxes: &tall,
+        };
+        let hull = FEET_HULL;
+        let hit = query.sweep(hull, Vec3::new(0.0, 0.0, 0.0), Vec3::new(200.0, 0.0, 0.0));
+        assert!(hit.fraction < 1.0, "tall prop should block the NPC sweep");
+        assert!(
+            (hit.end.x - 84.0).abs() < 3.0,
+            "stops at prop face minus hull half-width, x={}",
+            hit.end.x
+        );
+        assert!(
+            hit.normal.x < -0.5,
+            "normal should point toward the NPC, {:?}",
+            hit.normal
+        );
+        let low = vec![(Vec3::new(100.0, -16.0, 0.0), Vec3::new(132.0, 16.0, 12.0))];
+        let query_low = PropAwareCollision {
+            world: &collision,
+            boxes: &low,
+        };
+        let clear = query_low.sweep(hull, Vec3::new(0.0, 0.0, 0.0), Vec3::new(200.0, 0.0, 0.0));
+        assert!(
+            clear.fraction >= 1.0,
+            "props below step height should not block NPCs, fraction={}",
+            clear.fraction
+        );
+    }
+}

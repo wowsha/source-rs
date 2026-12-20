@@ -46,6 +46,9 @@ pub const PICKUP_REJECT_COOLDOWN: f32 = 0.5;
 pub const STATION_USE_RANGE: f32 = 150.0;
 /// Lifetime of break debris chunks in seconds.
 pub const DEBRIS_LIFETIME: f32 = 3.2;
+/// Lifetime of real broken-model debris chunks (crate chunks, broken wood,
+/// barrel chunks) before cleanup.
+pub const BROKEN_DEBRIS_LIFETIME: f32 = 14.0;
 /// Explosive barrel blast radius / damage.
 pub const EXPLOSIVE_RADIUS: f32 = 220.0;
 pub const EXPLOSIVE_DAMAGE: f32 = 55.0;
@@ -285,7 +288,10 @@ impl BreakableBrush {
     }
 }
 
-/// A temporary break debris chunk (rendered with the shared placeholder box).
+/// A temporary break debris chunk. When `model` is `Some`, it renders a
+/// shipped broken/chunk `.mdl` (wood chunks, broken crate/pallet pieces,
+/// barrel chunks, cardboard gibs); otherwise the shared unit-cube
+/// placeholder is scaled by `half_extents`.
 #[derive(Debug, Clone)]
 pub struct Debris {
     pub position: Vec3,
@@ -297,13 +303,23 @@ pub struct Debris {
     pub max_life: f32,
     /// 0 = wood, 1 = metal/other (drives placeholder tint).
     pub material: u8,
+    /// Shipped broken/chunk model path when using real broken assets.
+    pub model: Option<String>,
+    /// Local-space bounds centre of `model` (subtracted before rendering).
+    pub local_center: Vec3,
 }
 
 impl Debris {
     pub fn render_transform(&self) -> Mat4 {
-        Mat4::from_translation(self.position)
-            * Mat4::from_quat(self.rotation)
-            * Mat4::from_scale(self.half_extents * 2.0)
+        if self.model.is_some() {
+            Mat4::from_translation(self.position)
+                * Mat4::from_quat(self.rotation)
+                * Mat4::from_translation(-self.local_center)
+        } else {
+            Mat4::from_translation(self.position)
+                * Mat4::from_quat(self.rotation)
+                * Mat4::from_scale(self.half_extents * 2.0)
+        }
     }
 }
 
@@ -384,6 +400,13 @@ pub struct InteractWorld {
     pub debris: Vec<Debris>,
     pub events: Vec<InteractEvent>,
     pub bounds: HashMap<String, (Vec3, Vec3)>,
+    /// When true, the built-in simple prop integrator is skipped because an
+    /// external rigid-body physics world drives `props` (the app syncs
+    /// transforms/velocities each tick through `engine-physics`). All other
+    /// interactable systems (pickups, stations, debris, breakables) still
+    /// step normally, and `apply_impulse`/`push_prop_in_front` keep working
+    /// by writing `velocity`/`angular_velocity` deltas the bridge forwards.
+    pub external_physics: bool,
     next_pickup_id: u32,
     pickups_spawned: usize,
     pickups_collected: usize,
@@ -743,8 +766,9 @@ impl InteractWorld {
         }
         if let Some(point) = point {
             let lever = point - prop.center;
-            let inertia = mass * 40.0;
-            prop.angular_velocity += (lever.cross(impulse) / inertia).clamp_length_max(10.0);
+            let half = prop.local_half();
+            let inertia = (mass * half.length_squared() / 3.0).max(mass * 16.0);
+            prop.angular_velocity += (lever.cross(impulse) / inertia).clamp_length_max(8.0);
         }
     }
 
@@ -784,7 +808,7 @@ impl InteractWorld {
         let hit_point = prop.center - forward * prop.local_half().length().min(24.0);
         self.apply_impulse(
             index,
-            forward * strength + Vec3::Z * (strength * 0.22),
+            forward * strength + Vec3::Z * (strength * 0.06),
             Some(hit_point),
         );
         Some(index)
@@ -807,7 +831,11 @@ impl InteractWorld {
         }
         let dt = dt.min(0.1);
         self.time += dt;
-        let player_correction = self.step_props(dt, player, collision);
+        let player_correction = if self.external_physics {
+            Vec3::ZERO
+        } else {
+            self.step_props(dt, player, collision)
+        };
         self.step_debris(dt, collision);
         if player.is_some() {
             self.step_pickups(dt, player);
@@ -1359,10 +1387,23 @@ impl InteractWorld {
             return DamageResult::default();
         }
         let damage = event.damage.max(0.0);
-        let impulse_strength = (damage * 35.0 + 60.0).clamp(0.0, 1200.0);
-        let impulse = event.direction.normalize_or_zero() * impulse_strength
-            + Vec3::Z * (damage * 1.2).min(80.0);
-        self.apply_impulse(index, impulse, Some(event.position));
+        // Impulse follows the shot direction only: no artificial upward pop.
+        // Target a modest velocity change scaled by prop mass so heavy
+        // barricades/barrels slide or tip naturally instead of launching into
+        // the air, while light crates still visibly react.
+        let mass = self.props[index].mass.max(1.0);
+        let delta_v = ((damage * 1.6 + 2.0) * (mass / 20.0).powf(0.25)).clamp(0.0, 90.0);
+        let impulse = event.direction.normalize_or_zero() * delta_v * mass;
+        let center = self.props[index].center;
+        let half = self.props[index].local_half();
+        // Clamp the torque lever to the prop's own half extents (hit points
+        // from raycasts can sit slightly outside the authored box).
+        let lever = if event.position.is_finite() {
+            ((event.position - center).clamp(-half, half)) * 0.6
+        } else {
+            Vec3::ZERO
+        };
+        self.apply_impulse(index, impulse, Some(center + lever));
         let Some(breakable) = self.props[index].breakable else {
             // Non-breakable props just get knocked around.
             return DamageResult {
@@ -1377,6 +1418,14 @@ impl InteractWorld {
         let classname = self.props[index].classname.clone();
         if let Some(info) = self.props[index].breakable.as_mut() {
             info.health = after;
+        }
+        // Swap to shipped damaged stage models (e.g. wood_crate001a_damaged /
+        // _damagedmax) on non-lethal damage, mirroring HL2's breakables.
+        if after > 0.0 {
+            let fraction = after / breakable.max_health.max(1.0);
+            if let Some(stage) = damaged_stage_model(&self.props[index].model, fraction) {
+                self.props[index].model = stage;
+            }
         }
         self.events.push(InteractEvent::BreakableDamaged {
             entity,
@@ -1402,7 +1451,19 @@ impl InteractWorld {
     }
 
     fn break_prop(&mut self, index: usize) {
-        let (entity, classname, targetname, center, material, is_crate, explosive, loot, seed) = {
+        let (
+            entity,
+            classname,
+            targetname,
+            center,
+            rotation,
+            model,
+            material,
+            is_crate,
+            explosive,
+            loot,
+            seed,
+        ) = {
             let prop = &mut self.props[index];
             if !prop.alive {
                 return;
@@ -1420,6 +1481,8 @@ impl InteractWorld {
                 prop.classname.clone(),
                 prop.targetname.clone(),
                 prop.center,
+                prop.rotation,
+                prop.model.clone(),
                 info.material,
                 info.is_crate,
                 info.explosive,
@@ -1428,7 +1491,9 @@ impl InteractWorld {
             )
         };
         self.props_broken += 1;
-        self.spawn_debris(center, material, seed);
+        // Swap to shipped broken-wood / broken-crate chunk models when the
+        // prop has known broken variants; generic cube debris otherwise.
+        self.spawn_broken_debris(&model, center, rotation, material, seed);
         if let Some(loot) = loot {
             for (i, kind) in loot.resolve().into_iter().enumerate() {
                 let offset =
@@ -1483,8 +1548,64 @@ impl InteractWorld {
                 life: max_life,
                 max_life,
                 material,
+                model: None,
+                local_center: Vec3::ZERO,
             });
         }
+    }
+
+    /// Spawn real broken-model debris chunks for `model` (shipped chunk/gib
+    /// MDLs), falling back to [`Self::spawn_debris`] unit cubes when no
+    /// broken variants are mapped.
+    fn spawn_broken_debris(
+        &mut self,
+        model: &str,
+        center: Vec3,
+        rotation: Quat,
+        material: u8,
+        seed: u32,
+    ) {
+        let models = broken_debris_models(model);
+        if models.is_empty() {
+            self.spawn_debris(center, material, seed);
+            return;
+        }
+        let count = models.len();
+        for (i, chunk_model) in models.into_iter().enumerate() {
+            let (mins, maxs) = self
+                .bounds
+                .get(&chunk_model)
+                .copied()
+                .unwrap_or((Vec3::splat(-6.0), Vec3::splat(6.0)));
+            let local_center = (mins + maxs) * 0.5;
+            let half = ((maxs - mins) * 0.5).abs().max(Vec3::splat(1.5));
+            let angle = (seed as f32 * 1.7 + i as f32 * 1.9).sin();
+            let angle2 = (seed as f32 * 0.6 + i as f32 * 1.3).cos();
+            // Gentle scatter: chunks drop/tumble around the original prop
+            // footprint rather than launching upwards.
+            let speed = 26.0 + (i as f32 * 13.0) % 46.0;
+            let up = 26.0 + (i as f32 * 17.0) % 48.0;
+            let max_life = BROKEN_DEBRIS_LIFETIME + (i as f32 * 0.21) % 1.5;
+            let layer = ((i % 3) as f32 - 1.0) * 5.0;
+            let spread = 10.0 + (i as f32 % 4.0) * 4.0;
+            let offset_local = Vec3::new(angle * spread, angle2 * spread, layer);
+            // Guard against over-large authored chunk bounds.
+            let half = half.min(Vec3::splat(32.0));
+            self.debris.push(Debris {
+                position: center + rotation * offset_local,
+                velocity: Vec3::new(angle * speed, angle2 * speed, up),
+                rotation: rotation
+                    * Quat::from_euler(glam::EulerRot::XYZ, angle * 0.7, angle2 * 0.7, angle * 0.4),
+                angular_velocity: Vec3::new(angle2 * 3.0, angle * 2.5, angle2 * 2.0),
+                half_extents: half,
+                life: max_life,
+                max_life,
+                material,
+                model: Some(chunk_model),
+                local_center,
+            });
+        }
+        let _ = count;
     }
 
     fn damage_brush(&mut self, index: usize, event: &DamageEvent) -> DamageResult {
@@ -1806,6 +1927,157 @@ fn distance_sq_point_aabb(point: Vec3, mins: Vec3, maxs: Vec3) -> f32 {
 /// Unique sorted `.mdl` paths (plus [`DEBRIS_MODEL`]) needed to render and
 /// simulate the interactables in `entities`. Used by the app to preload
 /// dynamic models before constructing [`InteractWorld`].
+/// Shipped broken/chunk `.mdl` paths that replace `model` when a breakable
+/// prop is destroyed (crate chunks, pallet chunks, oildrum chunks, cardboard
+/// gibs, furniture chunks and generic broken wood chunks/splinters for
+/// barricades). Empty when no shipped broken variants are known: callers fall
+/// back to the placeholder cube debris.
+pub fn broken_debris_models(model: &str) -> Vec<String> {
+    let lower = model.trim().replace('\\', "/").to_ascii_lowercase();
+    let from = |prefix: &str, names: &[&str]| -> Vec<String> {
+        names
+            .iter()
+            .map(|name| format!("{prefix}{name}.mdl"))
+            .collect()
+    };
+    if lower.contains("wood_crate001a") {
+        return from(
+            "models/props_junk/wood_crate001a_",
+            &[
+                "chunk01", "chunk02", "chunk03", "chunk04", "chunk05", "chunk06", "chunk07",
+                "chunk09",
+            ],
+        );
+    }
+    if lower.contains("wood_pallet001a") {
+        return from(
+            "models/props_junk/wood_pallet001a_",
+            &[
+                "chunka", "chunka1", "chunka3", "chunka4", "chunkb2", "chunkb3", "shard01",
+            ],
+        );
+    }
+    if lower.contains("item_item_crate") {
+        return from(
+            "models/items/item_item_crate_",
+            &[
+                "chunk01", "chunk02", "chunk05", "chunk06", "chunk07", "chunk08", "chunk09",
+            ],
+        );
+    }
+    if lower.contains("oildrum") || lower.contains("barrel") {
+        return from(
+            "models/props_c17/oildrumchunk",
+            &["01a", "01b", "01c", "01d", "01e"],
+        );
+    }
+    if lower.contains("cardboard_box") {
+        let gib = if lower.contains("001") {
+            "models/props_junk/cardboard_box001a_gib01.mdl"
+        } else if lower.contains("002") {
+            "models/props_junk/cardboard_box002a_gib01.mdl"
+        } else if lower.contains("003b") {
+            "models/props_junk/cardboard_box003b_gib01.mdl"
+        } else if lower.contains("003") {
+            "models/props_junk/cardboard_box003a_gib01.mdl"
+        } else {
+            "models/props_junk/cardboard_box004a_gib01.mdl"
+        };
+        return vec![gib.to_string(); 3];
+    }
+    if lower.contains("furniturechair001a") {
+        return from(
+            "models/props_c17/furniturechair001a_",
+            &["chunk01", "chunk02", "chunk03"],
+        );
+    }
+    if lower.contains("furnituredrawer001a") {
+        return from(
+            "models/props_c17/furnituredrawer001a_",
+            &[
+                "chunk01", "chunk02", "chunk03", "chunk04", "chunk05", "chunk06", "shard01",
+            ],
+        );
+    }
+    if lower.contains("metal_panel01") || lower.contains("metal_panel02") {
+        let prefix = if lower.contains("metal_panel01") {
+            "models/props_debris/metal_panelchunk01"
+        } else {
+            "models/props_debris/metal_panelchunk02"
+        };
+        if lower.contains("metal_panel01") {
+            return from(prefix, &["a", "b", "d", "e", "f", "g"]);
+        }
+        return from(prefix, &["d", "e"]);
+    }
+    if lower.contains("wood_board")
+        || lower.contains("wood_crate002")
+        || lower.contains("wood_")
+        || lower.contains("wooden_crate")
+        || lower.contains("pallet")
+        || lower.contains("dockplank")
+    {
+        // Shipped generic broken wood chunks and splinters (barricades,
+        // crates without dedicated chunk sets, planks, pallets).
+        return [
+            "models/props_debris/wood_chunk01a.mdl",
+            "models/props_debris/wood_chunk01b.mdl",
+            "models/props_debris/wood_chunk02a.mdl",
+            "models/props_debris/wood_chunk02c.mdl",
+            "models/props_debris/wood_chunk03a.mdl",
+            "models/props_debris/wood_chunk03d.mdl",
+            "models/props_debris/wood_splinters01a.mdl",
+            "models/props_debris/wood_splinters01c.mdl",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    }
+    Vec::new()
+}
+
+/// Shipped damaged-stage model for a still-alive breakable prop when its
+/// health fraction drops (HL2's `wood_crate001a_damaged` / `_damagedmax`).
+pub fn damaged_stage_model(model: &str, health_fraction: f32) -> Option<String> {
+    let lower = model.trim().replace('\\', "/").to_ascii_lowercase();
+    if lower.ends_with("wood_crate001a.mdl") {
+        if health_fraction <= 0.34 {
+            Some("models/props_junk/wood_crate001a_damagedmax.mdl".to_string())
+        } else if health_fraction <= 0.67 {
+            Some("models/props_junk/wood_crate001a_damaged.mdl".to_string())
+        } else {
+            None
+        }
+    } else if lower.ends_with("wood_crate001a_damaged.mdl") && health_fraction <= 0.5 {
+        Some("models/props_junk/wood_crate001a_damagedmax.mdl".to_string())
+    } else {
+        None
+    }
+}
+
+/// Whether a prop-entity can break in this slice (has health, or uses a
+/// crate/barricade/explosive model that breaks with map defaults).
+fn prop_is_breakable(entity: &Entity, model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    entity.key_f32("health").is_some_and(|h| h > 0.0)
+        || is_wooden_crate_model(model)
+        || lower.contains("wood_board")
+        || lower.contains("wood_pallet")
+        || lower.contains("explosive")
+}
+
+/// Insert the shipped broken/damaged model variants for a breakable prop.
+fn insert_broken_variants(set: &mut HashSet<String>, model: &str) {
+    for broken in broken_debris_models(model) {
+        set.insert(broken);
+    }
+    let lower = model.to_ascii_lowercase();
+    if lower.contains("wood_crate001a") {
+        set.insert("models/props_junk/wood_crate001a_damaged.mdl".to_string());
+        set.insert("models/props_junk/wood_crate001a_damagedmax.mdl".to_string());
+    }
+}
+
 pub fn required_models(entities: &EntitySystem) -> Vec<String> {
     let mut set: HashSet<String> = HashSet::new();
     set.insert(DEBRIS_MODEL.to_string());
@@ -1813,6 +2085,9 @@ pub fn required_models(entities: &EntitySystem) -> Vec<String> {
         let class = entity.classname.as_str();
         if class == "prop_physics" || class == "prop_physics_multiplayer" {
             if let Some(model) = normalized_model(entity) {
+                if prop_is_breakable(entity, &model) {
+                    insert_broken_variants(&mut set, &model);
+                }
                 set.insert(model);
             }
         } else if class == "item_item_crate" {
@@ -1821,6 +2096,7 @@ pub fn required_models(entities: &EntitySystem) -> Vec<String> {
                 .map(|m| m.trim().replace('\\', "/").to_ascii_lowercase())
                 .filter(|m| m.ends_with(".mdl"))
                 .unwrap_or_else(|| "models/items/item_item_crate.mdl".to_string());
+            insert_broken_variants(&mut set, &model);
             set.insert(model);
             let loot = LootSpec::from_keys(entity.key_str("ItemClass"), 1);
             for kind in loot.resolve() {

@@ -1,0 +1,14 @@
+[package]
+name = "engine-physics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+engine-world.workspace = true
+glam.workspace = true
+rapier3d = { version = "0.36", features = ["enhanced-determinism"] }
+
+[dev-dependencies]

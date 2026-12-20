@@ -22,7 +22,9 @@ pub enum WorldError {
     Geometry(String),
 }
 
-pub use collision::{CollisionStats, CollisionWorld};
+pub use collision::{
+    CollisionStats, CollisionWorld, PhysicsBrushExport, PhysicsCollisionExport, PhysicsObbExport,
+};
 pub use dynamic::{dynamic_brush_model_indices, dynamic_brush_model_indices_from_bytes};
 pub use geometry::{
     WorldStats, build_brush_model_meshes, build_scene, build_scene_with_culling,

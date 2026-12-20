@@ -48,6 +48,7 @@ mod audio;
 mod combat;
 mod gameplay;
 mod interact;
+mod physics;
 mod story;
 mod ui_host;
 mod viewmodel;
@@ -3156,7 +3157,12 @@ fn load_map_with_entities(
             .unwrap_or("unknown");
         let options = gameplay::GameplayOptions { skip_intro };
         match gameplay::Gameplay::new_with_options(&bytes, db.as_ref(), map_name, options) {
-            Ok(gameplay) => Some(gameplay),
+            Ok(mut gameplay) => {
+                // Build the full physics world now that both the static
+                // collision world and interact props exist.
+                gameplay.init_physics(&collision);
+                Some(gameplay)
+            }
             Err(e) => {
                 eprintln!(
                     "warning: failed to initialise gameplay entities for {} ({e}); continuing without entities",
@@ -3850,6 +3856,7 @@ impl App {
         }
         let use_held =
             !story_locked && self.mode == CameraMode::Walk && self.held.contains(&KeyCode::KeyE);
+        let view_forward = self.current_camera().forward;
         if let Some(gameplay) = self.gameplay.as_mut() {
             gameplay.set_use_held(use_held);
             let look = match self.mode {
@@ -3859,6 +3866,7 @@ impl App {
                 }
             };
             gameplay.set_player_look_forward(look);
+            gameplay.set_view_forward(view_forward);
         }
         match self.mode {
             CameraMode::Fly => {
@@ -3939,14 +3947,25 @@ impl App {
                     }
                     let view = gameplay_player_from_controller(&self.player);
                     let mut pending_teleport = None;
-                    let mut push = Vec3::ZERO;
-                    if let Some(gameplay) = self.gameplay.as_mut() {
-                        gameplay.step(STEP_DT, view, &self.collision);
-                        pending_teleport = gameplay.take_pending_player_teleport();
-                        push = gameplay.take_player_push();
-                    }
+                    let (push, support) = {
+                        if let Some(gameplay) = self.gameplay.as_mut() {
+                            gameplay.step(STEP_DT, view, &self.collision);
+                            pending_teleport = gameplay.take_pending_player_teleport();
+                            (gameplay.take_player_push(), gameplay.take_player_support())
+                        } else {
+                            (Vec3::ZERO, None)
+                        }
+                    };
+                    // Prop push-out is clipped against static world geometry
+                    // (and can unstick an embedded player); support snaps are
+                    // validated against ceilings/floors before applying.
                     if push.is_finite() && push.length_squared() > 0.0 {
-                        self.player.state.position += push;
+                        self.apply_player_push(push);
+                    }
+                    if let Some(support) = support
+                        && self.player.state.velocity.z <= 20.0
+                    {
+                        self.apply_player_support(support.top);
                     }
                     if let Some(pose) = pending_teleport {
                         self.player.state.position = pose.feet;
@@ -4574,8 +4593,7 @@ impl ApplicationHandler for App {
                                     | KeyCode::Digit2
                                     | KeyCode::Digit3
                                     | KeyCode::Digit4
-                                    | KeyCode::Digit5
-                                    | KeyCode::Digit6 => {
+                                    | KeyCode::Digit5 => {
                                         let slot = match code {
                                             KeyCode::Digit1 => 1,
                                             KeyCode::Digit2 => 2,
@@ -4584,15 +4602,32 @@ impl ApplicationHandler for App {
                                             KeyCode::Digit5 => 5,
                                             _ => 6,
                                         };
+                                        self.leave_gravity_gun();
                                         self.combat.select_slot(slot);
                                         return;
                                     }
+                                    // Weapon slot 6: zero-point energy field
+                                    // manipulator (gravity gun).
+                                    KeyCode::Digit6 => {
+                                        self.select_gravity_gun();
+                                        return;
+                                    }
                                     KeyCode::KeyQ => {
+                                        self.leave_gravity_gun();
                                         self.combat.select_last_weapon();
                                         return;
                                     }
                                     KeyCode::KeyG => {
                                         self.interact_push_prop();
+                                        return;
+                                    }
+                                    // Rotate the held gravity-gun prop.
+                                    KeyCode::KeyE if self.gravity_gun_is_active() => {
+                                        self.gravity_gun_rotate_input(2.5);
+                                        return;
+                                    }
+                                    KeyCode::KeyZ if self.gravity_gun_is_active() => {
+                                        self.gravity_gun_rotate_input(-2.5);
                                         return;
                                     }
                                     _ => {}
@@ -4620,7 +4655,11 @@ impl ApplicationHandler for App {
                         MouseScrollDelta::LineDelta(_, y) => y,
                         MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
                     };
-                    if scroll > 0.0 {
+                    if self.gravity_gun_is_active() {
+                        if scroll != 0.0 {
+                            self.gravity_gun_rotate_input(scroll.signum() * 1.2);
+                        }
+                    } else if scroll > 0.0 {
                         self.combat.scroll_weapon(-1);
                     } else if scroll < 0.0 {
                         self.combat.scroll_weapon(1);
@@ -4651,7 +4690,11 @@ impl ApplicationHandler for App {
                             && !self.in_main_menu
                             && !self.story_locked()
                         {
-                            self.combat.set_primary_held(true);
+                            if self.gravity_gun_is_active() {
+                                self.gravity_gun_input_primary();
+                            } else {
+                                self.combat.set_primary_held(true);
+                            }
                         }
                     }
                     ElementState::Released => self.combat.set_primary_held(false),
@@ -4663,7 +4706,11 @@ impl ApplicationHandler for App {
                             && !self.in_main_menu
                             && !self.story_locked()
                         {
-                            self.combat.set_secondary_held(true);
+                            if self.gravity_gun_is_active() {
+                                self.gravity_gun_input_secondary();
+                            } else {
+                                self.combat.set_secondary_held(true);
+                            }
                         }
                     } else {
                         self.combat.set_secondary_held(false);
@@ -4749,8 +4796,13 @@ impl ApplicationHandler for App {
                     self.update_movement(dt);
                     if self.mode == CameraMode::Walk {
                         self.update_combat_with_targets(dt);
+                        if self.combat.snapshot().health <= 0.0 {
+                            // Dying drops anything held by the gravity gun.
+                            self.leave_gravity_gun();
+                        }
                         if self.combat.apply_respawn(&mut self.player) {
                             self.stepper.reset();
+                            self.leave_gravity_gun();
                         }
                     }
                     self.process_interact_events(dt);
@@ -4796,6 +4848,20 @@ impl ApplicationHandler for App {
                 };
                 self.ui.hud.weapon = combat_snapshot.weapon_name.clone();
                 self.ui.hud.crosshair = combat_snapshot.alive;
+                if let Some(gameplay) = self.gameplay.as_ref()
+                    && gameplay.gravity_gun_active()
+                {
+                    self.ui.hud.weapon = "GRAVITY GUN".to_string();
+                    self.ui.hud.ammo = 0;
+                    let snap = gameplay.gravity_gun_snapshot();
+                    self.ui.hud.ammo_reserve = snap.map(|s| {
+                        if matches!(s.state, engine_physics::GravityGunState::Holding { .. }) {
+                            s.held_mass.round() as i32
+                        } else {
+                            0
+                        }
+                    });
+                }
 
                 // Feed live state to the console `status`/`pos`/`fps` commands.
                 let fwd = camera.forward;
@@ -8976,6 +9042,126 @@ mod tests {
         assert!(
             !opening_zero.startsolid,
             "open space between arch beams must be free: {opening_zero:?}"
+        );
+    }
+
+    /// HL2_DIR + GPU gated: load d1_town_01 with the full gameplay/physics
+    /// slice, step animated NPCs + a ragdoll, and render a headless frame with
+    /// the dynamic NPC/ragdoll model pass. Writes a PPM screenshot to the temp
+    /// directory for visual evidence.
+    #[test]
+    fn hl2_town_01_animated_npcs_and_ragdoll_headless_screenshot() {
+        let Some(hl2_dir) = std::env::var_os("HL2_DIR") else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let content = PathBuf::from(hl2_dir);
+        let path = resolve_map(Some(&content), "d1_town_01").expect("d1_town_01 resolves");
+        let mut loaded = load_map(
+            &path,
+            Some(&content),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect("d1_town_01 loads with entities + physics");
+        let mut renderer = match Renderer::new_headless() {
+            Ok(renderer) => renderer,
+            Err(RenderError::NoAdapter) => {
+                println!("SKIP: no GPU adapter available");
+                return;
+            }
+            Err(e) => panic!("headless renderer creation failed: {e}"),
+        };
+        let gameplay = loaded.gameplay.as_mut().expect("gameplay present");
+        assert!(
+            gameplay.physics().is_some(),
+            "physics initialized on map load"
+        );
+        let victim = gameplay
+            .npc_world()
+            .npcs()
+            .iter()
+            .find(|n| n.class == engine_ai::NpcClass::Zombie)
+            .map(|n| (n.id, n.position))
+            .expect("town_01 zombie");
+        let (victim_id, vpos) = victim;
+        let feet = vpos + Vec3::new(-150.0, -70.0, 4.0);
+        let eye = feet + Vec3::Z * 64.0;
+        let look_at = vpos + Vec3::Z * 40.0;
+        let forward = (look_at - eye).normalize();
+        let view = gameplay::PlayerView {
+            position: feet,
+            velocity: Vec3::ZERO,
+            eye,
+            hull: FEET_HULL_STANDING,
+        };
+        gameplay.set_view_forward(forward);
+        let collision = &loaded.collision;
+        for _ in 0..20 {
+            gameplay.step(1.0 / 120.0, view, collision);
+        }
+        // Kill the zombie toward the camera side so the ragdoll falls into view.
+        let info = engine_ai::DamageInfo {
+            amount: 500.0,
+            attacker: Some(engine_ai::PLAYER_ID),
+            attacker_position: Some(eye),
+            damage_type: 0,
+            direction: (vpos - eye).normalize(),
+        };
+        gameplay.npc_world_mut().damage_npc(victim_id, &info);
+        for _ in 0..60 {
+            gameplay.step(1.0 / 120.0, view, collision);
+        }
+        let ragdolls = gameplay.physics().map(|p| p.ragdoll_count()).unwrap_or(0);
+        assert!(ragdolls >= 1, "victim ragdoll should exist");
+        let camera = Camera {
+            eye,
+            forward,
+            up: Vec3::Z,
+            fov_y_deg: 90.0,
+            aspect: 640.0 / 360.0,
+            znear: 1.0,
+            zfar: 30000.0,
+        };
+        let particle_frame = engine_render::particles::ParticleFrame::default();
+        let model_frame = gameplay.dynamic_frame_with_interact();
+        let instances = model_frame.instances.len();
+        let rgba = renderer
+            .render_rgba_with_particles_and_models_culled_ui(
+                &loaded.scene,
+                &camera,
+                640,
+                360,
+                &particle_frame,
+                &model_frame,
+                None,
+                None,
+            )
+            .expect("headless animated NPC render");
+        let first = &rgba[0..4];
+        assert!(
+            rgba.chunks_exact(4).any(|px| px != first),
+            "animated NPC + ragdoll frame must not be a flat colour"
+        );
+        let ppm = ppm_bytes(&rgba, 640, 360).expect("ppm encode");
+        let out = std::env::temp_dir().join("source_rs_physics_npc_town01.ppm");
+        std::fs::write(&out, &ppm).expect("write evidence screenshot");
+        println!(
+            "town_01 animated NPC/ragdoll screenshot: {} ({} instances, {} ragdolls, npcs alive={})",
+            out.display(),
+            instances,
+            ragdolls,
+            gameplay
+                .npc_world()
+                .npcs()
+                .iter()
+                .filter(|n| n.alive)
+                .count()
         );
     }
 }

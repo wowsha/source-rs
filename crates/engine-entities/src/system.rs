@@ -1062,7 +1062,18 @@ impl EntitySystem {
                         * Mat4::from_translation(-pivot)
                         * entity.base_transform
                 }
-                _ => entity.base_transform,
+                _ => {
+                    // Unparented entities may be moved at runtime by direct
+                    // `world_origin` updates (e.g. logic_measure_movement /
+                    // scripted MoveEntity): fold the offset from spawn origin
+                    // into their own transform before parent motion is applied.
+                    if entity.parent.is_none() {
+                        let offset = entity.world_origin - entity.origin;
+                        Mat4::from_translation(offset) * entity.base_transform
+                    } else {
+                        entity.base_transform
+                    }
+                }
             };
             own.push(transform);
         }

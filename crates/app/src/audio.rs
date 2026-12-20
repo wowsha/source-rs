@@ -1243,11 +1243,19 @@ impl AudioSystem {
                     return;
                 };
                 let name = match (info.class, kind) {
-                    (NpcClass::Zombie, _) => "Zombie.AttackHit",
-                    (NpcClass::Combine, AttackKind::Hitscan) => "Weapon_SMG1.NPC_Single",
-                    (NpcClass::Combine, AttackKind::Melee) => "NPC_Combine.WeaponBash",
+                    (NpcClass::Zombie | NpcClass::FastZombie | NpcClass::ZombieTorso, _) => {
+                        "Zombie.AttackHit"
+                    }
+                    (NpcClass::Combine | NpcClass::Metropolice, AttackKind::Hitscan) => {
+                        "Weapon_SMG1.NPC_Single"
+                    }
+                    (NpcClass::Combine | NpcClass::Metropolice, _) => "NPC_Combine.WeaponBash",
                     (NpcClass::Headcrab, _) => "NPC_HeadCrab.Bite",
                     (NpcClass::Antlion, _) => "NPC_Antlion.MeleeAttackSingle",
+                    (NpcClass::PoisonZombie | NpcClass::Vortigaunt, _) => "NPC_Vortigaunt.Zap",
+                    (NpcClass::TurretFloor, _) => "Weapon_SMG1.NPC_Single",
+                    (NpcClass::Manhack | NpcClass::Rollermine, _) => "NPC_Manhack.Charge",
+                    (NpcClass::Citizen, _) => "NPC_Citizen.Alert",
                 };
                 self.play_world_sound(name, Some(info.position), "gameplay.npc_attack", 1.0);
             }
@@ -1296,10 +1304,19 @@ impl AudioSystem {
                     return;
                 };
                 let name = match info.class {
-                    NpcClass::Zombie => "Zombie.Attack",
-                    NpcClass::Combine => "NPC_MetroPolice.Alert",
+                    NpcClass::Zombie
+                    | NpcClass::FastZombie
+                    | NpcClass::PoisonZombie
+                    | NpcClass::ZombieTorso => "Zombie.Attack",
+                    NpcClass::Combine | NpcClass::Metropolice | NpcClass::TurretFloor => {
+                        "NPC_MetroPolice.Alert"
+                    }
                     NpcClass::Headcrab => "NPC_Headcrab.Attack",
                     NpcClass::Antlion => "NPC_Antlion.MeleeAttack",
+                    NpcClass::Citizen => "NPC_Citizen.Alert",
+                    NpcClass::Vortigaunt => "NPC_Vortigaunt.Alert",
+                    NpcClass::Manhack => "NPC_Manhack.Charge",
+                    NpcClass::Rollermine => "NPC_RollerMine.Hurt",
                 };
                 self.play_world_sound(name, Some(info.position), "gameplay.npc_voice", 1.0);
             }
@@ -1608,39 +1625,63 @@ fn npc_info(gameplay: &Gameplay, id: EntityId) -> Option<NpcInfo> {
 }
 
 fn npc_class_from_label(label: &str) -> Option<NpcClass> {
-    match label.trim().to_ascii_lowercase().as_str() {
+    let label = label.trim().to_ascii_lowercase();
+    match label.as_str() {
         "zombie" => Some(NpcClass::Zombie),
         "combine" => Some(NpcClass::Combine),
         "headcrab" => Some(NpcClass::Headcrab),
         "antlion" => Some(NpcClass::Antlion),
-        other => NpcClass::from_classname(other),
+        other => NpcClass::from_classname(&format!("npc_{other}")),
     }
 }
 
 fn npc_pain_sound(class: NpcClass) -> &'static str {
     match class {
-        NpcClass::Zombie => "Zombie.Pain",
-        NpcClass::Combine => "NPC_MetroPolice.Pain",
+        NpcClass::Zombie
+        | NpcClass::FastZombie
+        | NpcClass::PoisonZombie
+        | NpcClass::ZombieTorso => "Zombie.Pain",
+        NpcClass::Combine | NpcClass::Metropolice | NpcClass::TurretFloor => "NPC_MetroPolice.Pain",
         NpcClass::Headcrab => "NPC_HeadCrab.Pain",
         NpcClass::Antlion => "NPC_Antlion.Pain",
+        NpcClass::Citizen => "NPC_Citizen.Pain",
+        NpcClass::Vortigaunt => "NPC_Vortigaunt.Pain",
+        NpcClass::Manhack => "NPC_Manhack.Pain",
+        NpcClass::Rollermine => "NPC_RollerMine.Pain",
     }
 }
 
 fn npc_die_sound(class: NpcClass) -> &'static str {
     match class {
-        NpcClass::Zombie => "Zombie.Die",
-        NpcClass::Combine => "NPC_MetroPolice.Die",
+        NpcClass::Zombie
+        | NpcClass::FastZombie
+        | NpcClass::PoisonZombie
+        | NpcClass::ZombieTorso => "Zombie.Die",
+        NpcClass::Combine | NpcClass::Metropolice | NpcClass::TurretFloor => "NPC_MetroPolice.Die",
         NpcClass::Headcrab => "NPC_HeadCrab.Die",
         NpcClass::Antlion => "NPC_Antlion.Pain",
+        NpcClass::Citizen => "NPC_Citizen.Die",
+        NpcClass::Vortigaunt => "NPC_Vortigaunt.Die",
+        NpcClass::Manhack => "NPC_Manhack.Die",
+        NpcClass::Rollermine => "NPC_RollerMine.Die",
     }
 }
 
 fn npc_alert_sound(class: NpcClass) -> &'static str {
     match class {
-        NpcClass::Zombie => "Zombie.Alert",
-        NpcClass::Combine => "NPC_MetroPolice.Alert",
+        NpcClass::Zombie
+        | NpcClass::FastZombie
+        | NpcClass::PoisonZombie
+        | NpcClass::ZombieTorso => "Zombie.Alert",
+        NpcClass::Combine | NpcClass::Metropolice | NpcClass::TurretFloor => {
+            "NPC_MetroPolice.Alert"
+        }
         NpcClass::Headcrab => "NPC_HeadCrab.Alert",
         NpcClass::Antlion => "NPC_Antlion.Idle",
+        NpcClass::Citizen => "NPC_Citizen.Alert",
+        NpcClass::Vortigaunt => "NPC_Vortigaunt.Alert",
+        NpcClass::Manhack => "NPC_Manhack.Charge",
+        NpcClass::Rollermine => "NPC_RollerMine.Hurt",
     }
 }
 

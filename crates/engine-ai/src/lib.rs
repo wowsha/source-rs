@@ -21,6 +21,7 @@
 //! the app bridges attack events into player health and death outputs into
 //! `engine-entities`.
 
+pub mod anim;
 pub mod conditions;
 pub mod config;
 pub mod graph;
@@ -34,15 +35,19 @@ use engine_core::ids::EntityId;
 use engine_entities::PLAYER_ENTITY;
 use glam::Vec3;
 
+pub use anim::NpcAnimator;
 pub use conditions::CondBits;
-pub use config::{ClassConfig, GRAVITY, PLAYER_CENTER_HEIGHT, PLAYER_EYE_HEIGHT, config_for};
+pub use config::{
+    ClassConfig, GRAVITY, PLAYER_CENTER_HEIGHT, PLAYER_EYE_HEIGHT, VoiceMoment, config_for,
+    voice_concept,
+};
 pub use graph::{HULL_HUMAN, HULL_MEDIUM, HULL_TINY, NavGraph};
 pub use memory::EnemyMemory;
 pub use schedule::{
     ScheduleDef, ScheduleId, ScheduleRuntime, TaskDef, TaskId, TaskParam, TaskStatus, schedule_def,
 };
 pub use senses::{SightResult, SoundStimulus, gather_sight, line_clear, yaw_forward};
-pub use types::{AttackKind, NpcActivity, NpcClass, NpcState};
+pub use types::{AttackKind, Faction, NpcActivity, NpcClass, NpcState};
 
 use conditions::*;
 use senses::{angle_difference, turn_toward, yaw_of_direction};
@@ -129,6 +134,14 @@ pub enum NpcEvent {
         id: EntityId,
         concept: &'static str,
     },
+    /// NPC died with an explosion (manhack / rollermine); the app applies
+    /// radial damage and physics impulses.
+    Explosion {
+        id: EntityId,
+        position: Vec3,
+        radius: f32,
+        damage: f32,
+    },
 }
 
 /// Damage request accepted by [`NpcWorld::damage_npc`] / [`apply_damage`].
@@ -204,6 +217,15 @@ pub struct Npc {
     pub damage_flash: Option<f32>,
     /// True on the tick a sound stimulus was heard.
     pub heard_now: bool,
+    /// Deployable turrets: true while deployed/scanning, false when retracted.
+    pub deployed: bool,
+    /// World-space direction the killing/last hit came from.
+    pub last_hit_dir: Vec3,
+    /// Velocity change (u/s) to apply to the ragdoll on death (set when
+    /// lethal damage lands).
+    pub death_impulse: Vec3,
+    /// Seconds the NPC has been in its current activity (animation hook).
+    pub activity_time: f32,
 }
 
 impl Npc {
@@ -347,6 +369,10 @@ impl NpcWorld {
             reached_lkp: false,
             damage_flash: None,
             heard_now: false,
+            deployed: !config.deploys,
+            last_hit_dir: Vec3::ZERO,
+            death_impulse: Vec3::ZERO,
+            activity_time: 0.0,
         };
         self.events.push(NpcEvent::Spawned { id, class, origin });
         self.npcs.push(npc);
@@ -473,6 +499,22 @@ fn apply_damage_inner(
     npc.damage_flash = Some(amount);
     npc.memory.last_damage_time = now;
     npc.memory.last_damage_amount = amount;
+    // Hit direction (from attacker toward the NPC) for flinch/ragdoll knockback.
+    let hit_dir = if info.direction.is_finite() && info.direction.length_squared() > 1e-6 {
+        info.direction.normalize()
+    } else if let Some(pos) = info.attacker_position.filter(|p| p.is_finite()) {
+        let delta = npc.position - pos;
+        if delta.length_squared() > 1e-6 {
+            delta.normalize()
+        } else {
+            Vec3::ZERO
+        }
+    } else {
+        Vec3::ZERO
+    };
+    if hit_dir.length_squared() > 0.5 {
+        npc.last_hit_dir = hit_dir;
+    }
     // Retaliate: remember the attacker as the current enemy.
     if let Some(attacker) = info.attacker {
         let was_enemy = npc.memory.enemy == Some(attacker);
@@ -501,6 +543,10 @@ fn apply_damage_inner(
         health: npc.health,
         attacker: info.attacker,
     });
+    events.push(NpcEvent::Voice {
+        id: npc.id,
+        concept: voice_concept(npc.class, VoiceMoment::Pain),
+    });
     let killed = npc.health <= 0.0;
     if killed {
         npc.alive = false;
@@ -512,6 +558,10 @@ fn apply_damage_inner(
             });
         }
         npc.activity = NpcActivity::Dead;
+        // Knockback velocity change for the ragdoll (capped so weak hits do
+        // not launch bodies across the room).
+        let knock = (55.0 + applied.min(120.0) * 0.9).min(220.0);
+        npc.death_impulse = hit_dir * knock;
         npc.velocity = Vec3::ZERO;
         npc.desired_velocity = Vec3::ZERO;
         npc.path.clear();
@@ -523,6 +573,19 @@ fn apply_damage_inner(
             origin: npc.position,
             killer: info.attacker,
         });
+        events.push(NpcEvent::Voice {
+            id: npc.id,
+            concept: voice_concept(npc.class, VoiceMoment::Death),
+        });
+        let config = config_for(npc.class);
+        if config.explodes_on_death {
+            events.push(NpcEvent::Explosion {
+                id: npc.id,
+                position: npc.eye_position(),
+                radius: config.death_radius,
+                damage: config.death_damage,
+            });
+        }
         events.push(NpcEvent::Output {
             entity: npc.id,
             output: "OnDeath".to_string(),
@@ -588,24 +651,32 @@ fn tick_npc(
             collision,
         );
         npc.line_of_sight = sight.line_of_sight;
-        npc.memory.seen_now = sight.visible;
-        if sight.visible {
-            if npc.memory.enemy != Some(PLAYER_ID) {
-                npc.memory.enemy = Some(PLAYER_ID);
-                npc.memory.first_seen_time = now;
-                npc.memory.time_valid_enemy = now + config.reaction_time;
-                npc.memory.lost_reported = false;
-                new_enemy_edge = true;
-            } else if !was_seen_prev {
-                new_enemy_edge = true;
+        // Allies do not acquire the player as an enemy on sight; they only
+        // track/fight the player after retaliation (damage) set an enemy.
+        let acquire_enemy = !config.is_ally() || npc.memory.enemy == Some(PLAYER_ID);
+        if acquire_enemy {
+            npc.memory.seen_now = sight.visible;
+            if sight.visible {
+                if npc.memory.enemy != Some(PLAYER_ID) {
+                    npc.memory.enemy = Some(PLAYER_ID);
+                    npc.memory.first_seen_time = now;
+                    npc.memory.time_valid_enemy = now + config.reaction_time;
+                    npc.memory.lost_reported = false;
+                    new_enemy_edge = true;
+                } else if !was_seen_prev {
+                    new_enemy_edge = true;
+                }
+                npc.memory.last_seen_time = now;
+                npc.memory.last_seen_pos = Some(target_pos);
+                npc.memory.last_known_pos = Some(target_pos);
+                npc.reached_lkp = false;
+                npc.enemy_unreachable = false;
+            } else if was_seen_prev {
+                lost_enemy_edge = true;
+                npc.memory.lost_reported = true;
             }
-            npc.memory.last_seen_time = now;
-            npc.memory.last_seen_pos = Some(target_pos);
-            npc.memory.last_known_pos = Some(target_pos);
-            npc.reached_lkp = false;
-            npc.enemy_unreachable = false;
         } else {
-            npc.line_of_sight = sight.line_of_sight;
+            npc.memory.seen_now = false;
             if was_seen_prev {
                 lost_enemy_edge = true;
                 npc.memory.lost_reported = true;
@@ -650,6 +721,33 @@ fn tick_npc(
         npc.path_index = 0;
         npc.reached_lkp = false;
         npc.enemy_unreachable = false;
+    }
+
+    // Deployable turrets retract when no enemy has been seen recently and
+    // pop up again when one appears.
+    if config.deploys {
+        let active = npc.memory.enemy.is_some()
+            && (npc.memory.seen_now || npc.line_of_sight || now - npc.memory.last_seen_time < 2.5);
+        if active != npc.deployed {
+            npc.deployed = active;
+            events.push(NpcEvent::Voice {
+                id: npc.id,
+                concept: voice_concept(
+                    npc.class,
+                    if active {
+                        VoiceMoment::Deploy
+                    } else {
+                        VoiceMoment::Retract
+                    },
+                ),
+            });
+        }
+    }
+    if new_enemy_edge && !config.is_ally() {
+        events.push(NpcEvent::Voice {
+            id: npc.id,
+            concept: voice_concept(npc.class, VoiceMoment::Alert),
+        });
     }
 
     // ---- gather conditions ----
@@ -734,6 +832,7 @@ fn tick_npc(
         return;
     }
     let task = tasks[npc.schedule.task_index];
+    let prev_activity = npc.activity;
     let status = run_task(
         npc,
         task,
@@ -745,6 +844,11 @@ fn tick_npc(
         graph,
         events,
     );
+    if npc.activity != prev_activity {
+        npc.activity_time = 0.0;
+    } else {
+        npc.activity_time += dt;
+    }
     npc.schedule.last_status = status;
     match status {
         TaskStatus::Running => {}
@@ -787,6 +891,7 @@ fn update_npc_state(npc: &mut Npc, schedule: ScheduleId, events: &mut Vec<NpcEve
         ScheduleId::HoldFace | ScheduleId::MeleeAttack1 | ScheduleId::ShootEnemy => {
             NpcState::Attack
         }
+        ScheduleId::FollowPlayer => NpcState::Follow,
     };
     if npc.state != new_state {
         npc.state = new_state;
@@ -808,12 +913,20 @@ fn select_schedule_failed(npc: &Npc, cond: CondBits, now: f32) -> ScheduleId {
 fn select_schedule_inner(npc: &Npc, cond: CondBits, now: f32, failed: bool) -> ScheduleId {
     let config = config_for(npc.class);
     let enemy_present = npc.memory.enemy.is_some();
+    // Allied NPCs without an enemy (from retaliation) follow the player.
+    if config.is_ally() && !enemy_present {
+        return ScheduleId::FollowPlayer;
+    }
     if failed {
         // Avoid immediately re-entering the failing combat schedule.
         if enemy_present && npc.memory.seen_now && cond.contains(COND_NEW_ENEMY) {
             return ScheduleId::AlertFace;
         }
-        if npc.memory.enemy.is_some() && !npc.reached_lkp && npc.memory.last_known_pos.is_some() {
+        if npc.memory.enemy.is_some()
+            && !npc.reached_lkp
+            && npc.memory.last_known_pos.is_some()
+            && !config.stationary
+        {
             return ScheduleId::ChaseEnemy;
         }
         return ScheduleId::IdleStand;
@@ -823,6 +936,10 @@ fn select_schedule_inner(npc: &Npc, cond: CondBits, now: f32, failed: bool) -> S
             || (npc.memory.seen_now && now < npc.memory.time_valid_enemy)
         {
             return ScheduleId::AlertFace;
+        }
+        // Stationary emplacements (turrets) never chase: face and shoot.
+        if config.stationary && !npc.memory.seen_now {
+            return ScheduleId::HoldFace;
         }
         if npc.memory.seen_now || !npc.reached_lkp {
             if config.melee_range > 0.0 && npc.memory.seen_now {
@@ -852,6 +969,9 @@ fn select_schedule_inner(npc: &Npc, cond: CondBits, now: f32, failed: bool) -> S
                 }
             }
             if npc.enemy_unreachable && npc.memory.seen_now {
+                return ScheduleId::HoldFace;
+            }
+            if config.stationary {
                 return ScheduleId::HoldFace;
             }
             return ScheduleId::ChaseEnemy;
@@ -931,6 +1051,12 @@ fn run_task(
                 npc.enemy_unreachable = task.task == TaskId::GetPathToEnemy;
                 return TaskStatus::Failed;
             };
+            // Flyers aim at chest height instead of the player's feet.
+            let target = if config.flying && task.task == TaskId::GetPathToEnemy {
+                target + Vec3::Z * (PLAYER_CENTER_HEIGHT + 8.0)
+            } else {
+                target
+            };
             let path = match graph {
                 Some(nav) => nav.find_path(npc.position, target, config.nav_hull),
                 None => Some(vec![target]),
@@ -986,7 +1112,12 @@ fn run_task(
                 } else {
                     WAYPOINT_TOLERANCE
                 };
-                if horiz <= tolerance && delta.z.abs() <= 72.0 {
+                let reached = if config.flying {
+                    delta.length() <= tolerance
+                } else {
+                    horiz <= tolerance && delta.z.abs() <= 72.0
+                };
+                if reached {
                     npc.path_index += 1;
                 } else {
                     break;
@@ -998,15 +1129,29 @@ fn run_task(
             }
             let waypoint = npc.path[npc.path_index];
             let delta = waypoint - npc.position;
+            let speed = if task.task == TaskId::RunPath {
+                config.speed_run
+            } else {
+                config.speed_walk
+            };
+            if config.flying {
+                // Flyers steer in full 3D toward the waypoint.
+                let len3 = delta.length();
+                if len3 > 1e-4 {
+                    let dir = delta / len3;
+                    npc.desired_velocity = dir * speed;
+                    let horizontal_dir = Vec3::new(dir.x, dir.y, 0.0);
+                    if horizontal_dir.length_squared() > 0.01 {
+                        let desired_yaw = yaw_of_direction(horizontal_dir, npc.yaw);
+                        npc.yaw = turn_toward(npc.yaw, desired_yaw, config.turn_rate_deg * dt);
+                    }
+                }
+                return TaskStatus::Running;
+            }
             let horizontal = Vec3::new(delta.x, delta.y, 0.0);
             let len = horizontal.length();
             if len > 1e-4 {
                 let dir = horizontal / len;
-                let speed = if task.task == TaskId::RunPath {
-                    config.speed_run
-                } else {
-                    config.speed_walk
-                };
                 npc.desired_velocity = dir * speed;
                 let desired_yaw = yaw_of_direction(dir, npc.yaw);
                 npc.yaw = turn_toward(npc.yaw, desired_yaw, config.turn_rate_deg * dt);
@@ -1052,7 +1197,7 @@ fn run_task(
                 npc.schedule.task_started = true;
                 events.push(NpcEvent::Voice {
                     id: npc.id,
-                    concept: "Attack",
+                    concept: voice_concept(npc.class, VoiceMoment::Attack),
                 });
             }
             TaskStatus::Complete
@@ -1149,7 +1294,7 @@ fn run_task(
             }
             events.push(NpcEvent::Attack {
                 id: npc.id,
-                kind: AttackKind::Hitscan,
+                kind: config.ranged_kind,
                 damage: config.shoot_damage,
                 target: PLAYER_ID,
                 origin: npc.eye_position(),
@@ -1165,6 +1310,44 @@ fn run_task(
                 TaskStatus::Running
             }
         }
+        TaskId::FollowPlayer => {
+            // Allied follower: stay near the player, catch up when left behind.
+            if !target_alive {
+                npc.desired_velocity = Vec3::ZERO;
+                npc.activity = NpcActivity::Idle;
+                return TaskStatus::Running;
+            }
+            let delta = target_pos - npc.position;
+            let horizontal = Vec3::new(delta.x, delta.y, 0.0);
+            let dist = horizontal.length();
+            const STOP_DISTANCE: f32 = 110.0;
+            const RUN_DISTANCE: f32 = 320.0;
+            if dist > STOP_DISTANCE {
+                let dir = horizontal / dist;
+                let speed = if dist > RUN_DISTANCE {
+                    config.speed_run
+                } else {
+                    config.speed_walk
+                };
+                npc.desired_velocity = dir * speed;
+                npc.activity = if dist > RUN_DISTANCE {
+                    NpcActivity::Run
+                } else {
+                    NpcActivity::Walk
+                };
+                let desired_yaw = yaw_of_direction(dir, npc.yaw);
+                npc.yaw = turn_toward(npc.yaw, desired_yaw, config.turn_rate_deg * dt);
+                if npc.stuck_time > STUCK_FAIL_TIME {
+                    npc.stuck_time = 0.0;
+                }
+            } else {
+                npc.desired_velocity = Vec3::ZERO;
+                npc.activity = NpcActivity::Idle;
+                let desired_yaw = yaw_of_direction(delta, npc.yaw);
+                npc.yaw = turn_toward(npc.yaw, desired_yaw, config.turn_rate_deg * 0.5 * dt);
+            }
+            TaskStatus::Running
+        }
     }
 }
 
@@ -1177,6 +1360,66 @@ fn integrate_motion(npc: &mut Npc, dt: f32, collision: &dyn CollisionQuery) {
     let hull = config.hull;
     let prev_position = npc.position;
     let mut pos = npc.position;
+
+    // Stationary emplacements stay put (turrets).
+    if config.stationary {
+        npc.velocity = Vec3::ZERO;
+        npc.on_ground = true;
+        npc.desired_velocity = Vec3::ZERO;
+        npc.stuck_time = 0.0;
+        return;
+    }
+
+    // Flying agents (manhacks): no gravity/ground clamp, 3D sweep + slide.
+    if config.flying {
+        let delta = npc.desired_velocity * dt;
+        if delta.length_squared() > 1e-10 {
+            let trace = collision.sweep(hull, pos, pos + delta);
+            if trace.startsolid {
+                let lifted = pos + Vec3::Z * 2.0;
+                let retry = collision.sweep(hull, lifted, lifted + delta);
+                if !retry.startsolid {
+                    pos = retry.end;
+                }
+            } else if trace.fraction < 1.0 {
+                let normal = if trace.normal.is_finite() && trace.normal.length_squared() > 1e-8 {
+                    trace.normal.normalize()
+                } else {
+                    Vec3::Z
+                };
+                pos = trace.end;
+                let leftover = delta * (1.0 - trace.fraction.max(0.0));
+                let slide = leftover - normal * leftover.dot(normal);
+                if slide.length_squared() > 1e-10 {
+                    let trace2 = collision.sweep(hull, pos, pos + slide);
+                    if !trace2.startsolid {
+                        pos = trace2.end;
+                    }
+                }
+            } else {
+                pos = trace.end;
+            }
+        }
+        if !pos.is_finite() {
+            pos = prev_position;
+        }
+        let actual = (pos - prev_position) / dt;
+        npc.position = pos;
+        npc.velocity = actual;
+        npc.on_ground = false;
+        let requested = npc.desired_velocity.length();
+        if requested > 1.0 {
+            let moved = (pos - prev_position).length();
+            if moved < requested * dt * 0.25 {
+                npc.stuck_time += dt;
+            } else {
+                npc.stuck_time = 0.0;
+            }
+        } else {
+            npc.stuck_time = 0.0;
+        }
+        return;
+    }
 
     let desired_h = Vec3::new(npc.desired_velocity.x, npc.desired_velocity.y, 0.0);
     let remaining = desired_h * dt;
@@ -1819,6 +2062,352 @@ mod tests {
         );
     }
 
+    fn run_ticks(
+        world: &mut NpcWorld,
+        seconds: f32,
+        player: Option<PlayerTarget>,
+        collision: &dyn CollisionQuery,
+    ) -> Vec<NpcEvent> {
+        let dt = 1.0 / 120.0;
+        let steps = (seconds / dt).round() as usize;
+        let mut events = Vec::new();
+        for _ in 0..steps {
+            tick_ai(world, dt, player, collision);
+            events.extend(world.drain_events());
+        }
+        events
+    }
+
+    #[test]
+    fn new_hostile_classes_have_distinct_attack_behaviors() {
+        // Metropolice: ranged pistol burst (Hitscan).
+        let flat = FlatWorld::floor();
+        let mut world = NpcWorld::new();
+        world.spawn_npc(
+            EntityId(1),
+            NpcClass::Metropolice,
+            Vec3::ZERO,
+            0.0,
+            None,
+            "",
+        );
+        let player = Some(PlayerTarget::from_feet(Vec3::new(300.0, 0.0, 0.0)));
+        let events = run_ticks(&mut world, 5.0, player, &flat);
+        let hitscan = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    NpcEvent::Attack {
+                        kind: AttackKind::Hitscan,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(
+            hitscan >= 2,
+            "metropolice should shoot pistol burst, got {hitscan}"
+        );
+        assert!(
+            world
+                .npc(EntityId(1))
+                .unwrap()
+                .position
+                .distance(Vec3::ZERO)
+                < 260.0
+        );
+
+        // Fast zombie / zombie torso / rollermine: melee.
+        for (class, offset) in [
+            (NpcClass::FastZombie, Vec3::new(60.0, 0.0, 0.0)),
+            (NpcClass::ZombieTorso, Vec3::new(36.0, 0.0, 0.0)),
+            (NpcClass::Rollermine, Vec3::new(60.0, 0.0, 0.0)),
+        ] {
+            let mut world = NpcWorld::new();
+            world.spawn_npc(EntityId(2), class, offset, 180.0, None, "");
+            let player = Some(PlayerTarget::from_feet(Vec3::ZERO));
+            let events = run_ticks(&mut world, 4.0, player, &flat);
+            let melee = events
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        NpcEvent::Attack {
+                            kind: AttackKind::Melee,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert!(
+                melee >= 1,
+                "{} should land a melee hit, got {melee}",
+                class.label()
+            );
+        }
+
+        // Poison zombie: tough, ranged Energy spit at medium range.
+        let mut world = NpcWorld::new();
+        world.spawn_npc(
+            EntityId(3),
+            NpcClass::PoisonZombie,
+            Vec3::ZERO,
+            0.0,
+            None,
+            "",
+        );
+        assert_eq!(world.npc(EntityId(3)).unwrap().max_health, 150.0);
+        let player = Some(PlayerTarget::from_feet(Vec3::new(300.0, 0.0, 0.0)));
+        let events = run_ticks(&mut world, 6.0, player, &flat);
+        let energy = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    NpcEvent::Attack {
+                        kind: AttackKind::Energy,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(
+            energy >= 1,
+            "poison zombie should spit energy, got {energy}"
+        );
+    }
+
+    #[test]
+    fn citizen_follows_player_without_attacking() {
+        let flat = FlatWorld::floor();
+        let mut world = NpcWorld::new();
+        world.spawn_npc(EntityId(10), NpcClass::Citizen, Vec3::ZERO, 0.0, None, "");
+        let player_pos = Vec3::new(400.0, 0.0, 0.0);
+        let player = Some(PlayerTarget::from_feet(player_pos));
+        let events = run_ticks(&mut world, 4.0, player, &flat);
+        let npc = world.npc(EntityId(10)).unwrap();
+        assert_eq!(npc.state, NpcState::Follow);
+        assert!(npc.alive);
+        assert!(
+            npc.position.distance(player_pos) < 160.0,
+            "citizen should follow the player, dist={}",
+            npc.position.distance(player_pos)
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, NpcEvent::Attack { .. })),
+            "citizen ally must not attack the player"
+        );
+    }
+
+    #[test]
+    fn vortigaunt_ally_retaliates_with_energy_only_after_damage() {
+        let flat = FlatWorld::floor();
+        let mut world = NpcWorld::new();
+        world.spawn_npc(
+            EntityId(11),
+            NpcClass::Vortigaunt,
+            Vec3::ZERO,
+            0.0,
+            None,
+            "",
+        );
+        let player_pos = Vec3::new(300.0, 0.0, 0.0);
+        let player = Some(PlayerTarget::from_feet(player_pos));
+        let calm = run_ticks(&mut world, 1.5, player, &flat);
+        assert!(!calm.iter().any(|e| matches!(e, NpcEvent::Attack { .. })));
+        world.damage_npc(EntityId(11), &DamageInfo::from_player(10.0, player_pos));
+        let events = run_ticks(&mut world, 6.0, player, &flat);
+        let energy = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    NpcEvent::Attack {
+                        kind: AttackKind::Energy,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(
+            energy >= 1,
+            "damaged vortigaunt should retaliate with energy, got {energy}"
+        );
+    }
+
+    #[test]
+    fn turret_floor_deploys_fires_and_retracts_without_moving() {
+        let flat = FlatWorld::floor();
+        let mut world = NpcWorld::new();
+        world.spawn_npc(
+            EntityId(20),
+            NpcClass::TurretFloor,
+            Vec3::ZERO,
+            0.0,
+            None,
+            "",
+        );
+        assert!(
+            !world.npc(EntityId(20)).unwrap().deployed,
+            "turret starts hidden"
+        );
+        let player = Some(PlayerTarget::from_feet(Vec3::new(400.0, 0.0, 0.0)));
+        let events = run_ticks(&mut world, 5.0, player, &flat);
+        let shots = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    NpcEvent::Attack {
+                        kind: AttackKind::Hitscan,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(
+            shots >= 3,
+            "deployed turret should fire a burst, got {shots}"
+        );
+        let npc = world.npc(EntityId(20)).unwrap();
+        assert!(npc.deployed, "turret should be deployed while engaging");
+        assert_eq!(npc.position, Vec3::ZERO, "turret must stay stationary");
+        assert!(events.iter().any(|e| matches!(
+            e,
+            NpcEvent::Voice {
+                concept: "turret.deploy",
+                ..
+            }
+        )));
+        // Player hides far away: turret retracts after a few seconds.
+        let far_player = Some(PlayerTarget::from_feet(Vec3::new(3000.0, 0.0, 0.0)));
+        let events = run_ticks(&mut world, 22.0, far_player, &flat);
+        let npc = world.npc(EntityId(20)).unwrap();
+        assert!(
+            !npc.deployed,
+            "turret should retract when no enemy is visible"
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            NpcEvent::Voice {
+                concept: "turret.retract",
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn manhack_flies_and_explodes_on_death() {
+        let flat = FlatWorld::floor();
+        let mut world = NpcWorld::new();
+        world.spawn_npc(
+            EntityId(30),
+            NpcClass::Manhack,
+            Vec3::new(0.0, 0.0, 60.0),
+            0.0,
+            None,
+            "",
+        );
+        let player = Some(PlayerTarget::from_feet(Vec3::new(250.0, 0.0, 0.0)));
+        let events = run_ticks(&mut world, 4.0, player, &flat);
+        let npc = world.npc(EntityId(30)).unwrap();
+        assert!(
+            npc.position.x > 40.0,
+            "manhack should fly toward player, x={}",
+            npc.position.x
+        );
+        assert!(
+            npc.position.z > 30.0,
+            "manhack must not fall under gravity, z={}",
+            npc.position.z
+        );
+        let melee = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    NpcEvent::Attack {
+                        kind: AttackKind::Melee,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(melee >= 1, "manhack should reach and slash the player");
+        world.damage_npc(
+            EntityId(30),
+            &DamageInfo::from_player(50.0, Vec3::new(250.0, 0.0, 0.0)),
+        );
+        let deaths = world.drain_events();
+        assert!(
+            deaths
+                .iter()
+                .any(|e| matches!(e, NpcEvent::Explosion { .. })),
+            "manhack death should emit Explosion, got {deaths:?}"
+        );
+    }
+
+    #[test]
+    fn all_supported_classes_spawn_with_default_models() {
+        let expected = [
+            (
+                "npc_metropolice",
+                NpcClass::Metropolice,
+                "models/police.mdl",
+            ),
+            (
+                "npc_citizen",
+                NpcClass::Citizen,
+                "models/humans/group01/male_01.mdl",
+            ),
+            (
+                "npc_vortigaunt",
+                NpcClass::Vortigaunt,
+                "models/vortigaunt.mdl",
+            ),
+            (
+                "npc_turret_floor",
+                NpcClass::TurretFloor,
+                "models/combine_turrets/floor_turret.mdl",
+            ),
+            ("npc_manhack", NpcClass::Manhack, "models/manhack.mdl"),
+            (
+                "npc_fastzombie",
+                NpcClass::FastZombie,
+                "models/zombie/fast.mdl",
+            ),
+            (
+                "npc_poisonzombie",
+                NpcClass::PoisonZombie,
+                "models/zombie/poison.mdl",
+            ),
+            (
+                "npc_zombie_torso",
+                NpcClass::ZombieTorso,
+                "models/zombie/classic_torso.mdl",
+            ),
+            ("npc_rollermine", NpcClass::Rollermine, "models/roller.mdl"),
+        ];
+        let mut world = NpcWorld::new();
+        for (index, (classname, class, model)) in expected.iter().enumerate() {
+            let id = EntityId(100 + index as u32);
+            assert_eq!(
+                world.spawn_from_classname(id, classname, Vec3::ZERO, 0.0, None, ""),
+                Some(id),
+                "{classname} should spawn"
+            );
+            let npc = world.npc(id).unwrap();
+            assert_eq!(npc.class, *class);
+            assert_eq!(npc.model, *model);
+        }
+        assert_eq!(NpcClass::ALL.len(), NpcClass::COUNT);
+        for (i, class) in NpcClass::ALL.iter().enumerate() {
+            assert_eq!(class.index(), i);
+            assert_eq!(NpcClass::from_classname(class.classname()), Some(*class));
+        }
+    }
+
     #[test]
     fn spawn_from_map_classnames_and_defaults() {
         let mut world = NpcWorld::new();
@@ -1847,6 +2436,12 @@ mod tests {
         );
         assert_eq!(
             world.spawn_from_classname(EntityId(5), "npc_citizen", Vec3::ZERO, 0.0, None, ""),
+            Some(EntityId(5))
+        );
+        // Large scripted bosses (strider/gunship/helicopter) stay out of
+        // scope and are not spawned by the AI runtime.
+        assert_eq!(
+            world.spawn_from_classname(EntityId(6), "npc_strider", Vec3::ZERO, 0.0, None, ""),
             None
         );
         assert_eq!(world.npc(EntityId(1)).expect("z").max_health, 50.0);
@@ -1865,6 +2460,11 @@ mod tests {
             world.npc(EntityId(4)).expect("a").model,
             "models/antlion.mdl"
         );
+        assert_eq!(world.npc(EntityId(5)).expect("cit").max_health, 40.0);
+        assert_eq!(
+            world.npc(EntityId(5)).expect("cit").model,
+            "models/humans/group01/male_01.mdl"
+        );
         // Events include Spawned for each.
         assert_eq!(
             world
@@ -1872,7 +2472,7 @@ mod tests {
                 .iter()
                 .filter(|e| matches!(e, NpcEvent::Spawned { .. }))
                 .count(),
-            4
+            5
         );
         // Headcrab alias classes fold to Headcrab.
         assert_eq!(

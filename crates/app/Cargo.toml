@@ -23,6 +23,7 @@ engine-ui.workspace = true
 engine-entities.workspace = true
 engine-interact.workspace = true
 engine-story.workspace = true
+engine-physics.workspace = true
 engine-ai.workspace = true
 asset-ain.workspace = true
 asset-bsp.workspace = true

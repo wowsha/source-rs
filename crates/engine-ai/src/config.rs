@@ -5,7 +5,7 @@ use engine_core::collision::Hull;
 use glam::Vec3;
 
 use crate::graph::{HULL_HUMAN, HULL_MEDIUM, HULL_TINY};
-use crate::types::NpcClass;
+use crate::types::{AttackKind, Faction, NpcClass};
 
 /// Source gravity (`sv_gravity` 600 units/s^2 on HL2 default skill config).
 pub const GRAVITY: f32 = 600.0;
@@ -41,6 +41,25 @@ pub struct ClassConfig {
     pub shoot_damage: f32,
     pub shoot_burst: u32,
     pub shoot_interval: f32,
+    /// Faction: hostile NPCs attack the player on sight; allies follow and
+    /// only retaliate when damaged.
+    pub faction: Faction,
+    /// Projectile / hitscan kind emitted by `ShootEnemy`.
+    pub ranged_kind: AttackKind,
+    /// Stationary emplacement: never moves/chases (turrets).
+    pub stationary: bool,
+    /// Flying agent (manhack): no gravity/ground clamp, 3D paths.
+    pub flying: bool,
+    /// Deployable turret: retracts when no enemy has been seen recently.
+    pub deploys: bool,
+    /// Explodes when killed (manhack).
+    pub explodes_on_death: bool,
+    /// Explosion blast radius / damage when `explodes_on_death`.
+    pub death_radius: f32,
+    pub death_damage: f32,
+    /// Whether a dead NPC leaves a ragdoll (false for turrets/exploding
+    /// drones which shatter).
+    pub ragdoll: bool,
 }
 
 impl ClassConfig {
@@ -50,6 +69,10 @@ impl ClassConfig {
 
     pub fn sight_cos_half_fov(&self) -> f32 {
         self.sight_half_fov_deg.to_radians().cos()
+    }
+
+    pub fn is_ally(&self) -> bool {
+        self.faction == Faction::Ally
     }
 }
 
@@ -65,105 +88,389 @@ const MEDIUM_HULL: Hull = Hull {
     mins: Vec3::new(-16.0, -16.0, 0.0),
     maxs: Vec3::new(16.0, 16.0, 64.0),
 };
+const HEAVY_HULL: Hull = Hull {
+    mins: Vec3::new(-16.0, -16.0, 0.0),
+    maxs: Vec3::new(16.0, 16.0, 76.0),
+};
+const TORSO_HULL: Hull = Hull {
+    mins: Vec3::new(-12.0, -12.0, 0.0),
+    maxs: Vec3::new(12.0, 12.0, 28.0),
+};
+const TURRET_HULL: Hull = Hull {
+    mins: Vec3::new(-14.0, -14.0, 0.0),
+    maxs: Vec3::new(14.0, 14.0, 44.0),
+};
+const MANHACK_HULL: Hull = Hull {
+    mins: Vec3::new(-10.0, -10.0, 0.0),
+    maxs: Vec3::new(10.0, 10.0, 20.0),
+};
+const ROLLER_HULL: Hull = Hull {
+    mins: Vec3::new(-16.0, -16.0, 0.0),
+    maxs: Vec3::new(16.0, 16.0, 32.0),
+};
+
+macro_rules! base_config {
+    ($class:expr, $health:expr, $model:expr, $hull:expr, $nav:expr, $eye:expr, $walk:expr, $run:expr, $turn:expr, $reaction:expr, $sight:expr, $fov:expr, $hear:expr, $retain:expr) => {
+        ClassConfig {
+            class: $class,
+            health: $health,
+            default_model: $model,
+            hull: $hull,
+            nav_hull: $nav,
+            eye_height: $eye,
+            speed_walk: $walk,
+            speed_run: $run,
+            turn_rate_deg: $turn,
+            reaction_time: $reaction,
+            sight_range: $sight,
+            sight_half_fov_deg: $fov,
+            hearing_range: $hear,
+            enemy_retain_time: $retain,
+            melee_range: 0.0,
+            melee_damage: 0.0,
+            attack_cooldown: 1.2,
+            windup_time: 0.3,
+            shoot_range: 0.0,
+            shoot_damage: 0.0,
+            shoot_burst: 0,
+            shoot_interval: 0.0,
+            faction: Faction::Hostile,
+            ranged_kind: AttackKind::Hitscan,
+            stationary: false,
+            flying: false,
+            deploys: false,
+            explodes_on_death: false,
+            death_radius: 0.0,
+            death_damage: 0.0,
+            ragdoll: true,
+        }
+    };
+}
 
 pub const ZOMBIE_CONFIG: ClassConfig = ClassConfig {
-    class: NpcClass::Zombie,
-    health: 50.0,
-    default_model: "models/zombie/classic.mdl",
-    hull: HUMAN_HULL,
-    nav_hull: HULL_HUMAN,
-    eye_height: 60.0,
-    speed_walk: 80.0,
-    speed_run: 150.0,
-    turn_rate_deg: 240.0,
-    reaction_time: 0.4,
-    sight_range: 1200.0,
-    sight_half_fov_deg: 70.0,
-    hearing_range: 1400.0,
-    enemy_retain_time: 12.0,
     melee_range: 70.0,
     melee_damage: 10.0,
     attack_cooldown: 1.2,
     windup_time: 0.35,
-    shoot_range: 0.0,
-    shoot_damage: 0.0,
-    shoot_burst: 0,
-    shoot_interval: 0.0,
+    ..base_config!(
+        NpcClass::Zombie,
+        50.0,
+        "models/zombie/classic.mdl",
+        HUMAN_HULL,
+        HULL_HUMAN,
+        60.0,
+        80.0,
+        150.0,
+        240.0,
+        0.4,
+        1200.0,
+        70.0,
+        1400.0,
+        12.0
+    )
 };
 
 pub const COMBINE_CONFIG: ClassConfig = ClassConfig {
-    class: NpcClass::Combine,
-    health: 50.0,
-    default_model: "models/combine_soldier.mdl",
-    hull: HUMAN_HULL,
-    nav_hull: HULL_HUMAN,
-    eye_height: 64.0,
-    speed_walk: 80.0,
-    speed_run: 160.0,
-    turn_rate_deg: 360.0,
-    reaction_time: 0.3,
-    sight_range: 2048.0,
-    sight_half_fov_deg: 80.0,
-    hearing_range: 1200.0,
-    enemy_retain_time: 15.0,
-    melee_range: 0.0,
-    melee_damage: 0.0,
     attack_cooldown: 1.5,
     windup_time: 0.0,
     shoot_range: 1600.0,
     shoot_damage: 4.0,
     shoot_burst: 3,
     shoot_interval: 0.12,
+    ..base_config!(
+        NpcClass::Combine,
+        50.0,
+        "models/combine_soldier.mdl",
+        HUMAN_HULL,
+        HULL_HUMAN,
+        64.0,
+        80.0,
+        160.0,
+        360.0,
+        0.3,
+        2048.0,
+        80.0,
+        1200.0,
+        15.0
+    )
 };
 
 pub const HEADCRAB_CONFIG: ClassConfig = ClassConfig {
-    class: NpcClass::Headcrab,
-    health: 10.0,
-    default_model: "models/headcrabclassic.mdl",
-    hull: TINY_HULL,
-    nav_hull: HULL_TINY,
-    eye_height: 16.0,
-    speed_walk: 100.0,
-    speed_run: 190.0,
-    turn_rate_deg: 720.0,
-    reaction_time: 0.15,
-    sight_range: 600.0,
-    sight_half_fov_deg: 75.0,
-    hearing_range: 900.0,
-    enemy_retain_time: 8.0,
     melee_range: 42.0,
     melee_damage: 5.0,
     attack_cooldown: 1.0,
     windup_time: 0.25,
-    shoot_range: 0.0,
-    shoot_damage: 0.0,
-    shoot_burst: 0,
-    shoot_interval: 0.0,
+    ..base_config!(
+        NpcClass::Headcrab,
+        10.0,
+        "models/headcrabclassic.mdl",
+        TINY_HULL,
+        HULL_TINY,
+        16.0,
+        100.0,
+        190.0,
+        720.0,
+        0.15,
+        600.0,
+        75.0,
+        900.0,
+        8.0
+    )
 };
 
 pub const ANTLION_CONFIG: ClassConfig = ClassConfig {
-    class: NpcClass::Antlion,
-    health: 30.0,
-    default_model: "models/antlion.mdl",
-    hull: MEDIUM_HULL,
-    nav_hull: HULL_MEDIUM,
-    eye_height: 36.0,
-    speed_walk: 120.0,
-    speed_run: 220.0,
-    turn_rate_deg: 480.0,
-    reaction_time: 0.2,
-    sight_range: 1200.0,
-    sight_half_fov_deg: 75.0,
-    hearing_range: 1000.0,
-    enemy_retain_time: 10.0,
     melee_range: 65.0,
     melee_damage: 5.0,
     attack_cooldown: 1.1,
     windup_time: 0.3,
-    shoot_range: 0.0,
-    shoot_damage: 0.0,
-    shoot_burst: 0,
-    shoot_interval: 0.0,
+    ..base_config!(
+        NpcClass::Antlion,
+        30.0,
+        "models/antlion.mdl",
+        MEDIUM_HULL,
+        HULL_MEDIUM,
+        36.0,
+        120.0,
+        220.0,
+        480.0,
+        0.2,
+        1200.0,
+        75.0,
+        1000.0,
+        10.0
+    )
+};
+
+pub const METROPOLICE_CONFIG: ClassConfig = ClassConfig {
+    melee_range: 55.0,
+    melee_damage: 6.0,
+    attack_cooldown: 1.1,
+    windup_time: 0.2,
+    shoot_range: 1200.0,
+    shoot_damage: 3.0,
+    shoot_burst: 2,
+    shoot_interval: 0.28,
+    ..base_config!(
+        NpcClass::Metropolice,
+        40.0,
+        "models/police.mdl",
+        HUMAN_HULL,
+        HULL_HUMAN,
+        62.0,
+        80.0,
+        180.0,
+        360.0,
+        0.25,
+        1800.0,
+        80.0,
+        1200.0,
+        15.0
+    )
+};
+
+pub const CITIZEN_CONFIG: ClassConfig = ClassConfig {
+    faction: Faction::Ally,
+    ..base_config!(
+        NpcClass::Citizen,
+        40.0,
+        "models/humans/group01/male_01.mdl",
+        HUMAN_HULL,
+        HULL_HUMAN,
+        64.0,
+        70.0,
+        150.0,
+        300.0,
+        0.4,
+        1200.0,
+        75.0,
+        1000.0,
+        10.0
+    )
+};
+
+pub const VORTIGAUNT_CONFIG: ClassConfig = ClassConfig {
+    melee_range: 60.0,
+    melee_damage: 8.0,
+    attack_cooldown: 1.6,
+    windup_time: 0.3,
+    shoot_range: 800.0,
+    shoot_damage: 7.0,
+    shoot_burst: 1,
+    shoot_interval: 0.2,
+    faction: Faction::Ally,
+    ranged_kind: AttackKind::Energy,
+    ..base_config!(
+        NpcClass::Vortigaunt,
+        60.0,
+        "models/vortigaunt.mdl",
+        HUMAN_HULL,
+        HULL_HUMAN,
+        64.0,
+        80.0,
+        150.0,
+        300.0,
+        0.3,
+        1400.0,
+        80.0,
+        1200.0,
+        15.0
+    )
+};
+
+pub const TURRET_FLOOR_CONFIG: ClassConfig = ClassConfig {
+    melee_range: 0.0,
+    melee_damage: 0.0,
+    attack_cooldown: 1.4,
+    windup_time: 0.25,
+    shoot_range: 1300.0,
+    shoot_damage: 4.0,
+    shoot_burst: 10,
+    shoot_interval: 0.08,
+    stationary: true,
+    deploys: true,
+    ragdoll: false,
+    ..base_config!(
+        NpcClass::TurretFloor,
+        50.0,
+        "models/combine_turrets/floor_turret.mdl",
+        TURRET_HULL,
+        HULL_TINY,
+        34.0,
+        0.0,
+        0.0,
+        540.0,
+        0.2,
+        1400.0,
+        85.0,
+        1400.0,
+        15.0
+    )
+};
+
+pub const MANHACK_CONFIG: ClassConfig = ClassConfig {
+    melee_range: 38.0,
+    melee_damage: 6.0,
+    attack_cooldown: 1.2,
+    windup_time: 0.15,
+    flying: true,
+    explodes_on_death: true,
+    death_radius: 140.0,
+    death_damage: 35.0,
+    ragdoll: false,
+    ..base_config!(
+        NpcClass::Manhack,
+        10.0,
+        "models/manhack.mdl",
+        MANHACK_HULL,
+        HULL_TINY,
+        10.0,
+        180.0,
+        300.0,
+        540.0,
+        0.15,
+        900.0,
+        90.0,
+        1200.0,
+        10.0
+    )
+};
+
+pub const FASTZOMBIE_CONFIG: ClassConfig = ClassConfig {
+    melee_range: 70.0,
+    melee_damage: 8.0,
+    attack_cooldown: 0.75,
+    windup_time: 0.18,
+    ..base_config!(
+        NpcClass::FastZombie,
+        50.0,
+        "models/zombie/fast.mdl",
+        HUMAN_HULL,
+        HULL_HUMAN,
+        60.0,
+        120.0,
+        270.0,
+        540.0,
+        0.2,
+        1300.0,
+        75.0,
+        1400.0,
+        12.0
+    )
+};
+
+pub const POISONZOMBIE_CONFIG: ClassConfig = ClassConfig {
+    melee_range: 70.0,
+    melee_damage: 12.0,
+    attack_cooldown: 1.4,
+    windup_time: 0.35,
+    shoot_range: 700.0,
+    shoot_damage: 7.0,
+    shoot_burst: 1,
+    shoot_interval: 0.2,
+    ranged_kind: AttackKind::Energy,
+    ..base_config!(
+        NpcClass::PoisonZombie,
+        150.0,
+        "models/zombie/poison.mdl",
+        HEAVY_HULL,
+        HULL_MEDIUM,
+        64.0,
+        70.0,
+        120.0,
+        240.0,
+        0.4,
+        1200.0,
+        75.0,
+        1200.0,
+        12.0
+    )
+};
+
+pub const ZOMBIE_TORSO_CONFIG: ClassConfig = ClassConfig {
+    melee_range: 42.0,
+    melee_damage: 4.0,
+    attack_cooldown: 1.3,
+    windup_time: 0.3,
+    ..base_config!(
+        NpcClass::ZombieTorso,
+        15.0,
+        "models/zombie/classic_torso.mdl",
+        TORSO_HULL,
+        HULL_TINY,
+        20.0,
+        40.0,
+        65.0,
+        360.0,
+        0.3,
+        800.0,
+        80.0,
+        1000.0,
+        10.0
+    )
+};
+
+pub const ROLLERMINE_CONFIG: ClassConfig = ClassConfig {
+    melee_range: 46.0,
+    melee_damage: 8.0,
+    attack_cooldown: 0.9,
+    windup_time: 0.15,
+    ragdoll: false,
+    ..base_config!(
+        NpcClass::Rollermine,
+        25.0,
+        "models/roller.mdl",
+        ROLLER_HULL,
+        HULL_MEDIUM,
+        24.0,
+        120.0,
+        320.0,
+        720.0,
+        0.15,
+        1000.0,
+        80.0,
+        1200.0,
+        12.0
+    )
 };
 
 pub fn config_for(class: NpcClass) -> &'static ClassConfig {
@@ -172,5 +479,57 @@ pub fn config_for(class: NpcClass) -> &'static ClassConfig {
         NpcClass::Combine => &COMBINE_CONFIG,
         NpcClass::Headcrab => &HEADCRAB_CONFIG,
         NpcClass::Antlion => &ANTLION_CONFIG,
+        NpcClass::Metropolice => &METROPOLICE_CONFIG,
+        NpcClass::Citizen => &CITIZEN_CONFIG,
+        NpcClass::Vortigaunt => &VORTIGAUNT_CONFIG,
+        NpcClass::TurretFloor => &TURRET_FLOOR_CONFIG,
+        NpcClass::Manhack => &MANHACK_CONFIG,
+        NpcClass::FastZombie => &FASTZOMBIE_CONFIG,
+        NpcClass::PoisonZombie => &POISONZOMBIE_CONFIG,
+        NpcClass::ZombieTorso => &ZOMBIE_TORSO_CONFIG,
+        NpcClass::Rollermine => &ROLLERMINE_CONFIG,
+    }
+}
+
+/// Speech/voice event moments. The audio layer is deferred; these names are
+/// emitted through `NpcEvent::Voice` as stable sound-event hooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceMoment {
+    Alert,
+    Attack,
+    Pain,
+    Death,
+    Deploy,
+    Retract,
+}
+
+/// Class-specific voice concept name for a moment (e.g. `"metropolice.alert"`).
+pub fn voice_concept(class: NpcClass, moment: VoiceMoment) -> &'static str {
+    macro_rules! table {
+        ($prefix:literal) => {
+            match moment {
+                VoiceMoment::Alert => concat!($prefix, ".alert"),
+                VoiceMoment::Attack => concat!($prefix, ".attack"),
+                VoiceMoment::Pain => concat!($prefix, ".pain"),
+                VoiceMoment::Death => concat!($prefix, ".death"),
+                VoiceMoment::Deploy => concat!($prefix, ".deploy"),
+                VoiceMoment::Retract => concat!($prefix, ".retract"),
+            }
+        };
+    }
+    match class {
+        NpcClass::Zombie => table!("zombie"),
+        NpcClass::Combine => table!("combine"),
+        NpcClass::Headcrab => table!("headcrab"),
+        NpcClass::Antlion => table!("antlion"),
+        NpcClass::Metropolice => table!("metropolice"),
+        NpcClass::Citizen => table!("citizen"),
+        NpcClass::Vortigaunt => table!("vortigaunt"),
+        NpcClass::TurretFloor => table!("turret"),
+        NpcClass::Manhack => table!("manhack"),
+        NpcClass::FastZombie => table!("fastzombie"),
+        NpcClass::PoisonZombie => table!("poisonzombie"),
+        NpcClass::ZombieTorso => table!("zombietorso"),
+        NpcClass::Rollermine => table!("rollermine"),
     }
 }
