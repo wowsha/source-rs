@@ -43,6 +43,11 @@ struct Uniforms {
     _sky_pad1: f32,
     _sky_pad2: f32,
     _sky_pad3: f32,
+    // Player HEV flashlight spot light (all-zero w = disabled).
+    flashlight_pos_intensity: vec4<f32>,
+    flashlight_dir_range: vec4<f32>,
+    flashlight_color_spot: vec4<f32>,
+    flashlight_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -288,8 +293,11 @@ fn load_scene_depth(uv: vec2<f32>) -> f32 {
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // Surface colour (`color`, already `tint.unwrap_or(color)` from
     // the CPU bake) times per-vertex lighting (`light`: matching
-    // `vertex_light`, else white — world chunks unchanged).
-    let surface = input.color * max(input.light, vec3<f32>(0.0));
+    // `vertex_light`, else white — world chunks unchanged), plus the
+    // player HEV flashlight contribution for flat fallback chunks.
+    let albedo = input.color * max(input.light, vec3<f32>(0.0));
+    let flashlight = flashlight_incident(input.world_pos, geometric_normal(input.world_pos));
+    let surface = albedo + input.color * flashlight;
     let fogged = apply_fog_scene(
         surface,
         input.world_pos,

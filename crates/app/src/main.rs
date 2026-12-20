@@ -919,6 +919,29 @@ fn player_camera(player: &PlayerController, fov_y_deg: f32, aspect: f32) -> Came
     }
 }
 
+/// True when `eye` is inside a leaf-water underwater volume, using the same
+/// bounds/surface rule as the renderer's underwater fog selection (1 u bounds
+/// margin, at/below `surface_z`, above `min_z`). Non-finite positions are
+/// never underwater.
+fn point_underwater(scene: &RenderScene, eye: Vec3) -> bool {
+    if !eye.is_finite() {
+        return false;
+    }
+    let eye = [eye.x, eye.y, eye.z];
+    scene.underwater_volumes.iter().any(|volume| {
+        volume
+            .mins
+            .iter()
+            .chain(volume.maxs.iter())
+            .all(|v| v.is_finite())
+            && (0..3).all(|axis| {
+                eye[axis] >= volume.mins[axis] - 1.0 && eye[axis] <= volume.maxs[axis] + 1.0
+            })
+            && eye[2] < volume.surface_z
+            && eye[2] >= volume.min_z - 1.0
+    })
+}
+
 /// Pointer the fly camera at the player's current eye/angles (walk -> fly).
 fn sync_fly_from_player(fly: &mut FlyCamera, player: &PlayerController) {
     fly.eye = player.state.eye_position();
@@ -4600,16 +4623,37 @@ impl App {
                 }
             }
             CameraMode::Walk => {
-                let input = if story_locked {
+                let base_input = if story_locked {
                     MoveInput::default()
                 } else {
                     walk_input(&self.held)
                 };
+                let shift_held = !story_locked
+                    && (self.held.contains(&KeyCode::ShiftLeft)
+                        || self.held.contains(&KeyCode::ShiftRight));
                 let steps = self.stepper.consume(dt_secs);
                 for _ in 0..steps {
                     let intro_locked = self.gameplay.as_ref().is_some_and(|gameplay| {
                         gameplay.intro_active() && gameplay.intro_locks_controls()
                     });
+                    let driving = self.vehicles.is_driving();
+                    let controls_live = !intro_locked && !story_locked && !driving;
+                    let wish_moving = controls_live
+                        && (base_input.forward.abs() > 1e-6 || base_input.side.abs() > 1e-6);
+                    let underwater = point_underwater(&self.scene, self.current_camera().eye);
+                    // Advance HEV suit aux power every fixed step: sprint /
+                    // flashlight / underwater breather drain plus idle
+                    // recharge. `sprinting` gates the movement tier below.
+                    let suit_step = self.combat.step_suit(
+                        STEP_DT,
+                        engine_combat::SuitInput {
+                            sprint_held: controls_live && shift_held,
+                            moving: wish_moving,
+                            underwater,
+                        },
+                    );
+                    let has_suit = self.combat.has_suit();
+                    let input = base_input.gate_for_suit(has_suit, suit_step.sprinting);
                     if intro_locked {
                         if let Some(gameplay) = &self.gameplay {
                             if let Some(pose) = gameplay.intro_player_pose() {
@@ -4622,7 +4666,7 @@ impl App {
                         }
                     } else if story_locked {
                         // Story runtime owns the player during scripted control locks.
-                    } else if !self.vehicles.is_driving() {
+                    } else if !driving {
                         if let Some(gameplay) = &self.gameplay {
                             let world = gameplay::GameplayCollision::new(
                                 &self.collision,
@@ -5284,6 +5328,7 @@ impl ApplicationHandler for App {
                                         self.player.pitch
                                     );
                                     tracing::info!("{}", self.combat.log_line());
+                                    tracing::info!("{}", self.combat.suit_log_line());
                                     if let Some(gameplay) = &self.gameplay {
                                         eprintln!("{}", gameplay.snapshot_line());
                                         eprintln!("{}", gameplay.story().log_line());
@@ -5293,8 +5338,9 @@ impl ApplicationHandler for App {
                                     }
                                     return;
                                 }
-                                // F4 dumps entity movers / NPCs / recent events.
+                                // F4 dumps suit state, entity movers / NPCs / recent events.
                                 KeyCode::F4 => {
+                                    eprintln!("{}", self.combat.suit_log_line());
                                     if let Some(gameplay) = &self.gameplay {
                                         eprintln!("{}", gameplay.dump_entities());
                                     }
@@ -5328,6 +5374,17 @@ impl ApplicationHandler for App {
                                 match code {
                                     KeyCode::KeyR => {
                                         self.combat.request_reload();
+                                        return;
+                                    }
+                                    // F: toggle HEV suit flashlight (suit-only;
+                                    // drains aux power while on).
+                                    KeyCode::KeyF => {
+                                        let toggle = self.combat.toggle_flashlight();
+                                        tracing::info!(
+                                            "suit: flashlight toggle -> {:?} ({})",
+                                            toggle,
+                                            self.combat.suit_log_line()
+                                        );
                                         return;
                                     }
                                     KeyCode::Digit1
@@ -5611,6 +5668,12 @@ impl ApplicationHandler for App {
                 self.viewmodel
                     .update_with_motion(viewmodel_dt, &combat_snapshot, &motion);
                 self.ui.hud.health = combat_snapshot.health.max(0.0).round() as i32;
+                self.ui.hud.armor = combat_snapshot.armor.max(0.0).round() as i32;
+                self.ui.hud.has_suit = combat_snapshot.has_suit;
+                self.ui.hud.aux_power = combat_snapshot.aux_power;
+                self.ui.hud.flashlight_on = combat_snapshot.flashlight_on;
+                self.ui.hud.sprinting = combat_snapshot.sprinting;
+                self.ui.hud.underwater = combat_snapshot.underwater;
                 self.ui.hud.ammo = combat_snapshot.clip.max(0);
                 self.ui.hud.ammo_reserve = if combat_snapshot.clip >= 0 {
                     Some(i32::try_from(combat_snapshot.reserve).unwrap_or(i32::MAX))
@@ -5724,10 +5787,25 @@ impl ApplicationHandler for App {
                     (cull_enabled || hidden_brush_chunks).then_some(self.visible_mask.as_slice());
                 let scene = &self.scene;
                 let viewmodel = &mut self.viewmodel;
+                let flashlight = if self.mode == CameraMode::Walk
+                    && !self.in_main_menu
+                    && !self.ui.blocks_gameplay()
+                    && combat_snapshot.alive
+                    && !self.vehicles.is_driving()
+                    && combat_snapshot.has_suit
+                    && combat_snapshot.flashlight_on
+                {
+                    let eye = [camera.eye.x, camera.eye.y, camera.eye.z];
+                    let dir = [camera.forward.x, camera.forward.y, camera.forward.z];
+                    Some(engine_render::FlashlightDesc::spot(eye, dir))
+                } else {
+                    None
+                };
                 let Some(renderer) = self.renderer.as_mut() else {
                     return;
                 };
                 renderer.set_frame_dt(dt);
+                renderer.set_flashlight(flashlight);
                 let render_result = if let Some(gameplay) = self.gameplay.as_mut() {
                     gameplay.with_render_frames(true, |model_frame, world_skinned| {
                         viewmodel.with_combined_world_skinned(
@@ -5893,7 +5971,7 @@ fn run_windowed(
     let mut combat = combat::AppCombat::new(weapon_catalog, args.give_all, args.god);
     combat.set_spawn(player.state.position, player.pitch, player.yaw);
     eprintln!(
-        "camera mode: {} (F3 toggles walk/fly); controls: WASD move, Space jump/up, Ctrl crouch/down, Shift sprint/fast, Alt walk (walk mode), mouse look, F1 grab, Esc pause menu, ` / F10 console; combat (walk, grab): LMB fire, RMB alt-fire, R reload, 1-4 weapons, Q last weapon, wheel cycle, E hold use (chargers/ammo crates), G push prop, F2 status, F4 entity/NPC/interactable dump; god={}",
+        "camera mode: {} (F3 toggles walk/fly); controls: WASD move, Space jump/up, Ctrl crouch/down, Shift sprint (HEV suit + aux), Alt walk (walk mode), F flashlight (HEV suit), mouse look, F1 grab, Esc pause menu, ` / F10 console; combat (walk, grab): LMB fire, RMB alt-fire, R reload, 1-4 weapons, Q last weapon, wheel cycle, E hold use (chargers/ammo crates), G push prop, F2 status, F4 entity/NPC/interactable dump; god={}",
         mode.label(),
         args.god
     );
@@ -7527,6 +7605,32 @@ mod tests {
             surface_material: None,
             fog: None,
         }];
+        // ...and applying the flags clears sky (faces included) + fog
+        // volumes/underwater volumes.
+        // Underwater-volume detection uses the same bounds/surface rule as
+        // the renderer's fog selection (eye at/below surface_z and above min_z).
+        let water_scene = RenderScene {
+            underwater_volumes: vec![engine_core::scene::UnderwaterVolume {
+                mins: [-100.0, -100.0, -200.0],
+                maxs: [100.0, 100.0, 0.0],
+                surface_z: -20.0,
+                min_z: -200.0,
+                surface_material: None,
+                fog: None,
+            }],
+            ..Default::default()
+        };
+        assert!(point_underwater(&water_scene, Vec3::new(0.0, 0.0, -30.0)));
+        assert!(!point_underwater(&water_scene, Vec3::new(0.0, 0.0, -20.0)));
+        assert!(!point_underwater(&water_scene, Vec3::new(0.0, 0.0, -250.0)));
+        assert!(!point_underwater(
+            &water_scene,
+            Vec3::new(150.0, 0.0, -30.0)
+        ));
+        assert!(!point_underwater(
+            &water_scene,
+            Vec3::new(f32::NAN, 0.0, -30.0)
+        ));
         // ...and applying the flags clears sky (faces included) + fog
         // volumes/underwater volumes.
         apply_ab_flags(&mut scene, true, true);

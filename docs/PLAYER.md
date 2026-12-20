@@ -104,10 +104,11 @@ extra 1/3 multiplier on the input amounts if ducked AND on ground.
 | Sprint | `hl2_sprintspeed` | 320 | 320 | 8.13 | IN_SPEED (+speed, SHIFT), suit equipped, aux power > 0, debounced |
 | Ceiling | `sv_maxspeed` | 320 | 320 | 8.13 | gamemovement cap; also scales noclip (x5) |
 
-v1 decision: spawn in the suit-equipped state with infinite aux power, so
-normal=190 is the everyday speed and SHIFT sprints at 320 with no drain.
-This matches almost all HL2 gameplay after the opening station sequence.
-Document the deviation: pre-suit maps would run at 150 in the real game.
+Suit/aux integration (see `docs/HEV_SUIT.md`): sandbox starts suit-equipped
+with 0..100 aux power; campaign Chapter 1 starts without the suit (forced walk
+150 and no sprint/flashlight). With the suit, Shift starts sprint (320 u/s)
+only when aux >= 10 and drains 12.5/s while moving; aux idles 0.5 s then
+recharges at 12.5/s. `MoveInput::gate_for_suit` applies the tier gating.
 
 ### 2.2 Core equations (ASCII; dt = sim step, all speeds u/s)
 
@@ -606,9 +607,9 @@ stutter. Validate in that order.
   surfaceFriction fields defaulting to 1.0).
 - Prediction, rollback, networking, usercmd serialisation: single
   local player, fixed-step deterministic sim (§7) replaces prediction.
-- Suit power drain, sprint debounce/sticky-sprint edge cases, pre-suit
-  forced-walk: infinite-suit deviation (§2.1), revisit only if a
-  pre-suit map is a validation target.
+- Suit power drain, sprint debounce and pre-suit forced-walk are implemented
+  in `docs/HEV_SUIT.md` (HL2 aux constants; sticky-sprint cvar and HL2
+  Episode Two's separate flashlight battery are not modeled).
 - Vehicles, zoom/iron-sights FOV, third-person: out of scope entirely.
 - Water-jump ledge exit polish, currents: basic swim (§3) only.
 

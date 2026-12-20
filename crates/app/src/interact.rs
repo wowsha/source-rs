@@ -858,7 +858,7 @@ impl App {
         let snap = self.combat.snapshot();
         let weapons = snap.owned.iter().filter(|o| **o).count();
         eprintln!(
-            "[gameplay] changelevel {} -> {} (landmark {}) {spawn_note}; preserved health={:.0} armor={:.0} weapons={} clip={} reserve={}",
+            "[gameplay] changelevel {} -> {} (landmark {}) {spawn_note}; preserved health={:.0} armor={:.0} suit={} aux={:.1} flashlight={} weapons={} clip={} reserve={}",
             if from_label.is_empty() {
                 "?"
             } else {
@@ -868,6 +868,9 @@ impl App {
             if landmark.is_empty() { "-" } else { landmark },
             snap.health,
             snap.armor,
+            snap.has_suit,
+            snap.aux_power,
+            if snap.flashlight_on { "on" } else { "off" },
             weapons,
             snap.clip,
             snap.reserve,
