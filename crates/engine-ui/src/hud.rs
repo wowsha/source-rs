@@ -48,6 +48,9 @@ pub struct HudState {
     pub objective: Option<String>,
     /// Active dialogue subtitle (speaker + caption) shown near the bottom.
     pub subtitle: Option<String>,
+    /// Persistent contextual prompt (e.g. vehicle enter/exit) shown above
+    /// the toast line.
+    pub prompt: Option<String>,
     pub toast: Option<HudToast>,
     pub show_fps: bool,
     pub fps: f32,
@@ -70,6 +73,7 @@ impl HudState {
             weapon: "9MM PISTOL".to_string(),
             objective: None,
             subtitle: None,
+            prompt: None,
             toast: None,
             show_fps: false,
             fps: 0.0,
@@ -262,6 +266,34 @@ pub fn draw_hud(hud: &HudState, draw: &mut DrawList, width: u32, height: u32) {
             shadow_off,
             shadow,
         );
+    }
+
+    // Persistent contextual prompt (e.g. vehicle enter/exit) centred above
+    // the transient toast line.
+    if let Some(prompt) = &hud.prompt {
+        if !prompt.is_empty() {
+            let text_w = DrawList::text_width(prompt, scale);
+            let pad = 6.0 * s;
+            let max_w = (w - margin * 4.0).max(80.0);
+            let panel_w = (text_w + pad * 2.0 + 3.0 * s).min(max_w);
+            let panel = Rect::new(
+                (w - panel_w) * 0.5,
+                h * 0.58 - text_h - pad,
+                panel_w,
+                text_h + pad * 2.0,
+            );
+            draw.rect(panel, theme::PANEL_SOFT);
+            draw.text_shadowed_clipped(
+                panel.x + pad + 1.5 * s,
+                panel.y + pad,
+                scale,
+                prompt,
+                theme::ACCENT,
+                shadow_off,
+                shadow,
+                panel.w - pad * 2.0,
+            );
+        }
     }
 
     // Toast (`+ ...` notification) centred below the crosshair.

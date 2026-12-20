@@ -37,6 +37,9 @@ only received small integration hooks.
   crates and breakable brush volumes (`GameplayTargets` replaces
   `NoTargets` in the app loop). F2 shows prop/pickup/station/broken counts;
   F4 dumps every prop, pickup, station and breakable.
+- **Vehicles**: when a `prop_vehicle_jeep`/`prop_vehicle_airboat` is in
+  range, `E` is intercepted to enter/exit it instead of hold-Use stations;
+  elsewhere hold-`E` interactables behave unchanged. See `docs/VEHICLES.md`.
 - `--no-entities` still disables the whole gameplay runtime, including
   interactables and transitions. `--map` direct loads create the full
   interactable slice for that map.

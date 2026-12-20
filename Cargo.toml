@@ -23,6 +23,7 @@ members = [
     "crates/engine-render",
     "crates/engine-assets",
     "crates/engine-player",
+    "crates/engine-vehicle",
     "crates/engine-combat",
     "crates/engine-audio",
     "crates/engine-ui",
@@ -58,6 +59,7 @@ engine-world = { path = "crates/engine-world" }
 engine-particles = { path = "crates/engine-particles" }
 engine-assets = { path = "crates/engine-assets" }
 engine-player = { path = "crates/engine-player" }
+engine-vehicle = { path = "crates/engine-vehicle" }
 engine-combat = { path = "crates/engine-combat" }
 engine-audio = { path = "crates/engine-audio" }
 engine-ui = { path = "crates/engine-ui" }

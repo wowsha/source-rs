@@ -419,6 +419,9 @@ pub struct Gameplay {
     npc_equipment: HashMap<EntityId, String>,
     cube_model_index: u32,
     physgun_viewmodel_index: Option<u32>,
+    /// Externally owned dynamic instances (e.g. vehicles app bridge) drawn
+    /// with the shared model palette after the built-in gameplay instances.
+    external_instances: Vec<DynamicModelInstance>,
 }
 
 #[allow(dead_code)]
@@ -693,6 +696,7 @@ impl Gameplay {
             npc_equipment,
             cube_model_index,
             physgun_viewmodel_index,
+            external_instances: Vec::new(),
         };
         game.collect_story_events();
         // Spawn-time map logic: logic_auto fires OnNewGame/OnMapSpawn on its
@@ -1030,6 +1034,19 @@ impl Gameplay {
 
     pub fn interact_mut(&mut self) -> Option<&mut interact::InteractRuntime> {
         self.interact.as_mut()
+    }
+
+    /// Append externally owned dynamic models (e.g. vehicle models) to the
+    /// shared palette and return the index of the first added model.
+    pub fn add_dynamic_models(&mut self, models: Vec<DynamicModel>) -> u32 {
+        let base = self.model_assets.len() as u32;
+        self.model_assets.extend(models);
+        base
+    }
+
+    /// Replace the external dynamic instances appended to each dynamic frame.
+    pub fn set_external_instances(&mut self, instances: Vec<DynamicModelInstance>) {
+        self.external_instances = instances;
     }
 
     /// Story / sequence / environment runtime.
@@ -2457,6 +2474,8 @@ impl Gameplay {
             self.model_instances
                 .extend(self.projectile_instances.iter().copied());
         }
+        self.model_instances
+            .extend_from_slice(&self.external_instances);
     }
 
     /// Snapshot for HUD / console / tests.

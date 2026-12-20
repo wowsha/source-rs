@@ -1362,6 +1362,7 @@ mod tests {
             fx: loaded.fx,
             combat,
             gameplay: loaded.gameplay,
+            vehicles: loaded.vehicles,
             viewmodel: crate::viewmodel::ViewmodelController::disabled(),
             viewmodel_look_yaw_delta: 0.0,
             viewmodel_look_pitch_delta: 0.0,

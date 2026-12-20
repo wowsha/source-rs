@@ -58,6 +58,7 @@ mod postfx;
 mod prop_detail;
 mod story;
 mod ui_host;
+mod vehicle;
 mod viewmodel;
 mod world_fx;
 
@@ -3200,6 +3201,8 @@ struct LoadedMap {
     cull: Option<SceneCull>,
     /// Gameplay entity/AI runtime (absent with `--no-entities` or on init error).
     gameplay: Option<gameplay::Gameplay>,
+    /// Map vehicle runtime (`prop_vehicle_jeep` / `prop_vehicle_airboat`).
+    vehicles: vehicle::VehicleRuntime,
 }
 
 /// Load a map with gameplay entities enabled (companion for tests/tools that
@@ -3486,7 +3489,7 @@ fn load_map_with_entities(
     }
     // Gameplay slice: entity runtime + map logic + NPCs (absent with
     // `--no-entities`; init failures degrade gracefully to the static viewer).
-    let gameplay = if no_entities {
+    let mut gameplay = if no_entities {
         eprintln!("[gameplay] disabled (--no-entities)");
         None
     } else {
@@ -3511,6 +3514,17 @@ fn load_map_with_entities(
             }
         }
     };
+    // Vehicles: spawn map `prop_vehicle_jeep`/`prop_vehicle_airboat`
+    // entities and append their dynamic models to the shared gameplay
+    // palette so they render through the normal dynamic model pass.
+    let mut vehicles = vehicle::VehicleRuntime::empty();
+    if let Some(gameplay) = gameplay.as_mut() {
+        let (mut runtime, models) =
+            vehicle::VehicleRuntime::new(gameplay.entities(), db.as_ref(), &scene);
+        let base = gameplay.add_dynamic_models(models);
+        runtime.set_model_base(base);
+        vehicles = runtime;
+    }
     let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
     match process_peak_memory_mb() {
         Some(mb) => eprintln!("load complete: {load_ms:.1}ms, peak memory {mb:.1} MB"),
@@ -3529,6 +3543,7 @@ fn load_map_with_entities(
         fx,
         cull,
         gameplay,
+        vehicles,
     })
 }
 
@@ -3785,6 +3800,11 @@ fn run_screenshot(
         &mut cull_stats,
     );
     let visible = cull_enabled.then_some(visible_mask.as_slice());
+    if let Some(gameplay) = loaded.gameplay.as_mut() {
+        let mut vehicle_instances = Vec::new();
+        loaded.vehicles.append_instances(&mut vehicle_instances);
+        gameplay.set_external_instances(vehicle_instances);
+    }
     let model_frame = loaded
         .gameplay
         .as_mut()
@@ -4031,6 +4051,8 @@ struct App {
     combat: combat::AppCombat,
     /// Gameplay entity/AI runtime (absent with `--no-entities`).
     gameplay: Option<gameplay::Gameplay>,
+    /// Map vehicle runtime (`prop_vehicle_jeep` / `prop_vehicle_airboat`).
+    vehicles: vehicle::VehicleRuntime,
     /// First-person weapon viewmodel controller (lazy model load).
     viewmodel: viewmodel::ViewmodelController,
     /// Accumulated mouse-look deltas since the last render frame (degrees).
@@ -4227,6 +4249,9 @@ impl App {
     /// sync helpers); also drops banked sim time and held keys so the
     /// switch itself cannot lurch.
     fn toggle_camera_mode(&mut self) {
+        if self.vehicles.is_driving() {
+            self.vehicle_exit_if_driving();
+        }
         let mode = toggle_camera_mode(&mut self.mode, &mut self.fly, &mut self.player);
         self.ui.noclip = mode == CameraMode::Fly;
         self.stepper.reset();
@@ -4248,7 +4273,10 @@ impl App {
                 fly.aspect = self.aspect;
                 fly.to_camera()
             }
-            CameraMode::Walk => player_camera(&self.player, self.fov_y_deg, self.aspect),
+            CameraMode::Walk => self
+                .vehicles
+                .camera(self.fov_y_deg, self.aspect)
+                .unwrap_or_else(|| player_camera(&self.player, self.fov_y_deg, self.aspect)),
         };
         // point_viewcontrol camera override + env_shake offset.
         if let Some(over) = self.story_camera_override() {
@@ -4274,8 +4302,13 @@ impl App {
         if story_locked {
             self.combat.clear_inputs();
         }
-        let use_held =
-            !story_locked && self.mode == CameraMode::Walk && self.held.contains(&KeyCode::KeyE);
+        let vehicle_blocks_use = self
+            .vehicles
+            .blocks_use(vehicle::VehicleRuntime::player_point(&self.player));
+        let use_held = !story_locked
+            && self.mode == CameraMode::Walk
+            && self.held.contains(&KeyCode::KeyE)
+            && !vehicle_blocks_use;
         let view_forward = self.current_camera().forward;
         if let Some(gameplay) = self.gameplay.as_mut() {
             gameplay.set_use_held(use_held);
@@ -4331,6 +4364,7 @@ impl App {
                         let view = gameplay_player_from_fly(&self.fly);
                         gameplay.step(STEP_DT, view, &self.collision);
                     }
+                    self.vehicle_step_fixed(STEP_DT);
                 }
             }
             CameraMode::Walk => {
@@ -4356,15 +4390,21 @@ impl App {
                         }
                     } else if story_locked {
                         // Story runtime owns the player during scripted control locks.
-                    } else if let Some(gameplay) = &self.gameplay {
-                        let world = gameplay::GameplayCollision::new(
-                            &self.collision,
-                            gameplay.dynamic_colliders(),
-                        );
-                        self.player.step(&input, STEP_DT, &world);
-                    } else {
-                        self.player.step(&input, STEP_DT, &self.collision);
+                    } else if !self.vehicles.is_driving() {
+                        if let Some(gameplay) = &self.gameplay {
+                            let world = gameplay::GameplayCollision::new(
+                                &self.collision,
+                                gameplay.dynamic_colliders(),
+                            );
+                            self.player.step(&input, STEP_DT, &world);
+                        } else {
+                            self.player.step(&input, STEP_DT, &self.collision);
+                        }
                     }
+                    // Vehicles simulate every fixed step (driven vehicle input,
+                    // idle settlement for the rest) and keep the player synced
+                    // to the driven seat.
+                    self.vehicle_step_fixed(STEP_DT);
                     let view = gameplay_player_from_controller(&self.player);
                     let mut pending_teleport = None;
                     let (push, support) = {
@@ -4556,6 +4596,7 @@ impl App {
         self.last_cull = CullFrameStats::default();
         self.bump_scene_epoch();
         self.gameplay = loaded.gameplay;
+        self.vehicles = loaded.vehicles;
         self.combat
             .set_spawn(player.state.position, player.pitch, player.yaw);
         self.combat.clear_inputs();
@@ -4630,6 +4671,7 @@ impl App {
                     self.last_cull = CullFrameStats::default();
                     self.bump_scene_epoch();
                     self.gameplay = loaded.gameplay;
+                    self.vehicles = loaded.vehicles;
                     self.audio.start_map(self.gameplay.as_ref(), camera.eye);
                     self.stepper.reset();
                     self.held.clear();
@@ -5008,12 +5050,18 @@ impl ApplicationHandler for App {
                                         eprintln!("{}", gameplay.snapshot_line());
                                         eprintln!("{}", gameplay.story().log_line());
                                     }
+                                    if !self.vehicles.is_empty() {
+                                        eprintln!("{}", self.vehicles.status_line());
+                                    }
                                     return;
                                 }
                                 // F4 dumps entity movers / NPCs / recent events.
                                 KeyCode::F4 => {
                                     if let Some(gameplay) = &self.gameplay {
                                         eprintln!("{}", gameplay.dump_entities());
+                                    }
+                                    if !self.vehicles.is_empty() {
+                                        eprintln!("{}", self.vehicles.dump_lines().join("\n"));
                                     }
                                     return;
                                 }
@@ -5024,12 +5072,20 @@ impl ApplicationHandler for App {
                                 }
                                 _ => {}
                             }
+                            // E enters/exits a nearby vehicle when applicable;
+                            // otherwise it falls through to the existing
+                            // gravity-gun rotate / hold-Use interactions.
+                            if code == KeyCode::KeyE && self.vehicle_toggle_enter() {
+                                return;
+                            }
                             // Combat controls only while playing in walk
                             // mode with the pointer grabbed (not menus) and
-                            // not locked by a scripted sequence/viewcontrol.
+                            // not locked by a scripted sequence/viewcontrol
+                            // or driving a vehicle.
                             if self.mode == CameraMode::Walk
                                 && self.cursor_grabbed
                                 && !self.story_locked()
+                                && !self.vehicles.is_driving()
                             {
                                 match code {
                                     KeyCode::KeyR => {
@@ -5097,6 +5153,7 @@ impl ApplicationHandler for App {
                     && self.cursor_grabbed
                     && !self.ui.blocks_gameplay()
                     && !self.in_main_menu
+                    && !self.vehicles.is_driving()
                 {
                     let scroll = match delta {
                         MouseScrollDelta::LineDelta(_, y) => y,
@@ -5136,6 +5193,7 @@ impl ApplicationHandler for App {
                         } else if !self.ui.blocks_gameplay()
                             && !self.in_main_menu
                             && !self.story_locked()
+                            && !self.vehicles.is_driving()
                         {
                             if self.gravity_gun_is_active() {
                                 self.gravity_gun_input_primary();
@@ -5152,6 +5210,7 @@ impl ApplicationHandler for App {
                             && !self.ui.blocks_gameplay()
                             && !self.in_main_menu
                             && !self.story_locked()
+                            && !self.vehicles.is_driving()
                         {
                             if self.gravity_gun_is_active() {
                                 self.gravity_gun_input_secondary();
@@ -5261,7 +5320,11 @@ impl ApplicationHandler for App {
                     self.fx.advance_sim(dt.clamp(0.0, MAX_ACCUMULATED_DT));
                     self.ui.hud.tick(dt);
                     camera = self.current_camera();
-                    status_mode = self.mode.label();
+                    status_mode = if self.vehicles.is_driving() {
+                        "drive"
+                    } else {
+                        self.mode.label()
+                    };
                     map_label = self.ui.menu.map_name.clone().unwrap_or_default();
                     if self.mode == CameraMode::Walk {
                         velocity = self.player.state.velocity;
@@ -5280,7 +5343,8 @@ impl ApplicationHandler for App {
                 let viewmodel_visible = self.mode == CameraMode::Walk
                     && !self.in_main_menu
                     && !self.ui.blocks_gameplay()
-                    && combat_snapshot.alive;
+                    && combat_snapshot.alive
+                    && !self.vehicles.is_driving();
                 self.viewmodel.set_visible(viewmodel_visible);
                 let viewmodel_dt = if viewmodel_visible {
                     dt.clamp(0.0, MAX_ACCUMULATED_DT)
@@ -5331,6 +5395,27 @@ impl ApplicationHandler for App {
                         }
                     });
                 }
+                // Vehicle HUD: speed/weapon label while driving and the
+                // persistent proximity enter/exit prompt.
+                if let Some(v) = self.vehicles.active_vehicle() {
+                    self.ui.hud.weapon = format!(
+                        "{} {:.0} U/S",
+                        v.kind.label().to_ascii_uppercase(),
+                        v.forward_speed().abs()
+                    );
+                    self.ui.hud.ammo = 0;
+                    self.ui.hud.ammo_reserve = None;
+                    self.ui.hud.crosshair = false;
+                }
+                self.ui.hud.prompt = if self.in_main_menu
+                    || self.ui.blocks_gameplay()
+                    || self.mode != CameraMode::Walk
+                {
+                    None
+                } else {
+                    self.vehicles
+                        .proximity_prompt(vehicle::VehicleRuntime::player_point(&self.player))
+                };
 
                 // Feed live state to the console `status`/`pos`/`fps` commands.
                 let fwd = camera.forward;
@@ -5379,6 +5464,11 @@ impl ApplicationHandler for App {
                 self.draw_story_overlays(&mut ui_draw, w, h);
                 let (materials, draws) = self.fx.frame(camera.eye);
                 let particle_frame = engine_render::particles::ParticleFrame { materials, draws };
+                let mut vehicle_instances = Vec::new();
+                self.vehicles.append_instances(&mut vehicle_instances);
+                if let Some(gameplay) = self.gameplay.as_mut() {
+                    gameplay.set_external_instances(vehicle_instances);
+                }
                 let model_frame = self
                     .gameplay
                     .as_mut()
@@ -5466,11 +5556,15 @@ impl ApplicationHandler for App {
                     // pitch-down positive, so mouse-down (dy > 0) looks
                     // down. `PlayerController::look` clamps/wraps.
                     CameraMode::Walk => {
-                        let delta_yaw = -(delta.0 as f32) * MOUSE_DEG_PER_COUNT;
-                        let delta_pitch = delta.1 as f32 * MOUSE_DEG_PER_COUNT;
-                        self.player.look(delta_yaw, delta_pitch);
-                        self.viewmodel_look_yaw_delta += delta_yaw;
-                        self.viewmodel_look_pitch_delta += delta_pitch;
+                        if self.vehicles.is_driving() {
+                            self.vehicles.look(delta.0, delta.1);
+                        } else {
+                            let delta_yaw = -(delta.0 as f32) * MOUSE_DEG_PER_COUNT;
+                            let delta_pitch = delta.1 as f32 * MOUSE_DEG_PER_COUNT;
+                            self.player.look(delta_yaw, delta_pitch);
+                            self.viewmodel_look_yaw_delta += delta_yaw;
+                            self.viewmodel_look_pitch_delta += delta_pitch;
+                        }
                     }
                 }
             }
@@ -5658,6 +5752,7 @@ fn run_windowed(
         fx: loaded.fx,
         combat,
         gameplay: loaded.gameplay,
+        vehicles: loaded.vehicles,
         viewmodel,
         viewmodel_look_yaw_delta: 0.0,
         viewmodel_look_pitch_delta: 0.0,
