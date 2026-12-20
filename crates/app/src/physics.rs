@@ -22,7 +22,7 @@ use engine_physics::gravity_gun::{GravityGunDenied, GravityGunEvent, GravityGunS
 use engine_physics::ragdoll::{Ragdoll, RagdollSpec};
 use engine_physics::{
     BodyDesc, BodyHandle, BodyKind, GravityGun, GravityGunConfig, GravityGunSnapshot, PhysicsEvent,
-    PhysicsWorld, PlayerResponse, ShapeDesc, StaticBuildReport,
+    PhysicsWorld, PlayerResponse, RagdollPose, ShapeDesc, StaticBuildReport,
 };
 use engine_world::CollisionWorld;
 use glam::{Mat4, Quat, Vec3};
@@ -143,12 +143,20 @@ pub struct RagdollRenderPart {
     pub transform: Mat4,
 }
 
+/// Snapshot of one active ragdoll for skinned rendering: entity identity,
+/// spawn frame (model matrix derivation) and rest/current part transforms.
+#[derive(Debug, Clone, Copy)]
+pub struct RagdollRenderPose {
+    pub id: EntityId,
+    pub origin: Vec3,
+    pub yaw: f32,
+    pub pose: RagdollPose,
+}
+
 struct RagdollRecord {
-    #[allow(dead_code)]
     id: EntityId,
     class: NpcClass,
     ragdoll: Ragdoll,
-    #[allow(dead_code)]
     age: f32,
 }
 
@@ -959,11 +967,30 @@ impl PhysicsRuntime {
         true
     }
 
-    /// Proxy-box parts for every live ragdoll (rendered with the shared cube
-    /// dynamic model + class tint until the skinned renderer lands).
+    /// Proxy-box parts for every live ragdoll (fallback rendering with the
+    /// shared cube dynamic model + class tint).
     pub fn ragdoll_render_parts(&self) -> Vec<RagdollRenderPart> {
+        self.collect_ragdoll_render_parts(None)
+    }
+
+    /// Proxy-box parts excluding ragdolls that already render through the
+    /// skinned world pass (unmapped models keep the proxy fallback).
+    pub fn ragdoll_render_parts_excluding(
+        &self,
+        skip_ids: &HashSet<EntityId>,
+    ) -> Vec<RagdollRenderPart> {
+        self.collect_ragdoll_render_parts(Some(skip_ids))
+    }
+
+    fn collect_ragdoll_render_parts(
+        &self,
+        skip_ids: Option<&HashSet<EntityId>>,
+    ) -> Vec<RagdollRenderPart> {
         let mut out = Vec::new();
         for record in &self.ragdolls {
+            if skip_ids.is_some_and(|ids| ids.contains(&record.id)) {
+                continue;
+            }
             for part in &record.ragdoll.parts {
                 let Some(state) = self.world.body_state(part.body) else {
                     continue;
@@ -978,6 +1005,20 @@ impl PhysicsRuntime {
             }
         }
         out
+    }
+
+    /// Rest/current rigid part snapshots for every live ragdoll, in spawn
+    /// order. Used by the per-frame skinned ragdoll draw runtime.
+    pub fn ragdoll_poses(&self) -> Vec<RagdollRenderPose> {
+        self.ragdolls
+            .iter()
+            .map(|record| RagdollRenderPose {
+                id: record.id,
+                origin: record.ragdoll.origin,
+                yaw: record.ragdoll.yaw,
+                pose: record.ragdoll.pose(&self.world),
+            })
+            .collect()
     }
 }
 

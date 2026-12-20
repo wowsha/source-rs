@@ -9960,21 +9960,74 @@ mod tests {
             zfar: 30000.0,
         };
         let particle_frame = engine_render::particles::ParticleFrame::default();
-        let ragdoll_parts = gameplay
+        let proxy_transforms: Vec<glam::Mat4> = gameplay
             .physics()
-            .map(|physics| physics.ragdoll_render_parts().len())
-            .unwrap_or(0);
+            .map(|physics| {
+                physics
+                    .ragdoll_render_parts()
+                    .into_iter()
+                    .map(|part| part.transform)
+                    .collect()
+            })
+            .unwrap_or_default();
         assert!(
-            ragdoll_parts > 0,
-            "killed zombie should keep ragdoll proxy parts"
+            !proxy_transforms.is_empty(),
+            "killed zombie should keep ragdoll proxy fallback transforms"
+        );
+        assert!(
+            gameplay
+                .physics()
+                .is_some_and(|physics| !physics.ragdoll_poses().is_empty()),
+            "killed zombie should expose a ragdoll pose snapshot"
         );
         let scene = &loaded.scene;
-        let (instances, rgba, skinned_stats) =
+        let matrices_close = |a: glam::Mat4, b: glam::Mat4| {
+            a.to_cols_array()
+                .iter()
+                .zip(b.to_cols_array().iter())
+                .all(|(x, y)| (x - y).abs() < 1e-4)
+        };
+        let (instances, rgba, skinned_stats, dead_skinned_draws) =
             gameplay.with_render_frames(true, |model_frame, skinned_frame| {
                 let instances = model_frame.instances.len();
                 assert!(
-                    instances >= ragdoll_parts,
-                    "dynamic pass should include ragdoll proxy parts"
+                    !model_frame.instances.iter().any(|instance| {
+                        proxy_transforms
+                            .iter()
+                            .any(|proxy| matrices_close(instance.transform, *proxy))
+                    }),
+                    "skinned ragdoll draw should replace proxy-box parts"
+                );
+                let mut dead_skinned_draws = 0usize;
+                for draw in skinned_frame.draws {
+                    assert_eq!(
+                        draw.pass,
+                        engine_render::skinned::SkinnedPass::World,
+                        "ragdoll must stay in the world skinned pass"
+                    );
+                    if draw.tint[0] >= 0.4 {
+                        continue;
+                    }
+                    dead_skinned_draws += 1;
+                    let model = &skinned_frame.models[draw.model];
+                    assert!(!model.meshes.is_empty(), "dead ragdoll model has no meshes");
+                    assert!(
+                        !draw.bone_matrices.is_empty()
+                            && draw.bone_matrices.iter().all(|matrix| {
+                                matrix.to_cols_array().iter().all(|value| value.is_finite())
+                            }),
+                        "dead ragdoll bone matrices must be non-empty and finite"
+                    );
+                    assert!(
+                        draw.model_matrix
+                            .to_cols_array()
+                            .iter()
+                            .all(|value| value.is_finite())
+                    );
+                }
+                assert!(
+                    dead_skinned_draws >= 1,
+                    "killed zombie should render as a darkened skinned ragdoll draw"
                 );
                 let rgba = renderer
                     .render_rgba_with_scene_models_culled_ui(
@@ -9989,11 +10042,16 @@ mod tests {
                         None,
                     )
                     .expect("headless animated NPC render");
-                (instances, rgba, renderer.skinned_stats())
+                (
+                    instances,
+                    rgba,
+                    renderer.skinned_stats(),
+                    dead_skinned_draws,
+                )
             });
         assert!(
             skinned_stats.draws_world > 0,
-            "live town NPCs must render through the world skinned pass"
+            "live town NPCs + skinned ragdoll must render through the world skinned pass"
         );
         let first = &rgba[0..4];
         assert!(
@@ -10004,10 +10062,11 @@ mod tests {
         let out = std::env::temp_dir().join("source_rs_physics_npc_town01.ppm");
         std::fs::write(&out, &ppm).expect("write evidence screenshot");
         println!(
-            "town_01 animated NPC/ragdoll screenshot: {} ({} dynamic instances, {} skinned world draws, {} ragdolls, npcs alive={})",
+            "town_01 animated NPC/ragdoll screenshot: {} ({} dynamic instances, {} skinned world draws, {} dead skinned ragdoll draw(s), {} ragdolls, npcs alive={})",
             out.display(),
             instances,
             skinned_stats.draws_world,
+            dead_skinned_draws,
             ragdolls,
             gameplay
                 .npc_world()
