@@ -5696,8 +5696,9 @@ impl ApplicationHandler for App {
                         }
                     });
                 }
-                // Vehicle HUD: speed/weapon label while driving and the
-                // persistent proximity enter/exit prompt.
+                // Vehicle HUD: speed/weapon label, health/boost meters while
+                // driving, and the persistent proximity enter/exit prompt.
+                self.ui.hud.set_vehicle_meters(None, None, None);
                 if let Some(v) = self.vehicles.active_vehicle() {
                     self.ui.hud.weapon = format!(
                         "{} {:.0} U/S",
@@ -5707,6 +5708,16 @@ impl ApplicationHandler for App {
                     self.ui.hud.ammo = 0;
                     self.ui.hud.ammo_reserve = None;
                     self.ui.hud.crosshair = false;
+                    let label = v.kind.label().to_ascii_uppercase();
+                    self.ui.hud.set_vehicle_meters(
+                        Some(&label),
+                        Some(v.health / v.max_health.max(1.0)),
+                        if v.kind == engine_vehicle::VehicleKind::Jeep {
+                            Some(v.boost)
+                        } else {
+                            None
+                        },
+                    );
                 }
                 self.ui.hud.prompt = if self.in_main_menu
                     || self.ui.blocks_gameplay()

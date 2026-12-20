@@ -60,6 +60,24 @@ pub const AIRBOAT_HEALTH: f32 = 500.0;
 pub const BOOST_DRAIN_PER_SEC: f32 = 0.5;
 pub const BOOST_RECHARGE_PER_SEC: f32 = 0.22;
 pub const BOOST_MIN_METER: f32 = 0.15;
+/// Minimum relative closing speed (u/s) along the contact normal before a
+/// dynamic obstacle collision emits an event and transfers momentum.
+const DYNAMIC_MIN_CLOSING_SPEED: f32 = 2.0;
+/// Restitution used for dynamic obstacle impacts (fully inelastic push).
+const DYNAMIC_RESTITUTION: f32 = 0.0;
+/// Relative closing speed (u/s) above which dynamic impacts can hurt the
+/// vehicle. Much higher than prop damage thresholds because props/NPCs are
+/// soft compared with static world geometry.
+const DYNAMIC_DAMAGE_MIN_SPEED: f32 = 350.0;
+/// Vehicle damage per excess u/s of dynamic impact speed, scaled by the
+/// obstacle/vehicle mass ratio.
+const DYNAMIC_DAMAGE_PER_SPEED: f32 = 0.08;
+/// Minimum seconds between repeated dynamic impact processing for one NPC.
+const NPC_HIT_COOLDOWN: f32 = 0.5;
+/// Bound on remembered dynamic obstacle hit cooldowns per vehicle.
+const MAX_DYNAMIC_COOLDOWNS: usize = 64;
+/// Maximum total solver iterations (static slide bumps + dynamic passes).
+const MAX_TOTAL_SLIDE_ITERATIONS: usize = 12;
 
 /// Vehicle entity classes handled by this slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +154,9 @@ pub struct VehicleConfig {
     pub water_vertical_drag: f32,
     pub water_buoyancy_scale: f32,
     pub max_health: f32,
+    /// Effective vehicle mass used for dynamic obstacle momentum exchange
+    /// (physics props / NPCs).
+    pub mass: f32,
 }
 
 impl VehicleConfig {
@@ -171,6 +192,7 @@ impl VehicleConfig {
                 water_vertical_drag: 0.0,
                 water_buoyancy_scale: 0.0,
                 max_health: JEEP_HEALTH,
+                mass: 900.0,
             },
             VehicleKind::Airboat => Self {
                 hull: Hull {
@@ -202,6 +224,7 @@ impl VehicleConfig {
                 water_vertical_drag: 4.5,
                 water_buoyancy_scale: 1.0,
                 max_health: AIRBOAT_HEALTH,
+                mass: 650.0,
             },
         }
     }
@@ -237,6 +260,49 @@ impl VehicleInput {
     }
 }
 
+/// Dynamic obstacle kind for vehicle collision response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DynamicObstacleKind {
+    /// A dynamic physics prop (`prop_physics` / breakable crate).
+    Prop,
+    /// A living NPC hull/proxy (kinematic).
+    Npc,
+}
+
+/// One caller-owned dynamic obstacle returned by [`DynamicObstacleQuery`].
+/// All coordinates are world-space Hammer units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DynamicObstacle {
+    /// Caller-defined opaque id (unique per `kind`, e.g. prop index / NPC id).
+    pub id: u64,
+    pub kind: DynamicObstacleKind,
+    /// World-space AABB minimum corner.
+    pub mins: Vec3,
+    /// World-space AABB maximum corner.
+    pub maxs: Vec3,
+    /// Current obstacle velocity (used for relative closing speed).
+    pub velocity: Vec3,
+    /// Obstacle mass for momentum exchange; non-finite/non-positive values
+    /// fall back to a safe default (80).
+    pub mass: f32,
+}
+
+/// Query implemented by the host (app bridge) to expose dynamic prop/NPC
+/// obstacles around a vehicle during a step.
+pub trait DynamicObstacleQuery {
+    /// Append every dynamic obstacle whose AABB overlaps `[mins, maxs]`.
+    /// Order does not matter: the vehicle solver sorts by `(kind, id)`.
+    fn obstacles_in_aabb(&self, mins: Vec3, maxs: Vec3, out: &mut Vec<DynamicObstacle>);
+}
+
+/// Query implementation used when no dynamic obstacle source is attached.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoDynamicObstacles;
+
+impl DynamicObstacleQuery for NoDynamicObstacles {
+    fn obstacles_in_aabb(&self, _mins: Vec3, _maxs: Vec3, _out: &mut Vec<DynamicObstacle>) {}
+}
+
 /// Events emitted by vehicle simulation / seat changes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VehicleEvent {
@@ -254,6 +320,22 @@ pub enum VehicleEvent {
         speed: f32,
         position: Vec3,
         normal: Vec3,
+    },
+    /// The vehicle hit a dynamic prop/NPC obstacle. The host should apply
+    /// `impulse` to the obstacle body at `position` (or damage/knock an NPC)
+    /// through its existing physics/interact/NPC paths.
+    DynamicImpact {
+        vehicle: usize,
+        obstacle: u64,
+        kind: DynamicObstacleKind,
+        /// Closing speed along `normal` (u/s, positive).
+        speed: f32,
+        /// Contact point on the obstacle surface.
+        position: Vec3,
+        /// Contact normal pointing from the obstacle toward the vehicle.
+        normal: Vec3,
+        /// World-space impulse to apply to the obstacle body.
+        impulse: Vec3,
     },
     Damaged {
         vehicle: usize,
@@ -529,6 +611,33 @@ pub struct Vehicle {
     pub boosting: bool,
     pub last_impact_speed: f32,
     pub distance_travelled: f32,
+    /// Last step's horizontal longitudinal acceleration (u/s², +forward).
+    pub longitudinal_accel: f32,
+    /// Last step's horizontal lateral acceleration (u/s², +left).
+    pub lateral_accel: f32,
+    /// Visual suspension pitch in degrees (positive = nose down).
+    pub suspension_pitch_deg: f32,
+    /// Visual suspension roll in degrees (positive = right side down).
+    pub suspension_roll_deg: f32,
+    /// Visual suspension/hover heave offset along the hull up axis (u).
+    pub suspension_heave: f32,
+    /// Accumulated visual wheel spin (degrees, diagnostics).
+    pub wheel_spin_deg: f32,
+    /// Number of dynamic prop/NPC impacts registered this map.
+    pub dynamic_hits: u32,
+    /// Deterministic visual time accumulator (airboat bob / road rumble).
+    visual_time: f32,
+    pitch_vel: f32,
+    roll_vel: f32,
+    heave_vel: f32,
+    hit_cooldowns: Vec<DynamicHitCooldown>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DynamicHitCooldown {
+    kind: DynamicObstacleKind,
+    id: u64,
+    remaining: f32,
 }
 
 impl Vehicle {
@@ -567,6 +676,18 @@ impl Vehicle {
             boosting: false,
             last_impact_speed: 0.0,
             distance_travelled: 0.0,
+            longitudinal_accel: 0.0,
+            lateral_accel: 0.0,
+            suspension_pitch_deg: 0.0,
+            suspension_roll_deg: 0.0,
+            suspension_heave: 0.0,
+            wheel_spin_deg: 0.0,
+            dynamic_hits: 0,
+            visual_time: 0.0,
+            pitch_vel: 0.0,
+            roll_vel: 0.0,
+            heave_vel: 0.0,
+            hit_cooldowns: Vec::new(),
         }
     }
 
@@ -665,9 +786,25 @@ impl Vehicle {
         glam::Mat3::from_cols(fwd, left, normal)
     }
 
+    /// Render/model transform: logical ground-aligned orientation plus the
+    /// deterministic suspension pitch/roll/heave visual offsets (or airboat
+    /// hover bob/tilt). The collision hull and player/camera sync use the
+    /// logical `position` / `orientation` and are unaffected.
     pub fn render_transform(&self) -> Mat4 {
-        let mut mat = Mat4::from_mat3(self.orientation());
-        mat.w_axis = self.position.extend(1.0);
+        let orientation = self.orientation();
+        let roll = self.suspension_roll_deg.to_radians();
+        let pitch = self.suspension_pitch_deg.to_radians();
+        // Pitch around local +Y (left): positive pitches +X nose-down.
+        // Roll around local +X (forward): positive raises +Y (left), i.e.
+        // leans right / outward in a left turn.
+        let local = glam::Mat3::from_rotation_x(roll) * glam::Mat3::from_rotation_y(pitch);
+        let mut mat = Mat4::from_mat3(orientation * local);
+        let heave = if self.suspension_heave.is_finite() {
+            self.suspension_heave.clamp(-12.0, 12.0)
+        } else {
+            0.0
+        };
+        mat.w_axis = (self.position + orientation * Vec3::Z * heave).extend(1.0);
         mat
     }
 
@@ -705,7 +842,8 @@ impl Vehicle {
         applied
     }
 
-    /// Advance one fixed simulation step. Returns events for the host.
+    /// Advance one fixed simulation step (no dynamic obstacles). Returns
+    /// events for the host.
     pub fn step(
         &mut self,
         vehicle_index: usize,
@@ -713,6 +851,20 @@ impl Vehicle {
         dt: f32,
         world: &CollisionWorld,
         water: &dyn WaterQuery,
+    ) -> Vec<VehicleEvent> {
+        self.step_with_obstacles(vehicle_index, input, dt, world, water, &NoDynamicObstacles)
+    }
+
+    /// Advance one fixed simulation step with dynamic prop/NPC obstacles
+    /// supplied by `obstacle_query`. Returns events for the host.
+    pub fn step_with_obstacles(
+        &mut self,
+        vehicle_index: usize,
+        input: VehicleInput,
+        dt: f32,
+        world: &CollisionWorld,
+        water: &dyn WaterQuery,
+        obstacle_query: &dyn DynamicObstacleQuery,
     ) -> Vec<VehicleEvent> {
         let mut events = Vec::new();
         if !dt.is_finite() || dt <= 0.0 {
@@ -728,6 +880,31 @@ impl Vehicle {
                 0.0
             };
         }
+        // Sanitize deterministic visual state once, then tick per-obstacle
+        // NPC hit cooldowns.
+        if !self.visual_time.is_finite() {
+            self.visual_time = 0.0;
+        }
+        for field in [
+            &mut self.longitudinal_accel,
+            &mut self.lateral_accel,
+            &mut self.suspension_pitch_deg,
+            &mut self.suspension_roll_deg,
+            &mut self.suspension_heave,
+            &mut self.wheel_spin_deg,
+            &mut self.pitch_vel,
+            &mut self.roll_vel,
+            &mut self.heave_vel,
+        ] {
+            if !field.is_finite() {
+                *field = 0.0;
+            }
+        }
+        for cooldown in &mut self.hit_cooldowns {
+            cooldown.remaining -= dt;
+        }
+        self.hit_cooldowns.retain(|c| c.remaining > 0.0);
+        let was_on_ground = self.on_ground;
         let input = input.sanitized();
         let destructive = self.destroyed;
         let throttle = if destructive { 0.0 } else { input.throttle };
@@ -737,6 +914,7 @@ impl Vehicle {
         let was_in_water = self.in_water;
         let was_boosting = self.boosting;
         let start_position = self.position;
+        let start_velocity = self.velocity;
 
         // --- water sample (airboat only) -------------------------------
         let surface = if self.kind == VehicleKind::Airboat {
@@ -963,11 +1141,38 @@ impl Vehicle {
 
         // --- move + collide -------------------------------------------
         let hull = self.hull();
-        let slide = move_slide(world, hull, self.position, vel, dt);
+        let hull_mins = hull.mins.min(hull.maxs);
+        let hull_maxs = hull.mins.max(hull.maxs);
+        let end_guess = self.position + vel * dt;
+        let bounds_pad = Vec3::splat(8.0);
+        let query_mins = (self.position + hull_mins).min(end_guess + hull_mins) - bounds_pad;
+        let query_maxs = (self.position + hull_maxs).max(end_guess + hull_maxs) + bounds_pad;
+        let mut obstacles = Vec::new();
+        obstacle_query.obstacles_in_aabb(query_mins, query_maxs, &mut obstacles);
+        sanitize_obstacles(&mut obstacles, query_mins, query_maxs);
+        let skip: Vec<bool> = obstacles
+            .iter()
+            .map(|obstacle| {
+                obstacle.kind == DynamicObstacleKind::Npc
+                    && self.hit_cooldowns.iter().any(|cooldown| {
+                        cooldown.kind == obstacle.kind && cooldown.id == obstacle.id
+                    })
+            })
+            .collect();
+        let slide = move_slide_with_obstacles(
+            world,
+            hull,
+            self.config.mass.max(1.0),
+            self.position,
+            vel,
+            dt,
+            &obstacles,
+            &skip,
+        );
         let mut position = slide.position;
         let mut velocity = slide.velocity;
 
-        // Impact damage / events for non-floor contacts.
+        // Impact damage / events for non-floor static contacts.
         if let Some((impact_speed, impact_normal)) = slide.wall_impact
             && impact_speed >= IMPACT_EVENT_MIN_SPEED
         {
@@ -980,20 +1185,47 @@ impl Vehicle {
             });
             if impact_speed > IMPACT_DAMAGE_MIN_SPEED {
                 let damage = (impact_speed - IMPACT_DAMAGE_MIN_SPEED) * IMPACT_DAMAGE_PER_SPEED;
-                let was_destroyed = self.destroyed;
-                let applied = self.apply_damage(damage);
-                if applied > 0.0 {
-                    events.push(VehicleEvent::Damaged {
-                        vehicle: vehicle_index,
-                        amount: applied,
-                        health: self.health,
-                    });
-                    if self.destroyed && !was_destroyed {
-                        events.push(VehicleEvent::Destroyed {
-                            vehicle: vehicle_index,
-                        });
-                    }
-                }
+                self.apply_damage_events(vehicle_index, damage, &mut events);
+            }
+        }
+
+        // Dynamic prop/NPC impacts: momentum exchange already damped the
+        // vehicle velocity; emit host events, remember NPC cooldowns and
+        // apply soft-obstacle damage for severe heavy impacts.
+        for contact in &slide.dynamic_contacts {
+            let Some(obstacle) = obstacles.get(contact.index) else {
+                continue;
+            };
+            self.last_impact_speed = self.last_impact_speed.max(contact.speed);
+            self.dynamic_hits = self.dynamic_hits.saturating_add(1);
+            events.push(VehicleEvent::DynamicImpact {
+                vehicle: vehicle_index,
+                obstacle: obstacle.id,
+                kind: obstacle.kind,
+                speed: contact.speed,
+                position: contact.position,
+                normal: contact.normal,
+                impulse: contact.impulse,
+            });
+            if obstacle.kind == DynamicObstacleKind::Npc {
+                add_dynamic_cooldown(
+                    &mut self.hit_cooldowns,
+                    obstacle.kind,
+                    obstacle.id,
+                    NPC_HIT_COOLDOWN,
+                );
+            }
+            if contact.speed > DYNAMIC_DAMAGE_MIN_SPEED {
+                let obstacle_mass = if obstacle.mass.is_finite() && obstacle.mass > 0.0 {
+                    obstacle.mass
+                } else {
+                    80.0
+                };
+                let mass_ratio = obstacle_mass / (obstacle_mass + self.config.mass.max(1.0));
+                let damage = (contact.speed - DYNAMIC_DAMAGE_MIN_SPEED)
+                    * DYNAMIC_DAMAGE_PER_SPEED
+                    * mass_ratio;
+                self.apply_damage_events(vehicle_index, damage, &mut events);
             }
         }
 
@@ -1094,6 +1326,7 @@ impl Vehicle {
         if moved.is_finite() {
             self.distance_travelled += moved;
         }
+        self.update_visual_state(dt, start_velocity, was_on_ground);
         if self.in_water != was_in_water {
             events.push(if self.in_water {
                 VehicleEvent::EnteredWater {
@@ -1106,6 +1339,162 @@ impl Vehicle {
             });
         }
         events
+    }
+
+    fn apply_damage_events(
+        &mut self,
+        vehicle_index: usize,
+        damage: f32,
+        events: &mut Vec<VehicleEvent>,
+    ) {
+        if !damage.is_finite() || damage <= 0.0 || self.destroyed {
+            return;
+        }
+        let was_destroyed = self.destroyed;
+        let applied = self.apply_damage(damage);
+        if applied > 0.0 {
+            events.push(VehicleEvent::Damaged {
+                vehicle: vehicle_index,
+                amount: applied,
+                health: self.health,
+            });
+            if self.destroyed && !was_destroyed {
+                events.push(VehicleEvent::Destroyed {
+                    vehicle: vehicle_index,
+                });
+            }
+        }
+    }
+
+    /// Update deterministic visual suspension/hover state from the step's
+    /// velocity change (acceleration), landing transitions and water state.
+    fn update_visual_state(&mut self, dt: f32, start_velocity: Vec3, was_on_ground: bool) {
+        let fwd = self.forward_2d();
+        let left = self.left_2d();
+        let mut accel = (self.velocity - start_velocity) / dt;
+        if !accel.is_finite() {
+            accel = Vec3::ZERO;
+        }
+        accel.x = accel.x.clamp(-2000.0, 2000.0);
+        accel.y = accel.y.clamp(-2000.0, 2000.0);
+        let longitudinal = accel.dot(fwd).clamp(-1600.0, 1600.0);
+        let lateral = accel.dot(left).clamp(-1600.0, 1600.0);
+        self.longitudinal_accel = if longitudinal.is_finite() {
+            longitudinal
+        } else {
+            0.0
+        };
+        self.lateral_accel = if lateral.is_finite() { lateral } else { 0.0 };
+
+        self.visual_time = (self.visual_time + dt).rem_euclid(3600.0);
+        if !self.visual_time.is_finite() {
+            self.visual_time = 0.0;
+        }
+        let forward_speed = self.forward_speed();
+        let speed_norm =
+            (forward_speed.abs() / self.config.max_forward_speed.max(1.0)).clamp(0.0, 1.5);
+
+        let (pitch_gain, roll_gain, max_pitch, max_roll, stiffness, damping) = match self.kind {
+            VehicleKind::Jeep => (0.0065, 0.0055, 7.0, 9.0, 150.0, 20.0),
+            VehicleKind::Airboat => (0.0045, 0.0040, 5.0, 7.0, 70.0, 11.0),
+        };
+        let mut target_pitch = (-longitudinal * pitch_gain).clamp(-max_pitch, max_pitch);
+        let mut target_roll = (lateral * roll_gain).clamp(-max_roll, max_roll);
+        let mut target_heave = 0.0;
+        match self.kind {
+            VehicleKind::Jeep => {
+                if self.on_ground && !self.in_water {
+                    target_heave += (self.visual_time * 11.0).sin() * 0.18 * speed_norm;
+                }
+            }
+            VehicleKind::Airboat => {
+                if self.in_water {
+                    // Hover bob/tilt on water: gentle deterministic wave motion.
+                    target_heave += (self.visual_time * 2.2).sin() * 1.9
+                        + (self.visual_time * 3.7 + 0.7).sin() * 0.55;
+                    target_pitch += (self.visual_time * 1.7 + 0.4).sin() * 1.1;
+                    target_roll += (self.visual_time * 1.3).sin() * 1.7;
+                } else if self.on_ground {
+                    target_heave += (self.visual_time * 9.0).sin() * 0.22 * speed_norm;
+                }
+            }
+        }
+        if !was_on_ground && (self.on_ground || self.in_water) {
+            let vertical_hit = start_velocity.z.min(0.0);
+            if vertical_hit.is_finite() {
+                self.heave_vel += vertical_hit.clamp(-600.0, 0.0) * 0.018;
+            }
+        }
+        let mut pitch = sanitize_clamped(self.suspension_pitch_deg, 12.6);
+        let mut roll = sanitize_clamped(self.suspension_roll_deg, 14.0);
+        let mut heave = sanitize_clamped(self.suspension_heave, 10.0);
+        let mut pitch_vel = sanitize_clamped(self.pitch_vel, 240.0);
+        let mut roll_vel = sanitize_clamped(self.roll_vel, 240.0);
+        let mut heave_vel = sanitize_clamped(self.heave_vel, 240.0);
+        spring_step(
+            &mut pitch,
+            &mut pitch_vel,
+            target_pitch,
+            stiffness,
+            damping,
+            dt,
+        );
+        spring_step(
+            &mut roll,
+            &mut roll_vel,
+            target_roll,
+            stiffness,
+            damping,
+            dt,
+        );
+        spring_step(
+            &mut heave,
+            &mut heave_vel,
+            target_heave,
+            stiffness * 0.7,
+            damping * 0.8,
+            dt,
+        );
+        self.suspension_pitch_deg = pitch.clamp(-12.0, 12.0);
+        self.suspension_roll_deg = roll.clamp(-14.0, 14.0);
+        self.suspension_heave = heave.clamp(-10.0, 10.0);
+        self.pitch_vel = pitch_vel.clamp(-240.0, 240.0);
+        self.roll_vel = roll_vel.clamp(-240.0, 240.0);
+        self.heave_vel = heave_vel.clamp(-240.0, 240.0);
+        let spin = forward_speed / 16.0 * dt.to_degrees();
+        if spin.is_finite() {
+            self.wheel_spin_deg = (self.wheel_spin_deg + spin).rem_euclid(360.0);
+        }
+    }
+}
+
+fn sanitize_clamped(value: f32, limit: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(-limit, limit)
+    } else {
+        0.0
+    }
+}
+
+fn spring_step(
+    current: &mut f32,
+    velocity: &mut f32,
+    target: f32,
+    stiffness: f32,
+    damping: f32,
+    dt: f32,
+) {
+    if !target.is_finite() {
+        return;
+    }
+    let accel = (target - *current) * stiffness - *velocity * damping;
+    *velocity = (*velocity + accel * dt).clamp(-240.0, 240.0);
+    if !(*velocity).is_finite() {
+        *velocity = 0.0;
+    }
+    *current += *velocity * dt;
+    if !(*current).is_finite() {
+        *current = 0.0;
     }
 }
 
@@ -1179,29 +1568,224 @@ fn clip_velocity(v: Vec3, normal: Vec3) -> Vec3 {
     out
 }
 
+struct DynamicContact {
+    index: usize,
+    speed: f32,
+    normal: Vec3,
+    position: Vec3,
+    impulse: Vec3,
+}
+
 struct SlideResult {
     position: Vec3,
     velocity: Vec3,
     floor_normal: Option<Vec3>,
     wall_impact: Option<(f32, Vec3)>,
+    dynamic_contacts: Vec<DynamicContact>,
 }
 
-fn move_slide(
+fn aabb_overlap(mins_a: Vec3, maxs_a: Vec3, mins_b: Vec3, maxs_b: Vec3) -> bool {
+    mins_a.x <= maxs_b.x
+        && maxs_a.x >= mins_b.x
+        && mins_a.y <= maxs_b.y
+        && maxs_a.y >= mins_b.y
+        && mins_a.z <= maxs_b.z
+        && maxs_a.z >= mins_b.z
+}
+
+fn sanitize_obstacles(obstacles: &mut Vec<DynamicObstacle>, query_mins: Vec3, query_maxs: Vec3) {
+    for obstacle in obstacles.iter_mut() {
+        let mins = obstacle.mins.min(obstacle.maxs);
+        let maxs = obstacle.mins.max(obstacle.maxs);
+        obstacle.mins = mins;
+        obstacle.maxs = maxs;
+        if !obstacle.velocity.is_finite() {
+            obstacle.velocity = Vec3::ZERO;
+        }
+        if !obstacle.mass.is_finite() || obstacle.mass <= 0.0 {
+            obstacle.mass = 80.0;
+        }
+    }
+    obstacles.retain(|obstacle| {
+        obstacle.mins.is_finite()
+            && obstacle.maxs.is_finite()
+            && aabb_overlap(obstacle.mins, obstacle.maxs, query_mins, query_maxs)
+    });
+    obstacles.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.id.cmp(&b.id)));
+    obstacles.dedup_by(|a, b| a.kind == b.kind && a.id == b.id);
+}
+
+fn add_dynamic_cooldown(
+    cooldowns: &mut Vec<DynamicHitCooldown>,
+    kind: DynamicObstacleKind,
+    id: u64,
+    seconds: f32,
+) {
+    if let Some(existing) = cooldowns
+        .iter_mut()
+        .find(|cooldown| cooldown.kind == kind && cooldown.id == id)
+    {
+        existing.remaining = seconds;
+        return;
+    }
+    if cooldowns.len() >= MAX_DYNAMIC_COOLDOWNS {
+        cooldowns.remove(0);
+    }
+    cooldowns.push(DynamicHitCooldown {
+        kind,
+        id,
+        remaining: seconds,
+    });
+}
+
+/// Swept AABB test of the vehicle hull (relative to `pos`) moving by `delta`
+/// against a dynamic obstacle AABB. Returns `(t in 0..=1, normal)` with the
+/// normal pointing from the obstacle toward the vehicle.
+fn swept_hull_vs_obstacle(
+    hull_mins: Vec3,
+    hull_maxs: Vec3,
+    pos: Vec3,
+    delta: Vec3,
+    obstacle: &DynamicObstacle,
+) -> Option<(f32, Vec3)> {
+    let emin = obstacle.mins - hull_maxs;
+    let emax = obstacle.maxs - hull_mins;
+    if !emin.is_finite() || !emax.is_finite() {
+        return None;
+    }
+    let mut t_enter = f32::NEG_INFINITY;
+    let mut t_exit = f32::INFINITY;
+    let mut enter_axis = 0usize;
+    let mut enter_sign = 0.0f32;
+    for axis in 0..3 {
+        let p = pos[axis];
+        let d = delta[axis];
+        let lo = emin[axis];
+        let hi = emax[axis];
+        if d.abs() < 1e-9 {
+            if p < lo || p > hi {
+                return None;
+            }
+            continue;
+        }
+        let (t1, t2, sign) = if d > 0.0 {
+            ((lo - p) / d, (hi - p) / d, -1.0)
+        } else {
+            ((hi - p) / d, (lo - p) / d, 1.0)
+        };
+        if t1 > t_enter {
+            t_enter = t1;
+            enter_axis = axis;
+            enter_sign = sign;
+        }
+        if t2 < t_exit {
+            t_exit = t2;
+        }
+        if t_enter > t_exit {
+            return None;
+        }
+    }
+    if t_exit < 0.0 || t_enter > 1.0 {
+        return None;
+    }
+    if t_enter < 0.0 {
+        // Started inside/overlapping the expanded box: push the vehicle out
+        // along the shallowest axis (deterministic x/y/z ties).
+        let mut best_dist = f32::INFINITY;
+        let mut best_normal = Vec3::Z;
+        for axis in 0..3 {
+            let lo = emin[axis];
+            let hi = emax[axis];
+            let p = pos[axis];
+            let dist_lo = (p - lo).max(0.0);
+            let dist_hi = (hi - p).max(0.0);
+            if dist_lo < best_dist {
+                best_dist = dist_lo;
+                let mut normal = Vec3::ZERO;
+                normal[axis] = -1.0;
+                best_normal = normal;
+            }
+            if dist_hi < best_dist {
+                best_dist = dist_hi;
+                let mut normal = Vec3::ZERO;
+                normal[axis] = 1.0;
+                best_normal = normal;
+            }
+        }
+        return Some((0.0, best_normal));
+    }
+    let mut normal = Vec3::ZERO;
+    normal[enter_axis] = enter_sign;
+    Some((t_enter.clamp(0.0, 1.0), normal))
+}
+
+fn contact_point_on_obstacle(
+    vehicle_origin: Vec3,
+    hull_mins: Vec3,
+    hull_maxs: Vec3,
+    obstacle: &DynamicObstacle,
+    normal: Vec3,
+) -> Vec3 {
+    let center = vehicle_origin + (hull_mins + hull_maxs) * 0.5;
+    let mut point = center.clamp(obstacle.mins, obstacle.maxs);
+    if normal.x.abs() > 0.5 {
+        point.x = if normal.x > 0.0 {
+            obstacle.maxs.x
+        } else {
+            obstacle.mins.x
+        };
+    } else if normal.y.abs() > 0.5 {
+        point.y = if normal.y > 0.0 {
+            obstacle.maxs.y
+        } else {
+            obstacle.mins.y
+        };
+    } else if normal.z.abs() > 0.5 {
+        point.z = if normal.z > 0.0 {
+            obstacle.maxs.z
+        } else {
+            obstacle.mins.z
+        };
+    }
+    point
+}
+
+#[allow(clippy::too_many_arguments)]
+fn move_slide_with_obstacles(
     world: &CollisionWorld,
     hull: Hull,
+    vehicle_mass: f32,
     start: Vec3,
     velocity: Vec3,
     dt: f32,
+    obstacles: &[DynamicObstacle],
+    skip: &[bool],
 ) -> SlideResult {
+    let hull_mins = hull.mins.min(hull.maxs);
+    let hull_maxs = hull.mins.max(hull.maxs);
     let primal = velocity;
+    let vehicle_mass = if vehicle_mass.is_finite() && vehicle_mass > 1.0 {
+        vehicle_mass
+    } else {
+        900.0
+    };
     let mut pos = start;
     let mut vel = velocity;
     let mut time_left = dt;
     let mut planes = [Vec3::ZERO; MAX_SLIDE_BUMPS];
+    let mut plane_count = 0usize;
     let mut floor_normal: Option<Vec3> = None;
     let mut wall_impact: Option<(f32, Vec3)> = None;
+    let mut dynamic_contacts: Vec<DynamicContact> = Vec::new();
+    let mut ignored: Vec<bool> = obstacles
+        .iter()
+        .enumerate()
+        .map(|(index, _)| skip.get(index).copied().unwrap_or(false))
+        .collect();
+    let mut iterations = 0usize;
 
-    for bump in 0..MAX_SLIDE_BUMPS {
+    while iterations < MAX_TOTAL_SLIDE_ITERATIONS {
+        iterations += 1;
         if vel.length_squared() < 1e-8 || time_left <= 1e-6 {
             break;
         }
@@ -1211,10 +1795,80 @@ fn move_slide(
             vel = Vec3::ZERO;
             break;
         }
-        pos = trace.end;
+        let static_fraction = if trace.fraction < 1.0 {
+            trace.fraction.clamp(0.0, 1.0)
+        } else {
+            f32::INFINITY
+        };
+        let mut best_dynamic: Option<(usize, f32, Vec3)> = None;
+        for (index, obstacle) in obstacles.iter().enumerate() {
+            if ignored.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some((t, normal)) =
+                swept_hull_vs_obstacle(hull_mins, hull_maxs, pos, vel * time_left, obstacle)
+            else {
+                continue;
+            };
+            if t > static_fraction + 1e-5 || t > 1.0 + 1e-5 {
+                continue;
+            }
+            let better = match best_dynamic {
+                None => true,
+                Some((best_index, best_t, _)) => {
+                    t < best_t - 1e-6 || ((t - best_t).abs() <= 1e-6 && index < best_index)
+                }
+            };
+            if better {
+                best_dynamic = Some((index, t.clamp(0.0, 1.0), normal));
+            }
+        }
+        if let Some((index, t, normal)) = best_dynamic {
+            let obstacle = &obstacles[index];
+            let step_delta = vel * time_left;
+            pos += step_delta * t;
+            time_left *= (1.0 - t).clamp(0.0, 1.0);
+            ignored[index] = true;
+            let relative_velocity = vel - obstacle.velocity;
+            let closing = -relative_velocity.dot(normal);
+            if closing.is_finite() && closing > DYNAMIC_MIN_CLOSING_SPEED {
+                let obstacle_mass = if obstacle.mass.is_finite() && obstacle.mass > 0.1 {
+                    obstacle.mass
+                } else {
+                    80.0
+                };
+                let reduced_mass = vehicle_mass * obstacle_mass / (vehicle_mass + obstacle_mass);
+                let impulse_magnitude = (1.0 + DYNAMIC_RESTITUTION) * reduced_mass * closing;
+                let impulse_on_obstacle = -normal * impulse_magnitude;
+                let contact_point =
+                    contact_point_on_obstacle(pos, hull_mins, hull_maxs, obstacle, normal);
+                vel += normal * (impulse_magnitude / vehicle_mass);
+                if !vel.is_finite() {
+                    vel = Vec3::ZERO;
+                }
+                dynamic_contacts.push(DynamicContact {
+                    index,
+                    speed: closing,
+                    normal,
+                    position: contact_point,
+                    impulse: impulse_on_obstacle,
+                });
+                if obstacle.kind == DynamicObstacleKind::Prop {
+                    // Stop at the contact plane for this step; the host
+                    // physics step moves the prop body before the next tick.
+                    break;
+                }
+                // NPC / plow-through obstacle: keep moving with the reduced
+                // velocity, ignoring this obstacle for the rest of the step.
+                continue;
+            }
+            continue;
+        }
         if trace.fraction >= 1.0 {
+            pos = trace.end;
             break;
         }
+        pos = trace.end;
         // Keep the real contact normal direction (ceilings are -Z; only
         // floor contacts are accepted as walkable ground).
         let normal = if trace.normal.is_finite() && trace.normal.length_squared() > 1e-8 {
@@ -1231,9 +1885,10 @@ fn move_slide(
             }
         }
         time_left -= time_left * trace.fraction;
-        planes[bump] = normal;
+        planes[plane_count] = normal;
+        plane_count += 1;
         let mut clipped = vel;
-        for plane in &planes[..=bump] {
+        for plane in &planes[..plane_count] {
             clipped = clip_velocity(clipped, *plane);
         }
         if clipped.dot(primal) <= 0.0 {
@@ -1241,7 +1896,7 @@ fn move_slide(
             break;
         }
         vel = clipped;
-        if time_left <= 1e-6 {
+        if time_left <= 1e-6 || plane_count >= MAX_SLIDE_BUMPS {
             break;
         }
     }
@@ -1250,6 +1905,7 @@ fn move_slide(
         velocity: vel,
         floor_normal,
         wall_impact,
+        dynamic_contacts,
     }
 }
 
@@ -1293,6 +1949,27 @@ impl VehicleSystem {
         self.vehicles.get_mut(index)
     }
 
+    /// Add vehicles for map entities not already represented in the system
+    /// (e.g. entity templates that materialize `prop_vehicle_*` later),
+    /// preserving existing vehicle state. Returns the new vehicle indices.
+    pub fn adopt_new_entities(&mut self, entities: &EntitySystem) -> Vec<usize> {
+        let mut added = Vec::new();
+        for entity in entities.entities() {
+            if self
+                .vehicles
+                .iter()
+                .any(|vehicle| vehicle.entity == Some(entity.id))
+            {
+                continue;
+            }
+            if let Some(vehicle) = Vehicle::from_entity(entity) {
+                added.push(self.vehicles.len());
+                self.vehicles.push(vehicle);
+            }
+        }
+        added
+    }
+
     /// Step every vehicle with its per-index input (missing inputs default to
     /// no throttle/steer). Returns events for all vehicles in index order.
     pub fn step_all(
@@ -1301,13 +1978,25 @@ impl VehicleSystem {
         dt: f32,
         world: &CollisionWorld,
     ) -> Vec<VehicleEvent> {
+        self.step_all_with_obstacles(inputs, dt, world, &NoDynamicObstacles)
+    }
+
+    /// Step every vehicle with dynamic obstacle querying.
+    pub fn step_all_with_obstacles(
+        &mut self,
+        inputs: &[VehicleInput],
+        dt: f32,
+        world: &CollisionWorld,
+        obstacles: &dyn DynamicObstacleQuery,
+    ) -> Vec<VehicleEvent> {
         let mut events = Vec::new();
         if !dt.is_finite() || dt <= 0.0 {
             return events;
         }
         for (index, vehicle) in self.vehicles.iter_mut().enumerate() {
             let input = inputs.get(index).copied().unwrap_or_default();
-            let vehicle_events = vehicle.step(index, input, dt, world, &self.water);
+            let vehicle_events =
+                vehicle.step_with_obstacles(index, input, dt, world, &self.water, obstacles);
             events.extend(vehicle_events);
         }
         events
@@ -1320,10 +2009,21 @@ impl VehicleSystem {
         dt: f32,
         world: &CollisionWorld,
     ) -> Vec<VehicleEvent> {
+        self.step_one_with_obstacles(index, input, dt, world, &NoDynamicObstacles)
+    }
+
+    pub fn step_one_with_obstacles(
+        &mut self,
+        index: usize,
+        input: VehicleInput,
+        dt: f32,
+        world: &CollisionWorld,
+        obstacles: &dyn DynamicObstacleQuery,
+    ) -> Vec<VehicleEvent> {
         let Some(vehicle) = self.vehicles.get_mut(index) else {
             return Vec::new();
         };
-        vehicle.step(index, input, dt, world, &self.water)
+        vehicle.step_with_obstacles(index, input, dt, world, &self.water, obstacles)
     }
 
     /// Pick the nearest enterable vehicle to `point` within `max_distance`
@@ -1417,7 +2117,7 @@ impl VehicleSystem {
         lines.push(format!("[vehicle] {}", self.summary_line()));
         for (index, v) in self.vehicles.iter().enumerate() {
             lines.push(format!(
-                "[vehicle] #{} {} name={:?} model={} pos=({:.1},{:.1},{:.1}) vel=({:.1},{:.1},{:.1}) speed={:.1} yaw={:.1} ground={} water={} depth={:.1} health={:.0}/{:.0} boost={:.2}{} driver={:?} locked={} destroyed={}",
+                "[vehicle] #{} {} name={:?} model={} pos=({:.1},{:.1},{:.1}) vel=({:.1},{:.1},{:.1}) speed={:.1} yaw={:.1} ground={} water={} depth={:.1} health={:.0}/{:.0} boost={:.2}{} driver={:?} locked={} destroyed={} dyn_hits={} tilt=(pitch={:.1},roll={:.1},heave={:.2})",
                 index,
                 v.kind.label(),
                 if v.targetname.is_empty() {
@@ -1444,6 +2144,10 @@ impl VehicleSystem {
                 v.driver,
                 v.locked,
                 v.destroyed,
+                v.dynamic_hits,
+                v.suspension_pitch_deg,
+                v.suspension_roll_deg,
+                v.suspension_heave,
             ));
         }
         lines

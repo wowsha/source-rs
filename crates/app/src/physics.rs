@@ -37,6 +37,17 @@ pub const PLAYER_PROXY_HULL: Hull = Hull {
     maxs: Vec3::new(16.0, 16.0, 72.0),
 };
 
+/// One live physics-prop obstacle for vehicle collision queries.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehiclePropObstacle {
+    /// Index into `InteractWorld::props`.
+    pub prop_index: usize,
+    pub mins: Vec3,
+    pub maxs: Vec3,
+    pub velocity: Vec3,
+    pub mass: f32,
+}
+
 /// Player state sampled for the physics bridge.
 #[derive(Debug, Clone, Copy)]
 pub struct PhysicsPlayer {
@@ -254,6 +265,68 @@ impl PhysicsRuntime {
     #[allow(dead_code)]
     pub fn prop_body(&self, index: usize) -> Option<BodyHandle> {
         self.prop_bodies.get(index).copied().flatten()
+    }
+
+    /// Live physics props whose body AABB overlaps `[mins, maxs]` (existing
+    /// bodies only; no new bodies are created). Used by the vehicle dynamic
+    /// collision query so props are pushed through their normal Rapier bodies.
+    pub fn vehicle_prop_obstacles(&self, mins: Vec3, maxs: Vec3) -> Vec<VehiclePropObstacle> {
+        let mut out = Vec::new();
+        if !mins.is_finite() || !maxs.is_finite() {
+            return out;
+        }
+        for (prop_index, body) in self.prop_bodies.iter().enumerate() {
+            let Some(body) = *body else {
+                continue;
+            };
+            if !self.world.contains_body(body) {
+                continue;
+            }
+            let Some((bmin, bmax)) = self.world.body_aabb(body) else {
+                continue;
+            };
+            if bmax.x < mins.x
+                || bmin.x > maxs.x
+                || bmax.y < mins.y
+                || bmin.y > maxs.y
+                || bmax.z < mins.z
+                || bmin.z > maxs.z
+            {
+                continue;
+            }
+            let Some(state) = self.world.body_state(body) else {
+                continue;
+            };
+            out.push(VehiclePropObstacle {
+                prop_index,
+                mins: bmin,
+                maxs: bmax,
+                velocity: state.linvel,
+                mass: state.mass.max(1.0),
+            });
+        }
+        out
+    }
+
+    /// Apply a vehicle collision impulse to an existing bound prop body
+    /// (waking dormant props). Returns the prop index when the body existed.
+    pub fn apply_vehicle_prop_hit(
+        &mut self,
+        prop_index: usize,
+        impulse: Vec3,
+        point: Vec3,
+    ) -> Option<usize> {
+        if !impulse.is_finite() {
+            return None;
+        }
+        let body = (*self.prop_bodies.get(prop_index)?)?;
+        if !self.world.contains_body(body) {
+            return None;
+        }
+        self.wake_prop(prop_index);
+        let point = if point.is_finite() { Some(point) } else { None };
+        self.world.apply_impulse(body, impulse, point);
+        Some(prop_index)
     }
 
     pub fn ragdoll_count(&self) -> usize {
@@ -1042,7 +1115,7 @@ fn make_prop_body(
     world.add_body(&desc)
 }
 
-fn damage_prop_from_physics(
+pub(crate) fn damage_prop_from_physics(
     interact: &mut InteractWorld,
     prop_index: usize,
     amount: f32,

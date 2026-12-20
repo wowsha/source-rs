@@ -15,7 +15,7 @@
 | UI / shell | main menu over live `background01..07` maps, map select, options, pause, HUD, developer console, M8 frame pacing/vsync/focus pause |
 | Interactables | physics props, auto-collect pickups, hold-E stations, loot crates, breakables with shipped chunk debris, runtime breakable-brush collision disabling + static chunk hiding, `trigger_changelevel` transitions with landmark landing |
 | Physics / NPCs | `engine-physics` (Rapier 3D, Hammer units): static brush/terrain/prop collision, `.phy` hull world, dynamic props, ragdolls, gravity gun (slot 6); 13-class `engine-ai` roster with allies, turrets, flying manhacks and `NpcAnimator` |
-| Vehicles | `engine-vehicle`: deterministic jeep/airboat simulation (land/slope/water, boost, health, seats); `app/vehicle.rs` spawns map entities, loads shipped buggy/airboat MDLs, enter/exit + chase camera + HUD/F2/F4 + soundscript events, content probes on `d2_coast_01` and `d1_canals_07` (`docs/VEHICLES.md`) |
+| Vehicles | `engine-vehicle`: deterministic jeep/airboat simulation (land/slope/water, boost, health, seats, swept dynamic prop/NPC collisions with momentum exchange, visual suspension/hover tilt); `app/vehicle.rs` spawns map entities, loads shipped buggy/airboat MDLs, enter/exit with safe dry-ground/ring exit + chase camera/HUD health-boost meters/F2/F4 + soundscript events, routes prop impulses/breakable damage/NPC hurt/knock/ragdoll and destruction blasts through existing physics/interact/NPC paths, content probes on `d2_coast_01` and `d1_canals_07` (`docs/VEHICLES.md`) |
 | Animation / audio | `engine-anim` MDL studio tables + GPU skinning, animated weapon viewmodels with spring sway/bob/inertia, `engine-audio` (cpal/symphonia, 3D mixer with optional per-voice occlusion, soundscripts/soundscapes with `playrandom` one-shots + positional layers, talker/response rules + `sentences.txt` parser, citizen gender placeholders, ambient_generic volume/flags/fades) |
 | Story / combat | 10-weapon roster + projectiles/traces/vitals, `engine-story` chapter table, scripted sequences/scenes, dialogue, triggers, logic classes, env effects; turnstile + train arrival intro (`--skip-intro`) |
 
@@ -38,6 +38,7 @@
 | **Post-processing** | `wave-postfx` | HDR `Rgba16Float` scene target + post pass, GPU luminance-histogram auto-exposure (`TonemapDesc`/`env_tonemap_controller` live limits, percent target, rate; fixed exposure remains deterministic for headless screenshots/tests), HDR-gated quarter-res bloom (`bloom_scale`), Source 32³ RGB888 `.raw` colour-correction LUT decode/weighted apply (identity fallback; static entities + runtime events); UI stays LDR after tonemap |
 | **Vehicles** | `wave-vehicles-w10` | New `engine-vehicle` crate (deterministic jeep/airboat physics: throttle/steer/brake/handbrake, gravity + slope tangent/terrain following via `engine_world::CollisionWorld` sweeps, obstacle/wall collision response, airboat water buoyancy/drag/thrust from water scene chunks, jeep boost meter, health/damage, driver seats, entity parsing, bit-identical replay tests) + `app/vehicle.rs` bridge (content-gated `models/buggy.mdl`/`models/airboat.mdl` models in the shared dynamic palette, proximity `E` prompt enter/exit with safe player restore, chase camera + mouse orbit, HUD status, F2/F4 logs, soundscript events via existing `AudioSystem`); APC-model `prop_vehicle_jeep` entries skipped. See `docs/VEHICLES.md` for controls/limitations. |
 | **Visuals wave 2** | `wave-visuals2` | HDR-compressed sky decode + per-face fallback (P20), 3D-sky brush/prop/entity routing (P21), planar water reflection RT + flowmap alignment (P18), leaf-water underwater / `fog_volume` behavior (P39), runtime light-style animation via in-place lightmap repack (P1), top-4 dynamic world lights for props (P6); evidence in §6 |
+| **Vehicle polish** | `wave-vehicle-polish` | Swept vehicle-vs-dynamic prop/NPC collisions with inelastic momentum exchange, prop pushing via existing Rapier bodies + breakable damage at speed, NPC hurt/knock + ragdoll event path, high-speed no-tunneling, impact damage/damping; deterministic suspension pitch/roll/heave + airboat hover bob/tilt in model transform; HUD vehicle health/boost meters; destruction radial explosion through shared physics/NPC/player blast path; safe exit dry-footing + ring bank search with open-water/air refusal and forced destruction ejection; synthetic + `d2_coast_01`/`d1_canals_07` probes (`docs/VEHICLES.md`). APC/crane classes, wheel animation and map-template airboat relocation remain. |
 | **Docs cleanup** | `ca37da7` | Generic documentation without machine-specific paths or operational notes |
 
 **Test/CI:** workspace tests green, `clippy -D warnings` clean, `fmt` clean at every commit.
@@ -109,11 +110,13 @@ brake/handbrake, `Shift` jeep boost, mouse orbits the chase camera. Flags:
    use placeholder cubes). Ragdolls render as proxy parts rather than skinned
    MDLs; jeep/airboat vehicles, squads/cover, NPC-vs-NPC faction combat, A*
    follower pathing and simplified boss NPC classes
-   (helicopter/gunship/strider/dropship) are landed
-   (`docs/VEHICLES.md`). Remaining: large scripted boss/set-piece parity
-   (spawnflags/leg IK/deployment scripting/passengers), vehicle-vs-prop/NPC
-   collision, APC/crane classes, wheel animation and map-template airboat
-   relocation.
+   (helicopter/gunship/strider/dropship) are landed; vehicles now include
+   swept dynamic prop/NPC collisions, prop pushing/breakable damage, NPC
+   hurt/knock/ragdoll events, suspension/hover visual tilt, HUD health/boost
+   meters, destruction blasts and safe exit (`docs/VEHICLES.md`). Remaining:
+   large scripted boss/set-piece parity (spawnflags/leg IK/deployment
+   scripting/passengers), APC/crane vehicle classes, wheel animation and
+   map-template airboat relocation.
 7. **Campaign / props scope**: campaign flow/chapter cards/menu/census plus
    the full-map chain audit are landed (`engine-campaign` `CampaignAudit`,
    story chapter table aligned with the shipped chapter configs including
