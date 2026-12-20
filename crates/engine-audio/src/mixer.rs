@@ -288,6 +288,10 @@ pub struct PlayRequest {
     pub max_distance: f32,
     pub falloff: FalloffMode,
     pub priority: u8,
+    /// Optional occlusion/obstruction factor in `0..=1` (`0` = clear line of
+    /// sight, `1` = fully occluded). Applies a per-voice low-pass filter and
+    /// volume attenuation; `0` is an exact bypass.
+    pub occlusion: f32,
 }
 
 impl PlayRequest {
@@ -303,6 +307,7 @@ impl PlayRequest {
             max_distance: DEFAULT_MAX_DISTANCE,
             falloff: FalloffMode::Linear,
             priority: channel.priority(),
+            occlusion: 0.0,
         }
     }
 
@@ -341,6 +346,37 @@ impl PlayRequest {
         self.priority = priority;
         self
     }
+
+    pub fn occlusion(mut self, occlusion: f32) -> Self {
+        self.occlusion = normalized_occlusion(occlusion);
+        self
+    }
+}
+
+fn normalized_occlusion(amount: f32) -> f32 {
+    if amount.is_finite() {
+        amount.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Volume attenuation applied to occluded voices (full occlusion = 0.35x).
+fn occlusion_gain(amount: f32) -> f32 {
+    1.0 - 0.65 * normalized_occlusion(amount)
+}
+
+/// One-pole low-pass coefficient for an occlusion factor. `0` is bypass
+/// (`1.0`), full occlusion crosses over near ~550 Hz at 44.1/48 kHz.
+fn occlusion_alpha(amount: f32, sample_rate: u32) -> f32 {
+    let amount = normalized_occlusion(amount);
+    if amount <= 0.0 {
+        return 1.0;
+    }
+    let rate = sample_rate.max(1) as f32;
+    let cutoff = 22_000.0 * 0.025_f32.powf(amount);
+    let x = (-std::f32::consts::TAU * cutoff / rate).exp();
+    (1.0 - x).clamp(0.0, 1.0)
 }
 
 struct Voice {
@@ -357,6 +393,9 @@ struct Voice {
     max_distance: f32,
     falloff: FalloffMode,
     priority: u8,
+    occlusion: f32,
+    occlusion_lp_l: f32,
+    occlusion_lp_r: f32,
     finished: bool,
     fade_frames_left: u32,
     fade_step: f32,
@@ -560,6 +599,23 @@ impl Mixer {
         self.voices.iter().find(|v| v.id == id).map(|v| v.gain)
     }
 
+    /// Current occlusion factor for a scheduled voice (`None` if finished).
+    pub fn voice_occlusion(&self, id: VoiceId) -> Option<f32> {
+        self.voices.iter().find(|v| v.id == id).map(|v| v.occlusion)
+    }
+
+    /// Update a live voice's occlusion/obstruction factor in `0..=1`,
+    /// resetting its low-pass state to avoid a click when the factor changes.
+    pub fn set_voice_occlusion(&mut self, id: VoiceId, amount: f32) -> bool {
+        let Some(voice) = self.voices.iter_mut().find(|v| v.id == id) else {
+            return false;
+        };
+        voice.occlusion = normalized_occlusion(amount);
+        voice.occlusion_lp_l = 0.0;
+        voice.occlusion_lp_r = 0.0;
+        true
+    }
+
     /// Change a voice gain immediately, cancelling any active fade.
     pub fn set_voice_gain(&mut self, id: VoiceId, gain: f32) -> bool {
         let target = normalized_gain(gain);
@@ -701,6 +757,9 @@ impl Mixer {
             max_distance: request.max_distance,
             falloff: request.falloff,
             priority,
+            occlusion: normalized_occlusion(request.occlusion),
+            occlusion_lp_l: 0.0,
+            occlusion_lp_r: 0.0,
             finished: false,
             fade_frames_left: 0,
             fade_step: 0.0,
@@ -768,6 +827,13 @@ impl Mixer {
             let samples = &voice.data.samples;
             let mut cursor = voice.cursor;
             let mut gain = normalized_gain(voice.gain);
+            let occlusion = normalized_occlusion(voice.occlusion);
+            let occ_gain = occlusion_gain(occlusion);
+            let occ_alpha = occlusion_alpha(occlusion, mixer_rate);
+            let occ_active =
+                occlusion > 0.0 || voice.occlusion_lp_l != 0.0 || voice.occlusion_lp_r != 0.0;
+            let mut lp_l = voice.occlusion_lp_l;
+            let mut lp_r = voice.occlusion_lp_r;
             for frame in 0..frames {
                 if cursor >= total {
                     if voice.looping {
@@ -789,8 +855,21 @@ impl Mixer {
                 let r0 = samples[i0 * 2 + 1];
                 let l1 = samples[i1 * 2];
                 let r1 = samples[i1 * 2 + 1];
-                let l = (l0 + (l1 - l0) * frac) * pan_l * gain * mixed_scale;
-                let r = (r0 + (r1 - r0) * frac) * pan_r * gain * mixed_scale;
+                let mut sample_l = l0 + (l1 - l0) * frac;
+                let mut sample_r = r0 + (r1 - r0) * frac;
+                if occ_active {
+                    if occlusion > 0.0 {
+                        lp_l += occ_alpha * (sample_l - lp_l);
+                        lp_r += occ_alpha * (sample_r - lp_r);
+                    } else {
+                        lp_l = 0.0;
+                        lp_r = 0.0;
+                    }
+                    sample_l = lp_l;
+                    sample_r = lp_r;
+                }
+                let l = sample_l * pan_l * gain * mixed_scale * occ_gain;
+                let r = sample_r * pan_r * gain * mixed_scale * occ_gain;
                 let base = frame * channels;
                 if channels == 1 {
                     out[base] += (l + r) * 0.5;
@@ -823,6 +902,8 @@ impl Mixer {
                 }
             }
             voice.cursor = cursor;
+            voice.occlusion_lp_l = lp_l;
+            voice.occlusion_lp_r = lp_r;
         }
 
         let finished = self.voices.iter().filter(|v| v.finished).count() as u64;
@@ -1216,5 +1297,106 @@ mod tests {
             "finished voice cannot fade"
         );
         assert!(mixer.voice_active(id), "unrelated voice stays active");
+    }
+
+    #[test]
+    fn occlusion_applies_lowpass_and_volume_attenuation_and_can_update_live() {
+        // Occlusion 0 is an exact bypass.
+        let mut mixer = Mixer::new(48_000);
+        mixer
+            .play(
+                PlayRequest::new(const_stereo(1.0, 0.5, 2, 48_000), SoundChannel::Auto)
+                    .occlusion(0.0),
+            )
+            .unwrap();
+        let mut dry = vec![0.0f32; 4];
+        mixer.mix(&mut dry, 2);
+        assert_eq!(dry, vec![1.0, 0.5, 1.0, 0.5]);
+
+        // Full occlusion attenuates to 0.35x and low-passes the step.
+        let mut mixer = Mixer::new(48_000);
+        let data = const_stereo(1.0, 1.0, 4_000, 48_000);
+        mixer
+            .play(
+                PlayRequest::new(data, SoundChannel::Auto)
+                    .gain(1.0)
+                    .occlusion(1.0),
+            )
+            .unwrap();
+        let mut out = vec![0.0f32; 4_000 * 2];
+        mixer.mix(&mut out, 2);
+        assert!(
+            out[0].abs() < 0.1,
+            "low-pass starts soft on a step: {}",
+            out[0]
+        );
+        let last = out[out.len() - 2];
+        assert!(
+            (last - 0.35).abs() < 1e-2,
+            "fully occluded steady gain {last}"
+        );
+        assert!((out[out.len() - 1] - last).abs() < 1e-6);
+
+        // A live update resets the filter state and switches attenuation; the
+        // same API returns to exact dry output when obstruction clears.
+        let loop_data = Arc::new(SoundData::from_stereo(vec![1.0; 8 * 2], 48_000));
+        let mut mixer = Mixer::new(48_000);
+        let id = mixer
+            .play(PlayRequest::new(loop_data, SoundChannel::Auto).looping(true))
+            .unwrap();
+        assert_eq!(mixer.voice_occlusion(id), Some(0.0));
+        let mut dry_frame = vec![0.0f32; 2];
+        mixer.mix(&mut dry_frame, 2);
+        assert!((dry_frame[0] - 1.0).abs() < 1e-6);
+        assert!(mixer.set_voice_occlusion(id, 0.75));
+        assert_eq!(mixer.voice_occlusion(id), Some(0.75));
+        let mut occluded = vec![0.0f32; 2_000 * 2];
+        mixer.mix(&mut occluded, 2);
+        assert!(occluded[0].abs() < 0.2, "state reset softens attack");
+        let steady = occluded[occluded.len() - 2];
+        let expected = 1.0 - 0.65 * 0.75;
+        assert!(
+            (steady - expected).abs() < 1e-2,
+            "partial occlusion gain {steady} vs {expected}"
+        );
+        assert!(mixer.set_voice_occlusion(id, 0.0));
+        let mut dry_again = vec![0.0f32; 2];
+        mixer.mix(&mut dry_again, 2);
+        assert!((dry_again[0] - 1.0).abs() < 1e-6);
+
+        // High-frequency energy is reduced more than a clear voice.
+        let render_sine = |occlusion: f32| {
+            let mut mixer = Mixer::new(48_000);
+            let _ = mixer.play(
+                PlayRequest::new(
+                    Arc::new(SoundData::sine(8_000.0, 4_000, 48_000)),
+                    SoundChannel::Auto,
+                )
+                .occlusion(occlusion),
+            );
+            let mut out = vec![0.0f32; 4_000 * 2];
+            mixer.mix(&mut out, 2);
+            let sum: f32 = out
+                .chunks(2)
+                .skip(500)
+                .map(|frame| frame[0] * frame[0])
+                .sum();
+            (sum / 3_500.0).sqrt()
+        };
+        let dry_rms = render_sine(0.0);
+        let wet_rms = render_sine(1.0);
+        assert!(
+            wet_rms < dry_rms * 0.4,
+            "occlusion should muffle high frequencies: dry={dry_rms} wet={wet_rms}"
+        );
+        // Invalid occlusion values are clamped/sanitized.
+        let mut request = PlayRequest::new(
+            Arc::new(SoundData::from_stereo(vec![1.0, 1.0], 48_000)),
+            SoundChannel::Auto,
+        );
+        request = request.occlusion(f32::NAN);
+        assert_eq!(request.occlusion, 0.0);
+        request = request.occlusion(3.0);
+        assert_eq!(request.occlusion, 1.0);
     }
 }

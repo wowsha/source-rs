@@ -12,8 +12,10 @@ pub mod content;
 pub mod decode;
 pub mod dsp;
 pub mod mixer;
+pub mod sentences;
 pub mod soundscape;
 pub mod soundscript;
+pub mod talker;
 pub mod voice;
 
 pub use backend::{AudioOutput, BackendKind, BackendStatus, start_output};
@@ -29,9 +31,20 @@ pub use mixer::{
     DEFAULT_MAX_DISTANCE, DEFAULT_REF_DISTANCE, FalloffMode, Listener, MAX_VOICES, Mixer,
     PlayRequest, SoundChannel, SoundData, VoiceId, distance_gain, pan_gains, spatial_gains,
 };
-pub use soundscape::{ResolvedSoundscape, Soundscape, SoundscapeLoop, SoundscapeSub, Soundscapes};
+pub use sentences::{SENTENCES_PATH, Sentence, Sentences};
+pub use soundscape::{
+    ResolvedSoundscape, Soundscape, SoundscapeLoop, SoundscapeOneShot, SoundscapeOneShotScheduler,
+    SoundscapePosition, SoundscapeRandom, SoundscapeSub, Soundscapes,
+};
 pub use soundscript::{SoundScript, SoundScripts};
-pub use voice::{GMAN_CYCLE, GMAN_VOICE_ALIASES, gman_alias_wave, gman_cycle_alias, is_gman_voice};
+pub use talker::{
+    CriteriaSet, TALKER_BASE_FILE, TalkerCriterion, TalkerEntry, TalkerLineKind,
+    TalkerResponseGroup, TalkerRule, TalkerRuntime, TalkerScripts, TalkerSelection,
+};
+pub use voice::{
+    CitizenGender, GMAN_CYCLE, GMAN_VOICE_ALIASES, expand_voice_placeholders, gman_alias_wave,
+    gman_cycle_alias, is_gman_voice,
+};
 
 #[cfg(test)]
 mod content_tests {
@@ -295,6 +308,276 @@ mod content_tests {
                 println!(
                     "soundscape {name}: {} loops",
                     soundscapes.loops_for(name).len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn content_soundscapes_include_playrandom_positions_levels_and_scheduler() {
+        let Some(root) = content_root() else {
+            return;
+        };
+        let library = AudioLibrary::open(&root).expect("open audio library");
+        let soundscapes = library.soundscapes();
+        let with_oneshots = soundscapes
+            .iter()
+            .filter(|scape| !scape.oneshots.is_empty())
+            .count();
+        let random_layers = soundscapes
+            .iter()
+            .flat_map(|scape| scape.oneshots.iter())
+            .filter(|layer| layer.position == SoundscapePosition::Random)
+            .count();
+        let positional_loops = soundscapes
+            .iter()
+            .flat_map(|scape| scape.loops.iter())
+            .filter(|layer| matches!(layer.position_mode, SoundscapePosition::Slot(_)))
+            .count();
+        let leveled_layers = soundscapes
+            .iter()
+            .flat_map(|scape| scape.loops.iter())
+            .filter(|layer| layer.sound_level_db.is_some())
+            .count();
+        let suppress_layers = soundscapes
+            .iter()
+            .flat_map(|scape| scape.oneshots.iter())
+            .count();
+        println!(
+            "soundscape extras: with_oneshots={with_oneshots} random_layers={random_layers} \
+             positional_loops={positional_loops} leveled_loops={leveled_layers} oneshots={suppress_layers}"
+        );
+        assert!(
+            with_oneshots > 20,
+            "many shipped soundscapes have playrandom"
+        );
+        assert!(random_layers > 10, "playrandom uses position random");
+        assert!(positional_loops > 10, "playlooping uses positional slots");
+        assert!(leveled_layers > 10, "playlooping parses soundlevel");
+        let mixer_scene = soundscapes
+            .iter()
+            .find(|scape| scape.sound_mixer.is_some())
+            .expect("shipped soundmixer key parsed");
+        assert!(mixer_scene.sound_mixer.is_some());
+        assert!(
+            soundscapes
+                .iter()
+                .flat_map(|scape| scape.loops.iter())
+                .any(|layer| layer.suppress_on_restore),
+            "suppress_on_restore parsed when present"
+        );
+
+        let scape = soundscapes
+            .get("coast.util_metalstress")
+            .expect("shipped playrandom soundscape");
+        assert!(!scape.oneshots.is_empty());
+        let layer = &scape.oneshots[0];
+        assert_eq!(layer.position, SoundscapePosition::Random);
+        assert!(
+            layer.waves.len() >= 4,
+            "rndwave candidates {:?}",
+            layer.waves
+        );
+        assert!(layer.sound_level_db.is_some(), "soundlevel parsed");
+        assert!(layer.time.0 > 0.0 && layer.time.1 >= layer.time.0);
+        let resolved = soundscapes.resolve("coast.util_metalstress");
+        let existing_waves = resolved
+            .oneshots
+            .iter()
+            .flat_map(|layer| layer.waves.iter())
+            .filter(|wave| library.read_wave_bytes(wave).is_some())
+            .count();
+        assert!(
+            existing_waves > 0,
+            "shipped playrandom waves decode from content"
+        );
+
+        // Deterministic scheduler emits valid selections when driven over 30s.
+        let run = |seed: u32| {
+            let mut scheduler = SoundscapeOneShotScheduler::new(&resolved.oneshots, seed);
+            let mut events = Vec::new();
+            for _ in 0..300 {
+                events.extend(scheduler.update(0.1));
+            }
+            events
+        };
+        let a = run(123);
+        let b = run(123);
+        assert_eq!(a, b, "scheduler deterministic for a fixed seed");
+        assert!(!a.is_empty(), "coast.util_metalstress emits one-shots");
+        for event in &a {
+            assert!(event.wave.starts_with("sound/"), "{}", event.wave);
+            assert!(event.volume >= 0.0);
+            assert!(event.pitch > 0.0);
+            assert_eq!(event.position, SoundscapePosition::Random);
+        }
+    }
+
+    #[test]
+    fn content_sentences_talker_rules_and_citizen_placeholder_voices() {
+        let Some(root) = content_root() else {
+            return;
+        };
+        let library = AudioLibrary::open(&root).expect("open audio library");
+
+        // Sentence table: direct single-path entries resolve to shipped WAVs.
+        let sentences = library.sentences();
+        println!(
+            "sentences: loaded={} entries={} error={:?}",
+            sentences.file_loaded,
+            sentences.len(),
+            sentences.parse_error
+        );
+        assert!(sentences.file_loaded, "scripts/sentences.txt parsed");
+        assert!(sentences.len() > 800, "entries {}", sentences.len());
+        let pain_wave = sentences
+            .resolve("COMBINE_PAIN0")
+            .expect("COMBINE_PAIN0 direct sentence")
+            .remove(0);
+        assert_eq!(pain_wave, "sound/npc/combine_soldier/pain1.wav");
+        assert!(library.read_wave_bytes(&pain_wave).is_some());
+        let announce = sentences.get("COMBINE_ANNOUNCE0").expect("synth entry");
+        assert!(announce.is_synthesized());
+        assert_eq!(announce.direct_wave(), None);
+        assert_eq!(announce.caption.as_deref(), Some("NPC_Combine.Alert"));
+        assert!(sentences.get("V_MYNAMES0").is_some());
+
+        // Talker scripts: base response_rules + includes + extra nag/PA
+        // files referenced by map env_speaker rulescript keys.
+        let talker = library.talker();
+        println!(
+            "talker: files_loaded={} failed={:?} includes={} rules={} criteria={} responses={} enums={}",
+            talker.files_loaded,
+            talker.files_failed,
+            talker.includes_followed,
+            talker.rule_count(),
+            talker.criteria_count(),
+            talker.response_count(),
+            talker.enumeration_count(),
+        );
+        assert!(talker.files_loaded >= 12, "talker files loaded");
+        assert!(
+            talker.files_failed.is_empty(),
+            "talker failures: {:?}",
+            talker.files_failed
+        );
+        assert!(talker.includes_followed >= 10, "includes followed");
+        assert!(talker.rule_count() > 250, "rules {}", talker.rule_count());
+        assert!(
+            talker.criteria_count() > 200,
+            "criteria {}",
+            talker.criteria_count()
+        );
+        assert!(
+            talker.response_count() > 200,
+            "responses {}",
+            talker.response_count()
+        );
+        assert!(talker.get_rule("CitizenHello").is_some());
+        assert!(talker.get_criterion("iscitizen").is_some());
+        assert!(talker.get_response("announce").is_some());
+
+        // terminal_pa.txt: concept train_speaker -> sequential
+        // Trainyard.pasystem_01..11 `speak` entries (the base game cut those
+        // soundscripts; selection still mirrors the shipped rule script).
+        let mut runtime = TalkerRuntime::with_seed(42);
+        let criteria = CriteriaSet::new()
+            .with("classname", "env_speaker")
+            .with("concept", "train_speaker")
+            .with("name", "terminal_pa");
+        let first = runtime
+            .resolve(talker, &criteria)
+            .expect("train_speaker rule match");
+        let second = runtime
+            .resolve(talker, &criteria)
+            .expect("train_speaker second selection");
+        assert_eq!(first.rule, "make_announcment");
+        assert_eq!(
+            first.kind,
+            TalkerLineKind::Speak("Trainyard.pasystem_01".into())
+        );
+        assert_eq!(
+            second.kind,
+            TalkerLineKind::Speak("Trainyard.pasystem_02".into())
+        );
+
+        // CitizenWound rule: CitizenOuch mixes `$gender01` scenes and a
+        // `speak npc_citizen.die` entry; selection is deterministic per seed
+        // and the speak entry eventually appears.
+        let mut runtime = TalkerRuntime::with_seed(9);
+        let citizen = CriteriaSet::new()
+            .with("classname", "npc_citizen")
+            .with("concept", "TLK_WOUND")
+            .with("name", "citizen");
+        let mut saw_speak = false;
+        let mut saw_scene = false;
+        for _ in 0..64 {
+            if let Some(selection) = runtime.resolve(talker, &citizen) {
+                assert_eq!(selection.rule, "CitizenWound");
+                match &selection.kind {
+                    TalkerLineKind::Speak(name) => {
+                        assert_eq!(name, "npc_citizen.die");
+                        saw_speak = true;
+                    }
+                    TalkerLineKind::Scene(path) => {
+                        assert!(path.contains("$gender01"), "scene {path}");
+                        let male = expand_voice_placeholders(path, CitizenGender::Male);
+                        let female = expand_voice_placeholders(path, CitizenGender::Female);
+                        assert!(male.contains("scenes/npc/male01/"), "{male}");
+                        assert!(female.contains("scenes/npc/female01/"), "{female}");
+                        saw_scene = true;
+                    }
+                    other => panic!("unexpected citizen line {other:?}"),
+                }
+            }
+        }
+        assert!(saw_speak, "CitizenOuch speak entry selected");
+        assert!(saw_scene, "CitizenOuch scene entry selected");
+        let mut a = TalkerRuntime::with_seed(9);
+        let mut b = TalkerRuntime::with_seed(9);
+        assert_eq!(
+            a.resolve(talker, &citizen),
+            b.resolve(talker, &citizen),
+            "talker runtime deterministic by seed"
+        );
+
+        // Citizen gender placeholder expansion resolves shipped male01 and
+        // female01 variant waves for the app's citizen voice choices.
+        let citizen_scripts = [
+            "npc_citizen.startle01",
+            "npc_citizen.startle02",
+            "npc_citizen.help01",
+            "npc_citizen.die",
+            "npc_citizen.pain01",
+            "npc_citizen.pain02",
+            "npc_citizen.pain03",
+            "npc_citizen.pain04",
+            "npc_citizen.pain05",
+            "npc_citizen.pain06",
+            "npc_citizen.pain07",
+            "npc_citizen.pain08",
+            "npc_citizen.pain09",
+        ];
+        for script in citizen_scripts {
+            for gender in [CitizenGender::Male, CitizenGender::Female] {
+                let resolved = library
+                    .resolve_for_gender(script, gender)
+                    .unwrap_or_else(|| panic!("{script} resolves"));
+                assert!(
+                    resolved
+                        .waves
+                        .iter()
+                        .any(|wave| wave.contains(gender.dir_name())),
+                    "{script} {gender:?} expands $gender01: {:?}",
+                    resolved.waves
+                );
+                assert!(
+                    resolved
+                        .waves
+                        .iter()
+                        .any(|wave| library.read_wave_bytes(wave).is_some()),
+                    "{script} {gender:?} has a shipped variant wave: {:?}",
+                    resolved.waves
                 );
             }
         }

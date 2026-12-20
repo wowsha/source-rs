@@ -50,6 +50,9 @@ pub struct SoundScript {
     pub pitch: (f32, f32),
     /// Sound level in dB (0 = `SNDLVL_NONE`, no attenuation).
     pub sound_level_db: f32,
+    /// Optional `"looping"` key (not present in base HL2 scripts; supported
+    /// for custom/mod scripts and ambient_generic defaults).
+    pub looping: bool,
     /// Normalised wave paths (`sound/...`), original order preserved.
     pub waves: Vec<String>,
 }
@@ -190,9 +193,10 @@ pub fn parse_soundscript_into(
     text: &str,
 ) -> Result<usize, String> {
     let doc = asset_kv::parse(text).map_err(|e| e.to_string())?;
-    let root = doc.root_object();
     let mut added = 0usize;
-    for (name, value) in &root.entries {
+    // Use raw root entries so a single-script file keeps its script name
+    // rather than being unwrapped as a named VMT-style root object.
+    for (name, value) in &doc.root.entries {
         let KvValue::Object(obj) = value else {
             continue;
         };
@@ -220,6 +224,11 @@ pub fn parse_soundscript_into(
             .unwrap_or(75.0);
         let mut waves = Vec::new();
         collect_waves_from_object(obj, &mut waves);
+        let looping = obj
+            .get_str("looping")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|s| !matches!(s.to_ascii_lowercase().as_str(), "0" | "false" | "no"));
         scripts.insert(
             name.to_ascii_lowercase(),
             SoundScript {
@@ -228,6 +237,7 @@ pub fn parse_soundscript_into(
                 volume,
                 pitch,
                 sound_level_db,
+                looping,
                 waves,
             },
         );
@@ -342,6 +352,7 @@ mod tests {
     "volume" "VOL_NORM"
     "pitch" "PITCH_NORM"
     "soundlevel" "SNDLVL_TALKING"
+    "looping" "1"
     "wave" "*vo/gman_misc/gman_02.wav"
 }
 
@@ -380,7 +391,13 @@ mod tests {
         assert_eq!(line.pitch, (100.0, 100.0));
         assert_eq!(line.sound_level_db, 60.0);
         assert!((line.max_distance() - 600.6).abs() < 1.0);
+        assert!(line.looping);
         assert_eq!(line.waves, vec!["sound/vo/gman_misc/gman_02.wav"]);
+
+        assert!(
+            !fire.looping,
+            "soundscripts default to non-looping without a looping key"
+        );
 
         let broken = scripts.get("Broken.NoWaves").unwrap();
         assert_eq!(broken.channel, SoundChannel::Static);
