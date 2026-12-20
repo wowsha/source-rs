@@ -34,8 +34,10 @@ use engine_core::scene::{
 };
 use engine_player::{MoveInput, PlayerController};
 use engine_render::{FrameStats, Renderer, WindowRenderer};
+#[cfg(test)]
+use engine_world::ChunkCull;
 use engine_world::collision::CollisionSource;
-use engine_world::{ChunkCull, CollisionWorld, CullFrameStats, SceneCull};
+use engine_world::{CollisionWorld, CullFrameStats, SceneCull};
 use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -44,9 +46,12 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
+mod campaign;
+mod census;
 mod combat;
 mod gameplay;
 mod interact;
+mod prop_detail;
 mod ui_host;
 mod world_fx;
 
@@ -213,6 +218,31 @@ struct Args {
     /// NPC rendering); useful for regression screenshots of the static map.
     #[arg(long)]
     no_entities: bool,
+
+    /// Launch directly into the HL2 campaign (chapter 1 start map
+    /// `d1_trainstation_01`) with chapter cards and persistent chapter
+    /// progress. Cannot be combined with `--map`.
+    #[arg(long)]
+    campaign: bool,
+
+    /// Start the campaign at a chapter id or number (`1`..`14`, `9a`);
+    /// implies `--campaign`.
+    #[arg(long, value_name = "CHAPTER")]
+    chapter: Option<String>,
+
+    /// Campaign progress save file path (default: per-user data dir or
+    /// `SOURCE_RS_CAMPAIGN_SAVE`).
+    #[arg(long, value_name = "PATH")]
+    campaign_save: Option<PathBuf>,
+
+    /// Run the headless all-map census (loads every shipped map, reports
+    /// entity coverage, prop/detail counts and missing assets) and exit.
+    #[arg(long)]
+    census: bool,
+
+    /// Write the `--census` report text to this output file.
+    #[arg(long, value_name = "PATH")]
+    census_out: Option<PathBuf>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2212,6 +2242,7 @@ fn prop_model_paths(model: &str) -> Option<(String, String, Vec<String>)> {
 /// Load one prop model (LOD0 meshes) through the content database:
 /// `<model>`, its `.vvd`, and the first present `.dx90`/`.sw`/`.dx80`
 /// `.vtx`. `None` when any file is missing or the trio fails to parse.
+#[cfg(test)]
 fn load_prop_model(db: &AssetDb, model: &str) -> Option<Vec<asset_mdl::ModelMesh>> {
     let (mdl_path, vvd_path, vtx_candidates) = prop_model_paths(model)?;
     let mdl = db.read(&mdl_path).ok()?;
@@ -2224,6 +2255,7 @@ fn load_prop_model(db: &AssetDb, model: &str) -> Option<Vec<asset_mdl::ModelMesh
 
 /// Local-space AABB over every vertex of a model's meshes
 /// (finite positions only); `None` when the model has none.
+#[cfg(test)]
 fn model_local_bounds(meshes: &[asset_mdl::ModelMesh]) -> Option<(Vec3, Vec3)> {
     let mut mins = Vec3::splat(f32::INFINITY);
     let mut maxs = Vec3::splat(f32::NEG_INFINITY);
@@ -2296,6 +2328,7 @@ where
     spawn_static_props_with_sun_impl(scene, collision, prps, load_model, lighting, sun, None)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn spawn_static_props_with_sun_impl<F, T>(
     scene: &mut RenderScene,
@@ -2478,6 +2511,7 @@ where
 /// Spawn a map's baked static props (`bsp.static_props()`) into the
 /// scene. A missing/unparseable `prps` lump (or no content database)
 /// yields zero spawned props with a warning, never a failed load.
+#[cfg(test)]
 fn spawn_static_props(
     scene: &mut RenderScene,
     collision: Option<&mut CollisionWorld>,
@@ -2487,16 +2521,7 @@ fn spawn_static_props(
     spawn_static_props_impl(scene, collision, bytes, db, None)
 }
 
-fn spawn_static_props_culled(
-    scene: &mut RenderScene,
-    collision: Option<&mut CollisionWorld>,
-    bytes: &[u8],
-    db: Option<&AssetDb>,
-    cull: &mut SceneCull,
-) -> PropStats {
-    spawn_static_props_impl(scene, collision, bytes, db, Some(cull))
-}
-
+#[cfg(test)]
 fn spawn_static_props_impl(
     scene: &mut RenderScene,
     collision: Option<&mut CollisionWorld>,
@@ -2652,6 +2677,10 @@ struct LoadedMap {
     collision: CollisionWorld,
     material_stats: MaterialStats,
     prop_stats: PropStats,
+    detail_report: prop_detail::PropDetailReport,
+    /// Sparse per-chunk LOD/fade distance visibility rules (parallel index
+    /// into `scene.chunks`).
+    chunk_rules: Vec<prop_detail::ChunkDistanceRule>,
     fx: world_fx::WorldFx,
     /// M8 P38 chunk culling descriptors (parallel to `scene.chunks`);
     /// `None` when `--no-cull` was requested.
@@ -2792,12 +2821,32 @@ fn load_map_with_entities(
     // the collision world (tagged with the prop instance index).
     let world_chunks = scene.chunks.len();
     let props_start = Instant::now();
-    let prop_stats = if let Some(cull) = cull.as_mut() {
-        spawn_static_props_culled(&mut scene, Some(&mut collision), &bytes, db.as_ref(), cull)
-    } else {
-        spawn_static_props(&mut scene, Some(&mut collision), &bytes, db.as_ref())
-    };
+    let mut chunk_rules: Vec<prop_detail::ChunkDistanceRule> = Vec::new();
+    let mut detail_report = prop_detail::PropDetailReport::default();
+    let prop_stats = prop_detail::spawn_static_props_enhanced(
+        &mut scene,
+        Some(&mut collision),
+        cull.as_mut(),
+        &bytes,
+        db.as_ref(),
+        &mut chunk_rules,
+        &mut detail_report,
+    );
     eprintln!("{}", prop_stats.log_line(props_start.elapsed()));
+    // Prop/detail entities: prop_dynamic*, prpd detail-prop models and
+    // infodecal decals go in before texture wiring so their materials resolve
+    // through the normal material pipeline.
+    let detail_start = Instant::now();
+    prop_detail::spawn_map_details(
+        &mut scene,
+        cull.as_mut(),
+        &bytes,
+        db.as_ref(),
+        &mut chunk_rules,
+        &mut detail_report,
+        no_textures,
+    );
+    eprintln!("{}", detail_report.log_line(detail_start.elapsed()));
 
     // Build the spatial grids once, now that terrain and every
     // prop OBB are in.
@@ -2928,6 +2977,8 @@ fn load_map_with_entities(
         collision,
         material_stats,
         prop_stats,
+        detail_report,
+        chunk_rules,
         fx,
         cull,
         gameplay,
@@ -3006,21 +3057,31 @@ fn scene_with_exposure(scene: &RenderScene, exposure: Option<f32>) -> RenderScen
 
 fn compute_visible_mask(
     cull: Option<&SceneCull>,
+    rules: &[prop_detail::ChunkDistanceRule],
+    chunk_count: usize,
     camera: &Camera,
     mask: &mut Vec<bool>,
     stats: &mut CullFrameStats,
 ) -> bool {
-    match cull {
-        Some(cull) => {
-            let _pvs = cull.fill_visible(camera, mask, stats);
+    if let Some(cull) = cull {
+        let _pvs = cull.fill_visible(camera, mask, stats);
+    } else if !rules.is_empty() {
+        mask.clear();
+        mask.resize(chunk_count, true);
+        *stats = CullFrameStats::default();
+        return {
+            prop_detail::apply_chunk_distance_rules(rules, camera.eye, mask);
             true
-        }
-        None => {
-            mask.clear();
-            *stats = CullFrameStats::default();
-            false
-        }
+        };
+    } else {
+        mask.clear();
+        *stats = CullFrameStats::default();
+        return false;
     }
+    if !rules.is_empty() {
+        prop_detail::apply_chunk_distance_rules(rules, camera.eye, mask);
+    }
+    true
 }
 
 fn frame_stats_line(cull: Option<&CullFrameStats>, draws: FrameStats) -> String {
@@ -3042,6 +3103,44 @@ fn frame_stats_line(cull: Option<&CullFrameStats>, draws: FrameStats) -> String 
     }
 }
 
+fn campaign_screenshot_card(args: &Args, map_path: &Path) -> Option<campaign::ChapterCard> {
+    if !(args.campaign || args.chapter.is_some()) {
+        return None;
+    }
+    let content = args
+        .content
+        .clone()
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| {
+            std::env::var_os("HL2_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+    let campaign_def = content
+        .as_deref()
+        .map(engine_campaign::load_campaign)
+        .unwrap_or_else(engine_campaign::fallback_campaign);
+    let map_label = map_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let chapter_index = campaign_def
+        .chapter_index_for_map(&map_label)
+        .or_else(|| {
+            args.chapter.as_deref().and_then(|id| {
+                campaign_def
+                    .chapters
+                    .iter()
+                    .position(|c| c.id.eq_ignore_ascii_case(id.trim()))
+            })
+        })
+        .unwrap_or(0);
+    let mut card = campaign::CampaignState::make_card(&campaign_def, &map_label, chapter_index);
+    // Mid-hold frame so headless screenshots show the card at full opacity.
+    card.elapsed = 1.2;
+    Some(card)
+}
+
 fn run_screenshot(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyhow::Result<()> {
     let out = args
         .screenshot
@@ -3057,6 +3156,8 @@ fn run_screenshot(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyh
     let mut cull_stats = CullFrameStats::default();
     let cull_enabled = compute_visible_mask(
         loaded.cull.as_ref(),
+        &loaded.chunk_rules,
+        loaded.scene.chunks.len(),
         &camera,
         &mut visible_mask,
         &mut cull_stats,
@@ -3066,8 +3167,14 @@ fn run_screenshot(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyh
         .gameplay
         .as_mut()
         .map(|gameplay| gameplay.dynamic_frame_with_interact());
-    let rgba = match model_frame.as_ref() {
-        Some(model_frame) => renderer.render_rgba_with_particles_and_models_culled_ui(
+    let campaign_card = campaign_screenshot_card(args, &loaded.path);
+    let ui_draw = campaign_card.as_ref().map(|card| {
+        let mut draw = engine_ui::DrawList::new();
+        card.draw(&mut draw, args.width, args.height);
+        draw
+    });
+    let rgba = match (model_frame.as_ref(), ui_draw.as_ref()) {
+        (Some(model_frame), ui) => renderer.render_rgba_with_particles_and_models_culled_ui(
             &scene,
             &camera,
             args.width,
@@ -3075,9 +3182,19 @@ fn run_screenshot(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyh
             &particle_frame,
             model_frame,
             visible,
-            None,
+            ui,
         ),
-        None => renderer.render_rgba_with_particles_culled(
+        (None, Some(ui)) => renderer.render_rgba_with_particles_and_models_culled_ui(
+            &scene,
+            &camera,
+            args.width,
+            args.height,
+            &particle_frame,
+            &engine_render::DynamicModelFrame::default(),
+            visible,
+            Some(ui),
+        ),
+        (None, None) => renderer.render_rgba_with_particles_culled(
             &scene,
             &camera,
             args.width,
@@ -3131,6 +3248,8 @@ fn run_benchmark(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyho
     let mut cull_stats = CullFrameStats::default();
     let cull_enabled = compute_visible_mask(
         loaded.cull.as_ref(),
+        &loaded.chunk_rules,
+        loaded.scene.chunks.len(),
         &camera_for_cull,
         &mut visible_mask,
         &mut cull_stats,
@@ -3142,6 +3261,15 @@ fn run_benchmark(args: &Args, loaded: &mut LoadedMap, triangles: usize) -> anyho
             let _ = cull.fill_visible(&camera_for_cull, &mut visible_mask, &mut cull_stats);
         }
         let per = start.elapsed().as_secs_f64() * 1000.0 / f64::from(iterations);
+        // Re-apply LOD/fade rules after the culling micro-benchmark.
+        let _ = compute_visible_mask(
+            loaded.cull.as_ref(),
+            &loaded.chunk_rules,
+            loaded.scene.chunks.len(),
+            &camera_for_cull,
+            &mut visible_mask,
+            &mut cull_stats,
+        );
         Some(per)
     } else {
         None
@@ -3306,10 +3434,14 @@ struct App {
     scene_epoch: u64,
     /// M8 P38 chunk culling metadata + per-frame visibility mask.
     cull: Option<SceneCull>,
+    /// Sparse LOD/fade distance rules applied to the per-frame mask.
+    chunk_rules: Vec<prop_detail::ChunkDistanceRule>,
     visible_mask: Vec<bool>,
     last_cull: CullFrameStats,
     /// Active `trigger_changelevel` fade transition (destination + phase).
     transition: Option<interact::TransitionFade>,
+    /// Campaign chapter/map progression, title card and save state.
+    campaign: campaign::CampaignState,
     /// Periodic perf log window (fps/frame time/CPU/draws).
     perf_window_start: Instant,
     perf_frames: u32,
@@ -3657,6 +3789,7 @@ impl App {
     /// camera/player to its spawn.
     fn apply_loaded_map(&mut self, mut loaded: LoadedMap, map_label: &str) {
         loaded.fx.advance_to(self.load_cfg.particle_time);
+        let map_flow = engine_campaign::parse_map_flow(&loaded.bytes).unwrap_or_default();
         let aspect = self.aspect;
         let mode = if self.ui.noclip {
             CameraMode::Fly
@@ -3696,6 +3829,7 @@ impl App {
         self.collision = loaded.collision;
         self.fx = loaded.fx;
         self.cull = loaded.cull;
+        self.chunk_rules = loaded.chunk_rules;
         self.visible_mask.clear();
         self.last_cull = CullFrameStats::default();
         self.bump_scene_epoch();
@@ -3718,6 +3852,8 @@ impl App {
         self.ui
             .log_info(format!("loaded map {map_label} ({tris} triangles)"));
         self.apply_ui_settings();
+        self.ui.clear_error_banner();
+        self.campaign_on_map_loaded(map_label, &map_flow);
     }
 
     /// Load a menu background map from `names` starting at `start_index`
@@ -3763,6 +3899,7 @@ impl App {
                     self.collision = loaded.collision;
                     self.fx = loaded.fx;
                     self.cull = loaded.cull;
+                    self.chunk_rules = loaded.chunk_rules;
                     self.visible_mask.clear();
                     self.last_cull = CullFrameStats::default();
                     self.bump_scene_epoch();
@@ -3823,7 +3960,10 @@ impl App {
     fn enter_main_menu(&mut self) {
         self.in_main_menu = true;
         self.ui.in_main_menu = true;
+        self.campaign.on_enter_menu();
+        self.ui.clear_error_banner();
         self.ui.menu.open_main();
+        self.refresh_campaign_menu_entries();
         self.ui.set_map_name(None);
         self.held.clear();
         self.stepper.reset();
@@ -3841,22 +3981,57 @@ impl App {
         let actions = std::mem::take(&mut self.ui.actions);
         for action in actions {
             match action {
-                ui_host::UiAction::LoadMap(name) => match self.load_runtime_map(&name) {
-                    Ok(()) => {
-                        self.in_main_menu = false;
-                        self.ui.in_main_menu = false;
-                        self.ui.menu.close();
-                        self.ui.hud.visible = true;
+                ui_host::UiAction::LoadMap(name) => {
+                    self.campaign.pending = None;
+                    self.campaign.on_enter_menu();
+                    match self.load_runtime_map(&name) {
+                        Ok(()) => {
+                            self.in_main_menu = false;
+                            self.ui.in_main_menu = false;
+                            self.ui.menu.close();
+                            self.ui.hud.visible = true;
+                        }
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            self.ui.log_error(e.clone());
+                            self.ui.set_error_banner(e);
+                            if self.ui.menu.active {
+                                // Surface load errors immediately from the menu.
+                                self.ui.open_console();
+                            }
+                        }
                     }
-                    Err(e) => {
+                }
+                ui_host::UiAction::NewCampaign => {
+                    if let Err(e) = self.start_campaign(campaign::CampaignStart::New) {
                         eprintln!("error: {e}");
-                        self.ui.log_error(e);
+                        self.ui.log_error(e.clone());
+                        self.ui.set_error_banner(e);
                         if self.ui.menu.active {
-                            // Surface load errors immediately from the menu.
                             self.ui.open_console();
                         }
                     }
-                },
+                }
+                ui_host::UiAction::ContinueCampaign => {
+                    if let Err(e) = self.start_campaign(campaign::CampaignStart::Continue) {
+                        eprintln!("error: {e}");
+                        self.ui.log_error(e.clone());
+                        self.ui.set_error_banner(e);
+                        if self.ui.menu.active {
+                            self.ui.open_console();
+                        }
+                    }
+                }
+                ui_host::UiAction::StartChapter(index) => {
+                    if let Err(e) = self.start_campaign(campaign::CampaignStart::Chapter(index)) {
+                        eprintln!("error: {e}");
+                        self.ui.log_error(e.clone());
+                        self.ui.set_error_banner(e);
+                        if self.ui.menu.active {
+                            self.ui.open_console();
+                        }
+                    }
+                }
                 ui_host::UiAction::Quit => event_loop.exit(),
                 ui_host::UiAction::QuitToMenu => self.enter_main_menu(),
                 ui_host::UiAction::SetCameraFly(fly) => {
@@ -4201,6 +4376,7 @@ impl ApplicationHandler for App {
                 let frame_start = Instant::now();
                 let dt = frame_start.duration_since(self.last_frame).as_secs_f32();
                 self.last_frame = frame_start;
+                self.campaign_tick(dt);
                 self.ui.drain_captured_logs();
                 if !self.should_render() {
                     return;
@@ -4279,6 +4455,7 @@ impl ApplicationHandler for App {
                         }
                     }
                     self.process_interact_events(dt);
+                    self.poll_campaign_credits();
                     self.fx.advance_sim(dt.clamp(0.0, MAX_ACCUMULATED_DT));
                     self.ui.hud.tick(dt);
                     camera = self.current_camera();
@@ -4323,20 +4500,21 @@ impl ApplicationHandler for App {
                 });
                 self.apply_ui_settings();
 
-                let cull_stats = if let Some(cull) = &self.cull {
-                    let mut stats = CullFrameStats::default();
-                    let _pvs = cull.fill_visible(&camera, &mut self.visible_mask, &mut stats);
-                    stats
-                } else {
-                    self.visible_mask.clear();
-                    CullFrameStats::default()
-                };
+                let mut cull_stats = CullFrameStats::default();
+                let cull_enabled = compute_visible_mask(
+                    self.cull.as_ref(),
+                    &self.chunk_rules,
+                    self.scene.chunks.len(),
+                    &camera,
+                    &mut self.visible_mask,
+                    &mut cull_stats,
+                );
                 self.last_cull = cull_stats;
-                let cull_enabled = self.cull.is_some();
 
                 let mut ui_draw = self
                     .ui
                     .draw(w, h, !self.in_main_menu && !self.ui.menu.active);
+                self.draw_campaign_card(&mut ui_draw, w, h);
                 if let Some(alpha) = self.transition_alpha() {
                     interact::draw_transition_fade(&mut ui_draw, w, h, alpha);
                 }
@@ -4430,6 +4608,7 @@ fn run_windowed(
     content: Option<PathBuf>,
     startup: WindowStartup,
     weapon_catalog: engine_combat::WeaponCatalog,
+    campaign_start: Option<usize>,
 ) -> anyhow::Result<()> {
     loaded.fx.advance_to(args.particle_time);
     let aspect = args.width as f32 / args.height as f32;
@@ -4494,8 +4673,17 @@ fn run_windowed(
     let mut ui = ui_host::UiHost::new(settings);
     ui.god = args.god;
     ui.set_map_list(ui_host::discover_maps(content.as_deref()));
+    let campaign_state =
+        campaign::CampaignState::new(content.as_deref(), args.campaign_save.as_deref());
+    let campaign_entries = campaign::menu_entries_for(
+        &campaign_state.campaign,
+        campaign_state.save_summary().as_deref(),
+    );
+    let campaign_has_save = campaign_state.has_save();
+    ui.set_campaign_list(campaign_entries, campaign_has_save);
     ui.log_info("source-rs viewer ready - press ` or F10 for console");
 
+    let initial_flow = engine_campaign::parse_map_flow(&loaded.bytes).unwrap_or_default();
     let base_tonemap = loaded.scene.tonemap;
     let map_label = loaded
         .path
@@ -4597,9 +4785,11 @@ fn run_windowed(
         redraw_pending: false,
         scene_epoch: 1,
         cull: loaded.cull,
+        chunk_rules: loaded.chunk_rules,
         visible_mask: Vec::new(),
         last_cull: CullFrameStats::default(),
         transition: None,
+        campaign: campaign_state,
         perf_window_start: now,
         perf_frames: 0,
         perf_frame_ms_sum: 0.0,
@@ -4607,6 +4797,9 @@ fn run_windowed(
         perf_app_ms_sum: 0.0,
         perf_cpu_start: process_cpu_seconds(),
     };
+    if let Some(chapter_hint) = campaign_start {
+        app.begin_initial_campaign(&map_label, Some(chapter_hint), &initial_flow);
+    }
 
     let event_loop = EventLoop::new().context("failed to create event loop")?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -4754,10 +4947,34 @@ fn run() -> anyhow::Result<()> {
     let weapon_catalog = combat::load_weapon_catalog(content.as_deref());
     eprintln!("{}", weapon_catalog.log_line());
 
+    // Headless all-map census mode (no window; writes/prints the report).
+    if args.census {
+        let Some(root) = content.as_deref() else {
+            bail!("--census requires --content <DIR> or HL2_DIR");
+        };
+        let options = census::CensusOptions {
+            no_textures: args.no_textures,
+            no_particles: args.no_particles,
+            no_sprites: args.no_sprites,
+        };
+        let report = census::run_census(root, &options);
+        let text = report.to_text();
+        if let Some(out) = &args.census_out {
+            census::write_report(&report, out)
+                .with_context(|| format!("failed to write census {}", out.display()))?;
+        }
+        print!("{text}");
+        if report.errors > 0 {
+            bail!("census: {} map(s) failed to load", report.errors);
+        }
+        return Ok(());
+    }
+
     // Default launch (no `--map`) or `--menu`: main menu over live background
     // maps from `$HL2_DIR/hl2/maps/background01..07.bsp`, falling back to
     // d2_coast_01 when a background map fails.
-    if args.menu || args.map.is_none() {
+    let campaign_requested = args.campaign || args.chapter.is_some();
+    if args.menu || (args.map.is_none() && !campaign_requested) {
         let background_names = ui_host::background_map_candidates(content.as_deref());
         let mut attempt_names = background_names.clone();
         if !attempt_names
@@ -4826,11 +5043,57 @@ fn run() -> anyhow::Result<()> {
                 background_index: cycle_index,
             },
             weapon_catalog,
+            None,
         );
     }
 
-    let map_name = args.map.as_deref().unwrap_or("");
-    let map_path = resolve_map(content.as_deref(), map_name).map_err(|e| anyhow::anyhow!(e))?;
+    let campaign_requested = args.campaign || args.chapter.is_some();
+    let (map_name, campaign_start_chapter) = if campaign_requested && !args.menu {
+        if args.map.is_some() {
+            bail!("--campaign/--chapter cannot be combined with --map");
+        }
+        let campaign_def = content
+            .as_deref()
+            .map(engine_campaign::load_campaign)
+            .unwrap_or_else(engine_campaign::fallback_campaign);
+        if let Some(chapter_arg) = args.chapter.as_deref() {
+            let chapter_arg = chapter_arg.trim();
+            let index = campaign_def
+                .chapters
+                .iter()
+                .position(|c| c.id.eq_ignore_ascii_case(chapter_arg))
+                .or_else(|| {
+                    chapter_arg
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|n| n.checked_sub(1))
+                        .filter(|&i| i < campaign_def.chapters.len())
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "unknown --chapter {chapter_arg:?}; valid chapters: {}",
+                        campaign_def
+                            .chapters
+                            .iter()
+                            .map(|c| c.id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                })?;
+            (campaign_def.chapters[index].start_map.clone(), Some(index))
+        } else {
+            (
+                campaign_def
+                    .start_map()
+                    .unwrap_or("d1_trainstation_01")
+                    .to_string(),
+                Some(0),
+            )
+        }
+    } else {
+        (args.map.as_deref().unwrap_or("").to_string(), None)
+    };
+    let map_path = resolve_map(content.as_deref(), &map_name).map_err(|e| anyhow::anyhow!(e))?;
     let mut loaded = load_map_with_entities(
         &map_path,
         content.as_deref(),
@@ -4850,7 +5113,14 @@ fn run() -> anyhow::Result<()> {
     } else if args.benchmark_frames > 0 {
         run_benchmark(&args, &mut loaded, triangles)
     } else {
-        run_windowed(&args, loaded, content, WindowStartup::Game, weapon_catalog)
+        run_windowed(
+            &args,
+            loaded,
+            content,
+            WindowStartup::Game,
+            weapon_catalog,
+            campaign_start_chapter,
+        )
     }
 }
 
@@ -7219,9 +7489,16 @@ mod tests {
         );
         let ship_prop_hit = ship_prop_hit.expect("ship drop must hit the ship OBB");
         assert_eq!(ship_prop_hit.source, CollisionSource::Prop(50));
+        // OBB slot indices only count solid props (non-solid `solid == 0`
+        // props are skipped); the 7 non-solid props before prop 50 shift its
+        // collider slot to 43 while `source` keeps the prps prop index.
         assert_eq!(
-            ship_prop_hit.brush_index, 50,
-            "OBB index is the prop index here"
+            ship_prop_hit.brush_index, 43,
+            "OBB slot index after skipping non-solid props"
+        );
+        assert!(
+            ship_prop_hit.brush_index < 50,
+            "non-solid props must not allocate OBB slots"
         );
         assert!(
             (ship_prop_hit.fraction - ship_trace.fraction).abs() < 1e-4,

@@ -175,21 +175,43 @@ impl InteractRuntime {
                 tint,
             });
         }
-        if let Some(model) = self.model_index(DEBRIS_MODEL) {
-            for debris in &self.world.debris {
-                let tint = if debris.material == 1 {
-                    [0.55, 0.42, 0.28]
-                } else if debris.material == 2 {
-                    [0.48, 0.5, 0.54]
-                } else {
-                    [0.68, 0.72, 0.78]
-                };
+        // Persistent swapped broken models (e.g. wood_crate001a_damagedmax
+        // left where a destroyed crate stood).
+        for remain in &self.world.remains {
+            let Some(model) = self.model_index(&remain.model) else {
+                continue;
+            };
+            out.push(DynamicModelInstance {
+                model,
+                transform: remain.render_transform(),
+                tint: [1.0, 1.0, 1.0],
+            });
+        }
+        let fallback_debris = self.model_index(DEBRIS_MODEL);
+        for debris in &self.world.debris {
+            if let Some(model) = debris.model_path().and_then(|path| self.model_index(path)) {
                 out.push(DynamicModelInstance {
                     model,
-                    transform: debris.render_transform(),
-                    tint,
+                    transform: debris.render_transform_model(),
+                    tint: [1.0, 1.0, 1.0],
                 });
+                continue;
             }
+            let Some(model) = fallback_debris else {
+                continue;
+            };
+            let tint = if debris.material == 1 {
+                [0.55, 0.42, 0.28]
+            } else if debris.material == 2 {
+                [0.48, 0.5, 0.54]
+            } else {
+                [0.68, 0.72, 0.78]
+            };
+            out.push(DynamicModelInstance {
+                model,
+                transform: debris.render_transform(),
+                tint,
+            });
         }
     }
 }
@@ -1334,9 +1356,11 @@ mod tests {
             redraw_pending: false,
             scene_epoch: 1,
             cull: loaded.cull,
+            chunk_rules: Vec::new(),
             visible_mask: Vec::new(),
             last_cull: engine_world::CullFrameStats::default(),
             transition: None,
+            campaign: crate::campaign::CampaignState::offline(),
             perf_window_start: now,
             perf_frames: 0,
             perf_frame_ms_sum: 0.0,
@@ -1549,5 +1573,116 @@ mod tests {
         }
         assert!(fade.done());
         assert!(fade.alpha() < 0.01);
+    }
+
+    #[test]
+    fn hl2_wooden_crates_swap_to_shipped_broken_models_in_dynamic_frame() {
+        let Some(bytes) = load_map_bytes("d1_trainstation_01") else {
+            eprintln!("HL2_DIR unset: skipping broken-model crate test");
+            return;
+        };
+        let db = open_db();
+        let mut gameplay =
+            Gameplay::new(&bytes, db.as_ref(), "d1_trainstation_01").expect("gameplay");
+        // Every shipped broken-model asset referenced by the recipes must
+        // resolve from the real HL2 content database (no placeholder fallback).
+        if let Some(db) = db.as_ref() {
+            for source_model in [
+                "models/props_junk/wood_crate001a.mdl",
+                "models/props_junk/wood_crate002a.mdl",
+                "models/props_junk/wood_pallet001a.mdl",
+                "models/items/item_item_crate.mdl",
+                "models/props_debris/wood_board05a.mdl",
+            ] {
+                let spec = engine_props::broken_model_spec(source_model).expect("wooden spec");
+                for path in spec.required_models() {
+                    let data = db
+                        .read(path)
+                        .unwrap_or_else(|e| panic!("missing {path}: {e}"));
+                    assert!(!data.is_empty(), "empty broken model asset {path}");
+                }
+            }
+        }
+        let (crate_index, crate_model) = gameplay
+            .interact()
+            .expect("interact")
+            .world()
+            .props
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.alive && p.breakable.is_some() && p.model.contains("wood_crate001a"))
+            .map(|(i, p)| (i, p.model.clone()))
+            .expect("breakable wood crate on trainstation_01");
+        assert!(crate_model.contains("wood_crate001a"));
+        let event = DamageEvent {
+            target: engine_interact::interact_target_id(
+                engine_interact::TargetCategory::Prop,
+                crate_index,
+            ),
+            attacker_weapon: WeaponId::Crowbar,
+            damage_type: DamageType::Club,
+            damage: 50.0,
+            position: Vec3::ZERO,
+            direction: Vec3::X,
+            normal: Vec3::NEG_X,
+            distance: 1.0,
+            secondary: false,
+            explosive: false,
+        };
+        let result = gameplay
+            .interact_mut()
+            .expect("interact")
+            .world_mut()
+            .apply_target_damage(&event);
+        assert!(result.killed, "crate must break");
+        {
+            let world = gameplay.interact().expect("interact").world();
+            assert_eq!(world.remains.len(), 1, "crate leaves broken shell");
+            assert_eq!(world.remains[0].model, engine_props::BROKEN_CRATE_SHELL);
+            let chunk_models: Vec<&str> =
+                world.debris.iter().filter_map(|d| d.model_path()).collect();
+            assert_eq!(chunk_models.len(), 4);
+            assert!(
+                chunk_models
+                    .iter()
+                    .all(|m| m.contains("wood_crate001a_chunk"))
+            );
+            assert!(world.debris.iter().all(|d| d.model.is_some()));
+        }
+        let frame = gameplay.dynamic_frame_with_interact();
+        let shell_key = format!("mdl:{}", engine_props::BROKEN_CRATE_SHELL);
+        assert!(
+            frame.models.iter().any(|m| m.key == shell_key),
+            "broken crate shell must be a real loaded model"
+        );
+        assert!(
+            frame.models.iter().any(|m| m
+                .key
+                .starts_with("mdl:models/props_junk/wood_crate001a_chunk")),
+            "crate chunks must be real loaded models"
+        );
+        assert!(
+            !frame
+                .models
+                .iter()
+                .any(|m| m.key.contains("wood_crate001a_damagedmax")
+                    && m.key.starts_with("placeholder")),
+            "broken crate shell must not fall back to a placeholder"
+        );
+        // Repeat a short physics step and confirm the swapped shell stays.
+        let collisions = CollisionWorld::empty();
+        gameplay.step(
+            1.0 / 60.0,
+            player_view_at(Vec3::new(100000.0, 100000.0, 100000.0)),
+            &collisions,
+        );
+        let frame = gameplay.dynamic_frame_with_interact();
+        assert!(
+            frame
+                .instances
+                .iter()
+                .any(|i| { frame.models[i.model as usize].key == shell_key }),
+            "persistent broken crate shell is rendered after break"
+        );
     }
 }
