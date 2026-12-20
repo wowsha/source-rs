@@ -190,7 +190,7 @@
 //!   to the sun entity. The first present `env_tonemap_controller`
 //!   populates `RenderScene.tonemap` (see [`env_tonemap`]: the
 //!   `exposure` / `percent_target` / `min_log_lum` / `max_log_lum` /
-//!   `rate` keys over sane defaults; percent values above 1 are the
+//!   `rate` / `bloom_scale` keys over sane defaults; percent values above 1 are the
 //!   authored-percent form and scale by 1/100). `light_environment`
 //!   `_light`/`_ambient` colours are read for logging only (see
 //!   [`light_environment_summary`]) — baked lightmaps already carry
@@ -1373,8 +1373,9 @@ fn env_sun(entities: &[EntityEntry]) -> Option<SunDesc> {
 /// (`targetname`/`classname` only), so presence is the enable signal
 /// and every field falls back to a sane default: `exposure` 1.0,
 /// `percent_target` 0.5, `min_log_lum` -8.0, `max_log_lum` -1.0,
-/// `rate` 1.0. Authored keys override: `exposure`, `percent_target`,
-/// `min_log_lum`, `max_log_lum`, `rate`. A `percent_target` above 1
+/// `rate` 1.0, `bloom_scale` 1.0. Authored keys override: `exposure`,
+/// `percent_target`, `min_log_lum`, `max_log_lum`, `rate`, `bloom_scale`
+/// (also spelled `bloomscale`). A `percent_target` above 1
 /// is the authored whole-percent form (Source's
 /// `mat_tonemap_percent_target` default is 60, i.e. 60%) and scales
 /// by 1/100 into the stored fraction, mirroring the fog colour
@@ -1395,6 +1396,9 @@ fn env_tonemap(entities: &[EntityEntry]) -> Option<TonemapDesc> {
         min_log_lum: entity_f32(entity, "min_log_lum").unwrap_or(-8.0),
         max_log_lum: entity_f32(entity, "max_log_lum").unwrap_or(-1.0),
         rate: entity_f32(entity, "rate").unwrap_or(1.0),
+        bloom_scale: entity_f32(entity, "bloom_scale")
+            .or_else(|| entity_f32(entity, "bloomscale"))
+            .unwrap_or(1.0),
     })
 }
 

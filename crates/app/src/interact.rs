@@ -1380,6 +1380,7 @@ mod tests {
                 particle_time: 0.0,
             },
             base_tonemap,
+            color_correction_runtime: false,
             menu_bg: None,
             cursor_pos: (0.0, 0.0),
             ui_blocked_prev: false,

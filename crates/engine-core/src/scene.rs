@@ -417,11 +417,95 @@ pub struct SunDesc {
 /// Exposure/tonemap from `env_tonemap_controller`.
 #[derive(Debug, Clone, Copy)]
 pub struct TonemapDesc {
+    /// Fixed exposure multiplier (used when auto-exposure adaptation is
+    /// disabled, and as the initial adapted exposure when it is enabled).
     pub exposure: f32,
+    /// Target brightness fraction (`mat_tonemap_percent_target` / 100):
+    /// the 98th-percentile scene luminance is driven toward this value by
+    /// the auto-exposure histogram.
     pub percent_target: f32,
+    /// Lower bound of the log2 scene-luminance band used to clamp the
+    /// auto-exposure goal. The goal exposure is clamped to
+    /// `percent_target / 2^max_log_lum ..= percent_target / 2^min_log_lum`
+    /// (and then to the renderer's global exposure range).
     pub min_log_lum: f32,
+    /// Upper bound of the log2 scene-luminance band (see [`Self::min_log_lum`]).
     pub max_log_lum: f32,
+    /// Auto-exposure adaptation rate (Source `SetTonemapRate`); `0`
+    /// holds the current exposure.
     pub rate: f32,
+    /// Bloom intensity multiplier (`env_tonemap_controller`
+    /// `SetBloomScale`). `0` disables bloom; sensible HL2 default `1.0`.
+    pub bloom_scale: f32,
+}
+
+/// Decoded Source colour-correction lookup table (`.raw`).
+///
+/// Source `.raw` LUTs are a 32×32×32 RGB888 cube (98,304 bytes, red
+/// varies fastest, then green, then blue; see
+/// `engine_assets::decode_color_correction_lut`). The renderer uploads
+/// the RGBA8 expansion as a 3D `Rgba8Unorm` texture (display/gamma space,
+/// no sRGB decode).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColorCorrectionLut {
+    /// Cube edge length (Source ships 32).
+    pub size: u32,
+    /// Tightly packed RGBA8 texels, `((b * size + g) * size + r) * 4` bytes.
+    pub rgba8: Vec<u8>,
+}
+
+impl ColorCorrectionLut {
+    /// Build the identity LUT for `size` (each entry's RGB equals its
+    /// normalised `(r, g, b)` coordinate, quantised to 8 bits).
+    pub fn identity(size: u32) -> Self {
+        let size = size.max(1);
+        let mut rgba8 = Vec::with_capacity((size * size * size * 4) as usize);
+        let scale = 255.0 / (size - 1).max(1) as f32;
+        for b in 0..size {
+            for g in 0..size {
+                for r in 0..size {
+                    rgba8.extend_from_slice(&[
+                        (r as f32 * scale).round().clamp(0.0, 255.0) as u8,
+                        (g as f32 * scale).round().clamp(0.0, 255.0) as u8,
+                        (b as f32 * scale).round().clamp(0.0, 255.0) as u8,
+                        255,
+                    ]);
+                }
+            }
+        }
+        Self { size, rgba8 }
+    }
+
+    /// Whether the payload matches `size^3` RGBA8 texels.
+    pub fn is_valid(&self) -> bool {
+        let Some(len) = self
+            .size
+            .checked_mul(self.size)
+            .and_then(|n| n.checked_mul(self.size))
+            .and_then(|n| n.checked_mul(4))
+        else {
+            return false;
+        };
+        self.size > 0 && self.rgba8.len() as u64 == u64::from(len)
+    }
+}
+
+/// Active weighted colour-correction LUT for the scene (P24).
+///
+/// Absent (`RenderScene::color_correction == None`), invalid, or
+/// `enabled == false` all select the identity fallback in the post pass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColorCorrectionDesc {
+    /// Source LUT filename (`materials/correction/<name>.raw`), for logging
+    /// and cache identity only.
+    pub filename: String,
+    /// Decoded 32³ RGBA8 lookup cube.
+    pub lut: ColorCorrectionLut,
+    /// Entity enable flag; `false` forces identity even when `weight > 0`.
+    pub enabled: bool,
+    /// Blend toward the LUT in display/gamma space (`0` = identity,
+    /// `1` = full LUT). Values outside `[0, 1]` are clamped by the renderer.
+    pub weight: f32,
 }
 
 /// Per-frame fog parameters (from `env_fog_controller`).
@@ -461,6 +545,9 @@ pub struct RenderScene {
     pub sky: Option<SkyDesc>,
     pub sun: Option<SunDesc>,
     pub tonemap: Option<TonemapDesc>,
+    /// Active weighted colour-correction 3D LUT (`color_correction`
+    /// entity / runtime event). `None` = identity fallback.
+    pub color_correction: Option<ColorCorrectionDesc>,
 }
 
 impl RenderScene {

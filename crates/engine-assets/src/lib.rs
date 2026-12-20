@@ -115,10 +115,15 @@ use asset_vtf::{MipData, VtfImage};
 use engine_core::scene::TextureData;
 use thiserror::Error;
 
+mod color_correction;
 mod cubemap;
 mod material_fx;
 mod water;
 
+pub use color_correction::{
+    COLOR_CORRECTION_LUT_ENTRIES, COLOR_CORRECTION_LUT_SIZE, COLOR_CORRECTION_RAW_LEN,
+    ColorCorrectionError, decode_color_correction_lut,
+};
 pub use cubemap::{PakEntry, PakFile};
 pub use material_fx::{
     EnvmapSettings, PhongSettings, envmap_settings, is_half_lambert, is_vertex_lit,
@@ -138,6 +143,8 @@ pub enum AssetError {
     Vtf(#[from] asset_vtf::VtfError),
     #[error("pakfile error: {0}")]
     Pak(String),
+    #[error("color correction error: {0}")]
+    ColorCorrection(#[from] ColorCorrectionError),
     #[error("asset not found: {0}")]
     NotFound(String),
     #[error("io error: {0}")]

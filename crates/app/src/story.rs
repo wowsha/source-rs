@@ -7,9 +7,40 @@ use engine_story::StoryEvent;
 use engine_ui::draw::{Color, DrawList, Rect};
 use glam::Vec3;
 
-use crate::App;
+use crate::{App, postfx};
 
 impl App {
+    /// Apply an `env_tonemap_controller` runtime state snapshot onto the
+    /// scene tonemap descriptor (see [`postfx::apply_tonemap_state`]).
+    pub fn apply_story_tonemap(&mut self, tm: &engine_story::TonemapState) {
+        postfx::apply_tonemap_state(&mut self.scene, tm, self.ui.settings.exposure_override);
+    }
+
+    /// Apply a set of `(filename, weight, enabled)` colour-correction
+    /// layers (from the story runtime or an event) to the scene (see
+    /// [`postfx::apply_color_correction_layers`]).
+    pub fn apply_color_correction_layers(&mut self, weights: &[(String, f32, bool)]) {
+        postfx::apply_color_correction_layers(
+            &mut self.scene,
+            weights,
+            self.load_cfg.content.as_deref(),
+        );
+    }
+
+    /// Sync the scene colour-correction LUT from the story runtime's
+    /// enabled weighted layers once a runtime `ColorCorrection` event has
+    /// occurred. Static map entities are wired at map load instead.
+    pub fn sync_color_correction(&mut self) {
+        if !self.color_correction_runtime {
+            return;
+        }
+        let weights = self
+            .gameplay
+            .as_ref()
+            .map(|gameplay| gameplay.story().color_correction_weights())
+            .unwrap_or_default();
+        self.apply_color_correction_layers(&weights);
+    }
     /// True while a scripted sequence / point_viewcontrol locks player
     /// movement, look and combat input.
     #[allow(dead_code)]
@@ -208,12 +239,17 @@ impl App {
                     self.ui.log_info("credits");
                     self.ui.hud.notify("Credits");
                 }
+                StoryEvent::Tonemap { state } => {
+                    self.apply_story_tonemap(&state);
+                }
+                StoryEvent::ColorCorrection { .. } => {
+                    self.color_correction_runtime = true;
+                    self.sync_color_correction();
+                }
                 StoryEvent::Fade { .. }
                 | StoryEvent::FadeAlpha { .. }
                 | StoryEvent::Shake { .. }
                 | StoryEvent::Flash { .. }
-                | StoryEvent::Tonemap { .. }
-                | StoryEvent::ColorCorrection { .. }
                 | StoryEvent::NpcSequence { .. }
                 | StoryEvent::Scene { .. }
                 | StoryEvent::SceneTrigger { .. }

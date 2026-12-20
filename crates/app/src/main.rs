@@ -53,6 +53,7 @@ mod combat;
 mod gameplay;
 mod interact;
 mod physics;
+mod postfx;
 mod prop_detail;
 mod story;
 mod ui_host;
@@ -3149,6 +3150,7 @@ fn load_map_with_entities(
     // resolution so the logs below can report what was disabled.
     let sky_stats = resolve_sky_faces(&mut scene, db.as_ref(), no_textures, no_sky);
     apply_ab_flags(&mut scene, no_sky, no_fog);
+    postfx::wire_static_color_correction(&mut scene, &bytes, db.as_ref());
     eprintln!("{}", sky_log_line(&sky_stats, no_sky, no_textures));
     eprintln!("{}", fog_log_line(scene.fog.as_ref(), no_fog));
     eprintln!(
@@ -3342,6 +3344,7 @@ fn scene_with_exposure(scene: &RenderScene, exposure: Option<f32>) -> RenderScen
             min_log_lum: -8.0,
             max_log_lum: -1.0,
             rate: 1.0,
+            bloom_scale: 0.0,
         });
         tonemap.exposure = exposure;
         scene.tonemap = Some(tonemap);
@@ -3754,6 +3757,10 @@ struct App {
     load_cfg: LoadConfig,
     /// Map-authored tonemap before the exposure override is applied.
     base_tonemap: Option<TonemapDesc>,
+    /// True once a runtime `color_correction` story event has taken over
+    /// the scene's colour-correction state (per-frame story weights then
+    /// drive the LUT weight/enable state).
+    color_correction_runtime: bool,
     menu_bg: Option<MenuBackground>,
     cursor_pos: (f64, f64),
     ui_blocked_prev: bool,
@@ -4155,41 +4162,23 @@ impl App {
                 min_log_lum: -8.0,
                 max_log_lum: -1.0,
                 rate: 1.0,
+                bloom_scale: 0.0,
             }),
         };
-        // env_tonemap_controller runtime hook: blend auto exposure limits /
-        // percent target / rate into the scene tonemap when the map drives it.
-        if let Some(gameplay) = self.gameplay.as_ref() {
-            let tm = *gameplay.story().tonemap();
-            if tm.auto_exposure_min.is_some()
-                || tm.auto_exposure_max.is_some()
-                || tm.percent_target.is_some()
-                || tm.tonemap_rate.is_some()
-            {
-                let mut desc = self.scene.tonemap.unwrap_or(TonemapDesc {
-                    exposure: 1.0,
-                    percent_target: 0.5,
-                    min_log_lum: -8.0,
-                    max_log_lum: -1.0,
-                    rate: 1.0,
-                });
-                if let Some(min) = tm.auto_exposure_min {
-                    desc.min_log_lum = min.max(1e-4).log2();
-                }
-                if let Some(max) = tm.auto_exposure_max {
-                    desc.max_log_lum = max.max(1e-4).log2();
-                }
-                if desc.min_log_lum > desc.max_log_lum {
-                    std::mem::swap(&mut desc.min_log_lum, &mut desc.max_log_lum);
-                }
-                if let Some(p) = tm.percent_target {
-                    desc.percent_target = p.clamp(0.0, 1.0);
-                }
-                if let Some(rate) = tm.tonemap_rate {
-                    desc.rate = rate.max(0.0);
-                }
-                self.scene.tonemap = Some(desc);
-            }
+        // env_tonemap_controller runtime hook: apply auto exposure limits /
+        // percent target / rate / bloom scale from the story runtime.
+        let tonemap_state = self
+            .gameplay
+            .as_ref()
+            .map(|gameplay| *gameplay.story().tonemap());
+        if let Some(state) = tonemap_state {
+            self.apply_story_tonemap(&state);
+        }
+        self.sync_color_correction();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_auto_exposure(
+                settings.exposure_override.is_none() && self.scene.tonemap.is_some(),
+            );
         }
     }
 
@@ -4269,6 +4258,7 @@ impl App {
             }
         };
         self.base_tonemap = loaded.scene.tonemap;
+        self.color_correction_runtime = false;
         self.scene = loaded.scene;
         self.collision = loaded.collision;
         self.fx = loaded.fx;
@@ -4342,6 +4332,7 @@ impl App {
                     let camera =
                         ui_host::background_camera(&loaded.scene, &loaded.bytes, self.fov_y_deg);
                     self.base_tonemap = loaded.scene.tonemap;
+                    self.color_correction_runtime = false;
                     self.scene = loaded.scene;
                     self.collision = loaded.collision;
                     self.fx = loaded.fx;
@@ -5112,6 +5103,7 @@ impl ApplicationHandler for App {
                 let Some(renderer) = &mut self.renderer else {
                     return;
                 };
+                renderer.set_frame_dt(dt);
                 let render_result = viewmodel
                     .with_skinned(&camera, |skinned_frame| {
                         renderer.render_with_scene_ui_culled_models(
@@ -5396,6 +5388,7 @@ fn run_windowed(
             particle_time: args.particle_time,
         },
         base_tonemap,
+        color_correction_runtime: false,
         menu_bg,
         cursor_pos: (0.0, 0.0),
         ui_blocked_prev,
@@ -5487,6 +5480,7 @@ fn run_menu_screenshot(
             min_log_lum: -8.0,
             max_log_lum: -1.0,
             rate: 1.0,
+            bloom_scale: 0.0,
         });
         tonemap.exposure = exposure;
         scene.tonemap = Some(tonemap);
