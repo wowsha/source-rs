@@ -124,6 +124,12 @@ impl Default for RuntimeInfo {
 pub enum UiAction {
     /// Load a map by name (menu PLAY / map select / console `map`).
     LoadMap(String),
+    /// Start a new campaign session from chapter 1.
+    NewCampaign,
+    /// Continue the saved campaign progress.
+    ContinueCampaign,
+    /// Start a campaign chapter (0-based chapter ordinal).
+    StartChapter(usize),
     /// Exit the process (`quit` / QUIT).
     Quit,
     /// Leave gameplay and return to the main menu (`Quit to Menu`).
@@ -330,6 +336,12 @@ pub fn discover_maps(content: Option<&Path>) -> Vec<String> {
         if !path.is_file() {
             continue;
         }
+        // Skip zero-byte placeholder files (shipped `d2_coast_02.bsp`) so
+        // MAP SELECT only lists loadable maps; loading an empty map still
+        // surfaces a graceful error via the console/banner path.
+        if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(1) == 0 {
+            continue;
+        }
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -530,6 +542,8 @@ pub struct UiHost {
     pub in_main_menu: bool,
     pub actions: Vec<UiAction>,
     pub status: RuntimeInfo,
+    /// Persistent map-load error banner shown over menu/gameplay/HUD.
+    pub error_banner: Option<String>,
 }
 
 impl Default for UiHost {
@@ -550,9 +564,25 @@ impl UiHost {
             in_main_menu: false,
             actions: Vec::new(),
             status: RuntimeInfo::default(),
+            error_banner: None,
         };
+        let fallback = engine_campaign::fallback_campaign();
+        let campaign_entries = crate::campaign::menu_entries_for(&fallback, None);
+        host.menu.set_campaign_list(campaign_entries, false);
         host.refresh_menu_options();
         host
+    }
+
+    pub fn set_campaign_list(&mut self, entries: Vec<String>, has_save: bool) {
+        self.menu.set_campaign_list(entries, has_save);
+    }
+
+    pub fn set_error_banner(&mut self, message: impl Into<String>) {
+        self.error_banner = Some(message.into());
+    }
+
+    pub fn clear_error_banner(&mut self) {
+        self.error_banner = None;
     }
 
     pub fn set_map_list(&mut self, maps: Vec<String>) {
@@ -664,9 +694,25 @@ impl UiHost {
         match action {
             MenuAction::StartGame => {
                 let map = self.default_play_map();
+                self.error_banner = None;
                 self.actions.push(UiAction::LoadMap(map));
             }
-            MenuAction::LoadMap(name) => self.actions.push(UiAction::LoadMap(name)),
+            MenuAction::NewCampaign => {
+                self.error_banner = None;
+                self.actions.push(UiAction::NewCampaign);
+            }
+            MenuAction::ContinueCampaign => {
+                self.error_banner = None;
+                self.actions.push(UiAction::ContinueCampaign);
+            }
+            MenuAction::StartChapter(index) => {
+                self.error_banner = None;
+                self.actions.push(UiAction::StartChapter(index));
+            }
+            MenuAction::LoadMap(name) => {
+                self.error_banner = None;
+                self.actions.push(UiAction::LoadMap(name));
+            }
             MenuAction::Resume => self.menu.close(),
             MenuAction::QuitToMenu => self.actions.push(UiAction::QuitToMenu),
             MenuAction::Quit => self.actions.push(UiAction::Quit),
@@ -1067,8 +1113,38 @@ impl UiHost {
         if self.console.open {
             ui_console::draw_console(&self.console, &mut draw, width, height);
         }
+        if let Some(error) = &self.error_banner {
+            draw_error_banner(&mut draw, width, height, error);
+        }
         draw
     }
+}
+
+/// Draw the persistent map-load error banner near the top of the viewport.
+pub fn draw_error_banner(draw: &mut DrawList, width: u32, height: u32, error: &str) {
+    if width == 0 || height == 0 || error.trim().is_empty() {
+        return;
+    }
+    let scale = engine_ui::ui_scale(height);
+    let s = scale as f32;
+    let w = width as f32;
+    let h = height as f32;
+    let panel = engine_ui::Rect::new(w * 0.10, h * 0.055, w * 0.80, 26.0 * s);
+    draw.rect(panel, engine_ui::Color::rgba8(86, 14, 14, 235));
+    draw.rect_outline(panel, (s * 0.5).max(1.0), engine_ui::theme::ERROR);
+    let text = format!("MAP LOAD ERROR - {}", error.replace('\n', " "));
+    let x = panel.x + 8.0 * s;
+    let y = panel.y + (panel.h - DrawList::text_height(scale)) * 0.5;
+    draw.text_shadowed_clipped(
+        x,
+        y,
+        scale,
+        &text,
+        engine_ui::theme::TEXT,
+        s.max(1.0),
+        engine_ui::theme::SHADOW,
+        panel.w - 16.0 * s,
+    );
 }
 
 #[cfg(test)]
@@ -1241,8 +1317,27 @@ mod tests {
             host.actions,
             vec![UiAction::LoadMap("d1_trainstation_01".to_string())]
         );
+        // Campaign screen: NEW GAME/Continue/chapter actions.
+        host.actions.clear();
+        host.menu.open_main();
+        host.menu_key(MenuKey::Down); // CAMPAIGN
+        host.menu_key(MenuKey::Enter);
+        assert_eq!(host.menu.screen, MenuScreen::Campaign);
+        host.menu.set_campaign_list(
+            crate::campaign::menu_entries_for(&engine_campaign::fallback_campaign(), None),
+            false,
+        );
+        host.menu.campaign_selected = 0;
+        host.menu_key(MenuKey::Enter);
+        assert_eq!(host.actions.last(), Some(&UiAction::NewCampaign));
+        host.menu.campaign_selected = 2;
+        host.menu_key(MenuKey::Enter);
+        assert_eq!(host.actions.last(), Some(&UiAction::StartChapter(0)));
         // Map select chooses another shipped map.
         host.actions.clear();
+        host.menu.open_main();
+        host.menu.main_selected = 0;
+        host.menu_key(MenuKey::Down); // CAMPAIGN
         host.menu_key(MenuKey::Down); // MAP SELECT
         host.menu_key(MenuKey::Enter);
         assert_eq!(host.menu.screen, MenuScreen::Maps);
@@ -1255,7 +1350,7 @@ mod tests {
         // Options adjust real settings via left/right.
         host.actions.clear();
         host.menu.open_main();
-        host.menu.main_selected = 2;
+        host.menu.main_selected = 3;
         host.menu_key(MenuKey::Enter);
         assert_eq!(host.menu.screen, MenuScreen::Options);
         host.menu_key(MenuKey::Right); // exposure: map -> 0.50
@@ -1321,6 +1416,12 @@ mod tests {
         let console_draw = host.draw(1280, 720, true);
         assert!(console_draw.vertex_count() > hud_draw.vertex_count());
         assert!(host.blocks_gameplay());
+        // Map-load error banner draws on top and can be cleared.
+        host.set_error_banner("failed to load map `x`: missing");
+        let error_draw = host.draw(1280, 720, true);
+        assert!(error_draw.vertex_count() > console_draw.vertex_count());
+        host.clear_error_banner();
+        assert!(host.error_banner.is_none());
     }
 
     #[test]
@@ -1393,8 +1494,10 @@ mod tests {
         let maps_dir = dir.join("hl2").join("maps");
         std::fs::create_dir_all(&maps_dir).unwrap();
         for name in ["z_map.bsp", "a_map.bsp", "notes.txt", "B_map.BSP"] {
-            std::fs::write(maps_dir.join(name), b"").unwrap();
+            std::fs::write(maps_dir.join(name), b"VBSP").unwrap();
         }
+        // Zero-byte placeholder maps are skipped by map select.
+        std::fs::write(maps_dir.join("empty_placeholder.bsp"), b"").unwrap();
         let maps = discover_maps(Some(&dir));
         assert_eq!(
             maps,

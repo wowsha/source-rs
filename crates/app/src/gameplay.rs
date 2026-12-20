@@ -3702,10 +3702,15 @@ mod tests {
             .iter()
             .position(|entry| entry.entity == turnstile)
             .unwrap();
+        let npc_count = gameplay.npc_world().npcs().len();
         let frame = gameplay.dynamic_frame();
-        assert_eq!(frame.instances.len(), dynamic_entity_count);
+        assert_eq!(
+            frame.instances.len(),
+            npc_count + dynamic_entity_count,
+            "dynamic frame renders NPCs then live dynamic world entities"
+        );
         assert_eq!(frame.fade, 0.0);
-        let instance = frame.instances[index];
+        let instance = frame.instances[npc_count + index];
         assert!(
             (instance.transform.x_axis - expected_transform.x_axis).length() < 1e-5,
             "render instance must use live turnstile transform"

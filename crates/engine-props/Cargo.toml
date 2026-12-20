@@ -1,0 +1,16 @@
+[package]
+name = "engine-props"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+asset-mdl.workspace = true
+asset-bsp.workspace = true
+glam.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+asset-kv.workspace = true
+testkit = { path = "../testkit" }

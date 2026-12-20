@@ -16,6 +16,7 @@ use engine_core::collision::Hull;
 use engine_core::ids::EntityId;
 use engine_entities::math::entity_rotation;
 use engine_entities::{Entity, EntitySystem, Obb};
+use engine_props::{BrokenModelSpec, WOOD_GIB_MODELS, broken_model_spec};
 use engine_world::CollisionWorld;
 use glam::{Mat3, Mat4, Quat, Vec3};
 
@@ -310,6 +311,7 @@ pub struct Debris {
 }
 
 impl Debris {
+    /// Transform for the placeholder cube fallback.
     pub fn render_transform(&self) -> Mat4 {
         if self.model.is_some() {
             Mat4::from_translation(self.position)
@@ -320,6 +322,32 @@ impl Debris {
                 * Mat4::from_quat(self.rotation)
                 * Mat4::from_scale(self.half_extents * 2.0)
         }
+    }
+
+    /// Transform for a model-backed chunk (models are already authored in
+    /// Hammer units, so no extents scaling is applied).
+    pub fn render_transform_model(&self) -> Mat4 {
+        Mat4::from_translation(self.position) * Mat4::from_quat(self.rotation)
+    }
+
+    pub fn model_path(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+}
+
+/// A persistent swapped broken-model remain (e.g. `wood_crate001a_damagedmax`
+/// for a destroyed wooden crate). Rendered in place of the vanished prop and
+/// kept until the map changes; it is not simulated.
+#[derive(Debug, Clone)]
+pub struct BrokenRemain {
+    pub model: String,
+    pub position: Vec3,
+    pub rotation: Quat,
+}
+
+impl BrokenRemain {
+    pub fn render_transform(&self) -> Mat4 {
+        Mat4::from_translation(self.position) * Mat4::from_quat(self.rotation)
     }
 }
 
@@ -387,6 +415,8 @@ pub struct InteractSummary {
     pub breakable_brushes_broken: usize,
     pub props_broken: usize,
     pub debris_alive: usize,
+    /// Persistent broken-model remains left by destroyed breakable props.
+    pub broken_remains: usize,
 }
 
 /// Complete interactable world for one map load.
@@ -398,6 +428,7 @@ pub struct InteractWorld {
     pub stations: Vec<Station>,
     pub breakables: Vec<BreakableBrush>,
     pub debris: Vec<Debris>,
+    pub remains: Vec<BrokenRemain>,
     pub events: Vec<InteractEvent>,
     pub bounds: HashMap<String, (Vec3, Vec3)>,
     /// When true, the built-in simple prop integrator is skipped because an
@@ -725,6 +756,7 @@ impl InteractWorld {
             breakable_brushes_broken: self.brushes_broken,
             props_broken: self.props_broken,
             debris_alive: self.debris.len(),
+            broken_remains: self.remains.len(),
         }
     }
 
@@ -1456,13 +1488,14 @@ impl InteractWorld {
             classname,
             targetname,
             center,
-            rotation,
-            model,
             material,
             is_crate,
             explosive,
             loot,
             seed,
+            model,
+            rotation,
+            origin_now,
         ) = {
             let prop = &mut self.props[index];
             if !prop.alive {
@@ -1481,19 +1514,33 @@ impl InteractWorld {
                 prop.classname.clone(),
                 prop.targetname.clone(),
                 prop.center,
-                prop.rotation,
-                prop.model.clone(),
                 info.material,
                 info.is_crate,
                 info.explosive,
                 prop.loot,
                 index as u32,
+                prop.model.clone(),
+                prop.rotation,
+                prop.center - prop.rotation * prop.local_center(),
             )
         };
         self.props_broken += 1;
-        // Swap to shipped broken-wood / broken-crate chunk models when the
-        // prop has known broken variants; generic cube debris otherwise.
-        self.spawn_broken_debris(&model, center, rotation, material, seed);
+        if let Some(spec) = broken_model_spec(&model) {
+            // Swap to shipped broken-model assets: real chunk debris plus a
+            // persistent broken shell/remain where one ships.
+            if let Some(replacement) = spec.replacement {
+                self.remains.push(BrokenRemain {
+                    model: replacement.to_string(),
+                    position: origin_now,
+                    rotation,
+                });
+            }
+            self.spawn_chunk_debris(center, rotation, &spec, material, seed);
+        } else {
+            // Non-wooden shipped chunk sets (barrels, cardboard, furniture,
+            // metal panels) or legacy placeholder cubes.
+            self.spawn_broken_debris(&model, center, rotation, material, seed);
+        }
         if let Some(loot) = loot {
             for (i, kind) in loot.resolve().into_iter().enumerate() {
                 let offset =
@@ -1554,6 +1601,84 @@ impl InteractWorld {
         }
     }
 
+    /// Spawn real shipped broken-wood/crate chunk models for a destroyed
+    /// breakable prop. Chunks keep the same deterministic physics as the
+    /// legacy placeholder debris, but render with the real `.mdl` asset.
+    fn spawn_chunk_debris(
+        &mut self,
+        center: Vec3,
+        rotation: Quat,
+        spec: &BrokenModelSpec,
+        material: u8,
+        seed: u32,
+    ) {
+        for i in 0..spec.chunk_count {
+            let Some(chunk_model) = spec.chunk_model(seed, i) else {
+                continue;
+            };
+            let (mins, maxs) = self
+                .bounds
+                .get(chunk_model)
+                .copied()
+                .unwrap_or((Vec3::splat(-6.0), Vec3::splat(6.0)));
+            let local_center = (mins + maxs) * 0.5;
+            let half = ((maxs - mins) * 0.5).abs().max(Vec3::splat(1.5));
+            let angle = (seed as f32 * 1.7 + i as f32 * 1.9).sin();
+            let angle2 = (seed as f32 * 0.6 + i as f32 * 1.3).cos();
+            // Gentle scatter: chunks drop/tumble around the original prop
+            // footprint rather than launching upwards.
+            let speed = 26.0 + (i as f32 * 13.0) % 46.0;
+            let up = 26.0 + (i as f32 * 17.0) % 48.0;
+            let max_life = BROKEN_DEBRIS_LIFETIME + (i as f32 * 0.21) % 1.5;
+            let layer = ((i % 3) as f32 - 1.0) * 5.0;
+            let spread = 10.0 + (i as f32 % 4.0) * 4.0;
+            let offset_local = Vec3::new(angle * spread, angle2 * spread, layer);
+            let half = half.min(Vec3::splat(32.0));
+            self.debris.push(Debris {
+                position: center + rotation * offset_local,
+                velocity: Vec3::new(angle * speed, angle2 * speed, up),
+                rotation: rotation
+                    * Quat::from_euler(glam::EulerRot::XYZ, angle * 0.7, angle2 * 0.7, angle * 0.4),
+                angular_velocity: Vec3::new(angle2 * 3.0, angle * 2.5, angle2 * 2.0),
+                half_extents: half,
+                life: max_life,
+                max_life,
+                material,
+                model: Some(chunk_model.to_string()),
+                local_center,
+            });
+        }
+    }
+
+    fn spawn_wood_brush_debris(&mut self, center: Vec3, seed: u32) {
+        for i in 0..4usize {
+            let Some(model) = WOOD_GIB_MODELS.get((seed as usize + i) % WOOD_GIB_MODELS.len())
+            else {
+                continue;
+            };
+            let angle = (seed as f32 * 1.3 + i as f32 * 0.9).sin();
+            let angle2 = (seed as f32 * 0.7 + i as f32 * 1.1).cos();
+            let speed = 60.0 + (i as f32 * 17.0) % 100.0;
+            let max_life = BROKEN_DEBRIS_LIFETIME + (i as f32 * 0.17) % 1.0;
+            self.debris.push(Debris {
+                position: center + Vec3::new(angle * 12.0, angle2 * 12.0, 0.0),
+                velocity: Vec3::new(angle * speed, angle2 * speed, 80.0 + i as f32 * 20.0),
+                rotation: Quat::from_euler(
+                    glam::EulerRot::XYZ,
+                    angle * 0.8,
+                    angle2 * 0.8,
+                    angle * 0.5,
+                ),
+                angular_velocity: Vec3::new(angle2 * 4.0, angle * 4.0, angle2 * 3.0),
+                half_extents: Vec3::new(5.0, 2.5, 1.5),
+                life: max_life,
+                max_life,
+                material: 1,
+                model: Some((*model).to_string()),
+                local_center: Vec3::ZERO,
+            });
+        }
+    }
     /// Spawn real broken-model debris chunks for `model` (shipped chunk/gib
     /// MDLs), falling back to [`Self::spawn_debris`] unit cubes when no
     /// broken variants are mapped.
@@ -1609,20 +1734,32 @@ impl InteractWorld {
     }
 
     fn damage_brush(&mut self, index: usize, event: &DamageEvent) -> DamageResult {
-        let Some(brush) = self.breakables.get_mut(index) else {
-            return DamageResult::default();
-        };
-        if brush.broken {
-            return DamageResult::default();
-        }
         let damage = event.damage.max(0.0);
-        let before = brush.health;
-        let after = (before - damage).max(0.0);
-        brush.health = after;
-        let entity = brush.entity;
-        let classname = brush.classname.clone();
-        let targetname = brush.targetname.clone();
-        let center = brush.center;
+        let (before, after, entity, classname, targetname, center, material, now_broken) = {
+            let Some(brush) = self.breakables.get_mut(index) else {
+                return DamageResult::default();
+            };
+            if brush.broken {
+                return DamageResult::default();
+            }
+            let before = brush.health;
+            let after = (before - damage).max(0.0);
+            brush.health = after;
+            let now_broken = after <= 0.0;
+            if now_broken {
+                brush.broken = true;
+            }
+            (
+                before,
+                after,
+                brush.entity,
+                brush.classname.clone(),
+                brush.targetname.clone(),
+                brush.center,
+                brush.material,
+                now_broken,
+            )
+        };
         self.events.push(InteractEvent::BreakableDamaged {
             entity,
             classname: classname.clone(),
@@ -1630,9 +1767,13 @@ impl InteractWorld {
             health: after,
             brush: true,
         });
-        if after <= 0.0 {
-            brush.broken = true;
+        if now_broken {
             self.brushes_broken += 1;
+            // Wooden breakable brushes (plank barricades) shatter into real
+            // shipped wood gib models rather than vanishing without a trace.
+            if material == 1 {
+                self.spawn_wood_brush_debris(center, entity.0);
+            }
             self.events.push(InteractEvent::BreakableBroken {
                 entity,
                 classname,
@@ -1661,11 +1802,12 @@ impl InteractWorld {
         let mut lines = Vec::new();
         let summary = self.summary();
         lines.push(format!(
-            "[gameplay] interactables: props={}/{} (breakable={}, broken={}), pickups={} (collected={}), stations={} (depleted={}), breakable_brushes={} (broken={}), debris={}",
+            "[gameplay] interactables: props={}/{} (breakable={}, broken={}, remains={}), pickups={} (collected={}), stations={} (depleted={}), breakable_brushes={} (broken={}), debris={}",
             summary.props_alive,
             summary.props_total,
             summary.props_breakable,
             summary.props_broken,
+            summary.broken_remains,
             summary.pickups_alive,
             summary.pickups_collected,
             summary.stations,
@@ -1674,6 +1816,12 @@ impl InteractWorld {
             summary.breakable_brushes_broken,
             summary.debris_alive,
         ));
+        for remain in &self.remains {
+            lines.push(format!(
+                "[gameplay] broken-remain model={} pos=({:.1},{:.1},{:.1})",
+                remain.model, remain.position.x, remain.position.y, remain.position.z,
+            ));
+        }
         for (index, prop) in self.props.iter().enumerate() {
             let origin = prop.render_transform().w_axis.truncate();
             let status = if !prop.alive {
@@ -2081,6 +2229,13 @@ fn insert_broken_variants(set: &mut HashSet<String>, model: &str) {
 pub fn required_models(entities: &EntitySystem) -> Vec<String> {
     let mut set: HashSet<String> = HashSet::new();
     set.insert(DEBRIS_MODEL.to_string());
+    fn insert_broken_models(set: &mut HashSet<String>, model: &str) {
+        if let Some(spec) = broken_model_spec(model) {
+            for path in spec.required_models() {
+                set.insert(path.to_string());
+            }
+        }
+    }
     for entity in entities.entities() {
         let class = entity.classname.as_str();
         if class == "prop_physics" || class == "prop_physics_multiplayer" {
@@ -2088,6 +2243,7 @@ pub fn required_models(entities: &EntitySystem) -> Vec<String> {
                 if prop_is_breakable(entity, &model) {
                     insert_broken_variants(&mut set, &model);
                 }
+                insert_broken_models(&mut set, &model);
                 set.insert(model);
             }
         } else if class == "item_item_crate" {
@@ -2097,6 +2253,7 @@ pub fn required_models(entities: &EntitySystem) -> Vec<String> {
                 .filter(|m| m.ends_with(".mdl"))
                 .unwrap_or_else(|| "models/items/item_item_crate.mdl".to_string());
             insert_broken_variants(&mut set, &model);
+            insert_broken_models(&mut set, &model);
             set.insert(model);
             let loot = LootSpec::from_keys(entity.key_str("ItemClass"), 1);
             for kind in loot.resolve() {
@@ -2122,6 +2279,12 @@ pub fn required_models(entities: &EntitySystem) -> Vec<String> {
             && let Some(kind) = PickupKind::from_classname(class)
         {
             set.insert(kind.model().to_string());
+        } else if (class == "func_breakable" || class == "func_breakable_surf")
+            && entity.key_i64("material").unwrap_or(0) as u8 == 1
+        {
+            for path in WOOD_GIB_MODELS {
+                set.insert((*path).to_string());
+            }
         }
     }
     let mut models: Vec<String> = set.into_iter().collect();

@@ -2280,7 +2280,9 @@ mod tests {
                 ))
             })
             .collect();
-        assert_eq!(modeled.len(), crate_chunks.len());
+        // `damagedmax` swaps to the final two chunks of the crate's shipped
+        // broken-model recipe (engine-props `broken_model_spec`).
+        assert_eq!(modeled.len(), 2, "damagedmax crate chunk count");
         assert!(
             modeled
                 .iter()

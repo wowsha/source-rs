@@ -10,4 +10,5 @@ engine-core.workspace = true
 engine-entities.workspace = true
 engine-world.workspace = true
 engine-combat.workspace = true
+engine-props.workspace = true
 glam.workspace = true

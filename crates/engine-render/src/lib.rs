@@ -797,6 +797,9 @@ struct BuiltPipelines {
     /// Textured translucent pass: same fragment as opaque textured
     /// (alpha from texel, alpha test honoured), alpha blend + `LessEqual`.
     textured_translucent_pipeline: wgpu::RenderPipeline,
+    /// `DecalModulate` decal pass: multiplicative blend (`Dst * Src`),
+    /// no depth write, `LessEqual`.
+    decal_pipeline: wgpu::RenderPipeline,
     /// Flat water surfaces: `shader.wgsl::fs_water`, alpha blend.
     flat_water_pipeline: wgpu::RenderPipeline,
     /// Textured water surfaces: `water.wgsl::fs_main`, alpha blend.
@@ -1160,6 +1163,10 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
         label: Some("engine-render:sun"),
         source: wgpu::ShaderSource::Wgsl(include_str!("sun.wgsl").into()),
     });
+    let decal_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("engine-render:decal"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("decal.wgsl").into()),
+    });
 
     let flat_pipeline = make_pipeline(
         device,
@@ -1202,6 +1209,17 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
         color_format,
         "fs_main",
         Some(ALPHA_BLEND),
+        false,
+        wgpu::CompareFunction::LessEqual,
+    );
+    let decal_pipeline = make_pipeline(
+        device,
+        "engine-render:decal-pipeline",
+        &textured_layout,
+        &decal_shader,
+        color_format,
+        "fs_main",
+        Some(MODULATE_BLEND),
         false,
         wgpu::CompareFunction::LessEqual,
     );
@@ -1250,6 +1268,7 @@ fn build_pipelines(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> 
         textured_pipeline,
         flat_translucent_pipeline,
         textured_translucent_pipeline,
+        decal_pipeline,
         flat_water_pipeline,
         water_pipeline,
         sky_pipeline,
@@ -1272,6 +1291,21 @@ const ALPHA_BLEND: wgpu::BlendState = wgpu::BlendState {
     alpha: wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::One,
         dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
+
+/// Multiplicative blend for `DecalModulate` decals: result = dst * src
+/// (Source `DstColor / Zero`), alpha channel preserved (`Zero / One`).
+const MODULATE_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Dst,
+        dst_factor: wgpu::BlendFactor::Zero,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::One,
         operation: wgpu::BlendOperation::Add,
     },
 };
@@ -2225,6 +2259,8 @@ struct ChunkRouting {
     translucent: bool,
     /// M7: drawn as a water surface in the translucent pass.
     water: bool,
+    /// `SurfaceKind::DecalModulate` selects the multiplicative decal pipeline.
+    decal_modulate: bool,
     /// M7b: blend-weight count (`blend.len()`; 0 = no blend).
     blend_len: usize,
     /// M7b: FNV-1a digest of the blend weight bits (see
@@ -2277,6 +2313,7 @@ fn chunk_routing(chunk: &MeshChunk) -> ChunkRouting {
         color_bits: [red.to_bits(), green.to_bits(), blue.to_bits()],
         translucent: chunk.translucent,
         water: chunk.surface == SurfaceKind::Water,
+        decal_modulate: chunk.surface == SurfaceKind::DecalModulate,
         blend_len: chunk.blend.len(),
         blend_digest: blend_digest(&chunk.blend),
         tint_bits: chunk.tint.map(|tint| tint.map(f32::to_bits)),
@@ -3701,6 +3738,17 @@ fn draw_one_chunk(
 
     let water = chunk.surface == SurfaceKind::Water;
     pass.set_bind_group(0, &uniforms.bind_group, &[]);
+    if translucent_pass
+        && chunk.surface == SurfaceKind::DecalModulate
+        && let Some(bind_group) = texture_bind_group
+    {
+        pass.set_pipeline(&pipelines.decal_pipeline);
+        pass.set_bind_group(1, bind_group, &[]);
+        pass.set_vertex_buffer(0, buffers.vertex.slice(..));
+        pass.set_index_buffer(buffers.index.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..buffers.index_count, 0, 0..1);
+        return;
+    }
     match (water, translucent_pass, texture_bind_group) {
         (true, _, Some(bind_group)) => {
             pass.set_pipeline(&pipelines.water_pipeline);

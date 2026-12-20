@@ -765,4 +765,148 @@ fn required_models_lists_props_pickups_stations_and_crate_loot() {
     assert!(models.contains(&"models/items/healthkit.mdl".to_string()));
     assert!(models.contains(&"models/props_combine/health_charger001.mdl".to_string()));
     assert!(models.contains(&"models/items/ammocrate_smg1.mdl".to_string()));
+    // Breakable wooden entity crates preload their shipped broken models.
+    assert!(models.contains(&"models/items/item_item_crate_chunk01.mdl".to_string()));
+}
+
+#[test]
+fn wooden_breakables_swap_to_shipped_broken_models_and_keep_remains() {
+    let entities = EntitySystem::from_entity_lump_text(
+        r#"
+        {
+            "classname" "prop_physics"
+            "origin" "0 0 0"
+            "model" "models/props_junk/wood_crate001a.mdl"
+            "health" "5"
+        }
+        {
+            "classname" "prop_physics"
+            "origin" "200 0 0"
+            "model" "models/props_debris/wood_board05a.mdl"
+            "health" "10"
+        }
+        "#,
+    )
+    .expect("entities");
+    let required = required_models(&entities);
+    assert!(required.contains(&"models/props_junk/wood_crate001a_damagedmax.mdl".to_string()));
+    assert!(required.contains(&"models/props_junk/wood_crate001a_chunk01.mdl".to_string()));
+    assert!(required.contains(&"models/props_debris/wood_chunk01a.mdl".to_string()));
+    let bounds = lookup_for(&[
+        ("models/props_junk/wood_crate001a.mdl", crate_bounds()),
+        (
+            "models/props_debris/wood_board05a.mdl",
+            (Vec3::new(-28.0, -28.0, 0.0), Vec3::new(28.0, 28.0, 10.0)),
+        ),
+    ]);
+    let mut interact = InteractWorld::new(&entities, &bounds);
+    let mut vitals = Vitals::default();
+    let world = floor_world();
+    let hit_event = |cat: TargetCategory, index: usize, damage: f32| DamageEvent {
+        target: interact_target_id(cat, index),
+        attacker_weapon: WeaponId::Crowbar,
+        damage_type: DamageType::Club,
+        damage,
+        position: Vec3::new(0.0, 0.0, 16.0),
+        direction: Vec3::X,
+        normal: Vec3::NEG_X,
+        distance: 1.0,
+        secondary: false,
+        explosive: false,
+    };
+    // Break the wooden crate: persistent damaged crate shell + real chunk models.
+    let res = interact.apply_target_damage(&hit_event(TargetCategory::Prop, 0, 25.0));
+    assert!(res.killed);
+    assert_eq!(interact.remains.len(), 1);
+    assert_eq!(
+        interact.remains[0].model,
+        "models/props_junk/wood_crate001a_damagedmax.mdl"
+    );
+    let chunk_models: Vec<&str> = interact
+        .debris
+        .iter()
+        .filter_map(|d| d.model_path())
+        .collect();
+    assert_eq!(chunk_models.len(), 4, "crate chunk count");
+    assert!(
+        chunk_models
+            .iter()
+            .all(|m| m.contains("wood_crate001a_chunk"))
+    );
+    assert!(interact.debris.iter().all(|d| d.model.is_some()));
+
+    // Break the wooden board barricade: broken-wood chunk pool + remains.
+    let res = interact.apply_target_damage(&hit_event(TargetCategory::Prop, 1, 30.0));
+    assert!(res.killed);
+    assert_eq!(interact.remains.len(), 2);
+    assert_eq!(
+        interact.remains[1].model,
+        "models/props_debris/wood_chunk01a.mdl"
+    );
+    let board_chunks: Vec<&str> = interact
+        .debris
+        .iter()
+        .filter_map(|d| d.model_path())
+        .filter(|m| m.contains("props_debris"))
+        .collect();
+    assert_eq!(board_chunks.len(), 4);
+    assert!(
+        board_chunks
+            .iter()
+            .all(|m| m.contains("wood_chunk01") || m.contains("wood_splinters01"))
+    );
+
+    // Remains persist while flying debris expires.
+    for _ in 0..180 {
+        interact.step(0.1, None, &world, false, &mut vitals);
+    }
+    assert!(interact.debris.is_empty(), "chunk debris expires");
+    assert_eq!(interact.remains.len(), 2, "broken remains persist");
+    assert_eq!(interact.summary().broken_remains, 2);
+}
+
+#[test]
+fn wooden_breakable_brush_shatters_into_wood_gib_models() {
+    let mut entities = EntitySystem::from_entity_lump_text(
+        r#"
+        {
+            "classname" "func_breakable"
+            "targetname" "wood_barricade"
+            "model" "*1"
+            "health" "5"
+            "material" "1"
+        }
+        "#,
+    )
+    .expect("entities");
+    let brush_id = entities.entities()[0].id;
+    let ent = entities.entity_mut(brush_id).expect("entity");
+    ent.model_bounds = Some((Vec3::new(-10.0, -50.0, 0.0), Vec3::new(10.0, 50.0, 100.0)));
+    ent.base_transform = glam::Mat4::IDENTITY;
+    ent.transform = glam::Mat4::IDENTITY;
+    let required = required_models(&entities);
+    assert!(required.contains(&"models/gibs/wood_gib01a.mdl".to_string()));
+    let bounds = lookup_for(&[]);
+    let mut interact = InteractWorld::new(&entities, &bounds);
+    let event = DamageEvent {
+        target: interact_target_id(TargetCategory::BreakableBrush, 0),
+        attacker_weapon: WeaponId::Pistol,
+        damage_type: DamageType::Bullet,
+        damage: 10.0,
+        position: Vec3::ZERO,
+        direction: Vec3::X,
+        normal: Vec3::NEG_X,
+        distance: 1.0,
+        secondary: false,
+        explosive: false,
+    };
+    let res = interact.apply_target_damage(&event);
+    assert!(res.killed);
+    assert_eq!(interact.debris.len(), 4);
+    assert!(
+        interact
+            .debris
+            .iter()
+            .all(|d| d.model_path().is_some_and(|m| m.contains("wood_gib01")))
+    );
 }

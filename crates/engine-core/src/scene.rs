@@ -400,6 +400,10 @@ pub enum SurfaceKind {
     Water,
     /// Camera-facing billboard (detail sprites).
     Sprite,
+    /// `DecalModulate` decal: drawn in the translucent pass with
+    /// multiplicative blending (`dst * mix(0.5, tex, tex.a)`), depth-tested
+    /// without depth writes (infodecal blood/scorch decals).
+    DecalModulate,
 }
 
 /// Sun billboard from `env_sun` (direction points *toward* the sun).

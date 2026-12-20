@@ -5,7 +5,7 @@ use crate::draw::{DrawList, Rect};
 use crate::{theme, ui_scale};
 
 /// Main-menu entries in order.
-pub const MAIN_ITEMS: [&str; 4] = ["PLAY", "MAP SELECT", "OPTIONS", "QUIT"];
+pub const MAIN_ITEMS: [&str; 5] = ["PLAY", "CAMPAIGN", "MAP SELECT", "OPTIONS", "QUIT"];
 /// Pause-menu entries in order.
 pub const PAUSE_ITEMS: [&str; 4] = ["RESUME", "OPTIONS", "QUIT TO MENU", "QUIT GAME"];
 /// Number of map rows visible in the map-select list before scrolling.
@@ -14,6 +14,7 @@ pub const MAP_VISIBLE_ROWS: usize = 12;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuScreen {
     Main,
+    Campaign,
     Maps,
     Options,
     Pause,
@@ -43,6 +44,9 @@ pub struct MenuOption {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuAction {
     StartGame,
+    NewCampaign,
+    ContinueCampaign,
+    StartChapter(usize),
     LoadMap(String),
     Resume,
     QuitToMenu,
@@ -84,6 +88,12 @@ pub struct MenuState {
     pub map_list: Vec<String>,
     pub map_selected: usize,
     pub map_scroll: usize,
+    /// Campaign screen rows: index 0 = NEW GAME, index 1 = CONTINUE, then
+    /// chapter labels (title + start map) in chapter order.
+    pub campaign_list: Vec<String>,
+    pub campaign_has_save: bool,
+    pub campaign_selected: usize,
+    pub campaign_scroll: usize,
     pub options: Vec<MenuOption>,
     pub option_selected: usize,
     pub map_name: Option<String>,
@@ -107,6 +117,10 @@ impl MenuState {
             map_list: Vec::new(),
             map_selected: 0,
             map_scroll: 0,
+            campaign_list: Vec::new(),
+            campaign_has_save: false,
+            campaign_selected: 0,
+            campaign_scroll: 0,
             options: Vec::new(),
             option_selected: 0,
             map_name: None,
@@ -120,6 +134,18 @@ impl MenuState {
         self.map_selected = self.map_selected.min(self.map_list.len().saturating_sub(1));
         self.map_scroll = self.map_scroll.min(self.map_scroll_max());
         self.ensure_map_visible();
+    }
+
+    pub fn set_campaign_list(&mut self, entries: Vec<String>, has_save: bool) {
+        self.campaign_list = entries;
+        self.campaign_has_save = has_save;
+        self.campaign_selected = self
+            .campaign_selected
+            .min(self.campaign_list.len().saturating_sub(1));
+        self.campaign_scroll = self
+            .campaign_scroll
+            .min(self.campaign_list.len().saturating_sub(MAP_VISIBLE_ROWS));
+        self.ensure_campaign_visible();
     }
 
     pub fn set_options(&mut self, options: Vec<MenuOption>) {
@@ -160,6 +186,35 @@ impl MenuState {
         self.ensure_map_visible();
     }
 
+    fn open_campaign(&mut self) {
+        self.back_screen = self.screen;
+        self.screen = MenuScreen::Campaign;
+        self.back_hovered = false;
+        self.campaign_selected = self
+            .campaign_selected
+            .min(self.campaign_list.len().saturating_sub(1));
+        self.ensure_campaign_visible();
+    }
+
+    fn campaign_scroll_max(&self) -> usize {
+        self.campaign_list.len().saturating_sub(MAP_VISIBLE_ROWS)
+    }
+
+    fn ensure_campaign_visible(&mut self) {
+        self.campaign_scroll = self.campaign_scroll.min(self.campaign_scroll_max());
+        if self.campaign_list.is_empty() {
+            self.campaign_selected = 0;
+            self.campaign_scroll = 0;
+            return;
+        }
+        if self.campaign_selected < self.campaign_scroll {
+            self.campaign_scroll = self.campaign_selected;
+        } else if self.campaign_selected >= self.campaign_scroll + MAP_VISIBLE_ROWS {
+            self.campaign_scroll = self.campaign_selected + 1 - MAP_VISIBLE_ROWS;
+        }
+        self.campaign_scroll = self.campaign_scroll.min(self.campaign_scroll_max());
+    }
+
     fn open_options(&mut self) {
         self.back_screen = self.screen;
         self.screen = MenuScreen::Options;
@@ -171,7 +226,7 @@ impl MenuState {
 
     fn go_back(&mut self) {
         match self.screen {
-            MenuScreen::Maps | MenuScreen::Options => {
+            MenuScreen::Campaign | MenuScreen::Maps | MenuScreen::Options => {
                 self.screen = self.back_screen;
                 self.back_hovered = false;
             }
@@ -205,14 +260,18 @@ impl MenuState {
             MenuScreen::Main => match self.main_selected {
                 0 => Some(MenuAction::StartGame),
                 1 => {
-                    self.open_maps();
+                    self.open_campaign();
                     None
                 }
                 2 => {
+                    self.open_maps();
+                    None
+                }
+                3 => {
                     self.open_options();
                     None
                 }
-                3 => Some(MenuAction::Quit),
+                4 => Some(MenuAction::Quit),
                 _ => None,
             },
             MenuScreen::Pause => match self.pause_selected {
@@ -224,6 +283,22 @@ impl MenuState {
                 2 => Some(MenuAction::QuitToMenu),
                 3 => Some(MenuAction::Quit),
                 _ => None,
+            },
+            MenuScreen::Campaign => match self.campaign_selected {
+                0 => Some(MenuAction::NewCampaign),
+                1 => {
+                    if self.campaign_has_save {
+                        Some(MenuAction::ContinueCampaign)
+                    } else {
+                        None
+                    }
+                }
+                row => {
+                    let chapter = row.checked_sub(2)?;
+                    self.campaign_list
+                        .get(row)
+                        .map(|_| MenuAction::StartChapter(chapter))
+                }
             },
             MenuScreen::Maps => self
                 .map_list
@@ -274,51 +349,41 @@ impl MenuState {
                 MenuKey::Escape => Some(MenuAction::Resume),
                 _ => None,
             },
-            MenuScreen::Maps => match key {
-                MenuKey::Up => {
-                    if self.map_selected > 0 {
-                        self.map_selected -= 1;
+            MenuScreen::Maps | MenuScreen::Campaign => {
+                let campaign = self.screen == MenuScreen::Campaign;
+                let len = if campaign {
+                    self.campaign_list.len()
+                } else {
+                    self.map_list.len()
+                };
+                let selected = if campaign {
+                    self.campaign_selected
+                } else {
+                    self.map_selected
+                };
+                let next = match key {
+                    MenuKey::Up => selected.saturating_sub(1),
+                    MenuKey::Down => (selected + 1).min(len.saturating_sub(1)),
+                    MenuKey::PageUp => selected.saturating_sub(MAP_VISIBLE_ROWS),
+                    MenuKey::PageDown => (selected + MAP_VISIBLE_ROWS).min(len.saturating_sub(1)),
+                    MenuKey::Home => 0,
+                    MenuKey::End => len.saturating_sub(1),
+                    MenuKey::Enter => return self.activate_selected(),
+                    MenuKey::Escape | MenuKey::Left => {
+                        self.go_back();
+                        return None;
                     }
+                    _ => return None,
+                };
+                if campaign {
+                    self.campaign_selected = next;
+                    self.ensure_campaign_visible();
+                } else {
+                    self.map_selected = next;
                     self.ensure_map_visible();
-                    None
                 }
-                MenuKey::Down => {
-                    if self.map_selected + 1 < self.map_list.len() {
-                        self.map_selected += 1;
-                    }
-                    self.ensure_map_visible();
-                    None
-                }
-                MenuKey::PageUp => {
-                    self.map_selected = self.map_selected.saturating_sub(MAP_VISIBLE_ROWS);
-                    self.ensure_map_visible();
-                    None
-                }
-                MenuKey::PageDown => {
-                    if !self.map_list.is_empty() {
-                        self.map_selected =
-                            (self.map_selected + MAP_VISIBLE_ROWS).min(self.map_list.len() - 1);
-                    }
-                    self.ensure_map_visible();
-                    None
-                }
-                MenuKey::Home => {
-                    self.map_selected = 0;
-                    self.ensure_map_visible();
-                    None
-                }
-                MenuKey::End => {
-                    self.map_selected = self.map_list.len().saturating_sub(1);
-                    self.ensure_map_visible();
-                    None
-                }
-                MenuKey::Enter => self.activate_selected(),
-                MenuKey::Escape | MenuKey::Left => {
-                    self.go_back();
-                    None
-                }
-                _ => None,
-            },
+                None
+            }
             MenuScreen::Options => match key {
                 MenuKey::Up => {
                     if !self.options.is_empty() {
@@ -421,20 +486,26 @@ impl MenuState {
                     item_height,
                 }
             }
-            MenuScreen::Maps => {
-                let panel = Rect::new(0.0, 0.0, w * 0.62, h);
+            MenuScreen::Maps | MenuScreen::Campaign => {
+                let campaign = self.screen == MenuScreen::Campaign;
+                let panel = Rect::new(0.0, 0.0, w * if campaign { 0.76 } else { 0.62 }, h);
                 let item_x = w * 0.075;
-                let item_w = w * 0.48;
-                let start_y = h * 0.22;
+                let item_w = w * if campaign { 0.66 } else { 0.48 };
+                let start_y = h * if campaign { 0.24 } else { 0.22 };
                 let step = 11.0 * s;
                 let item_height = 10.0 * s;
-                let end = (self.map_scroll + MAP_VISIBLE_ROWS).min(self.map_list.len());
-                let items = (self.map_scroll..end)
+                let (list, scroll) = if campaign {
+                    (&self.campaign_list, self.campaign_scroll)
+                } else {
+                    (&self.map_list, self.map_scroll)
+                };
+                let end = (scroll + MAP_VISIBLE_ROWS).min(list.len());
+                let items = (scroll..end)
                     .map(|i| MenuHit {
                         index: i,
                         rect: Rect::new(
                             item_x,
-                            start_y + (i - self.map_scroll) as f32 * step,
+                            start_y + (i - scroll) as f32 * step,
                             item_w,
                             item_height,
                         ),
@@ -512,6 +583,7 @@ impl MenuState {
                     MenuScreen::Main => self.main_selected = hit.index,
                     MenuScreen::Pause => self.pause_selected = hit.index,
                     MenuScreen::Maps => self.map_selected = hit.index,
+                    MenuScreen::Campaign => self.campaign_selected = hit.index,
                     MenuScreen::Options => self.option_selected = hit.index,
                 }
                 return true;
@@ -523,19 +595,26 @@ impl MenuState {
     /// Mouse-wheel scroll over the map list (moves selection + view by three
     /// rows per notch; positive `lines` scrolls up).
     pub fn on_scroll(&mut self, lines: f32) -> bool {
-        if !self.active
-            || self.screen != MenuScreen::Maps
-            || self.map_list.is_empty()
-            || !lines.is_finite()
-            || lines == 0.0
-        {
+        if !self.active || !lines.is_finite() || lines == 0.0 {
             return false;
         }
         let step = if lines > 0.0 { -3 } else { 3 };
-        let last = self.map_list.len() as i32 - 1;
-        self.map_selected = (self.map_selected as i32 + step).clamp(0, last) as usize;
-        self.ensure_map_visible();
-        true
+        match self.screen {
+            MenuScreen::Maps if !self.map_list.is_empty() => {
+                let last = self.map_list.len() as i32 - 1;
+                self.map_selected = (self.map_selected as i32 + step).clamp(0, last) as usize;
+                self.ensure_map_visible();
+                true
+            }
+            MenuScreen::Campaign if !self.campaign_list.is_empty() => {
+                let last = self.campaign_list.len() as i32 - 1;
+                self.campaign_selected =
+                    (self.campaign_selected as i32 + step).clamp(0, last) as usize;
+                self.ensure_campaign_visible();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Click at a viewport position: hover-select then activate.
@@ -741,7 +820,8 @@ pub fn draw_menu(menu: &MenuState, draw: &mut DrawList, width: u32, height: u32)
                 theme::SHADOW,
             );
         }
-        MenuScreen::Maps => {
+        MenuScreen::Maps | MenuScreen::Campaign => {
+            let campaign = layout.screen == MenuScreen::Campaign;
             draw.rect(Rect::new(0.0, 0.0, w, h), theme::BACKDROP.with_alpha(0.75));
             draw.rect(layout.panel, theme::PANEL);
             draw.rect(
@@ -753,15 +833,22 @@ pub fn draw_menu(menu: &MenuState, draw: &mut DrawList, width: u32, height: u32)
                 tx,
                 ty,
                 title_scale,
-                "MAP SELECT",
+                if campaign { "CAMPAIGN" } else { "MAP SELECT" },
                 theme::TEXT,
                 shadow,
                 theme::SHADOW,
             );
-            let sub = format!(
-                "{} MAPS FOUND IN HL2/MAPS    ENTER  LOAD    ESC  BACK",
-                menu.map_list.len()
-            );
+            let sub = if campaign {
+                format!(
+                    "{} CHAPTERS    ENTER  START / CONTINUE    ESC  BACK",
+                    menu.campaign_list.len().saturating_sub(2)
+                )
+            } else {
+                format!(
+                    "{} MAPS FOUND IN HL2/MAPS    ENTER  LOAD    ESC  BACK",
+                    menu.map_list.len()
+                )
+            };
             draw.text_shadowed(
                 tx,
                 ty + DrawList::text_height(title_scale) + 4.0 * s,
@@ -771,23 +858,37 @@ pub fn draw_menu(menu: &MenuState, draw: &mut DrawList, width: u32, height: u32)
                 shadow,
                 theme::SHADOW,
             );
-            if menu.map_list.is_empty() {
+            let (list, selected, scroll) = if campaign {
+                (
+                    &menu.campaign_list,
+                    menu.campaign_selected,
+                    menu.campaign_scroll,
+                )
+            } else {
+                (&menu.map_list, menu.map_selected, menu.map_scroll)
+            };
+            if list.is_empty() {
                 draw.text_shadowed(
                     layout.item_x,
                     layout.item_start_y,
                     scale,
-                    "(no maps found - set HL2_DIR or --content)",
+                    if campaign {
+                        "(no campaign data - set HL2_DIR or --content)"
+                    } else {
+                        "(no maps found - set HL2_DIR or --content)"
+                    },
                     theme::ERROR,
                     shadow,
                     theme::SHADOW,
                 );
             }
             for hit in &layout.items {
-                let Some(name) = menu.map_list.get(hit.index) else {
+                let Some(name) = list.get(hit.index) else {
                     continue;
                 };
-                let selected = hit.index == menu.map_selected;
-                if selected {
+                let selected = hit.index == selected;
+                let disabled = campaign && hit.index == 1 && !menu.campaign_has_save;
+                if selected && !disabled {
                     draw.rect(hit.rect, theme::ACCENT_GLOW);
                     draw.rect(
                         Rect::new(hit.rect.x, hit.rect.y, 3.0 * s, hit.rect.h),
@@ -795,18 +896,26 @@ pub fn draw_menu(menu: &MenuState, draw: &mut DrawList, width: u32, height: u32)
                     );
                 }
                 let text_y = hit.rect.y + (hit.rect.h - DrawList::text_height(scale)) * 0.5;
-                draw.text_shadowed(
+                let color = if disabled {
+                    theme::TEXT_FAINT
+                } else if selected {
+                    theme::ACCENT
+                } else {
+                    theme::TEXT
+                };
+                draw.text_shadowed_clipped(
                     hit.rect.x + 8.0 * s,
                     text_y,
                     scale,
                     name,
-                    if selected { theme::ACCENT } else { theme::TEXT },
+                    color,
                     shadow,
                     theme::SHADOW,
+                    hit.rect.w - 16.0 * s,
                 );
             }
             if let Some(area) = layout.list_area {
-                let total = menu.map_list.len();
+                let total = list.len();
                 if total > MAP_VISIBLE_ROWS {
                     let track_x = area.right() + 4.0 * s;
                     let track_w = 2.0 * s;
@@ -817,15 +926,15 @@ pub fn draw_menu(menu: &MenuState, draw: &mut DrawList, width: u32, height: u32)
                     let thumb_h = (area.h * MAP_VISIBLE_ROWS as f32 / total as f32).max(8.0 * s);
                     let max_scroll = total - MAP_VISIBLE_ROWS;
                     let frac = if max_scroll > 0 {
-                        menu.map_scroll as f32 / max_scroll as f32
+                        scroll as f32 / max_scroll as f32
                     } else {
                         0.0
                     };
                     let thumb_y = area.y + (area.h - thumb_h) * frac;
                     draw.rect(Rect::new(track_x, thumb_y, track_w, thumb_h), theme::ACCENT);
                 }
-                let first = if total == 0 { 0 } else { menu.map_scroll + 1 };
-                let last = (menu.map_scroll + MAP_VISIBLE_ROWS).min(total);
+                let first = if total == 0 { 0 } else { scroll + 1 };
+                let last = (scroll + MAP_VISIBLE_ROWS).min(total);
                 let pos = format!("{first}-{last} / {total}");
                 draw.text_right_shadowed(
                     area.right(),
@@ -935,6 +1044,9 @@ mod tests {
     fn demo_menu() -> MenuState {
         let mut menu = MenuState::new();
         menu.set_maps((0..25).map(|i| format!("map_{i:02}")).collect());
+        let mut campaign = vec!["NEW GAME".to_string(), "CONTINUE".to_string()];
+        campaign.extend((0..15).map(|i| format!("CHAPTER {i}")));
+        menu.set_campaign_list(campaign, true);
         menu.set_options(vec![
             MenuOption {
                 id: "exposure",
@@ -956,16 +1068,22 @@ mod tests {
         let mut menu = demo_menu();
         assert_eq!(menu.main_selected, 0);
         menu.on_key(MenuKey::Up);
-        assert_eq!(menu.main_selected, 3, "wraps upward");
+        assert_eq!(menu.main_selected, 4, "wraps upward");
         menu.on_key(MenuKey::Down);
         assert_eq!(menu.main_selected, 0);
         assert_eq!(menu.on_key(MenuKey::Enter), Some(MenuAction::StartGame));
-        menu.on_key(MenuKey::Down);
+        menu.on_key(MenuKey::Down); // CAMPAIGN
+        assert_eq!(menu.on_key(MenuKey::Enter), None);
+        assert_eq!(menu.screen, MenuScreen::Campaign);
+        menu.on_key(MenuKey::Escape);
+        assert_eq!(menu.screen, MenuScreen::Main);
+        assert_eq!(menu.main_selected, 1);
+        menu.on_key(MenuKey::Down); // MAP SELECT
         assert_eq!(menu.on_key(MenuKey::Enter), None);
         assert_eq!(menu.screen, MenuScreen::Maps);
         menu.on_key(MenuKey::Escape);
         assert_eq!(menu.screen, MenuScreen::Main);
-        assert_eq!(menu.main_selected, 1);
+        assert_eq!(menu.main_selected, 2);
         menu.on_key(MenuKey::Down); // OPTIONS
         assert_eq!(menu.on_key(MenuKey::Enter), None);
         assert_eq!(menu.screen, MenuScreen::Options);
@@ -994,8 +1112,49 @@ mod tests {
         menu.on_key(MenuKey::Escape);
         assert_eq!(menu.screen, MenuScreen::Main);
         // Quit item.
-        menu.main_selected = 3;
+        menu.main_selected = 4;
         assert_eq!(menu.on_key(MenuKey::Enter), Some(MenuAction::Quit));
+    }
+
+    #[test]
+    fn campaign_screen_new_continue_chapter_and_disabled_continue() {
+        let mut menu = demo_menu();
+        menu.open_main();
+        menu.screen = MenuScreen::Campaign;
+        // Row 0: NEW GAME.
+        menu.campaign_selected = 0;
+        assert_eq!(menu.on_key(MenuKey::Enter), Some(MenuAction::NewCampaign));
+        // Row 1: CONTINUE (enabled with save).
+        menu.campaign_selected = 1;
+        assert_eq!(
+            menu.on_key(MenuKey::Enter),
+            Some(MenuAction::ContinueCampaign)
+        );
+        // Rows 2+: chapters 0..14.
+        menu.campaign_selected = 2;
+        assert_eq!(
+            menu.on_key(MenuKey::Enter),
+            Some(MenuAction::StartChapter(0))
+        );
+        menu.on_key(MenuKey::End);
+        assert_eq!(
+            menu.on_key(MenuKey::Enter),
+            Some(MenuAction::StartChapter(14))
+        );
+        assert_eq!(
+            menu.campaign_scroll,
+            menu.campaign_list.len() - MAP_VISIBLE_ROWS
+        );
+        // Without a save, CONTINUE is disabled (no action) but still selectable.
+        menu.set_campaign_list(menu.campaign_list.clone(), false);
+        menu.campaign_selected = 1;
+        assert_eq!(menu.on_key(MenuKey::Enter), None);
+        // Wheel scrolls the campaign list.
+        assert!(menu.on_scroll(-1.0));
+        assert!(menu.campaign_selected > 1);
+        menu.campaign_selected = 0;
+        assert!(menu.on_scroll(-1.0));
+        assert_eq!(menu.campaign_selected, 3);
     }
 
     #[test]
@@ -1074,9 +1233,9 @@ mod tests {
     fn mouse_hover_and_click_use_layout_hit_rects() {
         let mut menu = demo_menu();
         let layout = menu.layout(1280, 720);
-        let target = layout.items[2].rect;
+        let target = layout.items[3].rect;
         assert!(menu.on_mouse_move(target.x + 4.0, target.y + 4.0, 1280, 720));
-        assert_eq!(menu.main_selected, 2);
+        assert_eq!(menu.main_selected, 3);
         // Click OPTIONS: switches screen (no host action).
         let action = menu.on_click(target.x + 4.0, target.y + 4.0, 1280, 720);
         assert_eq!(action, None);
@@ -1115,6 +1274,7 @@ mod tests {
         for (w, h) in [(1280u32, 720u32), (1600, 900)] {
             for screen in [
                 MenuScreen::Main,
+                MenuScreen::Campaign,
                 MenuScreen::Maps,
                 MenuScreen::Options,
                 MenuScreen::Pause,

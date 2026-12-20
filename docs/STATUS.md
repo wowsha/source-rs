@@ -1,7 +1,7 @@
 # STATUS - autonomous session summary
 
 **Status:** living document
-**Last updated:** 2026-12-20 (gameplay physics/NPC wave merged)
+**Last updated:** 2026-12-20 (campaign/props wave merged)
 **Purpose:** what changed, what it measures, what is still wrong.
 
 ---
@@ -32,6 +32,7 @@
 | **World** | `wave-world` | `.phy` VPHY convex-hull prop collision (coast/station doorways/arch/ship/crane), VMT-driven water (normals/flow/refraction/reflection/fog/fresnel/sun glint) |
 | **Physics / NPCs** | `wave-physics-npc` (`1134cae`) | `engine-physics`: Rapier 3D, static brush hulls + trimesh export, dynamic/fixed/kinematic bodies, joints, CCD, explosion, ragdolls, gravity gun, player support/push-out bridge; expanded 13-class NPC roster (metropolice, citizen ally, vortigaunt, floor turret, manhack, fast/poison zombie, torso, rollermine), weapon drops, procedural activity poses; natural shot impulses + shipped broken-model debris, canals route regression probes |
 | **Story runtime** | `wave-story-weapons` | `logic_branch/compare/measure_movement/proximity`, `math_remap`, scene/template/command classes, env hooks, HUD syncing, fade/shake/flash, story triggers; `engine-entities` runtime offset support for moved unparented entities |
+| **Campaign / props** | `wave-campaign-props` | `engine-campaign` (chapter flow, save/progress, transition, all-map census), campaign menu + chapter cards, `--campaign`/`--chapter`/`--census`; `engine-props` helpers (MDL skin/LOD/bodygroup metadata, DecalModulate, `.vhv`, broken-model specs); enhanced static props (skin/LOD/`.vhv`/fade rules) with `.phy` hull collision preserved, `prop_dynamic`/detail-prop models, `infodecal` decals, canals AIN/route probes, shipped broken-wood/crate swap recipes with persistent remains; `DecalModulate` shader pass |
 | **Docs cleanup** | `ca37da7` | Generic documentation without machine-specific paths or operational notes |
 
 **Test/CI:** workspace tests green, `clippy -D warnings` clean, `fmt` clean at every commit.
@@ -71,16 +72,18 @@ weapons + `6` gravity gun, `Q` last weapon, wheel cycles/rolls held prop,
    pakfile PCF lookup, parented particle control points.
 4. **Sky / water**: `$hdrcompressedtexture` HDR sky (P20), 3D-sky static
    props/brush entities, water planar reflection RT and flowmap alignment.
-5. **Props / lighting**: prop LOD0 only, `.vhv` baked prop vertex lighting
-   (P5), dynamic top-4 world lights (P6), decals (`infodecal`) and
-   DecalModulate blend (P40), specialty shaders (P15).
+5. **Props / lighting**: `.vhv` baked prop vertex lighting, static-prop LOD
+   chunks, `prop_dynamic`/detail-prop models, `infodecal` decals and
+   DecalModulate are landed; dynamic top-4 world lights (P6), specialty
+   shaders (P15) and minor prop-detail edge cases remain.
 6. **Physics / NPC scope**: brush `func_breakable` debris still uses
    placeholder cubes and its collision is not removed; large scripted bosses
    (strider/gunship/helicopter) are not spawned; ragdolls render as proxy
    parts rather than skinned MDLs; followers direct-steer rather than A*;
    no vehicles, squads, cover, or NPC-vs-NPC combat.
-7. **Campaign completeness**: `engine-campaign`/prop-detail census work is
-   tracked in the active campaign wave; keep docs free of machine-specific
+7. **Campaign / props scope**: campaign flow/chapter cards/menu/census are
+   landed; remaining work is map-coverage polish, additional interactable
+   coverage and release/M8 sign-off. Keep docs free of machine-specific
    paths and operational notes.
 
 ## 4. Next waves (queued)

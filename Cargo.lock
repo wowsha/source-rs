@@ -786,6 +786,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-campaign"
+version = "0.1.0"
+dependencies = [
+ "asset-bsp",
+ "asset-vpk",
+ "engine-entities",
+ "testkit",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "engine-combat"
 version = "0.1.0"
 dependencies = [
@@ -826,6 +837,7 @@ dependencies = [
  "engine-combat",
  "engine-core",
  "engine-entities",
+ "engine-props",
  "engine-world",
  "glam 0.34.3",
 ]
@@ -858,6 +870,18 @@ dependencies = [
  "engine-core",
  "engine-world",
  "glam 0.34.3",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "engine-props"
+version = "0.1.0"
+dependencies = [
+ "asset-bsp",
+ "asset-kv",
+ "asset-mdl",
+ "glam 0.34.3",
+ "testkit",
  "thiserror 2.0.21",
 ]
 
@@ -2680,6 +2704,7 @@ dependencies = [
  "engine-anim",
  "engine-assets",
  "engine-audio",
+ "engine-campaign",
  "engine-combat",
  "engine-core",
  "engine-entities",
@@ -2687,6 +2712,7 @@ dependencies = [
  "engine-particles",
  "engine-physics",
  "engine-player",
+ "engine-props",
  "engine-render",
  "engine-story",
  "engine-ui",

@@ -467,6 +467,7 @@ impl From<SurfaceKind> for ChunkSurface {
             SurfaceKind::Opaque => ChunkSurface::Opaque,
             SurfaceKind::Water => ChunkSurface::Water,
             SurfaceKind::Sprite => ChunkSurface::Sprite,
+            SurfaceKind::DecalModulate => ChunkSurface::Opaque,
         }
     }
 }
