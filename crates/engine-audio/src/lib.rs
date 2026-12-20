@@ -10,6 +10,7 @@
 pub mod backend;
 pub mod content;
 pub mod decode;
+pub mod dsp;
 pub mod mixer;
 pub mod soundscape;
 pub mod soundscript;
@@ -23,11 +24,12 @@ pub use decode::{
     DEFAULT_SAMPLE_RATE, DecodeError, DecodedAudio, decode_audio, resample_stereo_linear,
     to_stereo_at_rate,
 };
+pub use dsp::{DspPreset, MAX_DSP_VOLUME, Reverb, ReverbParams};
 pub use mixer::{
     DEFAULT_MAX_DISTANCE, DEFAULT_REF_DISTANCE, FalloffMode, Listener, MAX_VOICES, Mixer,
     PlayRequest, SoundChannel, SoundData, VoiceId, distance_gain, pan_gains, spatial_gains,
 };
-pub use soundscape::{Soundscape, SoundscapeLoop, Soundscapes};
+pub use soundscape::{ResolvedSoundscape, Soundscape, SoundscapeLoop, SoundscapeSub, Soundscapes};
 pub use soundscript::{SoundScript, SoundScripts};
 pub use voice::{GMAN_CYCLE, GMAN_VOICE_ALIASES, gman_alias_wave, gman_cycle_alias, is_gman_voice};
 

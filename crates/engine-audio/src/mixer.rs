@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 use glam::Vec3;
 
+use crate::dsp::{DspPreset, Reverb};
+
 /// Default maximum concurrent voices.
 pub const MAX_VOICES: usize = 48;
 /// Reference distance (Hammer units): sounds at or closer than this play at
@@ -356,27 +358,29 @@ struct Voice {
     falloff: FalloffMode,
     priority: u8,
     finished: bool,
+    fade_frames_left: u32,
+    fade_step: f32,
+    fade_target: f32,
+    stop_after_fade: bool,
+}
+
+fn normalized_gain(gain: f32) -> f32 {
+    if gain.is_finite() { gain.max(0.0) } else { 0.0 }
 }
 
 impl Voice {
-    fn effective_gains(&self, listener: &Listener) -> (f32, f32) {
-        let base = if self.gain.is_finite() {
-            self.gain.max(0.0)
-        } else {
-            0.0
-        };
+    /// Spatial/pan factors without the voice gain, so per-sample gain fades
+    /// only multiply a scalar inside the render loop.
+    fn pan_factors(&self, listener: &Listener) -> (f32, f32) {
         match self.position {
-            None => (base, base),
-            Some(pos) => {
-                let (l, r) = spatial_gains(
-                    listener,
-                    pos,
-                    self.ref_distance,
-                    self.max_distance,
-                    self.falloff,
-                );
-                (l * base, r * base)
-            }
+            None => (1.0, 1.0),
+            Some(pos) => spatial_gains(
+                listener,
+                pos,
+                self.ref_distance,
+                self.max_distance,
+                self.falloff,
+            ),
         }
     }
 
@@ -400,6 +404,7 @@ pub struct Mixer {
     master_gain: f32,
     muted: bool,
     voices: Vec<Voice>,
+    dsp: Reverb,
     next_id: u64,
     played_total: u64,
     dropped_total: u64,
@@ -413,13 +418,15 @@ impl Mixer {
     }
 
     pub fn with_limits(sample_rate: u32, max_voices: usize) -> Self {
+        let sample_rate = sample_rate.max(1);
         Self {
-            sample_rate: sample_rate.max(1),
+            sample_rate,
             max_voices: max_voices.max(1),
             listener: Listener::default(),
             master_gain: 1.0,
             muted: false,
             voices: Vec::new(),
+            dsp: Reverb::new(sample_rate),
             next_id: 1,
             played_total: 0,
             dropped_total: 0,
@@ -434,8 +441,11 @@ impl Mixer {
 
     /// Change the output sample rate. Existing voices keep playing at the
     /// new rate; callers normally restart/clear voices when changing rate.
+    /// The fixed DSP delay banks are rebuilt for the new rate (do not call
+    /// from the audio render callback).
     pub fn set_sample_rate(&mut self, rate: u32) {
         self.sample_rate = rate.max(1);
+        self.dsp.set_sample_rate(self.sample_rate);
     }
 
     pub fn max_voices(&self) -> usize {
@@ -476,6 +486,42 @@ impl Mixer {
         self.muted = muted;
     }
 
+    /// Current master reverb/DSP preset.
+    pub fn dsp_preset(&self) -> DspPreset {
+        self.dsp.preset()
+    }
+
+    /// Current soundscape `dsp_volume` wet multiplier.
+    pub fn dsp_wet_scale(&self) -> f32 {
+        self.dsp.wet_scale()
+    }
+
+    /// Switch the master DSP preset immediately (clears the reverb tail).
+    pub fn set_dsp_preset(&mut self, preset: DspPreset) {
+        self.dsp.set_preset(preset);
+    }
+
+    /// Switch the master DSP preset with a smooth parameter ramp.
+    pub fn set_dsp_preset_smooth(&mut self, preset: DspPreset, fade_secs: f32) {
+        self.dsp.set_preset_volume(preset, 1.0, fade_secs);
+    }
+
+    /// Switch the master DSP preset and scale wet gain by `dsp_volume`,
+    /// ramping parameters over `fade_secs` (zero = immediate).
+    pub fn set_dsp_preset_with_volume(
+        &mut self,
+        preset: DspPreset,
+        dsp_volume: f32,
+        fade_secs: f32,
+    ) {
+        self.dsp.set_preset_volume(preset, dsp_volume, fade_secs);
+    }
+
+    /// Return the master DSP to bypass and clear its tail.
+    pub fn reset_dsp(&mut self) {
+        self.dsp.set_preset(DspPreset::Off);
+    }
+
     pub fn voice_count(&self) -> usize {
         self.voices.len()
     }
@@ -502,6 +548,98 @@ impl Mixer {
 
     pub fn voice_position(&self, id: VoiceId) -> Option<Option<Vec3>> {
         self.voices.iter().find(|v| v.id == id).map(|v| v.position)
+    }
+
+    /// True while `id` is still scheduled/rendered.
+    pub fn voice_active(&self, id: VoiceId) -> bool {
+        self.voices.iter().any(|v| v.id == id && !v.finished)
+    }
+
+    /// Current gain for a scheduled voice (`None` if it finished/was stopped).
+    pub fn voice_gain(&self, id: VoiceId) -> Option<f32> {
+        self.voices.iter().find(|v| v.id == id).map(|v| v.gain)
+    }
+
+    /// Change a voice gain immediately, cancelling any active fade.
+    pub fn set_voice_gain(&mut self, id: VoiceId, gain: f32) -> bool {
+        let target = normalized_gain(gain);
+        let Some(voice) = self.voices.iter_mut().find(|v| v.id == id) else {
+            return false;
+        };
+        voice.gain = target;
+        voice.fade_frames_left = 0;
+        voice.fade_step = 0.0;
+        voice.fade_target = target;
+        voice.stop_after_fade = false;
+        true
+    }
+
+    /// Linearly ramp a voice gain over `duration_secs`.
+    pub fn fade_voice(&mut self, id: VoiceId, target_gain: f32, duration_secs: f32) -> bool {
+        self.fade_voice_impl(id, target_gain, duration_secs, false)
+    }
+
+    /// Linearly ramp a voice gain and remove the voice at the end of the fade.
+    pub fn fade_voice_and_stop(
+        &mut self,
+        id: VoiceId,
+        target_gain: f32,
+        duration_secs: f32,
+    ) -> bool {
+        self.fade_voice_impl(id, target_gain, duration_secs, true)
+    }
+
+    fn fade_voice_impl(
+        &mut self,
+        id: VoiceId,
+        target_gain: f32,
+        duration_secs: f32,
+        stop_after_fade: bool,
+    ) -> bool {
+        let target = normalized_gain(target_gain);
+        let Some(index) = self.voices.iter().position(|v| v.id == id) else {
+            return false;
+        };
+        let frames = if duration_secs.is_finite() && duration_secs > 0.0 {
+            let max_frames = self.sample_rate.saturating_mul(60);
+            ((duration_secs * self.sample_rate as f32).ceil() as u32).min(max_frames)
+        } else {
+            0
+        };
+        if frames == 0 {
+            if stop_after_fade {
+                self.voices.remove(index);
+                self.finished_total += 1;
+            } else {
+                let voice = &mut self.voices[index];
+                voice.gain = target;
+                voice.fade_frames_left = 0;
+                voice.fade_step = 0.0;
+                voice.fade_target = target;
+                voice.stop_after_fade = false;
+            }
+            return true;
+        }
+        let voice = &mut self.voices[index];
+        voice.fade_frames_left = frames;
+        voice.fade_step = (target - voice.gain) / frames as f32;
+        voice.fade_target = target;
+        voice.stop_after_fade = stop_after_fade;
+        true
+    }
+
+    /// Change a voice pitch ratio immediately (1.0 = original speed).
+    pub fn set_voice_pitch(&mut self, id: VoiceId, pitch: f32) -> bool {
+        let pitch = if pitch.is_finite() && pitch > 0.0 {
+            pitch
+        } else {
+            1.0
+        };
+        let Some(voice) = self.voices.iter_mut().find(|v| v.id == id) else {
+            return false;
+        };
+        voice.pitch = pitch;
+        true
     }
 
     fn pick_victim(&self) -> usize {
@@ -564,6 +702,10 @@ impl Mixer {
             falloff: request.falloff,
             priority,
             finished: false,
+            fade_frames_left: 0,
+            fade_step: 0.0,
+            fade_target: request.gain,
+            stop_after_fade: false,
         });
         self.played_total += 1;
         self.peak_voices = self.peak_voices.max(self.voices.len());
@@ -596,6 +738,8 @@ impl Mixer {
 
     /// Render `out.len() / channels` frames into `out` (interleaved). Extra
     /// channels beyond stereo are zero-filled; mono gets the L/R average.
+    /// No allocations occur in this render path (including with master DSP
+    /// reverb/fades active).
     pub fn mix(&mut self, out: &mut [f32], channels: usize) {
         out.fill(0.0);
         if channels == 0 {
@@ -613,7 +757,7 @@ impl Mixer {
             if voice.finished {
                 continue;
             }
-            let (gl, gr) = voice.effective_gains(&listener);
+            let (pan_l, pan_r) = voice.pan_factors(&listener);
             let step = voice.step(mixer_rate);
             let total_frames = voice.data.frames();
             if total_frames == 0 {
@@ -623,6 +767,7 @@ impl Mixer {
             let total = total_frames as f64;
             let samples = &voice.data.samples;
             let mut cursor = voice.cursor;
+            let mut gain = normalized_gain(voice.gain);
             for frame in 0..frames {
                 if cursor >= total {
                     if voice.looping {
@@ -644,8 +789,8 @@ impl Mixer {
                 let r0 = samples[i0 * 2 + 1];
                 let l1 = samples[i1 * 2];
                 let r1 = samples[i1 * 2 + 1];
-                let l = (l0 + (l1 - l0) * frac) * gl * mixed_scale;
-                let r = (r0 + (r1 - r0) * frac) * gr * mixed_scale;
+                let l = (l0 + (l1 - l0) * frac) * pan_l * gain * mixed_scale;
+                let r = (r0 + (r1 - r0) * frac) * pan_r * gain * mixed_scale;
                 let base = frame * channels;
                 if channels == 1 {
                     out[base] += (l + r) * 0.5;
@@ -662,6 +807,20 @@ impl Mixer {
                         break;
                     }
                 }
+                if voice.fade_frames_left > 0 {
+                    voice.gain += voice.fade_step;
+                    voice.fade_frames_left -= 1;
+                    if voice.fade_frames_left == 0 {
+                        voice.gain = voice.fade_target;
+                        if voice.stop_after_fade {
+                            voice.finished = true;
+                        }
+                    }
+                    gain = normalized_gain(voice.gain);
+                    if voice.finished {
+                        break;
+                    }
+                }
             }
             voice.cursor = cursor;
         }
@@ -670,6 +829,15 @@ impl Mixer {
         if finished > 0 {
             self.voices.retain(|v| !v.finished);
             self.finished_total += finished;
+        }
+
+        if self.dsp.is_active() {
+            self.dsp.process_interleaved(out, channels, frames);
+        }
+        if mixed_scale == 0.0 {
+            // Muted / zero master gain must silence both dry voices and any
+            // lingering reverb tail/state output.
+            out.fill(0.0);
         }
     }
 }
@@ -908,5 +1076,145 @@ mod tests {
         let mut quad = vec![9.0f32; 4];
         mixer.mix(&mut quad, 4);
         assert_eq!(quad, vec![1.0, 0.5, 0.0, 0.0]);
+    }
+
+    fn stereo_rms(out: &[f32], start_frame: usize, end_frame: usize) -> f32 {
+        let end_frame = end_frame.min(out.len() / 2);
+        if start_frame >= end_frame {
+            return 0.0;
+        }
+        let mut sum = 0.0f32;
+        let mut count = 0usize;
+        for frame in start_frame..end_frame {
+            let l = out[frame * 2];
+            let r = out[frame * 2 + 1];
+            sum += (l * l + r * r) * 0.5;
+            count += 1;
+        }
+        (sum / count.max(1) as f32).sqrt()
+    }
+
+    #[test]
+    fn master_dsp_reverb_impulse_has_tail_decay_no_clipping_and_is_deterministic() {
+        let render = || {
+            let mut mixer = Mixer::new(48_000);
+            assert_eq!(mixer.dsp_preset(), DspPreset::Off);
+            mixer.set_dsp_preset(DspPreset::CavernLarge);
+            assert_eq!(mixer.dsp_preset(), DspPreset::CavernLarge);
+            let impulse = Arc::new(SoundData::from_stereo(vec![0.5, 0.5], 48_000));
+            mixer
+                .play(PlayRequest::new(impulse, SoundChannel::Auto))
+                .expect("impulse voice");
+            let frames = 48_000;
+            let mut out = vec![0.0f32; frames * 2];
+            mixer.mix(&mut out, 2);
+            out
+        };
+        let first = render();
+        let second = render();
+        assert_eq!(
+            first, second,
+            "reverb render through mixer is deterministic"
+        );
+        assert!((first[0] - 0.5).abs() < 1e-6);
+        assert!((first[1] - 0.5).abs() < 1e-6);
+        let tail_peak = first
+            .chunks(2)
+            .skip(1)
+            .map(|frame| frame[0].abs().max(frame[1].abs()))
+            .fold(0.0f32, f32::max);
+        assert!(tail_peak > 1e-4, "wet tail audible, peak {tail_peak}");
+        assert!(
+            first
+                .iter()
+                .all(|sample| sample.is_finite() && sample.abs() <= 1.0),
+            "DSP output must stay finite and unclipped"
+        );
+        let early = stereo_rms(&first, 4_000, 10_000);
+        let mid = stereo_rms(&first, 24_000, 30_000);
+        let late = stereo_rms(&first, 40_000, 46_000);
+        assert!(early > 1e-4, "early tail {early}");
+        assert!(mid < early, "decay early={early} mid={mid}");
+        assert!(late < mid, "decay mid={mid} late={late}");
+
+        // Off is a pure bypass that restores exact dry output.
+        let mut mixer = Mixer::new(48_000);
+        mixer.set_dsp_preset(DspPreset::Generic);
+        mixer.set_dsp_preset(DspPreset::Off);
+        mixer
+            .play(PlayRequest::new(
+                Arc::new(SoundData::from_stereo(vec![0.25, -0.5], 48_000)),
+                SoundChannel::Auto,
+            ))
+            .unwrap();
+        let mut out = vec![0.0f32; 2];
+        mixer.mix(&mut out, 2);
+        assert_eq!(out, vec![0.25, -0.5]);
+    }
+
+    #[test]
+    fn master_dsp_clamps_loud_layers_and_dsp_volume_config_is_exposed() {
+        let mut mixer = Mixer::with_limits(48_000, 8);
+        mixer.set_dsp_preset_with_volume(DspPreset::TunnelLarge, 0.5, 0.0);
+        assert_eq!(mixer.dsp_preset(), DspPreset::TunnelLarge);
+        assert!((mixer.dsp_wet_scale() - 0.5).abs() < 1e-6);
+        let sine = Arc::new(SoundData::sine(440.0, 4_096, 48_000));
+        for _ in 0..4 {
+            mixer
+                .play(PlayRequest::new(sine.clone(), SoundChannel::Auto).gain(0.8))
+                .expect("loud voice");
+        }
+        let mut out = vec![0.0f32; 4_096 * 3];
+        mixer.mix(&mut out, 3);
+        assert!(out.iter().all(|sample| sample.is_finite()));
+        assert!(out.iter().all(|sample| sample.abs() <= 1.0));
+        assert!(out.chunks(3).all(|frame| frame[2] == 0.0));
+        mixer.set_dsp_preset_with_volume(DspPreset::Generic, 1.5, 0.05);
+        assert_eq!(mixer.dsp_preset(), DspPreset::Generic);
+        assert!((mixer.dsp_wet_scale() - 1.5).abs() < 1e-6);
+        mixer.reset_dsp();
+        assert_eq!(mixer.dsp_preset(), DspPreset::Off);
+    }
+
+    #[test]
+    fn fade_voice_ramps_linearly_and_fade_and_stop_removes_voice() {
+        let mut mixer = Mixer::new(1_000);
+        let data = const_stereo(0.5, 0.5, 16, 1_000);
+        let id = mixer
+            .play(PlayRequest::new(data.clone(), SoundChannel::Auto).gain(1.0))
+            .expect("voice");
+        assert_eq!(mixer.voice_gain(id), Some(1.0));
+        // 4 frames at 1 kHz: gain 1.0 -> 0.0 (step -0.25 per rendered frame).
+        assert!(mixer.fade_voice(id, 0.0, 0.004));
+        let mut out = vec![0.0f32; 6 * 2];
+        mixer.mix(&mut out, 2);
+        let lefts: Vec<f32> = out.chunks(2).map(|frame| frame[0]).collect();
+        assert!((lefts[0] - 0.5).abs() < 1e-6, "{lefts:?}");
+        assert!((lefts[1] - 0.375).abs() < 1e-6, "{lefts:?}");
+        assert!((lefts[2] - 0.25).abs() < 1e-6, "{lefts:?}");
+        assert!((lefts[3] - 0.125).abs() < 1e-6, "{lefts:?}");
+        assert!(lefts[4].abs() < 1e-6 && lefts[5].abs() < 1e-6);
+        assert!(mixer.voice_active(id));
+        assert_eq!(mixer.voice_gain(id), Some(0.0));
+        assert!(mixer.set_voice_gain(id, 0.25));
+        assert_eq!(mixer.voice_gain(id), Some(0.25));
+        assert!(mixer.set_voice_pitch(id, 2.0));
+        assert!(mixer.voice_active(id));
+
+        let looping = Arc::new(SoundData::from_mono(&[0.25, -0.25], 1_000));
+        let loop_id = mixer
+            .play(PlayRequest::new(looping, SoundChannel::Static).looping(true))
+            .expect("looping voice");
+        assert!(mixer.fade_voice_and_stop(loop_id, 0.0, 0.002));
+        assert!(mixer.voice_active(loop_id));
+        let mut fade_out = vec![0.0f32; 4 * 2];
+        mixer.mix(&mut fade_out, 2);
+        assert!(!mixer.voice_active(loop_id));
+        assert!(mixer.voice_gain(loop_id).is_none());
+        assert!(
+            !mixer.fade_voice(loop_id, 0.5, 0.5),
+            "finished voice cannot fade"
+        );
+        assert!(mixer.voice_active(id), "unrelated voice stays active");
     }
 }
