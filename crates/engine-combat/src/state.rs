@@ -433,6 +433,8 @@ pub struct CombatCarry {
     pub last: Option<WeaponId>,
     pub health: f32,
     pub armor: f32,
+    /// HEV suit ownership (health/suit HUD visibility) carried across maps.
+    pub has_suit: bool,
     pub alive: bool,
     pub god: bool,
 }
@@ -445,6 +447,8 @@ pub struct CombatSnapshot {
     pub max_health: f32,
     pub armor: f32,
     pub max_armor: f32,
+    /// Whether the HEV suit has been acquired (health/suit HUD visibility).
+    pub has_suit: bool,
     pub alive: bool,
     pub god: bool,
     pub weapon: Option<WeaponId>,
@@ -640,6 +644,15 @@ impl CombatState {
     pub fn with_loadout(catalog: WeaponCatalog) -> Self {
         let mut state = Self::new(catalog);
         state.give_all();
+        state
+    }
+
+    /// HL2 Chapter 1 (Point Insertion) campaign-start state: no weapons, no
+    /// reserve ammo, no HEV suit (health HUD hidden) while keeping full
+    /// internal health/alive bookkeeping so pickups and scripts still work.
+    pub fn campaign_start(catalog: WeaponCatalog) -> Self {
+        let mut state = Self::new(catalog);
+        state.vitals.has_suit = false;
         state
     }
 
@@ -1111,6 +1124,16 @@ impl CombatState {
         self.vitals.add_armor(amount)
     }
 
+    /// Whether the HEV suit has been acquired (health/suit HUD visibility).
+    pub fn has_suit(&self) -> bool {
+        self.vitals.has_suit
+    }
+
+    /// Set HEV suit ownership (`item_suit` pickup / campaign start).
+    pub fn set_has_suit(&mut self, has_suit: bool) {
+        self.vitals.set_has_suit(has_suit);
+    }
+
     /// Manual respawn hook: restores full health, clears armor, cancels
     /// reload/switch/punch and emits `PlayerRespawned` if the player was
     /// dead. Inventory and ammo are kept (sandbox-friendly).
@@ -1140,6 +1163,7 @@ impl CombatState {
             last: self.last,
             health: self.vitals.health,
             armor: self.vitals.armor,
+            has_suit: self.vitals.has_suit,
             alive: self.vitals.alive,
             god: self.vitals.god,
         }
@@ -1201,6 +1225,7 @@ impl CombatState {
         } else {
             0.0
         };
+        self.vitals.has_suit = carry.has_suit;
         self.vitals.alive = carry.alive && self.vitals.health > 0.0;
         self.vitals.god = carry.god;
         self.respawn_timer = if self.vitals.alive {
@@ -1310,6 +1335,7 @@ impl CombatState {
             max_health: self.vitals.max_health,
             armor: self.vitals.armor,
             max_armor: self.vitals.max_armor,
+            has_suit: self.vitals.has_suit,
             alive: self.vitals.alive,
             god: self.vitals.god,
             weapon,

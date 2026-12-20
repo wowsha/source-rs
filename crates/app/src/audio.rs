@@ -652,13 +652,16 @@ impl AudioSystem {
             if !origin_key.is_empty() {
                 entity_origins.entry(origin_key).or_insert(entity.origin);
             }
-            if classname == "npc_gman" {
-                let name = entity.targetname.trim().to_ascii_lowercase();
-                if !name.is_empty() {
-                    gman_origins.insert(name.clone(), entity.origin);
+            let lower_name = entity.targetname.trim().to_ascii_lowercase();
+            let is_gman_actor = classname == "npc_gman"
+                || (classname == "cycler_actor"
+                    && (lower_name == "gman" || lower_name.contains("gman")));
+            if is_gman_actor {
+                if !lower_name.is_empty() {
+                    gman_origins.insert(lower_name.clone(), entity.origin);
                 }
                 self.gman_watchers.push(GmanWatcher {
-                    name,
+                    name: lower_name,
                     origin: entity.origin,
                     last_time: f32::NEG_INFINITY,
                 });

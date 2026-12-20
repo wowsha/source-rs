@@ -31,7 +31,7 @@ use engine_world::CollisionWorld;
 use glam::{Mat4, Vec3};
 
 use crate::interact;
-use crate::npc_skinned::{NpcSkinnedRuntime, parse_bodygroup_selection};
+use crate::npc_skinned::{MapActorPose, NpcSkinnedRuntime, parse_bodygroup_selection};
 use crate::physics::{self, PhysicsRuntime, PropAwareCollision};
 
 /// Maximum console `[gameplay] io: ...` lines emitted before suppressing them.
@@ -40,6 +40,48 @@ const MAX_IO_LOG_LINES: usize = 250;
 const MAX_EVENT_LOG: usize = 512;
 /// Initial player health for the sandbox slice.
 pub const PLAYER_MAX_HEALTH: f32 = 100.0;
+
+/// Shipped G-Man opening lines (Point Insertion intro): `(voice alias,
+/// subtitle caption, duration seconds)`. All aliases resolve to real
+/// `sound/vo/gman_misc/*.wav` waves in the shipped VO VPK; durations match
+/// the decoded wave lengths so queued subtitles/voices line up.
+pub const GMAN_INTRO_LINES: [(&str, &str, f32); 4] = [
+    (
+        "GMan_RiseShine",
+        "Rise and shine, Mr. Freeman. Rise and shine.",
+        6.65,
+    ),
+    (
+        "GMan_02",
+        "Not that I wish to imply you have been sleeping on the job. No one is more deserving of a rest. And all the effort in the world would have gone to waste until... well, let's just say your hour has come again.",
+        20.98,
+    ),
+    (
+        "GMan_03",
+        "The right man in the wrong place can make all the difference in the world.",
+        6.47,
+    ),
+    (
+        "GMan_04",
+        "So, wake up, Mr. Freeman. Wake up and smell the ashes.",
+        7.3,
+    ),
+];
+
+/// Static/map `cycler_actor` entity (e.g. the Point Insertion G-Man) that
+/// should render with its shipped studio model and idle pose.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapActor {
+    pub id: EntityId,
+    pub name: String,
+    pub classname: String,
+    pub model: String,
+    pub position: Vec3,
+    pub yaw: f32,
+    /// True when the actor has a GPU-skinned idle model in the world pass;
+    /// false uses the dynamic-model fallback path.
+    pub skinned: bool,
+}
 
 /// Player pose sampled by gameplay each fixed step (feet origin + feet hull).
 #[derive(Debug, Clone, Copy)]
@@ -425,6 +467,8 @@ pub struct Gameplay {
     npc_skins: HashMap<EntityId, u32>,
     /// Map entity `body` bodygroup selection per NPC id (default empty).
     npc_bodygroups: HashMap<EntityId, Vec<u8>>,
+    /// Map `cycler_actor` entities (e.g. G-Man) rendered with real models.
+    map_actors: Vec<MapActor>,
     cube_model_index: u32,
     physgun_viewmodel_index: Option<u32>,
     /// Externally owned dynamic instances (e.g. vehicles app bridge) drawn
@@ -736,6 +780,7 @@ impl Gameplay {
             npc_skinned,
             npc_skins,
             npc_bodygroups,
+            map_actors: Vec::new(),
             cube_model_index,
             physgun_viewmodel_index,
             external_instances: Vec::new(),
@@ -748,6 +793,7 @@ impl Gameplay {
         game.entities.tick(0.0, &empty_ctx);
         let empty_world = CollisionWorld::empty();
         game.pump_events(&empty_world);
+        game.setup_map_actors(db);
 
         // Train-arrival intro vertical slice (d1_trainstation_01): take over
         // the map's opening script, spawn at Valve's point_teleport
@@ -772,6 +818,95 @@ impl Gameplay {
                 .label(),
         );
         Ok(game)
+    }
+
+    /// Register map `cycler_actor` entities (the d1_trainstation_01 G-Man)
+    /// so they render through the world skinned pass at their map transform
+    /// with the real shipped studio model and a looping idle pose. Falls back
+    /// to the dynamic-model path if the skinned model cannot be loaded.
+    fn setup_map_actors(&mut self, db: Option<&engine_assets::AssetDb>) {
+        struct RawActor {
+            id: EntityId,
+            name: String,
+            classname: String,
+            model: String,
+            position: Vec3,
+            yaw: f32,
+            skin: u32,
+            bodygroups: Vec<u8>,
+        }
+        let raw: Vec<RawActor> = self
+            .entities
+            .entities()
+            .iter()
+            .filter(|entity| entity.classname.eq_ignore_ascii_case("cycler_actor"))
+            .filter_map(|entity| {
+                let model = entity
+                    .key_str("model")
+                    .map(|m| m.trim().replace('\\', "/"))
+                    .filter(|m| !m.is_empty())?;
+                let skin = entity
+                    .key_i64("skin")
+                    .filter(|v| *v >= 0)
+                    .unwrap_or(0)
+                    .min(u32::MAX as i64) as u32;
+                let bodygroups = entity
+                    .key_str("body")
+                    .map(parse_bodygroup_selection)
+                    .unwrap_or_default();
+                Some(RawActor {
+                    id: entity.id,
+                    name: entity.targetname.trim().to_string(),
+                    classname: entity.classname.clone(),
+                    model,
+                    position: entity.world_origin,
+                    yaw: entity.angles[1],
+                    skin,
+                    bodygroups,
+                })
+            })
+            .collect();
+        for actor in raw {
+            let mut skinned = false;
+            if let Some(db) = db
+                && self.npc_skinned.ensure_model_from_db(db, &actor.model)
+            {
+                skinned = self.npc_skinned.register_cycler_actor(
+                    actor.id,
+                    &actor.model,
+                    actor.skin,
+                    actor.bodygroups,
+                );
+            }
+            if !skinned {
+                eprintln!(
+                    "[gameplay] map actor {}[{}] model {} using dynamic fallback",
+                    actor.name, actor.classname, actor.model
+                );
+            }
+            self.map_actors.push(MapActor {
+                id: actor.id,
+                name: actor.name,
+                classname: actor.classname,
+                model: actor.model,
+                position: actor.position,
+                yaw: actor.yaw,
+                skinned,
+            });
+        }
+        if !self.map_actors.is_empty() {
+            let names: Vec<&str> = self
+                .map_actors
+                .iter()
+                .map(|actor| actor.name.as_str())
+                .collect();
+            eprintln!(
+                "[gameplay] map actors: {} ({} skinned draw state(s), {})",
+                self.map_actors.len(),
+                self.npc_skinned.cycler_actor_count(),
+                names.join(", ")
+            );
+        }
     }
 
     fn setup_train_intro(&mut self, skip_intro: bool) {
@@ -897,6 +1032,27 @@ impl Gameplay {
             .accept_input(start_train_id, "Trigger", "", PLAYER_ENTITY, PLAYER_ENTITY);
         intro.time = 0.0;
         self.intro = Some(intro);
+        // Queue the shipped G-Man opening lines through the story dialogue
+        // queue so subtitles + logs run during the intro window. The map's
+        // own delayed `scene1_start -> scene2_lcs_intro` relay chain was
+        // cancelled above, so this is the single trigger for these lines.
+        let gman = self.entities.find_by_name("gman").into_iter().find(|id| {
+            self.entities
+                .entity(*id)
+                .is_some_and(|entity| entity.classname.eq_ignore_ascii_case("cycler_actor"))
+        });
+        let gman_origin = gman
+            .and_then(|id| self.entities.entity(id))
+            .map(|entity| entity.world_origin)
+            .unwrap_or(Vec3::ZERO);
+        for (alias, caption, duration) in GMAN_INTRO_LINES {
+            self.story
+                .speak_dialogue("G-Man", caption, Some(alias), duration, gman, gman_origin);
+        }
+        eprintln!(
+            "[gameplay] intro: queued {} G-Man voice line(s) in the intro window",
+            GMAN_INTRO_LINES.len()
+        );
     }
 
     fn build_dynamic_world_assets(
@@ -904,6 +1060,12 @@ impl Gameplay {
         map_bytes: &[u8],
         db: Option<&engine_assets::AssetDb>,
     ) {
+        let skinned_actor_ids: HashSet<EntityId> = self
+            .map_actors
+            .iter()
+            .filter(|actor| actor.skinned)
+            .map(|actor| actor.id)
+            .collect();
         let candidates: Vec<(EntityId, String, Option<String>)> = self
             .entities
             .entities()
@@ -918,10 +1080,15 @@ impl Gameplay {
                     .model
                     .as_deref()
                     .is_some_and(|m| m.trim().starts_with('*'));
+                let is_dynamic_child_prop =
+                    entity.classname == "prop_dynamic" || entity.classname == "cycler_actor";
+                let is_unskinned_cycler =
+                    entity.classname == "cycler_actor" && !skinned_actor_ids.contains(&entity.id);
                 let take = is_train
                     || is_hinged
                     || (has_train_ancestor && is_model)
-                    || (entity.classname == "prop_dynamic" && has_train_ancestor);
+                    || (is_dynamic_child_prop && has_train_ancestor)
+                    || is_unskinned_cycler;
                 if !take {
                     return None;
                 }
@@ -1020,7 +1187,7 @@ impl Gameplay {
             } else if self
                 .entities
                 .entity(entity_id)
-                .is_some_and(|e| e.classname == "prop_dynamic")
+                .is_some_and(|e| e.classname == "prop_dynamic" || e.classname == "cycler_actor")
             {
                 let key = normalize_model_key(model);
                 let asset = *prop_cache.entry(key).or_insert_with(|| {
@@ -1064,6 +1231,26 @@ impl Gameplay {
 
     pub fn npc_world(&self) -> &NpcWorld {
         &self.npc_world
+    }
+
+    /// Map `cycler_actor` entities (e.g. G-Man) with their render state.
+    pub fn map_actors(&self) -> &[MapActor] {
+        &self.map_actors
+    }
+
+    pub fn map_actor(&self, id: EntityId) -> Option<&MapActor> {
+        self.map_actors.iter().find(|actor| actor.id == id)
+    }
+
+    /// True for the map's G-Man `cycler_actor` entity (used to route its
+    /// story dialogue line to the audio director without double-playing
+    /// speaker/scripted-sentence voices).
+    pub fn is_gman_actor(&self, id: EntityId) -> bool {
+        self.map_actors.iter().any(|actor| {
+            actor.id == id
+                && (actor.name.eq_ignore_ascii_case("gman")
+                    || actor.model.to_ascii_lowercase().contains("gman"))
+        })
     }
 
     pub fn npc_world_mut(&mut self) -> &mut NpcWorld {
@@ -1551,6 +1738,7 @@ impl Gameplay {
                 }
             }
             npc_skinned.step(dt, npc_world.npcs());
+            npc_skinned.step_cycler_actors(dt);
         }
         self.pump_events(collision);
         self.step_interact(dt, player, collision);
@@ -2463,9 +2651,24 @@ impl Gameplay {
         self.sync_npc_skinned();
         self.build_dynamic_instances(include_interact, true);
         let fade = self.intro_fade();
-        let draws = self
-            .npc_skinned
-            .build_draws(self.npc_world.npcs(), &self.ragdolled);
+        let actor_poses: Vec<MapActorPose> = self
+            .map_actors
+            .iter()
+            .filter(|actor| actor.skinned)
+            .filter_map(|actor| {
+                let entity = self.entities.entity(actor.id)?;
+                Some(MapActorPose {
+                    id: actor.id,
+                    position: entity.world_origin,
+                    yaw: entity.angles[1],
+                })
+            })
+            .collect();
+        let draws = self.npc_skinned.build_draws_with_actors(
+            self.npc_world.npcs(),
+            &self.ragdolled,
+            &actor_poses,
+        );
         let model_frame = DynamicModelFrame {
             models: &self.model_assets,
             instances: &self.model_instances,
@@ -3535,6 +3738,41 @@ mod tests {
             "intro_train_2 final stop {:?}",
             train2.current_origin
         );
+        // All three cars stop at the platform in a clean, non-intersecting
+        // line (no moving car runs into a parked/static car duplicate).
+        let expected_stops = [
+            ("intro_train_1", Vec3::new(-4680.0, -1856.0, -31.0), 2.0),
+            ("intro_train_2", Vec3::new(-5352.63, -1856.0, -31.0), 2.0),
+            ("intro_train_3", Vec3::new(-5957.51, -1856.0, -31.0), 3.0),
+        ];
+        let mut train_boxes: Vec<(&str, Vec3, Vec3)> = Vec::with_capacity(3);
+        for (name, expected, tolerance) in expected_stops {
+            let id = id_by_name(gameplay.entities(), name);
+            let snap = gameplay.entities().track_train_snapshot(id).unwrap();
+            assert!(
+                (snap.current_origin - expected).length() < tolerance,
+                "{name} final stop {:?}, expected near {expected:?}",
+                snap.current_origin
+            );
+            let entity = gameplay.entities().entity(id).unwrap();
+            let (local_mins, local_maxs) = entity.model_bounds.expect("train model bounds");
+            let (world_mins, world_maxs) = transform_aabb(entity.transform, local_mins, local_maxs);
+            train_boxes.push((name, world_mins, world_maxs));
+        }
+        for i in 0..train_boxes.len() {
+            for j in (i + 1)..train_boxes.len() {
+                let (a_name, a_min, a_max) = train_boxes[i];
+                let (b_name, b_min, b_max) = train_boxes[j];
+                let overlap_x = a_max.x.min(b_max.x) - a_min.x.max(b_min.x);
+                let overlap_y = a_max.y.min(b_max.y) - a_min.y.max(b_min.y);
+                let overlap_z = a_max.z.min(b_max.z) - a_min.z.max(b_min.z);
+                assert!(
+                    overlap_x <= 0.0 || overlap_y <= 0.0 || overlap_z <= 0.0,
+                    "{a_name} and {b_name} car bounds overlap at final stop: \
+                     x={overlap_x:.2} y={overlap_y:.2} z={overlap_z:.2}"
+                );
+            }
+        }
         let relay = id_by_name(gameplay.entities(), "relay_train_reached_station");
         assert!(gameplay.event_log().iter().any(|e| matches!(
             e,
@@ -3580,6 +3818,268 @@ mod tests {
             "skip-intro train must stay parked at path_0: {:?}",
             train.current_origin
         );
+    }
+
+    #[test]
+    fn gman_intro_lines_resolve_to_shipped_wave_aliases() {
+        assert_eq!(GMAN_INTRO_LINES.len(), 4);
+        let mut aliases = HashSet::new();
+        let mut waves = HashSet::new();
+        for (alias, caption, duration) in GMAN_INTRO_LINES {
+            assert!(
+                !caption.trim().is_empty(),
+                "{alias} needs a subtitle caption"
+            );
+            assert!(duration > 1.0 && duration.is_finite(), "{alias} duration");
+            assert!(aliases.insert(alias), "duplicate alias {alias}");
+            let wave = engine_audio::gman_alias_wave(alias)
+                .unwrap_or_else(|| panic!("{alias} missing shipped wave alias"));
+            assert!(wave.starts_with("sound/vo/gman_misc/"), "{alias} -> {wave}");
+            assert!(waves.insert(wave), "aliases share wave {wave}");
+        }
+    }
+
+    #[test]
+    fn real_map_trainstation_01_train_child_props_follow_live_trains_once() {
+        let Some((_path, bytes)) = load_map_bytes("d1_trainstation_01") else {
+            eprintln!("HL2_DIR unset: skipping train child prop test");
+            return;
+        };
+        let Some(db) = open_db() else {
+            eprintln!("HL2_DIR unavailable: skipping train child prop test");
+            return;
+        };
+        let gameplay = Gameplay::new(&bytes, Some(&db), "d1_trainstation_01").expect("gameplay");
+        let train_children: Vec<EntityId> = gameplay
+            .entities()
+            .entities()
+            .iter()
+            .filter(|entity| {
+                entity.classname.eq_ignore_ascii_case("prop_dynamic")
+                    && gameplay
+                        .entities()
+                        .has_ancestor_with_class(entity.id, "func_tracktrain")
+            })
+            .map(|entity| entity.id)
+            .collect();
+        assert!(
+            train_children.len() >= 20,
+            "expected train shell/interior children, got {}",
+            train_children.len()
+        );
+        let rendered_ids: HashSet<EntityId> = gameplay
+            .dynamic_render_entities
+            .iter()
+            .map(|entry| entry.entity)
+            .collect();
+        for id in &train_children {
+            assert!(
+                rendered_ids.contains(id),
+                "train child prop {id:?} missing from dynamic render pass"
+            );
+            assert_eq!(
+                gameplay
+                    .dynamic_render_entities
+                    .iter()
+                    .filter(|entry| entry.entity == *id)
+                    .count(),
+                1,
+                "train child prop {id:?} rendered more than once"
+            );
+        }
+        // A train_2 interior prop follows the live train transform at path_0,
+        // not its map-authored station origin (which would be a static-scene
+        // duplicate left sitting in the arriving car).
+        let child = gameplay
+            .entities()
+            .entities()
+            .iter()
+            .find(|entity| {
+                entity.classname.eq_ignore_ascii_case("prop_dynamic")
+                    && entity
+                        .parentname
+                        .as_deref()
+                        .is_some_and(|parent| parent.eq_ignore_ascii_case("intro_train_2"))
+            })
+            .expect("train_2 interior prop");
+        assert!(
+            (child.world_origin - child.origin).length() > 1000.0,
+            "train child did not follow live train transform: world={:?} authored={:?}",
+            child.world_origin,
+            child.origin
+        );
+    }
+
+    #[test]
+    fn real_map_trainstation_01_gman_actor_renders_and_speaks_during_intro() {
+        let Some((_path, bytes)) = load_map_bytes("d1_trainstation_01") else {
+            eprintln!("HL2_DIR unset: skipping G-Man intro actor/speech test");
+            return;
+        };
+        let db = open_db();
+        let mut gameplay =
+            Gameplay::new(&bytes, db.as_ref(), "d1_trainstation_01").expect("gameplay");
+        let actor = gameplay
+            .map_actors()
+            .iter()
+            .find(|actor| actor.name.eq_ignore_ascii_case("gman"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "map G-Man cycler_actor missing: {:?}",
+                    gameplay.map_actors()
+                )
+            })
+            .clone();
+        assert_eq!(actor.classname, "cycler_actor");
+        assert!(
+            actor
+                .model
+                .to_ascii_lowercase()
+                .ends_with("models/gman_high.mdl"),
+            "G-Man model path {}",
+            actor.model
+        );
+        assert!(
+            (actor.position - Vec3::new(-14576.0, -13860.0, -1277.0)).length() < 2.0,
+            "G-Man actor position {:?}",
+            actor.position
+        );
+        assert!(
+            (actor.yaw - 272.0).abs() < 1.0,
+            "G-Man actor yaw {}",
+            actor.yaw
+        );
+        if db.is_some() {
+            assert!(actor.skinned, "G-Man should load the real skinned model");
+            assert!(gameplay.npc_skinned.has_cycler_actor(actor.id));
+            assert!(gameplay.npc_skinned.cycler_actor_count() >= 1);
+            let mut found = false;
+            gameplay.with_render_frames(true, |model_frame, skinned| {
+                for instance in model_frame.instances {
+                    let key = model_frame.models[instance.model as usize]
+                        .key
+                        .to_ascii_lowercase();
+                    assert!(
+                        !key.contains("gman_high"),
+                        "G-Man must not be duplicated in the dynamic model frame: {key}"
+                    );
+                }
+                for draw in skinned.draws {
+                    let model = &skinned.models[draw.model];
+                    if model.name.to_ascii_lowercase().contains("gman_high") {
+                        assert!(!model.meshes.is_empty(), "G-Man skinned meshes missing");
+                        assert!(!draw.bone_matrices.is_empty(), "G-Man pose bones missing");
+                        assert!(draw.bone_matrices.iter().all(|matrix| {
+                            matrix.to_cols_array().iter().all(|value| value.is_finite())
+                        }));
+                        let center = draw.model_matrix.w_axis.truncate();
+                        assert!(
+                            (center - actor.position).length() < 1.0,
+                            "G-Man skinned draw at {center:?}, expected {:?}",
+                            actor.position
+                        );
+                        found = true;
+                    }
+                }
+            });
+            assert!(found, "G-Man skinned draw missing from world render frame");
+        }
+
+        // Step the intro and verify the shipped G-Man lines are emitted once
+        // through the story dialogue/subtitle/log path in the intro window.
+        let collision = CollisionWorld::empty();
+        let dt = 0.05;
+        let mut gman_lines: Vec<(f32, String, f32)> = Vec::new();
+        let mut first_line_phase = None;
+        let mut subtitle_seen = false;
+        let mut current_subtitle_seen = false;
+        let mut log_seen = false;
+        for step in 1..=((40.0 / dt) as usize) {
+            let pose = gameplay.intro_player_pose().expect("pose");
+            gameplay.step(dt, intro_view(pose), &collision);
+            let phase = gameplay.intro_phase();
+            let events = gameplay.drain_story_events();
+            for event in events {
+                match event {
+                    StoryEvent::Dialogue {
+                        speaker,
+                        sound: Some(sound),
+                        entity,
+                        duration,
+                        ..
+                    } if speaker == "G-Man" => {
+                        if gman_lines.is_empty() {
+                            first_line_phase = Some(phase);
+                        }
+                        assert_eq!(entity, Some(actor.id), "G-Man dialogue entity id");
+                        gman_lines.push((step as f32 * dt, sound, duration));
+                    }
+                    StoryEvent::Subtitle { speaker, .. } if speaker == "G-Man" => {
+                        subtitle_seen = true;
+                    }
+                    _ => {}
+                }
+            }
+            if gameplay
+                .story()
+                .current_subtitle()
+                .is_some_and(|subtitle| subtitle.starts_with("G-Man:"))
+            {
+                current_subtitle_seen = true;
+            }
+            if !log_seen
+                && gameplay.event_log().iter().any(|event| {
+                    matches!(
+                        event,
+                        GameplayEvent::Story { text }
+                            if text.contains("G-Man") && text.contains("GMan_RiseShine")
+                    )
+                })
+            {
+                log_seen = true;
+            }
+            if gman_lines.len() == GMAN_INTRO_LINES.len() {
+                break;
+            }
+        }
+        assert!(
+            matches!(
+                first_line_phase,
+                Some(IntroPhase::FadeIn) | Some(IntroPhase::Riding)
+            ),
+            "first G-Man line should start in the intro window: {first_line_phase:?}"
+        );
+        assert_eq!(
+            gman_lines.len(),
+            GMAN_INTRO_LINES.len(),
+            "G-Man intro lines emitted once each: {gman_lines:?}"
+        );
+        let mut unique = HashSet::new();
+        for (index, ((alias, _caption, duration), (at, sound, got_duration))) in
+            GMAN_INTRO_LINES.iter().zip(gman_lines.iter()).enumerate()
+        {
+            assert_eq!(sound.as_str(), *alias, "line {index} alias");
+            assert!(
+                (got_duration - duration).abs() < 1e-3,
+                "line {alias} duration {got_duration} vs {duration}"
+            );
+            assert!(unique.insert(sound.as_str()), "duplicate line {sound}");
+            if index > 0 {
+                assert!(
+                    *at >= gman_lines[index - 1].0,
+                    "G-Man lines should start monotonically"
+                );
+            }
+            if index == 0 {
+                assert!(*at < 1.5, "first G-Man line at {at:.2}s");
+            }
+        }
+        assert!(subtitle_seen, "G-Man subtitle event emitted");
+        assert!(
+            current_subtitle_seen,
+            "HUD current subtitle carries the G-Man line"
+        );
+        assert!(log_seen, "G-Man voice line appears in the story event log");
     }
 
     #[test]

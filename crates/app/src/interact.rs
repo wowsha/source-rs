@@ -1519,6 +1519,98 @@ mod tests {
     }
 
     #[test]
+    fn campaign_start_resets_loadout_hud_and_viewmodel_then_pickups_restore_them() {
+        let Some(root) = std::env::var_os("HL2_DIR").map(std::path::PathBuf::from) else {
+            eprintln!("HL2_DIR unset: skipping campaign start HUD/viewmodel test");
+            return;
+        };
+        if !root
+            .join("hl2")
+            .join("maps")
+            .join("d1_trainstation_01.bsp")
+            .is_file()
+        {
+            eprintln!("HL2_DIR missing maps: skipping campaign start HUD/viewmodel test");
+            return;
+        }
+        let content = Some(root.as_path());
+        let mut app = make_test_app("d1_trainstation_01", content);
+        let catalog = WeaponCatalog::load_from_content(&root);
+        app.viewmodel =
+            crate::viewmodel::ViewmodelController::from_catalog(&catalog, Some(&root), true);
+        app.combat = crate::combat::AppCombat::new(catalog, true, false);
+        app.sync_combat_hud_fields();
+        let sandbox = app.combat.snapshot();
+        assert!(sandbox.weapon.is_some(), "sandbox loadout has weapons");
+        assert!(sandbox.has_suit, "sandbox HUD has health/suit");
+        assert!(app.ui.hud.show_health);
+        assert!(!app.ui.hud.weapon.is_empty());
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let save = std::env::temp_dir().join(format!(
+            "source-rs-campaign-loadout-{}-{nanos}.json",
+            std::process::id()
+        ));
+        app.campaign = crate::campaign::CampaignState::new(Some(&root), Some(&save));
+        app.start_campaign(crate::campaign::CampaignStart::New)
+            .expect("start campaign from menu/CLI path");
+        assert!(app.campaign.active);
+        assert_eq!(app.campaign.current_map, "d1_trainstation_01");
+        let snap = app.combat.snapshot();
+        assert!(snap.weapon.is_none(), "campaign start selects no weapon");
+        assert!(snap.owned.iter().all(|owned| !owned));
+        assert_eq!(snap.reserve, 0);
+        assert!(!snap.has_suit, "campaign start has no HEV suit yet");
+        assert_eq!(snap.health, 100.0);
+        assert!(snap.alive, "internal health bookkeeping stays safe");
+        assert!(!app.ui.hud.show_health, "health HUD hidden until suit");
+        assert!(app.ui.hud.weapon.is_empty(), "weapon HUD hidden");
+        assert_eq!(app.ui.hud.ammo_reserve, None, "no reserve ammo HUD");
+        assert!(!app.ui.hud.crosshair);
+        assert!(app.viewmodel.active_weapon().is_none());
+        app.viewmodel.set_visible(true);
+        assert!(!app.viewmodel.is_visible());
+
+        // Pickups still work and update the HUD/viewmodel.
+        let weapon = app
+            .combat
+            .apply_pickup(engine_interact::PickupKind::Weapon(WeaponId::Crowbar))
+            .expect("crowbar pickup");
+        assert!(weapon.text.contains("CROWBAR"), "{}", weapon.text);
+        app.sync_combat_hud_fields();
+        assert!(!app.ui.hud.weapon.is_empty());
+        assert!(app.ui.hud.crosshair);
+        let snap = app.combat.snapshot();
+        app.viewmodel.update(0.016, &snap);
+        assert_eq!(app.viewmodel.active_weapon(), Some(WeaponId::Crowbar));
+        assert!(app.viewmodel.has_active_model());
+        let suit = app
+            .combat
+            .apply_pickup(engine_interact::PickupKind::Suit)
+            .expect("suit pickup");
+        assert_eq!(suit.text, "HEV SUIT");
+        app.sync_combat_hud_fields();
+        assert!(app.ui.hud.show_health, "HEV suit unlocks health HUD");
+        assert!(app.combat.snapshot().has_suit);
+        let carry = app.combat.export_carry();
+        assert!(carry.has_suit);
+
+        // Starting a new campaign (e.g. menu PLAY again) resets to the
+        // Chapter 1 start state regardless of the previous session.
+        app.start_campaign(crate::campaign::CampaignStart::New)
+            .expect("restart campaign");
+        let snap = app.combat.snapshot();
+        assert!(snap.weapon.is_none());
+        assert!(!snap.has_suit);
+        assert!(app.ui.hud.weapon.is_empty());
+        assert!(!app.ui.hud.show_health);
+        let _ = std::fs::remove_file(&save);
+    }
+
+    #[test]
     fn coast_01_spawns_pickups_weapons_stations_and_crates_without_db() {
         let Some(bytes) = load_map_bytes("d2_coast_01") else {
             eprintln!("HL2_DIR unset: skipping interact coast_01 test");

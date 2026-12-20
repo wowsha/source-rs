@@ -41,6 +41,9 @@ pub struct HudState {
     pub visible: bool,
     pub crosshair: bool,
     pub health: i32,
+    /// Whether the health/suit readout is shown (hidden in HL2 Chapter 1
+    /// until the HEV suit is acquired; sandbox defaults to `true`).
+    pub show_health: bool,
     pub ammo: i32,
     pub ammo_reserve: Option<i32>,
     pub weapon: String,
@@ -68,6 +71,7 @@ impl HudState {
             visible: true,
             crosshair: true,
             health: 100,
+            show_health: true,
             ammo: 30,
             ammo_reserve: Some(90),
             weapon: "9MM PISTOL".to_string(),
@@ -162,43 +166,48 @@ pub fn draw_hud(hud: &HudState, draw: &mut DrawList, width: u32, height: u32) {
 
     let margin = 16.0 * s;
 
-    // Health bottom-left.
-    let health_label = format!("HEALTH {}", hud.health.max(0));
-    draw.text_shadowed(
-        margin,
-        h - margin - text_h,
-        scale,
-        &health_label,
-        theme::HEALTH,
-        shadow_off,
-        shadow,
-    );
-
-    // Weapon + ammo bottom-right.
-    let ammo_text = match hud.ammo_reserve {
-        Some(reserve) => format!("{} / {}", hud.ammo.max(0), reserve.max(0)),
-        None => format!("{}", hud.ammo.max(0)),
-    };
-    let right_x = w - margin;
-    draw.text_right_shadowed(
-        right_x,
-        h - margin - text_h,
-        scale,
-        &ammo_text,
-        theme::HEALTH,
-        shadow_off,
-        shadow,
-    );
-    if !hud.weapon.is_empty() {
-        draw.text_right_shadowed(
-            right_x,
-            h - margin - text_h * 2.0 - 4.0 * s,
+    // Health bottom-left (hidden without the HEV suit).
+    if hud.show_health {
+        let health_label = format!("HEALTH {}", hud.health.max(0));
+        draw.text_shadowed(
+            margin,
+            h - margin - text_h,
             scale,
-            &hud.weapon,
-            theme::ACCENT,
+            &health_label,
+            theme::HEALTH,
             shadow_off,
             shadow,
         );
+    }
+
+    // Weapon + ammo bottom-right.
+    let has_weapon_readout = !hud.weapon.is_empty() || hud.ammo_reserve.is_some();
+    if has_weapon_readout {
+        let ammo_text = match hud.ammo_reserve {
+            Some(reserve) => format!("{} / {}", hud.ammo.max(0), reserve.max(0)),
+            None => format!("{}", hud.ammo.max(0)),
+        };
+        let right_x = w - margin;
+        draw.text_right_shadowed(
+            right_x,
+            h - margin - text_h,
+            scale,
+            &ammo_text,
+            theme::HEALTH,
+            shadow_off,
+            shadow,
+        );
+        if !hud.weapon.is_empty() {
+            draw.text_right_shadowed(
+                right_x,
+                h - margin - text_h * 2.0 - 4.0 * s,
+                scale,
+                &hud.weapon,
+                theme::ACCENT,
+                shadow_off,
+                shadow,
+            );
+        }
     }
 
     // Objective / story message at the top-left over a soft panel.
@@ -349,6 +358,33 @@ mod tests {
         // Already-prefixed messages are not double-prefixed.
         hud.notify("+ health");
         assert_eq!(hud.toast.as_ref().unwrap().text, "+ health");
+    }
+
+    #[test]
+    fn campaign_start_hides_health_and_weapon_readouts_until_acquired() {
+        let mut hud = HudState::new();
+        hud.crosshair = false;
+        hud.show_health = false;
+        hud.weapon.clear();
+        hud.ammo = 0;
+        hud.ammo_reserve = None;
+        let mut draw = DrawList::new();
+        draw_hud(&hud, &mut draw, 1280, 720);
+        assert_eq!(
+            draw.vertex_count(),
+            0,
+            "health/ammo/weapon/crosshair must all be hidden at campaign start"
+        );
+        // Acquiring the suit restores the health readout, and a weapon
+        // restores the weapon + ammo readout/crosshair.
+        hud.show_health = true;
+        hud.crosshair = true;
+        hud.weapon = "CROWBAR".to_string();
+        hud.ammo = 0;
+        hud.ammo_reserve = None;
+        let mut acquired = DrawList::new();
+        draw_hud(&hud, &mut acquired, 1280, 720);
+        assert!(acquired.vertex_count() > 0);
     }
 
     #[test]

@@ -227,7 +227,7 @@ pub fn apply_pickup(kind: PickupKind, state: &mut CombatState) -> Option<PickupO
         PickupKind::HealthKit => heal_outcome(kind, state, HEALTHKIT_AMOUNT),
         PickupKind::HealthVial => heal_outcome(kind, state, HEALTHVIAL_AMOUNT),
         PickupKind::Battery => armor_outcome(kind, state, BATTERY_AMOUNT),
-        PickupKind::Suit => armor_outcome(kind, state, SUIT_AMOUNT),
+        PickupKind::Suit => suit_outcome(kind, state, SUIT_AMOUNT),
         PickupKind::Ammo(ammo, amount) => {
             let added = state.give_ammo(ammo, amount);
             (added > 0).then(|| PickupOutcome {
@@ -281,12 +281,22 @@ fn heal_outcome(kind: PickupKind, state: &mut CombatState, amount: f32) -> Optio
 }
 
 fn armor_outcome(kind: PickupKind, state: &mut CombatState, amount: f32) -> Option<PickupOutcome> {
-    let before = state.vitals().armor;
     let added = state.give_player_armor(amount);
     if added <= 0.0 {
         return None;
     }
-    let text = if kind == PickupKind::Suit && before <= 0.0 && added >= SUIT_AMOUNT - 0.01 {
+    let text = format!("+{added:.0} BATTERY");
+    Some(PickupOutcome { text, kind })
+}
+
+fn suit_outcome(kind: PickupKind, state: &mut CombatState, amount: f32) -> Option<PickupOutcome> {
+    let had_suit = state.has_suit();
+    let added = state.give_player_armor(amount);
+    if added <= 0.0 && had_suit {
+        return None;
+    }
+    state.set_has_suit(true);
+    let text = if !had_suit {
         "HEV SUIT".to_string()
     } else {
         format!("+{added:.0} BATTERY")

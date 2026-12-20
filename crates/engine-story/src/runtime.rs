@@ -755,6 +755,11 @@ pub struct StoryRuntime {
     outputs_fired: u64,
     scheduled: Vec<ScheduledOutput>,
     dialogue: DialogueQueue,
+    /// Non-blocking scripted narration queue (e.g. the G-Man opening lines
+    /// queued during the train intro). Entity speaker/scripted-sentence
+    /// dialogue keeps its own interruptible queue so a long narration line
+    /// never delays or blocks station dialogue.
+    narration: DialogueQueue,
     fade: FadeRuntime,
     flash: FlashRuntime,
     shakes: Vec<ActiveShake>,
@@ -796,6 +801,7 @@ impl StoryRuntime {
             outputs_fired: 0,
             scheduled: Vec::new(),
             dialogue: DialogueQueue::new(),
+            narration: DialogueQueue::new(),
             fade: FadeRuntime::default(),
             flash: FlashRuntime {
                 active: false,
@@ -965,7 +971,9 @@ impl StoryRuntime {
     }
 
     pub fn current_subtitle(&self) -> Option<String> {
-        self.dialogue.current_subtitle()
+        self.dialogue
+            .current_subtitle()
+            .or_else(|| self.narration.current_subtitle())
     }
 
     pub fn dialogue(&self) -> &DialogueQueue {
@@ -1167,6 +1175,29 @@ impl StoryRuntime {
     }
 
     // ---- Dialogue ----------------------------------------------------------
+
+    /// Queue a non-blocking scripted narration line (speaker, caption,
+    /// optional voice sound/alias, duration, source entity/origin). Used by
+    /// the app's intro sequences for shipped voice lines that are not
+    /// triggered by an entity output chain (e.g. the d1_trainstation_01
+    /// G-Man intro). Narration has its own queue so it never delays entity
+    /// speaker dialogue; the main dialogue queue's subtitle takes priority.
+    #[allow(clippy::too_many_arguments)]
+    pub fn speak_dialogue(
+        &mut self,
+        speaker: &str,
+        text: &str,
+        sound: Option<&str>,
+        duration: f32,
+        entity: Option<EntityId>,
+        origin: Vec3,
+    ) {
+        let line = DialogueLine::new(speaker, text, sound.map(str::to_string), duration, entity)
+            .with_origin(origin);
+        if let Some(started) = self.narration.enqueue(line) {
+            self.emit_dialogue_started(&started);
+        }
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn speak(
@@ -2477,12 +2508,20 @@ impl StoryRuntime {
         self.time += dt;
         self.process_scheduled_outputs();
 
-        // Dialogue queue advance.
+        // Dialogue queue advance (interruptible entity dialogue first, then
+        // the non-blocking intro narration queue).
         let d = self.dialogue.tick(dt);
         if let Some(started) = &d.started {
             self.emit_dialogue_started(started);
         }
-        if d.ended.is_some() && !self.dialogue.is_active() {
+        let n = self.narration.tick(dt);
+        if let Some(started) = &n.started {
+            self.emit_dialogue_started(started);
+        }
+        if (d.ended.is_some() || n.ended.is_some())
+            && !self.dialogue.is_active()
+            && !self.narration.is_active()
+        {
             self.emit(StoryEvent::SubtitleCleared);
         }
 

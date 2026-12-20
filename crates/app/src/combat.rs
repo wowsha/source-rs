@@ -55,6 +55,18 @@ impl AppCombat {
             state.give_all();
             state.refill_all_ammo();
         }
+        Self::from_state(state, god)
+    }
+
+    /// HL2 Chapter 1 (Point Insertion) campaign-start controller: no
+    /// weapons, no reserve ammo, no HEV suit/health HUD, full internal
+    /// health/alive bookkeeping. Pickups/scripts can grant weapons and the
+    /// suit later.
+    pub fn campaign_start(catalog: WeaponCatalog, god: bool) -> Self {
+        Self::from_state(CombatState::campaign_start(catalog), god)
+    }
+
+    fn from_state(mut state: CombatState, god: bool) -> Self {
         state.set_god(god);
         // Initial WeaponGiven spam is not a gameplay event.
         let _ = state.take_events();
@@ -66,6 +78,13 @@ impl AppCombat {
             respawn_pending: false,
             sound_events: Vec::new(),
         }
+    }
+
+    /// Reset to the HL2 Chapter 1 campaign-start state (used when a new
+    /// campaign/Point Insertion session starts from the menu or CLI).
+    pub fn reset_campaign_start(&mut self, god: bool) {
+        let catalog = self.state.catalog().clone();
+        *self = Self::campaign_start(catalog, god);
     }
 
     /// Drain combat events mirrored for the audio director (oldest first).
@@ -328,6 +347,32 @@ impl AppCombat {
     }
 }
 
+impl crate::App {
+    /// Sync HUD combat fields from the live combat snapshot: health readout
+    /// visibility follows HEV suit ownership, and weapon/ammo/crosshair are
+    /// hidden when no weapon is selected (Chapter 1 start).
+    pub(crate) fn sync_combat_hud_fields(&mut self) {
+        let snapshot = self.combat.snapshot();
+        self.ui.hud.health = snapshot.health.max(0.0).round() as i32;
+        self.ui.hud.show_health = snapshot.has_suit;
+        if snapshot.weapon.is_some() {
+            self.ui.hud.weapon = snapshot.weapon_name.clone();
+            self.ui.hud.ammo = snapshot.clip.max(0);
+            self.ui.hud.ammo_reserve = if snapshot.clip >= 0 {
+                Some(i32::try_from(snapshot.reserve).unwrap_or(i32::MAX))
+            } else {
+                None
+            };
+            self.ui.hud.crosshair = snapshot.alive;
+        } else {
+            self.ui.hud.weapon.clear();
+            self.ui.hud.ammo = 0;
+            self.ui.hud.ammo_reserve = None;
+            self.ui.hud.crosshair = false;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,6 +538,64 @@ mod tests {
         assert_eq!(player.yaw, 90.0);
         assert!((player.pitch - 5.0).abs() < 1e-5);
         assert!(!combat.apply_respawn(&mut player), "respawn applies once");
+    }
+
+    #[test]
+    fn campaign_start_has_no_weapons_no_ammo_no_suit_and_pickups_restore_them() {
+        let catalog = WeaponCatalog::builtin();
+        let mut combat = AppCombat::campaign_start(catalog.clone(), false);
+        let snap = combat.snapshot();
+        assert!(snap.weapon.is_none());
+        assert!(snap.owned.iter().all(|owned| !owned));
+        assert_eq!(snap.clip, -1);
+        assert_eq!(snap.reserve, 0);
+        assert!(!snap.has_suit);
+        assert_eq!(snap.health, 100.0);
+        assert!(snap.alive);
+        assert!(combat.log_line().contains("weapon=none"));
+
+        // A weapon pickup grants the weapon, selects it, gives a clip and a
+        // crosshair; an ammo pickup adds reserve ammo (no HUD yet until sync).
+        let weapon = engine_interact::apply_pickup(
+            engine_interact::PickupKind::Weapon(WeaponId::Pistol),
+            combat.state_mut(),
+        )
+        .expect("pistol pickup");
+        assert!(weapon.text.contains("PISTOL"), "{}", weapon.text);
+        let snap = combat.snapshot();
+        assert_eq!(snap.weapon, Some(WeaponId::Pistol));
+        assert!(!snap.owned[WeaponId::Crowbar.index()]);
+        assert!(snap.clip > 0);
+        assert_eq!(snap.reserve, 0, "no reserve ammo until an ammo pickup");
+        combat.give_ammo(AmmoType::Pistol, 30);
+        assert_eq!(combat.snapshot().reserve, 30);
+
+        // Suit pickup grants the HEV suit + armor (health HUD unlock).
+        let suit = combat
+            .apply_pickup(engine_interact::PickupKind::Suit)
+            .expect("suit pickup");
+        assert_eq!(suit.text, "HEV SUIT");
+        let snap = combat.snapshot();
+        assert!(snap.has_suit);
+        assert_eq!(snap.armor, 100.0);
+
+        // Carry persists weapons/ammo/suit across chapter transitions.
+        let carry = combat.export_carry();
+        assert!(carry.has_suit);
+        let mut next = AppCombat::campaign_start(catalog, false);
+        next.apply_carry(&carry);
+        let snap = next.snapshot();
+        assert_eq!(snap.weapon, Some(WeaponId::Pistol));
+        assert_eq!(snap.reserve, 30);
+        assert!(snap.has_suit);
+        assert!((snap.armor - 100.0).abs() < 1e-4);
+
+        // Resetting for a new campaign start clears weapons/ammo/suit again.
+        next.reset_campaign_start(false);
+        let snap = next.snapshot();
+        assert!(snap.weapon.is_none());
+        assert_eq!(snap.reserve, 0);
+        assert!(!snap.has_suit);
     }
 
     #[test]
