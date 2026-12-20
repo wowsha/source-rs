@@ -609,8 +609,9 @@ fn item_crate_breaks_into_loot_and_debris_via_target_damage() {
     assert!(interact.props[2].alive);
     assert!(interact.props[2].velocity.length() > 0.0);
 
-    // Debris expires after its lifetime.
-    for _ in 0..80 {
+    // Debris expires after its lifetime (broken-model chunks live up to
+    // BROKEN_DEBRIS_LIFETIME + stagger, generic cubes DEBRIS_LIFETIME).
+    for _ in 0..180 {
         interact.step(0.1, None, &world, false, &mut vitals);
     }
     assert!(interact.debris.is_empty(), "debris expires");
