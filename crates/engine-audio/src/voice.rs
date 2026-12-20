@@ -7,6 +7,82 @@
 //! `play_voice("GMan_Exit03")`, `play_voice("GMan_Welcome")` or
 //! `play_voice("GMan_02")` are the stable public voice API for intro/outro
 //! sequences and `scripted_sentence`-style triggers.
+//!
+//! HL2 voice soundscripts use `$gender01` placeholders (for example
+//! `*vo/npc/$gender01/pain01.wav`). The shipped VO VPK contains matching
+//! `male01/` and `female01/` directories under `sound/vo/npc/`, so callers
+//! pass a [`CitizenGender`] to [`expand_voice_placeholders`] before loading
+//! the wave. Talker scene paths use the same placeholder for
+//! `scenes/npc/$gender01/*.vcd`.
+
+/// Shipped citizen voice directory variant used for `$gender01` placeholders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CitizenGender {
+    #[default]
+    Male,
+    Female,
+}
+
+impl CitizenGender {
+    /// Directory name under `sound/vo/npc/` / `scenes/npc/`.
+    pub fn dir_name(self) -> &'static str {
+        match self {
+            Self::Male => "male01",
+            Self::Female => "female01",
+        }
+    }
+
+    /// Short name used by the `$gender` placeholder.
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::Male => "male",
+            Self::Female => "female",
+        }
+    }
+
+    /// Parse entity/model/script spellings like `female`, `female01`,
+    /// `male_02`, `F`, etc. Returns `None` for unrecognised values.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        if lower.starts_with('f') || lower == "1" || lower == "woman" {
+            Some(Self::Female)
+        } else if lower.starts_with('m') || lower == "0" || lower == "man" {
+            Some(Self::Male)
+        } else {
+            None
+        }
+    }
+
+    /// Deterministic gender from an entity id / name hash. Used when map
+    /// content does not author an explicit gender key.
+    pub fn from_seed(seed: u64) -> Self {
+        let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        if (x >> 63) == 0 {
+            Self::Male
+        } else {
+            Self::Female
+        }
+    }
+}
+
+/// Replace HL2 voice placeholders (`$gender01`, `$gender`) with the shipped
+/// directory/short spelling for `gender`.
+pub fn expand_voice_placeholders(text: &str, gender: CitizenGender) -> String {
+    if !text.contains('$') {
+        return text.to_string();
+    }
+    let mut out = text.replace("$gender01", gender.dir_name());
+    out = out.replace("$GENDER01", gender.dir_name());
+    out = out.replace("$gender", gender.short_name());
+    out = out.replace("$GENDER", gender.short_name());
+    out
+}
 
 /// `(alias, normalised wave path)` for every shipped G-Man line.
 pub const GMAN_VOICE_ALIASES: &[(&str, &str)] = &[
@@ -102,5 +178,39 @@ mod tests {
             assert!(wave.starts_with("sound/vo/"), "{alias}");
             assert!(!wave.contains("welcome_ladies") && !wave.contains("finished.wav"));
         }
+    }
+
+    #[test]
+    fn citizen_gender_placeholders_expand_to_shipped_voice_dirs() {
+        assert_eq!(
+            expand_voice_placeholders("sound/vo/npc/$gender01/pain01.wav", CitizenGender::Male),
+            "sound/vo/npc/male01/pain01.wav"
+        );
+        assert_eq!(
+            expand_voice_placeholders("scenes/npc/$gender01/hi01.vcd", CitizenGender::Female),
+            "scenes/npc/female01/hi01.vcd"
+        );
+        assert_eq!(
+            expand_voice_placeholders(
+                "closecaption/testcommands_$gender.wav",
+                CitizenGender::Female
+            ),
+            "closecaption/testcommands_female.wav"
+        );
+        assert_eq!(
+            expand_voice_placeholders("sound/voices/plain.wav", CitizenGender::Female),
+            "sound/voices/plain.wav"
+        );
+        assert_eq!(
+            CitizenGender::parse("female01"),
+            Some(CitizenGender::Female)
+        );
+        assert_eq!(CitizenGender::parse("male_02"), Some(CitizenGender::Male));
+        assert_eq!(CitizenGender::parse("robotic"), None);
+        // Deterministic seed assignment yields both variants across ids.
+        let variants: std::collections::HashSet<_> =
+            (0..16u64).map(CitizenGender::from_seed).collect();
+        assert_eq!(variants.len(), 2);
+        assert_eq!(CitizenGender::from_seed(7), CitizenGender::from_seed(7));
     }
 }

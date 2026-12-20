@@ -13,8 +13,11 @@ use thiserror::Error;
 
 use crate::decode::{decode_audio, to_stereo_at_rate};
 use crate::mixer::{DEFAULT_MAX_DISTANCE, SoundChannel, SoundData};
+use crate::sentences::Sentences;
 use crate::soundscape::Soundscapes;
 use crate::soundscript::{SoundScript, SoundScripts, normalize_wave_path};
+use crate::talker::TalkerScripts;
+use crate::voice::{CitizenGender, expand_voice_placeholders};
 
 /// Default decoded-audio cache bound (bytes of PCM samples).
 pub const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -36,6 +39,8 @@ pub struct ResolvedSound {
     pub pitch_ratio: (f32, f32),
     /// Max audible distance; `0.0` means no attenuation.
     pub max_distance: f32,
+    /// Soundscript `"looping"` flag (false for raw waves/default scripts).
+    pub looping: bool,
     /// Normalised `sound/...` wave paths (one or more for `rndwave`).
     pub waves: Vec<String>,
     /// True when resolved from a soundscript entry.
@@ -51,6 +56,7 @@ impl ResolvedSound {
             volume: script.volume,
             pitch_ratio: pitch,
             max_distance: script.max_distance(),
+            looping: script.looping,
             waves: script.waves.clone(),
             from_script: true,
         }
@@ -63,8 +69,17 @@ impl ResolvedSound {
             volume: (1.0, 1.0),
             pitch_ratio: (1.0, 1.0),
             max_distance: DEFAULT_MAX_DISTANCE,
+            looping: false,
             waves: vec![wave],
             from_script: false,
+        }
+    }
+
+    /// Expand `$gender01`/`$gender` placeholders in every candidate wave path
+    /// to the shipped directory spelling for `gender`.
+    pub fn expand_placeholders(&mut self, gender: CitizenGender) {
+        for wave in &mut self.waves {
+            *wave = expand_voice_placeholders(wave, gender);
         }
     }
 }
@@ -188,6 +203,8 @@ pub struct AudioLibrary {
     db: AssetDb,
     scripts: SoundScripts,
     soundscapes: Soundscapes,
+    sentences: Sentences,
+    talker: TalkerScripts,
     cache: Mutex<SoundCache>,
     missing: Mutex<HashSet<String>>,
     decode_failed: Mutex<HashSet<String>>,
@@ -212,10 +229,14 @@ impl AudioLibrary {
     pub fn from_db(db: AssetDb, cache_bytes: usize) -> Self {
         let scripts = SoundScripts::load_from_db(&db);
         let soundscapes = Soundscapes::load_from_db(&db);
+        let sentences = Sentences::load_from_db(&db);
+        let talker = TalkerScripts::load_from_db(&db);
         Self {
             db,
             scripts,
             soundscapes,
+            sentences,
+            talker,
             cache: Mutex::new(SoundCache::new(cache_bytes)),
             missing: Mutex::new(HashSet::new()),
             decode_failed: Mutex::new(HashSet::new()),
@@ -232,6 +253,14 @@ impl AudioLibrary {
 
     pub fn soundscapes(&self) -> &Soundscapes {
         &self.soundscapes
+    }
+
+    pub fn sentences(&self) -> &Sentences {
+        &self.sentences
+    }
+
+    pub fn talker(&self) -> &TalkerScripts {
+        &self.talker
     }
 
     pub fn cache_stats(&self) -> CacheStats {
@@ -292,6 +321,13 @@ impl AudioLibrary {
             return Some(ResolvedSound::from_wave(trimmed, wave));
         }
         None
+    }
+
+    /// Resolve a sound name and expand voice placeholders for `gender`.
+    pub fn resolve_for_gender(&self, name: &str, gender: CitizenGender) -> Option<ResolvedSound> {
+        let mut resolved = self.resolve(name)?;
+        resolved.expand_placeholders(gender);
+        Some(resolved)
     }
 
     /// Decode (or fetch from cache) a normalised wave path at `target_rate`.

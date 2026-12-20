@@ -16,7 +16,7 @@
 | Interactables | physics props, auto-collect pickups, hold-E stations, loot crates, breakables with shipped chunk debris, runtime breakable-brush collision disabling + static chunk hiding, `trigger_changelevel` transitions with landmark landing |
 | Physics / NPCs | `engine-physics` (Rapier 3D, Hammer units): static brush/terrain/prop collision, `.phy` hull world, dynamic props, ragdolls, gravity gun (slot 6); 13-class `engine-ai` roster with allies, turrets, flying manhacks and `NpcAnimator` |
 | Vehicles | `engine-vehicle`: deterministic jeep/airboat simulation (land/slope/water, boost, health, seats); `app/vehicle.rs` spawns map entities, loads shipped buggy/airboat MDLs, enter/exit + chase camera + HUD/F2/F4 + soundscript events, content probes on `d2_coast_01` and `d1_canals_07` (`docs/VEHICLES.md`) |
-| Animation / audio | `engine-anim` MDL studio tables + GPU skinning, animated weapon viewmodels with spring sway/bob/inertia, `engine-audio` (cpal/symphonia, 3D mixer, soundscripts/soundscapes, ambient_generic volume/flags) |
+| Animation / audio | `engine-anim` MDL studio tables + GPU skinning, animated weapon viewmodels with spring sway/bob/inertia, `engine-audio` (cpal/symphonia, 3D mixer with optional per-voice occlusion, soundscripts/soundscapes with `playrandom` one-shots + positional layers, talker/response rules + `sentences.txt` parser, citizen gender placeholders, ambient_generic volume/flags/fades) |
 | Story / combat | 10-weapon roster + projectiles/traces/vitals, `engine-story` chapter table, scripted sequences/scenes, dialogue, triggers, logic classes, env effects; turnstile + train arrival intro (`--skip-intro`) |
 
 ### Landed waves (2026-12-16 to 2026-12-20)
@@ -29,7 +29,8 @@
 | **Interactables** | `wave-interact` | Props, pickups, stations, crates, breakables, changelevel fade/landing, combat carry |
 | **Plants** | `wave-plants` | Billboard detail sprites, base-HL2 grass atlas mount fix |
 | **Animation** | `wave-anim`, `6b0c759` | Studio MDL/VVD/VTX animation runtime, CPU skeleton/attachments, GPU skinned world + viewmodel passes, camera-local viewmodel + procedural spring sway/bob/inertia/landing dip |
-| **Audio** | `wave-audio`, `6b0c759` | WAV/MP3/OGG decode, deterministic mixer, soundscript + soundscape parsing, 3D event mapping, console audio commands; SDK ambient_generic spawnflags (16 start-silent / 32 not-looped) + `health` volume and chopper loudness scale |
+| **Audio** | `wave-audio`, `6b0c759`, `ad3ab17` | WAV/MP3/OGG decode, deterministic mixer, soundscript + soundscape parsing, 3D event mapping, console audio commands; SDK ambient_generic spawnflags (16 start-silent / 32 not-looped) + `health` volume and chopper loudness scale; mixer reverb/DSP presets + soundscape DSP/crossfade layering |
+| **Audio depth 2** | `wave-audio-deep2` | Soundscape `playrandom` one-shot scheduler (seedable, deterministic), positional `playlooping`/`playrandom` slots resolved from `env_soundscape` `position0..3` targetnames, `soundlevel`/`soundmixer`/`suppress_on_restore` parsing; talker/response-rule parser + runtime (criteria ranges/enums, sequential/norepeat/speakonce/weighted response groups, includes/nags/terminal_pa) + `sentences.txt` parser; speaker context inputs + `DispatchResponse`; citizen `$gender01`/`$gender` placeholder expansion (`male01`/`female01`) and seeded alert/pain response variation; ambient_generic FadeIn restart/ramp fix + music soundscript/raw-path Static channel handling; optional per-voice spatial occlusion low-pass/volume (`PlayRequest::occlusion`, `SoundEvent::occlusion`, `Mixer::set_voice_occlusion`) |
 | **World** | `wave-world` | `.phy` VPHY convex-hull prop collision (coast/station doorways/arch/ship/crane), VMT-driven water (normals/flow/refraction/reflection/fog/fresnel/sun glint) |
 | **Physics / NPCs** | `wave-physics-npc` (`1134cae`) | `engine-physics`: Rapier 3D, static brush hulls + trimesh export, dynamic/fixed/kinematic bodies, joints, CCD, explosion, ragdolls, gravity gun, player support/push-out bridge; expanded 13-class NPC roster (metropolice, citizen ally, vortigaunt, floor turret, manhack, fast/poison zombie, torso, rollermine), weapon drops, procedural activity poses; natural shot impulses + shipped broken-model debris, canals route regression probes |
 | **Story runtime** | `wave-story-weapons` | `logic_branch/compare/measure_movement/proximity`, `math_remap`, scene/template/command classes, env hooks, HUD syncing, fade/shake/flash, story triggers; `engine-entities` runtime offset support for moved unparented entities |
@@ -111,6 +112,13 @@ brake/handbrake, `Shift` jeep boost, mouse orbits the chase camera. Flags:
    remaining work is large scripted set-piece coverage, additional
    interactable coverage and release/M8 sign-off. Keep docs free of
    machine-specific paths and operational notes.
+8. **Audio fidelity**: soundscape `playrandom`/positional layers, talker
+   response rules + `sentences.txt` parsing, citizen `$gender01` voice
+   variants, ambient/music fade fixes and a per-voice occlusion API are
+   landed (`wave-audio-deep2`); remaining: multi-word synthesized sentence
+   concatenation, `.vcd` scene cue playback from talker rules,
+   `applycontext`/delay/`respeakdelay` timing, multi-track music crossfades,
+   and wiring listener/world occlusion queries into gameplay.
 
 ## 4. Next waves (queued)
 
