@@ -5,7 +5,7 @@
 //! leg. Parts collide with the world and other props, react to impulses
 //! and explosions, and can be removed when the corpse fades.
 
-use glam::{Quat, Vec3};
+use glam::{Mat4, Quat, Vec3};
 
 use crate::world::{BodyDesc, BodyHandle, JointDesc, JointHandle, PhysicsWorld, ShapeDesc};
 
@@ -75,6 +75,9 @@ pub struct RagdollPart {
     /// Rough radius (for aim/impact queries).
     pub radius: f32,
     pub mass: f32,
+    /// World-space body transform at spawn (rest pose used by the
+    /// ragdoll→skeleton skinning bridge to derive rigid bone attachments).
+    pub rest_transform: Mat4,
 }
 
 /// Handle set for a built ragdoll.
@@ -197,18 +200,11 @@ impl RagdollBuilder {
             parent: Some("chest"),
             joint_anchor: Some(Vec3::new(0.0, 0.0, chest_z + h * 0.13)),
         });
-        // Arms.
-        for (side, sign) in [("l", -1.0f32), ("r", 1.0f32)] {
-            let upper_name: &'static str = if sign < 0.0 {
-                "upper_arm_l"
-            } else {
-                "upper_arm_r"
-            };
-            let lower_name: &'static str = if sign < 0.0 {
-                "lower_arm_l"
-            } else {
-                "lower_arm_r"
-            };
+        // Arms. Facing +X with Z up puts the character's left at +Y.
+        for (upper_name, lower_name, sign) in [
+            ("upper_arm_l", "lower_arm_l", 1.0f32),
+            ("upper_arm_r", "lower_arm_r", -1.0f32),
+        ] {
             let shoulder = Vec3::new(0.0, sign * arm_x, shoulder_z);
             let elbow = Vec3::new(0.0, sign * (arm_x + w * 0.03), elbow_z);
             let hand = Vec3::new(0.0, sign * (arm_x - w * 0.02), hand_z);
@@ -232,21 +228,13 @@ impl RagdollBuilder {
                 parent: Some(upper_name),
                 joint_anchor: Some(elbow),
             });
-            let _ = side;
         }
         // Legs.
         if spec.include_legs {
-            for sign in [-1.0f32, 1.0f32] {
-                let upper_name: &'static str = if sign < 0.0 {
-                    "upper_leg_l"
-                } else {
-                    "upper_leg_r"
-                };
-                let lower_name: &'static str = if sign < 0.0 {
-                    "lower_leg_l"
-                } else {
-                    "lower_leg_r"
-                };
+            for (upper_name, lower_name, sign) in [
+                ("upper_leg_l", "lower_leg_l", 1.0f32),
+                ("upper_leg_r", "lower_leg_r", -1.0f32),
+            ] {
                 let hip = Vec3::new(0.0, sign * leg_y, hip_z);
                 let knee = Vec3::new(0.0, sign * (leg_y + w * 0.01), knee_z);
                 let ankle = Vec3::new(0.0, sign * leg_y, h * 0.05);
@@ -304,7 +292,9 @@ impl RagdollBuilder {
                 },
             };
             let mass = (plan.weight * mass_scale).max(0.5);
-            let desc = BodyDesc::dynamic(shape, to_world(center_local))
+            let center_world = to_world(center_local);
+            let rest_transform = Mat4::from_rotation_translation(rot, center_world);
+            let desc = BodyDesc::dynamic(shape, center_world)
                 .with_rotation(rot)
                 .with_mass(mass)
                 .with_friction(spec.friction)
@@ -322,6 +312,7 @@ impl RagdollBuilder {
                 proxy_half,
                 radius: proxy_half.max_element(),
                 mass,
+                rest_transform,
             });
             anchor_world.push((plan.parent, plan.joint_anchor.map(&to_world)));
         }

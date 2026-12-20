@@ -59,10 +59,6 @@ pub struct PlayerVitals {
     /// Suit armor 0..=max_armor (HL2's battery percentage).
     pub armor: f32,
     pub max_armor: f32,
-    /// Whether the HEV suit has been acquired (controls the health/suit HUD;
-    /// sandbox sessions default to `true`, campaign Point Insertion starts
-    /// without it until `item_suit` is picked up).
-    pub has_suit: bool,
     pub alive: bool,
     /// Debug invulnerability hook (`god`).
     pub god: bool,
@@ -75,7 +71,6 @@ impl PlayerVitals {
             max_health: PLAYER_MAX_HEALTH,
             armor: 0.0,
             max_armor: PLAYER_MAX_ARMOR,
-            has_suit: true,
             alive: true,
             god: false,
         }
@@ -162,14 +157,6 @@ impl PlayerVitals {
 
     pub fn set_god(&mut self, on: bool) {
         self.god = on;
-    }
-
-    pub fn has_suit(&self) -> bool {
-        self.has_suit
-    }
-
-    pub fn set_has_suit(&mut self, has_suit: bool) {
-        self.has_suit = has_suit;
     }
 
     /// Reset for respawn: full health, empty armor, alive.

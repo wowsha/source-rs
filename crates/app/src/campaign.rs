@@ -521,7 +521,15 @@ impl crate::App {
     /// Called from `apply_loaded_map` after a map is installed so campaign
     /// transitions / initial starts update chapter cards and the save file.
     pub(crate) fn campaign_on_map_loaded(&mut self, map_label: &str, flow: &MapFlow) {
+        let starting_session = self.campaign.pending.is_some();
         self.campaign.on_map_installed(map_label, flow);
+        if starting_session {
+            // Campaign Chapter 1 starts without the HEV suit; later chapter
+            // starts are suit-equipped with full aux. In-session map
+            // transitions keep the carried suit state via CombatCarry.
+            self.combat
+                .reset_suit_for_campaign(self.campaign.chapter_index);
+        }
         self.refresh_campaign_menu_entries();
     }
 

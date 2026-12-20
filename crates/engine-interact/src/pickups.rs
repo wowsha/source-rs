@@ -227,7 +227,7 @@ pub fn apply_pickup(kind: PickupKind, state: &mut CombatState) -> Option<PickupO
         PickupKind::HealthKit => heal_outcome(kind, state, HEALTHKIT_AMOUNT),
         PickupKind::HealthVial => heal_outcome(kind, state, HEALTHVIAL_AMOUNT),
         PickupKind::Battery => armor_outcome(kind, state, BATTERY_AMOUNT),
-        PickupKind::Suit => suit_outcome(kind, state, SUIT_AMOUNT),
+        PickupKind::Suit => suit_outcome(kind, state),
         PickupKind::Ammo(ammo, amount) => {
             let added = state.give_ammo(ammo, amount);
             (added > 0).then(|| PickupOutcome {
@@ -281,22 +281,31 @@ fn heal_outcome(kind: PickupKind, state: &mut CombatState, amount: f32) -> Optio
 }
 
 fn armor_outcome(kind: PickupKind, state: &mut CombatState, amount: f32) -> Option<PickupOutcome> {
+    let before = state.vitals().armor;
     let added = state.give_player_armor(amount);
     if added <= 0.0 {
         return None;
     }
-    let text = format!("+{added:.0} BATTERY");
+    let text = if kind == PickupKind::Suit && before <= 0.0 && added >= SUIT_AMOUNT - 0.01 {
+        "HEV SUIT".to_string()
+    } else {
+        format!("+{added:.0} BATTERY")
+    };
     Some(PickupOutcome { text, kind })
 }
 
-fn suit_outcome(kind: PickupKind, state: &mut CombatState, amount: f32) -> Option<PickupOutcome> {
-    let had_suit = state.has_suit();
-    let added = state.give_player_armor(amount);
-    if added <= 0.0 && had_suit {
+/// `item_suit`: equips the HEV suit (initialising the separate 0..100 aux
+/// power resource) and keeps the existing +100 armor/battery grant. Even if
+/// armor is already full, a first-time suit pickup is still accepted so the
+/// player cannot be locked out of sprint/flashlight/aux.
+fn suit_outcome(kind: PickupKind, state: &mut CombatState) -> Option<PickupOutcome> {
+    let before = state.vitals().armor;
+    let newly_equipped = state.grant_suit();
+    let added = state.give_player_armor(SUIT_AMOUNT);
+    if !newly_equipped && added <= 0.0 {
         return None;
     }
-    state.set_has_suit(true);
-    let text = if !had_suit {
+    let text = if newly_equipped || (before <= 0.0 && added >= SUIT_AMOUNT - 0.01) {
         "HEV SUIT".to_string()
     } else {
         format!("+{added:.0} BATTERY")
@@ -353,6 +362,36 @@ mod tests {
 
     fn state() -> CombatState {
         CombatState::with_seed(WeaponCatalog::builtin(), CombatRng::DEFAULT_SEED)
+    }
+
+    #[test]
+    fn suit_pickup_grants_hev_suit_aux_and_keeps_battery_behavior() {
+        let mut s = state();
+        assert!(!s.has_suit());
+        let out = apply_pickup(PickupKind::Suit, &mut s).expect("suit pickup");
+        assert_eq!(out.text, "HEV SUIT");
+        assert!(s.has_suit());
+        assert!((s.vitals().armor - SUIT_AMOUNT).abs() < 1e-4);
+        assert!((s.snapshot().aux_power - engine_combat::MAX_AUX_POWER).abs() < 1e-4);
+        // Duplicate suit with full armor is refused (existing behavior),
+        // and does not reset aux power.
+        s.set_aux_power(37.0);
+        assert!(apply_pickup(PickupKind::Suit, &mut s).is_none());
+        assert!((s.snapshot().aux_power - 37.0).abs() < 1e-4);
+        // Duplicate suit with damaged armor adds battery without resetting aux.
+        s.apply_player_damage(40.0, engine_combat::DamageType::Bullet);
+        let armor_before = s.vitals().armor;
+        let out = apply_pickup(PickupKind::Suit, &mut s).expect("battery top-up");
+        assert!(out.text.contains("BATTERY"), "{}", out.text);
+        assert!(s.vitals().armor > armor_before);
+        assert!((s.snapshot().aux_power - 37.0).abs() < 1e-4);
+        // A first-time suit pickup is accepted even with full armor.
+        let mut armored = state();
+        armored.give_player_armor(100.0);
+        let out = apply_pickup(PickupKind::Suit, &mut armored).expect("suit with full armor");
+        assert_eq!(out.text, "HEV SUIT");
+        assert!(armored.has_suit());
+        assert!((armored.snapshot().aux_power - engine_combat::MAX_AUX_POWER).abs() < 1e-4);
     }
 
     #[test]
