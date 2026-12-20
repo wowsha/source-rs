@@ -4,6 +4,13 @@
 use crate::draw::{Color, DrawList, Rect};
 use crate::{theme, ui_scale};
 
+/// Armor/battery bar colour (distinct from the AUX accent).
+const ARMOR_COLOR: Color = Color::rgba8(150, 205, 255, 240);
+/// Flashlight indicator colour.
+const LIGHT_COLOR: Color = Color::rgba8(255, 232, 140, 245);
+/// Underwater breather indicator colour.
+const BREATHER_COLOR: Color = Color::rgba8(140, 220, 255, 240);
+
 /// A transient HUD notification (fades out over the last half second).
 #[derive(Debug, Clone, PartialEq)]
 pub struct HudToast {
@@ -41,6 +48,18 @@ pub struct HudState {
     pub visible: bool,
     pub crosshair: bool,
     pub health: i32,
+    /// Suit battery/armor percentage (shown with health, distinct from AUX).
+    pub armor: i32,
+    /// HEV suit ownership: gates the AUX/flashlight/breather HUD rows.
+    pub has_suit: bool,
+    /// Auxiliary power `0..=100` (separate from armor/health).
+    pub aux_power: f32,
+    /// Flashlight currently on (indicator shown only with the suit).
+    pub flashlight_on: bool,
+    /// Sprint device active.
+    pub sprinting: bool,
+    /// Camera/player underwater (blue bands + breather cue).
+    pub underwater: bool,
     pub ammo: i32,
     pub ammo_reserve: Option<i32>,
     pub weapon: String,
@@ -68,6 +87,12 @@ impl HudState {
             visible: true,
             crosshair: true,
             health: 100,
+            armor: 0,
+            has_suit: false,
+            aux_power: 0.0,
+            flashlight_on: false,
+            sprinting: false,
+            underwater: false,
             ammo: 30,
             ammo_reserve: Some(90),
             weapon: "9MM PISTOL".to_string(),
@@ -135,6 +160,18 @@ pub fn draw_hud(hud: &HudState, draw: &mut DrawList, width: u32, height: u32) {
     let shadow_off = s;
     let shadow = theme::SHADOW;
 
+    // Underwater cue: translucent blue bands framing the view (behind HUD
+    // text so readouts stay legible).
+    if hud.underwater {
+        let top_h = (h * 0.10).max(18.0 * s);
+        let bottom_h = (h * 0.12).max(22.0 * s);
+        draw.rect(Rect::new(0.0, 0.0, w, top_h), Color::rgba8(18, 92, 150, 76));
+        draw.rect(
+            Rect::new(0.0, h - bottom_h, w, bottom_h),
+            Color::rgba8(8, 52, 104, 112),
+        );
+    }
+
     // Crosshair: four arms around the exact centre with a gap.
     if hud.crosshair {
         let cx = (w * 0.5).round();
@@ -173,6 +210,114 @@ pub fn draw_hud(hud: &HudState, draw: &mut DrawList, width: u32, height: u32) {
         shadow_off,
         shadow,
     );
+
+    // Suit readouts stacked above health: battery/armor row (blue) and a
+    // clearly separate AUX power row (amber bar + flashlight/sprint/breather
+    // tags). Without the suit only health (and any unsuited armor) is shown;
+    // AUX/flashlight state is never displayed.
+    let bar_h = (6.0 * s).max(2.0);
+    let mut row = 1.0f32;
+    if hud.has_suit || hud.armor > 0 {
+        let armor_value = hud.armor.clamp(0, 100);
+        let armor_label = format!("ARMOR {armor_value}");
+        let armor_y = h - margin - text_h * (row + 1.0) - 4.0 * s * row;
+        draw.text_shadowed(
+            margin,
+            armor_y,
+            scale,
+            &armor_label,
+            ARMOR_COLOR,
+            shadow_off,
+            shadow,
+        );
+        let bar_x = margin + DrawList::text_width(&armor_label, scale) + 8.0 * s;
+        let bar_w = 84.0 * s;
+        let bar_y = armor_y + (text_h - bar_h) * 0.5;
+        draw.rect(
+            Rect::new(bar_x + s, bar_y + s, bar_w, bar_h),
+            Color::rgba8(0, 0, 0, 160),
+        );
+        draw.rect(
+            Rect::new(bar_x, bar_y, bar_w, bar_h),
+            Color::rgba8(34, 52, 72, 190),
+        );
+        let frac = (armor_value as f32 / 100.0).clamp(0.0, 1.0);
+        if frac > 0.0 {
+            draw.rect(Rect::new(bar_x, bar_y, bar_w * frac, bar_h), ARMOR_COLOR);
+        }
+        row += 1.0;
+    }
+    if hud.has_suit {
+        let aux = if hud.aux_power.is_finite() {
+            hud.aux_power.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let aux_label = format!("AUX {aux:.0}%");
+        let aux_y = h - margin - text_h * (row + 1.0) - 4.0 * s * row;
+        draw.text_shadowed(
+            margin,
+            aux_y,
+            scale,
+            &aux_label,
+            theme::ACCENT,
+            shadow_off,
+            shadow,
+        );
+        let bar_x = margin + DrawList::text_width(&aux_label, scale) + 8.0 * s;
+        let bar_w = 110.0 * s;
+        let bar_y = aux_y + (text_h - bar_h) * 0.5;
+        draw.rect(
+            Rect::new(bar_x + s, bar_y + s, bar_w, bar_h),
+            Color::rgba8(0, 0, 0, 160),
+        );
+        draw.rect(
+            Rect::new(bar_x, bar_y, bar_w, bar_h),
+            Color::rgba8(64, 46, 18, 190),
+        );
+        let frac = (aux / 100.0).clamp(0.0, 1.0);
+        if frac > 0.0 {
+            let fill = if aux <= 0.01 {
+                theme::ERROR
+            } else {
+                theme::ACCENT
+            };
+            draw.rect(Rect::new(bar_x, bar_y, bar_w * frac, bar_h), fill);
+        }
+        let mut tag_x = bar_x + bar_w + 8.0 * s;
+        if hud.flashlight_on {
+            draw.text_shadowed(
+                tag_x,
+                aux_y,
+                scale,
+                "FLASHLIGHT",
+                LIGHT_COLOR,
+                shadow_off,
+                shadow,
+            );
+            tag_x += DrawList::text_width("FLASHLIGHT", scale) + 8.0 * s;
+        }
+        if hud.sprinting {
+            draw.text_shadowed(
+                tag_x,
+                aux_y,
+                scale,
+                "SPRINT",
+                BREATHER_COLOR,
+                shadow_off,
+                shadow,
+            );
+            tag_x += DrawList::text_width("SPRINT", scale) + 8.0 * s;
+        }
+        if hud.underwater {
+            let (label, color) = if aux <= 0.01 {
+                ("NO AUX", theme::ERROR)
+            } else {
+                ("BREATHER", BREATHER_COLOR)
+            };
+            draw.text_shadowed(tag_x, aux_y, scale, label, color, shadow_off, shadow);
+        }
+    }
 
     // Weapon + ammo bottom-right.
     let ammo_text = match hud.ammo_reserve {
@@ -376,5 +521,46 @@ mod tests {
             draw_hud(&hud2, &mut only_panel, w, h);
             assert!(only_panel.vertex_count() >= 6);
         }
+    }
+
+    #[test]
+    fn hud_aux_and_flashlight_require_suit_and_underwater_adds_cue() {
+        let draw_count = |hud: &HudState| {
+            let mut draw = DrawList::new();
+            draw_hud(hud, &mut draw, 1280, 720);
+            draw.vertex_count()
+        };
+        let mut base = HudState::new();
+        base.crosshair = false;
+        let bare = draw_count(&base);
+        // Without the suit, aux/flashlight/sprint values never draw.
+        let mut hidden = base.clone();
+        hidden.aux_power = 73.0;
+        hidden.flashlight_on = true;
+        hidden.sprinting = true;
+        assert_eq!(
+            draw_count(&hidden),
+            bare,
+            "no suit -> no AUX/flashlight HUD"
+        );
+        // With the suit, armor + AUX rows + flashlight tag appear.
+        let mut suited = base.clone();
+        suited.has_suit = true;
+        suited.armor = 42;
+        suited.aux_power = 73.0;
+        suited.flashlight_on = true;
+        suited.sprinting = true;
+        let suited_count = draw_count(&suited);
+        assert!(
+            suited_count > bare + 20,
+            "suit HUD should add armor/AUX bars and tags: {bare} -> {suited_count}"
+        );
+        // Underwater adds the blue bands + breather cue.
+        let mut submerged = suited.clone();
+        submerged.underwater = true;
+        assert!(draw_count(&submerged) > suited_count);
+        // Hidden HUD still draws nothing with suit/underwater set.
+        submerged.visible = false;
+        assert_eq!(draw_count(&submerged), 0);
     }
 }

@@ -33,6 +33,11 @@ struct Uniforms {
     _sky_pad1: f32,
     _sky_pad2: f32,
     _sky_pad3: f32,
+    // Player HEV flashlight spot light (all-zero w = disabled).
+    flashlight_pos_intensity: vec4<f32>,
+    flashlight_dir_range: vec4<f32>,
+    flashlight_color_spot: vec4<f32>,
+    flashlight_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
