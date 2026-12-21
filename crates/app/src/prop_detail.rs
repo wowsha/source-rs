@@ -950,6 +950,47 @@ fn parse_fade_rule(entry: &asset_bsp::EntityEntry) -> (f32, f32) {
     (min, max)
 }
 
+/// True when a `prop_dynamic` entity is parented (directly or through a
+/// parent chain) to a `func_tracktrain` car. Those props are rendered
+/// dynamically from their live parent transform by the gameplay runtime, so
+/// spawning a static copy at the map-authored pose would leave an idle train
+/// duplicate at the station (and the moving train would overlap it on arrival).
+fn parented_to_tracktrain(
+    entries: &[asset_bsp::EntityEntry],
+    entry: &asset_bsp::EntityEntry,
+) -> bool {
+    let mut parent = entry
+        .get_str("parentname")
+        .map(|name| name.trim().to_ascii_lowercase());
+    for _ in 0..16 {
+        let Some(name) = parent else {
+            return false;
+        };
+        if name.is_empty() {
+            return false;
+        }
+        let Some(parent_entry) = entries.iter().find(|candidate| {
+            candidate
+                .targetname()
+                .is_some_and(|target| target.trim().eq_ignore_ascii_case(&name))
+        }) else {
+            return false;
+        };
+        let class = parent_entry
+            .classname()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if class == "func_tracktrain" {
+            return true;
+        }
+        parent = parent_entry
+            .get_str("parentname")
+            .map(|next| next.trim().to_ascii_lowercase());
+    }
+    false
+}
+
 /// Spawn `prop_dynamic*` entities as lit static chunks (model, skin,
 /// `body`/`SetBodyGroup`, `modelscale`, angles, fade/DrawDistance). Records
 /// `DefaultAnim` metadata for the future animation runtime.
@@ -978,6 +1019,11 @@ pub fn spawn_prop_dynamics(
             continue;
         }
         report.prop_dynamic_entities += 1;
+        // Train-parented shell/interior props are drawn by the gameplay
+        // dynamic render pass at their live parent transform.
+        if parented_to_tracktrain(entries, entry) {
+            continue;
+        }
         let Some(model_name) = entry
             .get_str("model")
             .map(|m| m.trim().replace('\\', "/"))
@@ -1740,6 +1786,64 @@ mod tests {
         assert!(
             decal_chunks >= report.infodecals_spawned.min(1),
             "expected projected decal chunks, got {decal_chunks}"
+        );
+    }
+
+    /// HL2_DIR-gated: train-parented `prop_dynamic` shell/interior props
+    /// (intro_train_1/2/3) are not spawned as static scene chunks; the
+    /// gameplay dynamic pass draws them at the live train transforms, so the
+    /// moving train never overlaps a duplicate idle train at the station.
+    #[test]
+    fn hl2_trainstation_01_train_parented_props_are_not_static_duplicates() {
+        let Some(root) = std::env::var_os("HL2_DIR").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let path = crate::resolve_map(Some(&root), "d1_trainstation_01").expect("map resolves");
+        let loaded = crate::load_map_with_entities(
+            &path,
+            Some(&root),
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+        )
+        .expect("trainstation_01 loads");
+        let bsp = BspFile::parse(&loaded.bytes).expect("bsp");
+        let entries = bsp.entities().expect("entities");
+        let train_parented: Vec<_> = entries
+            .iter()
+            .filter(|entry| {
+                entry
+                    .classname()
+                    .is_some_and(|class| class.eq_ignore_ascii_case("prop_dynamic"))
+                    && parented_to_tracktrain(&entries, entry)
+            })
+            .collect();
+        assert!(
+            train_parented.len() >= 20,
+            "expected train interior/shell props, got {}",
+            train_parented.len()
+        );
+        for entry in &train_parented {
+            let parent = entry
+                .get_str("parentname")
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            assert!(
+                parent.starts_with("intro_train_"),
+                "unexpected train-parented prop parent {parent:?}"
+            );
+        }
+        let report = &loaded.detail_report;
+        assert_eq!(
+            report.prop_dynamic_spawned + train_parented.len(),
+            report.prop_dynamic_entities - report.prop_dynamic_missing,
+            "train-parented props must be the only prop_dynamic skipped from the static scene"
         );
     }
 

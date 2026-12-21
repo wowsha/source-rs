@@ -10,6 +10,23 @@ use glam::Vec3;
 
 use crate::{App, postfx};
 
+/// Return the map-actor G-Man voice sound for a story dialogue event, if it
+/// should be routed to the audio director (Point Insertion G-Man intro lines
+/// attributed to the map's `cycler_actor` entity). Speaker and
+/// scripted-sentence entities are handled by the audio entity-output path,
+/// so requiring the map actor id prevents duplicate playback.
+pub(crate) fn map_gman_voice_for_dialogue<'a>(
+    gameplay: Option<&crate::gameplay::Gameplay>,
+    sound: Option<&'a str>,
+    entity: Option<engine_core::ids::EntityId>,
+) -> Option<&'a str> {
+    let sound = sound?;
+    let entity = entity?;
+    let is_actor_line = engine_audio::is_gman_voice(sound)
+        && gameplay.is_some_and(|gameplay| gameplay.is_gman_actor(entity));
+    is_actor_line.then_some(sound)
+}
+
 /// HUD heading for a story chapter; the shipped `9a` chapter reads
 /// `Chapter 9A` instead of colliding with chapter 9.
 fn chapter_heading(index: u32, title: &str) -> String {
@@ -211,8 +228,28 @@ impl App {
         let mut template_spawned = false;
         for event in events {
             match event {
-                StoryEvent::Dialogue { speaker, text, .. } => {
+                StoryEvent::Dialogue {
+                    speaker,
+                    text,
+                    sound,
+                    entity,
+                    ..
+                } => {
                     self.ui.log_info(format!("voice {speaker}: {text}"));
+                    // The map's G-Man actor dialogue (Point Insertion intro
+                    // lines queued by gameplay) is routed to the audio
+                    // director here. Speaker/scripted-sentence entities use
+                    // their own outputs, so gating on the map actor id avoids
+                    // double-playing voices.
+                    if let Some(sound) = map_gman_voice_for_dialogue(
+                        self.gameplay.as_ref(),
+                        sound.as_deref(),
+                        entity,
+                    ) {
+                        let played = self.audio.play_voice(sound, None);
+                        self.ui
+                            .log_info(format!("voice line: {sound} (played={played})"));
+                    }
                 }
                 StoryEvent::Subtitle { .. } => {}
                 StoryEvent::SubtitleCleared => {}
@@ -635,6 +672,130 @@ mod tests {
         let model = &frame.models[instance.model as usize];
         assert!(model.key.contains("proj_rocket"), "{}", model.key);
         assert!(!model.meshes.is_empty());
+    }
+
+    #[test]
+    fn content_gated_gman_intro_dialogue_routes_and_decodes_shipped_waves() {
+        use crate::audio::{AudioOptions, AudioSystem};
+        use crate::combat::AppCombat;
+        use engine_audio::Listener;
+
+        let Some(bytes) = load_map_bytes("d1_trainstation_01") else {
+            eprintln!("HL2_DIR unset: skipping G-Man intro voice routing test");
+            return;
+        };
+        let Some(root) = std::env::var_os("HL2_DIR").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let mut gameplay = Gameplay::new(&bytes, None, "d1_trainstation_01").expect("gameplay");
+        let collisions = CollisionWorld::empty();
+        let dt = 0.05;
+        let mut first_sound: Option<(String, engine_core::ids::EntityId)> = None;
+        let mut all_sounds: Vec<String> = Vec::new();
+        for _ in 0..((40.0 / dt) as usize) {
+            let pose = gameplay.intro_player_pose().expect("intro pose");
+            let view = PlayerView {
+                position: pose.feet,
+                velocity: Vec3::ZERO,
+                eye: pose.feet + Vec3::Z * 64.0,
+                hull: FEET_HULL,
+            };
+            gameplay.step(dt, view, &collisions);
+            for event in gameplay.drain_story_events() {
+                if let StoryEvent::Dialogue {
+                    speaker,
+                    sound: Some(sound),
+                    entity,
+                    ..
+                } = event
+                    && speaker == "G-Man"
+                {
+                    if first_sound.is_none() {
+                        first_sound = entity.map(|id| (sound.clone(), id));
+                    }
+                    all_sounds.push(sound);
+                }
+            }
+            if all_sounds.len() == crate::gameplay::GMAN_INTRO_LINES.len() {
+                break;
+            }
+        }
+        let (sound, entity) = first_sound.expect("first G-Man intro dialogue event");
+        let actor = gameplay
+            .map_actors()
+            .iter()
+            .find(|actor| actor.name.eq_ignore_ascii_case("gman"))
+            .expect("map G-Man actor");
+        assert_eq!(entity, actor.id);
+        assert_eq!(
+            map_gman_voice_for_dialogue(Some(&gameplay), Some(&sound), Some(entity)),
+            Some(sound.as_str())
+        );
+        // Generic speaker/scripted-sentence events and wrong entities do not
+        // route through the map-actor intro path (no duplicate triggers).
+        assert_eq!(
+            map_gman_voice_for_dialogue(Some(&gameplay), Some(&sound), None),
+            None
+        );
+        assert_eq!(
+            map_gman_voice_for_dialogue(Some(&gameplay), Some("BGetOutNag"), Some(entity)),
+            None
+        );
+
+        let mut audio = AudioSystem::new(Some(&root), AudioOptions::offline());
+        audio.clear_schedule_log();
+        assert!(audio.play_voice(&sound, None), "first G-Man line plays");
+        let entry = audio.schedule_log().last().expect("schedule entry");
+        assert_eq!(entry.reason, "voice.gman");
+        assert_eq!(entry.requested, sound);
+        assert_eq!(entry.wave.as_deref(), engine_audio::gman_alias_wave(&sound));
+        assert!(
+            entry
+                .wave
+                .as_deref()
+                .is_some_and(|wave| wave.starts_with("sound/vo/gman_misc/")),
+            "G-Man intro wave {:?}",
+            entry.wave
+        );
+        assert!(
+            entry.played,
+            "G-Man intro wave decoded from shipped content"
+        );
+
+        // Every shipped intro line alias resolves/decodes from the real VPK
+        // and was emitted exactly once during the intro/station window.
+        for (alias, _, _) in crate::gameplay::GMAN_INTRO_LINES {
+            audio.clear_schedule_log();
+            assert!(audio.play_voice(alias, None), "{alias} decoded");
+            let entry = audio.schedule_log().last().expect("alias schedule");
+            assert_eq!(entry.wave.as_deref(), engine_audio::gman_alias_wave(alias));
+            assert!(entry.played);
+            assert_eq!(
+                all_sounds
+                    .iter()
+                    .filter(|sound| sound.as_str() == alias)
+                    .count(),
+                1,
+                "{alias} must be emitted exactly once"
+            );
+        }
+
+        // The cycler_actor G-Man is also registered as a positional sighting
+        // watcher in the audio map state.
+        let mut audio = AudioSystem::new(Some(&root), AudioOptions::offline());
+        let mut combat = AppCombat::new(engine_combat::WeaponCatalog::builtin(), true, false);
+        audio.start_map(Some(&gameplay), actor.position);
+        audio.clear_schedule_log();
+        let listener = Listener::from_eye(actor.position, Vec3::X);
+        audio.update(dt, listener, Some(&mut gameplay), &mut combat);
+        assert!(
+            audio
+                .schedule_log()
+                .iter()
+                .any(|entry| entry.reason == "voice.gman" && entry.played),
+            "cycler_actor G-Man sighting schedules a shipped voice line: {:?}",
+            audio.schedule_log()
+        );
     }
 
     #[test]
