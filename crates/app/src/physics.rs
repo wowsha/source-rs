@@ -68,6 +68,10 @@ pub struct PropAwareCollision<'a> {
 }
 
 impl CollisionQuery for PropAwareCollision<'_> {
+    fn ladders(&self) -> &[engine_core::collision::Ladder] {
+        self.world.ladders()
+    }
+
     fn sweep(&self, hull: Hull, start: Vec3, end: Vec3) -> Trace {
         let mut best = self.world.sweep(hull, start, end);
         let mins = hull.mins.min(hull.maxs);
@@ -3220,6 +3224,189 @@ mod tests {
             clear.fraction >= 1.0,
             "props below step height should not block NPCs, fraction={}",
             clear.fraction
+        );
+    }
+
+    /// HL2_DIR-gated ladder traversal probes on shipped maps whose ladders
+    /// come from `func_useableladder` (coast / trainstation / canals) and
+    /// paired `func_ladderendpoint` entities (`d2_coast_12`,
+    /// `d1_trainstation_01`). Drives the real `PlayerController` through the
+    /// app's `GameplayCollision` wrapper: mount from an open side, climb the
+    /// full ladder at 200 u/s, dismount smoothly at the top, keep view
+    /// angles continuous and never end embedded. Normal walking / turnstile /
+    /// vehicle behaviour stays covered by the existing route and vehicle
+    /// probes in the same suite.
+    #[test]
+    fn real_map_ladder_traversal_probes() {
+        use engine_core::collision::{CollisionQuery, Hull};
+        use engine_player::{MoveInput, PlayerController};
+        let Some(root) = std::env::var_os("HL2_DIR").map(std::path::PathBuf::from) else {
+            eprintln!("HL2_DIR unset: skipping real map ladder traversal probes");
+            return;
+        };
+        let hull = crate::FEET_HULL_STANDING;
+        let maps = [
+            "d2_coast_01",
+            "d1_trainstation_02",
+            "d1_canals_01",
+            "d1_trainstation_01",
+        ];
+        let mut probed = 0usize;
+        for map in maps {
+            let path = root.join("hl2").join("maps").join(format!("{map}.bsp"));
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let skip =
+                engine_world::dynamic_brush_model_indices_from_bytes(&bytes).unwrap_or_default();
+            let collision =
+                CollisionWorld::from_bytes_excluding(&bytes, &skip).expect("collision world");
+            let ladders: Vec<_> = collision
+                .ladders()
+                .iter()
+                .filter(|ladder| ladder.is_climbable())
+                .cloned()
+                .collect();
+            assert!(
+                !ladders.is_empty(),
+                "{map}: expected parsed climbable ladders from func_useableladder/func_ladderendpoint"
+            );
+            let ladder = ladders
+                .iter()
+                .max_by(|a, b| {
+                    a.length()
+                        .partial_cmp(&b.length())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .expect("non-empty ladders");
+            assert!(
+                !ladder.dismounts.is_empty(),
+                "{map}: expected info_ladder_dismount nodes"
+            );
+
+            // Find an open approach side with a floor at the ladder bottom
+            // and clear headroom along the climb line.
+            let mut chosen: Option<(Vec3, Vec3)> = None;
+            let dirs: [Vec3; 8] = [
+                Vec3::X,
+                Vec3::NEG_X,
+                Vec3::Y,
+                Vec3::NEG_Y,
+                Vec3::new(1.0, 1.0, 0.0).normalize(),
+                Vec3::new(1.0, -1.0, 0.0).normalize(),
+                Vec3::new(-1.0, 1.0, 0.0).normalize(),
+                Vec3::new(-1.0, -1.0, 0.0).normalize(),
+            ];
+            'find_side: for dir in dirs {
+                for dist in [24.0f32, 20.0, 16.0, 28.0, 32.0] {
+                    let candidate = Vec3::new(
+                        ladder.bottom.x + dir.x * dist,
+                        ladder.bottom.y + dir.y * dist,
+                        ladder.bottom.z,
+                    );
+                    if collision.sweep(hull, candidate, candidate).startsolid {
+                        continue;
+                    }
+                    let down = collision.sweep(hull, candidate, candidate - Vec3::Z * 96.0);
+                    if down.startsolid || down.fraction >= 1.0 || down.normal.z < 0.7 {
+                        continue;
+                    }
+                    let feet = down.end;
+                    if collision.sweep(hull, feet, feet).startsolid {
+                        continue;
+                    }
+                    let mut clear = 0usize;
+                    let samples = 10usize;
+                    for k in 0..samples {
+                        let z = ladder.bottom.z
+                            + (ladder.top.z - ladder.bottom.z) * k as f32 / (samples - 1) as f32;
+                        let p = Vec3::new(candidate.x, candidate.y, z);
+                        if !collision.sweep(hull, p, p).startsolid {
+                            clear += 1;
+                        }
+                    }
+                    if clear < samples - 1 {
+                        continue;
+                    }
+                    let closest = ladder.closest_point(feet);
+                    let los = collision.sweep(
+                        Hull::POINT,
+                        feet + Vec3::Z * 36.0,
+                        closest + Vec3::Z * 36.0,
+                    );
+                    if los.startsolid || los.fraction < 0.999 {
+                        continue;
+                    }
+                    chosen = Some((feet, dir));
+                    break 'find_side;
+                }
+            }
+            let Some((start, _dir)) = chosen else {
+                panic!("{map}: no open approach found for ladder id {}", ladder.id);
+            };
+            let mut player = PlayerController::new(start);
+            let to_ladder = Vec3::new(ladder.bottom.x - start.x, ladder.bottom.y - start.y, 0.0);
+            player.yaw = to_ladder.y.atan2(to_ladder.x).to_degrees();
+            player.pitch = 0.0;
+            let yaw_before = player.yaw;
+            let pitch_before = player.pitch;
+            let input = MoveInput {
+                forward: 1.0,
+                ..Default::default()
+            };
+            let no_boxes: &[crate::gameplay::DynamicBox] = &[];
+            let world = crate::gameplay::GameplayCollision::new(&collision, no_boxes);
+            let mut attached = false;
+            let mut completed = false;
+            let mut max_z = start.z;
+            for tick in 0..900 {
+                player.step(&input, DT, &world);
+                max_z = max_z.max(player.state.position.z);
+                if player.is_on_ladder() {
+                    attached = true;
+                }
+                if attached
+                    && !player.is_on_ladder()
+                    && !player.in_ladder_transit()
+                    && player.state.position.z >= ladder.top.z - 16.0
+                {
+                    completed = true;
+                    let end = player.state.position;
+                    eprintln!(
+                        "{map} ladder#{} top={:.1} start={start:?} -> end={end:?} after {tick} ticks (max_z={max_z:.1})",
+                        ladder.id, ladder.top.z
+                    );
+                    assert!(
+                        !collision.sweep(hull, end, end).startsolid,
+                        "{map}: dismount end must not be embedded: {end:?}"
+                    );
+                    assert_eq!(player.yaw, yaw_before, "{map}: view yaw continuity");
+                    assert!(
+                        (player.pitch - pitch_before).abs() < 1e-6,
+                        "{map}: view pitch continuity"
+                    );
+                    break;
+                }
+            }
+            assert!(
+                attached,
+                "{map}: player never attached to ladder#{} from {start:?}",
+                ladder.id
+            );
+            assert!(
+                completed,
+                "{map}: ladder#{} climb incomplete (max_z={max_z:.1}, top={:.1}, pos={:?}, on={}, transit={})",
+                ladder.id,
+                ladder.top.z,
+                player.state.position,
+                player.is_on_ladder(),
+                player.in_ladder_transit()
+            );
+            probed += 1;
+        }
+        assert!(
+            probed >= 3,
+            "expected at least 3 real map ladder probes, probed {probed}"
         );
     }
 }

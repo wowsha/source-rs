@@ -49,6 +49,26 @@ pub const MAX_VELOCITY: f32 = 3500.0;
 pub const MAX_DT: f32 = 0.05;
 /// Slide iterations in `TryPlayerMove` (`numbumps = 4`, Source `numbumps`)
 pub const MAX_SLIDE_BUMPS: usize = 4;
+/// Maximum mount distance for ladders (`CGameMovement::LadderDistance` /
+/// HL2 `Findladder` maxdist, Hammer units).
+pub const LADDER_MAX_MOUNT_DISTANCE: f32 = 64.0;
+/// HL2 usable-ladder auto-mount cone distance (`CheckLadderAutoMountCone`).
+pub const LADDER_AUTO_MOUNT_DISTANCE: f32 = 32.0;
+/// HL2 `sv_ladderautomountdot` tolerance for looking along the ladder axis.
+pub const LADDER_AUTO_MOUNT_DOT: f32 = 0.4;
+/// Source `MAX_CLIMB_SPEED` (vertical ladder climb speed, u/s).
+pub const LADDER_CLIMB_SPEED: f32 = 200.0;
+/// Lateral slide speed across the ladder face (u/s).
+pub const LADDER_LATERAL_SPEED: f32 = 150.0;
+/// Source ladder jump-off speed along the ladder face normal (`270`).
+pub const LADDER_JUMP_OFF_SPEED: f32 = 270.0;
+/// HL2 usable-ladder jump bonus upward velocity unless looking downward.
+pub const LADDER_JUMP_UP_BONUS: f32 = 50.0;
+/// Source `info_ladder_dismount` search radius (Hammer units).
+pub const LADDER_DISMOUNT_RADIUS: f32 = 100.0;
+/// Grace period after jumping/dismounting before auto-mounting again.
+pub const LADDER_REATTACH_COOLDOWN: f32 = 0.4;
+
 /// Standing eye height above the feet origin.
 pub const EYE_HEIGHT_STANDING: f32 = 64.0;
 /// Ducked eye height above the feet origin.

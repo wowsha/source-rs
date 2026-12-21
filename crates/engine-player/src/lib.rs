@@ -1,8 +1,10 @@
 //! HL2-feel first-person movement. Constants and formulas: `docs/PLAYER.md`.
 //!
-//! M4 scope: walk/air movement, jump, crouch, stair stepping, ground
-//! collision response against `engine_core::collision::CollisionQuery`.
-//! No weapons, ladders, water, or base velocity yet (PLAYER.md §11).
+//! Scope: walk/air movement, jump, crouch, stair stepping, ladder climbing
+//! (`CollisionQuery::ladders`: mount, vertical climb, lateral slide,
+//! jump-off and endpoint dismount transit) and ground collision response
+//! against `engine_core::collision::CollisionQuery`. No weapons, water, or
+//! base velocity yet (PLAYER.md §11).
 //!
 //! # Anchor convention (read this before spawning)
 //!
@@ -39,7 +41,7 @@
 pub mod constants;
 
 use constants::*;
-use engine_core::collision::{CollisionQuery, Hull, Trace};
+use engine_core::collision::{CollisionQuery, Hull, Ladder, Trace};
 use glam::{Vec3, Vec3Swizzles};
 use std::f32::consts::FRAC_1_SQRT_2;
 
@@ -120,12 +122,46 @@ impl PlayerState {
     }
 }
 
+/// Active ladder climb state (feet origin rides the ladder line).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LadderRide {
+    ladder_id: u32,
+    bottom: Vec3,
+    top: Vec3,
+    /// Horizontal unit normal pointing away from the ladder face toward
+    /// the climber (the side the ladder was mounted from).
+    normal: Vec3,
+    /// Horizontal unit axis to the climber's right across the ladder face.
+    lateral: Vec3,
+    /// Current lateral offset from the mounting line (`-half_width..=half_width`).
+    lateral_offset: f32,
+    half_width: f32,
+}
+
+/// Smooth forced dismount interpolation (HL2 `StartForcedMove`) so moving
+/// from a ladder endpoint to an `info_ladder_dismount` node keeps camera
+/// continuity instead of snapping the eye.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LadderTransit {
+    from: Vec3,
+    to: Vec3,
+    elapsed: f32,
+    duration: f32,
+}
+
 pub struct PlayerController {
     pub state: PlayerState,
     /// Yaw/pitch in degrees, Source conventions (yaw 0 = +X, positive yaw
     /// turns left/CCW from above; pitch positive = looking down).
     pub yaw: f32,
     pub pitch: f32,
+    /// Currently attached ladder (MOVETYPE_LADDER equivalent).
+    ladder_ride: Option<LadderRide>,
+    /// Active smooth endpoint-to-dismount-node transit.
+    ladder_transit: Option<LadderTransit>,
+    /// Seconds remaining before auto-mounting is allowed again after a
+    /// jump-off or dismount.
+    ladder_cooldown: f32,
     /// Previous step's jump button, for Source's no-autojump latch edge.
     prev_jump: bool,
     /// Consecutive steps spent embedded in solid while airborne; recovery
@@ -150,11 +186,42 @@ impl PlayerController {
             },
             yaw: 0.0,
             pitch: 0.0,
+            ladder_ride: None,
+            ladder_transit: None,
+            ladder_cooldown: 0.0,
             prev_jump: false,
             stuck_frames: 0,
             last_good: position,
             last_good_ducked: false,
         }
+    }
+
+    /// True while attached to a ladder (`MOVETYPE_LADDER` equivalent).
+    pub fn is_on_ladder(&self) -> bool {
+        self.ladder_ride.is_some()
+    }
+
+    /// Source entity id of the attached ladder, if any.
+    pub fn ladder_id(&self) -> Option<u32> {
+        self.ladder_ride.map(|ride| ride.ladder_id)
+    }
+
+    /// Horizontal outward normal of the attached ladder, if any.
+    pub fn ladder_normal(&self) -> Option<Vec3> {
+        self.ladder_ride.map(|ride| ride.normal)
+    }
+
+    /// True while smoothly transiting to a ladder dismount node.
+    pub fn in_ladder_transit(&self) -> bool {
+        self.ladder_transit.is_some()
+    }
+
+    /// Detach from any ladder/transit (respawn, teleport, camera-mode switch,
+    /// entering a vehicle). View angles are preserved.
+    pub fn detach_ladder(&mut self) {
+        self.ladder_ride = None;
+        self.ladder_transit = None;
+        self.ladder_cooldown = 0.0;
     }
 
     /// Advance one fixed simulation step. `dt` is clamped to [0, 0.05];
@@ -194,6 +261,40 @@ impl PlayerController {
         let (sy, cy) = self.yaw.to_radians().sin_cos();
         let forward2d = Vec3::new(cy, sy, 0.0);
         let right2d = Vec3::new(sy, -cy, 0.0);
+        let (sp, cp) = self.pitch.to_radians().sin_cos();
+        let view_forward = Vec3::new(cp * cy, cp * sy, -sp);
+
+        // --- Ladder dismount transit -----------------------------------
+        // HL2 `StartForcedMove` slides the player from a ladder endpoint to
+        // a validated `info_ladder_dismount` node over a short interval;
+        // view angles stay untouched so the camera never snaps.
+        if let Some(mut transit) = self.ladder_transit {
+            transit.elapsed += dt;
+            let fraction = if transit.duration > 0.0 {
+                (transit.elapsed / transit.duration).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let pos = transit.from.lerp(transit.to, fraction);
+            self.state.position = pos;
+            self.state.velocity = Vec3::ZERO;
+            self.state.on_ground = false;
+            if fraction >= 1.0 {
+                self.ladder_transit = None;
+                self.last_good = pos;
+                self.last_good_ducked = self.state.ducked;
+            } else {
+                self.ladder_transit = Some(transit);
+            }
+            self.prev_jump = input.jump;
+            return Trace {
+                fraction: 1.0,
+                end: pos,
+                normal: Vec3::ZERO,
+                startsolid: false,
+                allsolid: false,
+            };
+        }
 
         // --- CategorizePosition (start) -------------------------------
         let mut on_ground = categorize(world, hull_for(ducked), pos, vel);
@@ -258,6 +359,130 @@ impl PlayerController {
             ducked = false;
         }
         let hull = hull_for(ducked);
+
+        // --- Ladder mount / climb / jump-off ---------------------------
+        // HL2 `MOVETYPE_LADDER` behaviour on `func_useableladder` /
+        // `func_ladderendpoint` / `func_ladder` data exposed by the world:
+        // attach while moving toward a nearby ladder the player is looking
+        // at, W/S climb vertically (200 u/s), A/D slide laterally, Jump
+        // detaches and pushes away along the face normal, and reaching an
+        // endpoint dismounts to a validated `info_ladder_dismount` node (or
+        // simply releases at the endpoint when none exists).
+        if self.ladder_cooldown > 0.0 {
+            self.ladder_cooldown = (self.ladder_cooldown - dt).max(0.0);
+        }
+        let was_on_ladder = self.ladder_ride.is_some();
+        if self.ladder_ride.is_none() && self.ladder_cooldown <= 0.0 {
+            if let Some(ride) = find_ladder_mount(world, pos, forward2d, view_forward, input) {
+                self.ladder_ride = Some(ride);
+            }
+        }
+        if let Some(mut ride) = self.ladder_ride {
+            let ladder_alive = world
+                .ladders()
+                .iter()
+                .find(|ladder| ladder.id == ride.ladder_id)
+                .filter(|ladder| ladder.is_climbable());
+            let too_far = point_segment_distance(pos, ride.bottom, ride.top) > 80.0;
+            if ladder_alive.is_none() || too_far {
+                self.ladder_ride = None;
+            } else if was_on_ladder && input.jump && !self.prev_jump {
+                // Jump off: HL2 pushes 270 u/s along the ladder face normal
+                // and adds +50 Z unless looking downward. Fall through to
+                // the normal air-move path with this velocity.
+                self.ladder_ride = None;
+                self.ladder_cooldown = LADDER_REATTACH_COOLDOWN;
+                let mut jump_velocity = ride.normal * LADDER_JUMP_OFF_SPEED;
+                if view_forward.z >= 0.0 {
+                    jump_velocity.z += LADDER_JUMP_UP_BONUS;
+                }
+                vel = clamp_velocity(jump_velocity);
+                on_ground = false;
+            } else {
+                let axis = (ride.top - ride.bottom).normalize_or_zero();
+                let length = (ride.top - ride.bottom).length();
+                let along = (pos - ride.bottom).dot(axis);
+                let raw_along = along + fmove_in * LADDER_CLIMB_SPEED * dt;
+                // Roll smoothly onto the ladder when mounted slightly below
+                // the bottom endpoint (floor below `point1`), then clamp at
+                // the endpoints so climbing cannot leave the segment.
+                let target_along = if fmove_in <= 0.0 && along < 0.0 {
+                    along
+                } else if raw_along < 0.0 && along >= 0.0 {
+                    0.0
+                } else if raw_along > length && along <= length {
+                    length
+                } else {
+                    raw_along
+                };
+                let target_offset = (ride.lateral_offset + smove_in * LADDER_LATERAL_SPEED * dt)
+                    .clamp(-ride.half_width, ride.half_width);
+                let lateral_delta = target_offset - ride.lateral_offset;
+                let delta = axis * (target_along - along) + ride.lateral * lateral_delta;
+                let old_pos = pos;
+                let old_lateral_offset = ride.lateral_offset;
+                let mut ladder_trace = Trace {
+                    fraction: 1.0,
+                    end: pos,
+                    normal: Vec3::ZERO,
+                    startsolid: false,
+                    allsolid: false,
+                };
+                if delta.length_squared() > 1e-12 {
+                    let result = try_player_move(world, hull, pos, delta / dt, dt);
+                    let moved = result.pos - pos;
+                    pos = result.pos;
+                    vel = moved / dt;
+                    ladder_trace = result.trace;
+                    ride.lateral_offset = (old_lateral_offset + moved.dot(ride.lateral))
+                        .clamp(-ride.half_width, ride.half_width);
+                } else {
+                    vel = Vec3::ZERO;
+                }
+                if is_embedded(world, hull, pos) {
+                    pos = old_pos;
+                    vel = Vec3::ZERO;
+                    ride.lateral_offset = old_lateral_offset;
+                }
+                let new_along = (pos - ride.bottom).dot(axis);
+                let at_top = fmove_in > 0.05 && new_along >= length - 0.5;
+                let at_bottom = fmove_in < -0.05 && new_along <= 0.5;
+                if at_top || at_bottom {
+                    let dismount_spot = ladder_alive.and_then(|ladder| {
+                        find_ladder_dismount(world, ladder, hull, pos, forward2d, axis, at_top)
+                    });
+                    if let Some(spot) = dismount_spot {
+                        let distance = (spot - pos).length();
+                        if distance > 0.5 {
+                            let duration = (distance / NORM_SPEED.max(100.0)).clamp(0.08, 0.5);
+                            self.ladder_transit = Some(LadderTransit {
+                                from: pos,
+                                to: spot,
+                                elapsed: 0.0,
+                                duration,
+                            });
+                        } else {
+                            pos = spot;
+                        }
+                    }
+                    self.ladder_ride = None;
+                    self.ladder_cooldown = LADDER_REATTACH_COOLDOWN;
+                } else {
+                    self.ladder_ride = Some(ride);
+                }
+                self.state.position = pos;
+                self.state.velocity = vel;
+                self.state.on_ground = false;
+                self.state.ducked = ducked;
+                self.prev_jump = input.jump;
+                if !startsolid_at(world, hull, pos) && !is_embedded(world, hull, pos) {
+                    self.last_good = pos;
+                    self.last_good_ducked = ducked;
+                }
+                ladder_trace.end = pos;
+                return ladder_trace;
+            }
+        }
 
         // --- Wish direction / speed (CheckParameters + Walk/Air) -------
         // Duck crop: ground-ducked input amounts *= 1/3
@@ -445,6 +670,222 @@ impl PlayerController {
             self.pitch = (self.pitch + delta_pitch).clamp(-89.0, 89.0);
         }
     }
+}
+
+/// Horizontal (XY) unit direction of `v`, or `None` when degenerate/non-finite.
+fn horizontal_dir(v: Vec3) -> Option<Vec3> {
+    let h = Vec3::new(v.x, v.y, 0.0);
+    let len = h.length();
+    if len.is_finite() && len > 1e-5 {
+        Some(h / len)
+    } else {
+        None
+    }
+}
+
+/// Distance from `point` to line segment `a..b`.
+fn point_segment_distance(point: Vec3, a: Vec3, b: Vec3) -> f32 {
+    let delta = b - a;
+    let len_sq = delta.length_squared();
+    if !len_sq.is_finite() || len_sq <= 1e-12 {
+        return (point - a).length();
+    }
+    let t = ((point - a).dot(delta) / len_sq).clamp(0.0, 1.0);
+    (point - (a + delta * t)).length()
+}
+
+/// Clear line of sight from the player's chest (or feet fallback) to the
+/// ladder line, matching HL2 `Findladder`'s visibility trace.
+fn ladder_line_of_sight<W: CollisionQuery>(world: &W, pos: Vec3, closest: Vec3) -> bool {
+    for offset in [36.0f32, 0.0] {
+        let from = pos + Vec3::Z * offset;
+        let to = closest + Vec3::Z * offset;
+        let trace = world.sweep(Hull::POINT, from, to);
+        if trace.startsolid || trace.allsolid {
+            continue;
+        }
+        if trace.fraction >= 0.999 || (trace.end - to).length() <= 0.5 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Build the climb ride state for `ladder` from the player's side of the
+/// ladder line. `normal` points from the ladder toward the climber (away
+/// from the wall face), and `lateral` is the horizontal right axis when
+/// facing the ladder.
+fn make_ladder_ride(ladder: &Ladder, pos: Vec3, closest: Vec3, forward2d: Vec3) -> LadderRide {
+    let offset = Vec3::new(pos.x - closest.x, pos.y - closest.y, 0.0);
+    let dist = offset.length();
+    let offset_hat = if dist > 1e-4 {
+        Some(offset / dist)
+    } else {
+        None
+    };
+    let back = horizontal_dir(-forward2d);
+    let normal = match (offset_hat, back) {
+        (Some(off), Some(_)) if dist >= 6.0 && forward2d.dot(off) < 0.0 => off,
+        (_, Some(back)) => back,
+        (Some(off), None) => off,
+        _ => Vec3::X,
+    };
+    let lateral_raw = ladder.axis().cross(normal);
+    let lateral = if lateral_raw.length() > 1e-5 {
+        lateral_raw.normalize()
+    } else {
+        horizontal_dir(Vec3::new(-normal.y, normal.x, 0.0)).unwrap_or(Vec3::Y)
+    };
+    let half_width = match ladder.volume_bounds {
+        Some((mins, maxs)) => {
+            let half = (maxs - mins).abs() * 0.5;
+            (lateral.x.abs() * half.x + lateral.y.abs() * half.y).max(8.0)
+        }
+        None => ladder.half_width.max(8.0),
+    };
+    LadderRide {
+        ladder_id: ladder.id,
+        bottom: ladder.bottom,
+        top: ladder.top,
+        normal,
+        lateral,
+        lateral_offset: 0.0,
+        half_width,
+    }
+}
+
+/// Find a ladder to auto-mount from the current position and movement input.
+///
+/// Follows HL2's usable-ladder auto-mount conditions: moving forward while
+/// looking toward a climbable ladder within 32 u (with an 8 u pull-back so
+/// standing right at the face still reads as facing it), or nearly aligned
+/// within the 64 u `Findladder` radius, or looking along the ladder axis
+/// within 16 u of an endpoint. A point trace must be clear to the line.
+fn find_ladder_mount<W: CollisionQuery>(
+    world: &W,
+    pos: Vec3,
+    forward2d: Vec3,
+    view_forward: Vec3,
+    input: &MoveInput,
+) -> Option<LadderRide> {
+    if sanitize_scalar(input.forward) <= 0.05
+        || !pos.is_finite()
+        || !forward2d.is_finite()
+        || !view_forward.is_finite()
+    {
+        return None;
+    }
+    let ladders = world.ladders();
+    if ladders.is_empty() {
+        return None;
+    }
+    let forward2d = horizontal_dir(forward2d)?;
+    let adjusted = pos - forward2d * 8.0;
+    let mut best: Option<(f32, u32, LadderRide)> = None;
+    for ladder in ladders {
+        if !ladder.is_climbable() {
+            continue;
+        }
+        let len = ladder.length();
+        // Upward-only mount: never re-attach from the top platform.
+        if ladder.along(pos) > len - 1.0 {
+            continue;
+        }
+        let closest = ladder.closest_point(pos);
+        let distance = (closest - pos).length();
+        if !distance.is_finite() || distance > LADDER_MAX_MOUNT_DISTANCE {
+            continue;
+        }
+        let axis = ladder.axis();
+        let near_bottom = (pos - ladder.bottom).length() <= 16.0;
+        let near_top = (pos - ladder.top).length() <= 16.0;
+        let endpoint_mount = (near_bottom && view_forward.dot(axis) > LADDER_AUTO_MOUNT_DOT)
+            || (near_top && view_forward.dot(-axis) > LADDER_AUTO_MOUNT_DOT);
+        let facing_dot = horizontal_dir(closest - adjusted).map_or(0.0, |dir| forward2d.dot(dir));
+        let cone_mount = distance <= LADDER_AUTO_MOUNT_DISTANCE && facing_dot > 0.35;
+        let far_aligned = distance <= LADDER_MAX_MOUNT_DISTANCE && facing_dot > 0.9;
+        if !(cone_mount || far_aligned || endpoint_mount) {
+            continue;
+        }
+        if !ladder_line_of_sight(world, pos, closest) {
+            continue;
+        }
+        let ride = make_ladder_ride(ladder, pos, closest, forward2d);
+        let better = match &best {
+            None => true,
+            Some((best_dist, best_id, _)) => {
+                distance < *best_dist - 1e-4
+                    || ((distance - *best_dist).abs() <= 1e-4 && ladder.id < *best_id)
+            }
+        };
+        if better {
+            best = Some((distance, ladder.id, ride));
+        }
+    }
+    best.map(|(_, _, ride)| ride)
+}
+
+/// Pick a validated `info_ladder_dismount` spot near the reached endpoint.
+/// Mirrors `CHL2GameMovement::ExitLadderViaDismountNode`: the node origin
+/// plus 1 u is hull-tested, nodes must belong to the endpoint side, and
+/// nodes in front of the player are preferred over nearer but behind nodes.
+#[allow(clippy::too_many_arguments)]
+fn find_ladder_dismount<W: CollisionQuery>(
+    world: &W,
+    ladder: &Ladder,
+    hull: Hull,
+    pos: Vec3,
+    forward2d: Vec3,
+    axis: Vec3,
+    want_top: bool,
+) -> Option<Vec3> {
+    if ladder.dismounts.is_empty() {
+        return None;
+    }
+    let length = ladder.length();
+    let mut best: Option<(u8, f32, Vec3)> = None;
+    for node in &ladder.dismounts {
+        let along = (*node - ladder.bottom).dot(axis);
+        let right_end = if want_top {
+            along >= length - 40.0
+        } else {
+            along <= 40.0
+        };
+        if !right_end {
+            continue;
+        }
+        let spot = *node + Vec3::Z;
+        if !spot.is_finite() {
+            continue;
+        }
+        let distance = (spot - pos).length();
+        if distance > LADDER_DISMOUNT_RADIUS + 1.0 {
+            continue;
+        }
+        let probe = sweep_feet(world, hull, spot, spot);
+        if probe.startsolid || probe.allsolid || is_embedded(world, hull, spot) {
+            continue;
+        }
+        let facing = horizontal_dir(spot - pos).map_or(0.0, |dir| forward2d.dot(dir));
+        let tier = if facing > 0.5 {
+            2
+        } else if facing > 0.0 {
+            1
+        } else {
+            0
+        };
+        let score = facing * 100.0 - distance;
+        let better = match &best {
+            None => true,
+            Some((best_tier, best_score, _)) => {
+                tier > *best_tier || (tier == *best_tier && score > *best_score)
+            }
+        };
+        if better {
+            best = Some((tier, score, spot));
+        }
+    }
+    best.map(|(_, _, spot)| spot)
 }
 
 /// Full-hull zero-length sweep at a feet origin reports startsolid.
@@ -804,6 +1245,7 @@ mod tests {
     struct BoxWorld {
         boxes: Vec<(Vec3, Vec3)>, // (mins, maxs)
         terrain: Option<f32>,     // flat terrain height override (all XY)
+        ladders: Vec<Ladder>,
     }
 
     impl BoxWorld {
@@ -811,10 +1253,15 @@ mod tests {
             Self {
                 boxes: boxes.to_vec(),
                 terrain: None,
+                ladders: Vec::new(),
             }
         }
         fn with_terrain_height(mut self, h: f32) -> Self {
             self.terrain = Some(h);
+            self
+        }
+        fn with_ladders(mut self, ladders: Vec<Ladder>) -> Self {
+            self.ladders = ladders;
             self
         }
         fn against(&self, hull: CoreHull, start: Vec3, end: Vec3) -> CoreTrace {
@@ -849,6 +1296,9 @@ mod tests {
         }
         fn terrain_height(&self, _x: f32, _y: f32) -> Option<f32> {
             self.terrain
+        }
+        fn ladders(&self) -> &[Ladder] {
+            &self.ladders
         }
     }
 
@@ -1653,5 +2103,331 @@ mod tests {
         // When sprint is active, HL2 lets sprint win over Alt-walk (320).
         let v = run_with(alt.gate_for_suit(true, true));
         assert!((v - 320.0).abs() <= 2.0, "alt walk + active sprint {v}");
+    }
+
+    fn test_ladder(id: u32, bottom: Vec3, top: Vec3, dismounts: &[Vec3]) -> Ladder {
+        Ladder {
+            id,
+            name: format!("ladder_{id}"),
+            bottom,
+            top,
+            half_width: 24.0,
+            disabled: false,
+            fake: false,
+            surface: None,
+            dismounts: dismounts.to_vec(),
+            volume_bounds: None,
+        }
+    }
+
+    #[test]
+    fn ladder_attach_vertical_climb_lateral_slide_and_duck() {
+        let ladders = vec![test_ladder(
+            7,
+            Vec3::new(100.0, 0.0, 0.0),
+            Vec3::new(100.0, 0.0, 300.0),
+            &[],
+        )];
+        let world = floor_world().with_ladders(ladders);
+        // 30 u in front (-X) of the ladder line, facing +X at the ladder.
+        let mut c = PlayerController::new(Vec3::new(70.0, 0.0, 0.0));
+        c.yaw = 0.0;
+        c.pitch = -20.0; // looking up (Source pitch negative = up)
+        let climb = MoveInput {
+            forward: 1.0,
+            ..Default::default()
+        };
+        c.step(&climb, DT, &world);
+        assert!(c.is_on_ladder(), "looking + moving into ladder must attach");
+        assert_eq!(c.ladder_id(), Some(7));
+        let normal = c.ladder_normal().expect("normal");
+        assert!(
+            (normal - Vec3::NEG_X).length() < 1e-4,
+            "normal points from ladder toward climber: {normal:?}"
+        );
+        // Smooth climb: 200 u/s, no gravity, horizontal XY preserved, view
+        // angles untouched (camera continuity).
+        let start_eye_z = c.state.eye_position().z;
+        let start_x = c.state.position.x;
+        let yaw_before = c.yaw;
+        let pitch_before = c.pitch;
+        for _ in 0..120 {
+            c.step(&climb, DT, &world);
+        }
+        assert!(c.is_on_ladder());
+        assert!(
+            (c.state.position.z - 200.0).abs() <= 2.0,
+            "climbed z {}",
+            c.state.position.z
+        );
+        assert!(
+            (c.state.position.x - start_x).abs() < 0.01,
+            "no snap/XY drift"
+        );
+        assert!(c.state.velocity.z > 190.0 && c.state.velocity.z < 210.0);
+        assert!(!c.state.on_ground, "gravity disabled while on ladder");
+        assert!(
+            (c.state.eye_position().z - start_eye_z - 200.0).abs() <= 2.0,
+            "eye follows climb"
+        );
+        assert_eq!(c.yaw, yaw_before);
+        assert_eq!(c.pitch, pitch_before);
+
+        // Climb down with S (back) at 200 u/s.
+        let down = MoveInput {
+            forward: -1.0,
+            ..Default::default()
+        };
+        for _ in 0..60 {
+            c.step(&down, DT, &world);
+        }
+        assert!(
+            (c.state.position.z - 100.0).abs() <= 3.0,
+            "descended z {}",
+            c.state.position.z
+        );
+
+        // Lateral slide (D = +side -> right = -Y for yaw 0 facing +X),
+        // clamped to the ladder half-width 24 u; vertical position holds.
+        let z_before = c.state.position.z;
+        let slide_right = MoveInput {
+            side: 1.0,
+            ..Default::default()
+        };
+        for _ in 0..120 {
+            c.step(&slide_right, DT, &world);
+        }
+        assert!(c.is_on_ladder());
+        assert!(
+            (c.state.position.y + 24.0).abs() <= 0.5,
+            "lateral clamped to -half_width: y={}",
+            c.state.position.y
+        );
+        assert!(
+            (c.state.position.z - z_before).abs() <= 1.0,
+            "no vertical drift"
+        );
+        let slide_left = MoveInput {
+            side: -1.0,
+            ..Default::default()
+        };
+        for _ in 0..120 {
+            c.step(&slide_left, DT, &world);
+        }
+        assert!(
+            (c.state.position.y - 24.0).abs() <= 0.5,
+            "lateral slides to +half_width: y={}",
+            c.state.position.y
+        );
+
+        // Crouch/duck on the ladder swaps the hull/eye and stays attached.
+        let crouch_climb = MoveInput {
+            forward: 1.0,
+            crouch: true,
+            ..Default::default()
+        };
+        c.step(&crouch_climb, DT, &world);
+        assert!(c.state.ducked && c.is_on_ladder());
+        let eye = c.state.eye_position().z - c.state.position.z;
+        assert!((eye - 28.0).abs() < 0.01, "ducked eye {eye}");
+        c.step(&climb, DT, &world);
+        assert!(!c.state.ducked, "unducks when released in open space");
+        assert!(c.is_on_ladder());
+    }
+
+    #[test]
+    fn ladder_jump_off_pushes_away_and_applies_cooldown() {
+        let ladders = vec![test_ladder(
+            3,
+            Vec3::new(100.0, 0.0, 0.0),
+            Vec3::new(100.0, 0.0, 300.0),
+            &[],
+        )];
+        let world = floor_world().with_ladders(ladders);
+        let mut c = PlayerController::new(Vec3::new(70.0, 0.0, 0.0));
+        c.yaw = 0.0;
+        let climb = MoveInput {
+            forward: 1.0,
+            ..Default::default()
+        };
+        for _ in 0..60 {
+            c.step(&climb, DT, &world);
+        }
+        assert!(c.is_on_ladder());
+        let z_before = c.state.position.z;
+        let jump = MoveInput {
+            jump: true,
+            ..Default::default()
+        };
+        c.step(&jump, DT, &world);
+        assert!(!c.is_on_ladder(), "jump detaches from ladder");
+        assert!(
+            c.state.velocity.x < -200.0,
+            "jump pushes away along -X normal: {:?}",
+            c.state.velocity
+        );
+        assert!(
+            c.state.velocity.z > 20.0,
+            "jump adds upward velocity when not looking down: {:?}",
+            c.state.velocity
+        );
+        // Holding forward toward the ladder after jumping off must not
+        // immediately re-attach during the cooldown, and gravity pulls the
+        // player back down toward the floor.
+        let start_x = c.state.position.x;
+        for _ in 0..30 {
+            c.step(&climb, DT, &world);
+            assert!(!c.is_on_ladder(), "cooldown blocks instant reattach");
+        }
+        assert!(
+            c.state.position.x < start_x - 2.0,
+            "moved away from ladder: {start_x} -> {}",
+            c.state.position.x
+        );
+        assert!(c.state.position.z <= z_before + 40.0);
+    }
+
+    #[test]
+    fn ladder_endpoint_dismount_transits_to_valid_node_keeping_view() {
+        let ladders = vec![test_ladder(
+            9,
+            Vec3::new(100.0, 0.0, 0.0),
+            Vec3::new(100.0, 0.0, 60.0),
+            &[
+                Vec3::new(130.0, 0.0, 61.0), // top platform spot (+X, facing)
+                Vec3::new(100.0, 0.0, 1.0),  // bottom spot
+            ],
+        )];
+        let world = floor_world().with_ladders(ladders);
+        let mut c = PlayerController::new(Vec3::new(70.0, 0.0, 0.0));
+        c.yaw = 0.0;
+        c.pitch = 10.0;
+        let climb = MoveInput {
+            forward: 1.0,
+            ..Default::default()
+        };
+        let mut saw_transit = false;
+        for _ in 0..240 {
+            c.step(&climb, DT, &world);
+            if c.in_ladder_transit() {
+                saw_transit = true;
+            }
+            if saw_transit && !c.in_ladder_transit() {
+                break;
+            }
+        }
+        assert!(
+            saw_transit,
+            "top endpoint should start smooth dismount transit"
+        );
+        assert!(!c.is_on_ladder());
+        assert_eq!(c.yaw, 0.0, "view yaw preserved through dismount");
+        assert!((c.pitch - 10.0).abs() < 1e-5, "view pitch preserved");
+        assert!(
+            (c.state.position - Vec3::new(130.0, 0.0, 62.0)).length() < 0.5,
+            "dismount lands at facing valid node (+1u): {:?}",
+            c.state.position
+        );
+        // Invalid/embedded dismount nodes are skipped: put a solid box on
+        // the preferred node; dismount falls back to the other valid node.
+        let blocked_world = BoxWorld::new(&[
+            (
+                Vec3::new(-2000.0, -2000.0, -100.0),
+                Vec3::new(2000.0, 2000.0, 0.0),
+            ),
+            (Vec3::new(110.0, -50.0, 0.0), Vec3::new(145.0, 50.0, 200.0)),
+        ])
+        .with_ladders(vec![test_ladder(
+            10,
+            Vec3::new(100.0, 0.0, 0.0),
+            Vec3::new(100.0, 0.0, 60.0),
+            &[Vec3::new(130.0, 0.0, 61.0)],
+        )]);
+        let mut c = PlayerController::new(Vec3::new(70.0, 0.0, 0.0));
+        let mut saw_transit = false;
+        for _ in 0..240 {
+            c.step(&climb, DT, &blocked_world);
+            if c.in_ladder_transit() {
+                saw_transit = true;
+            }
+            if saw_transit && !c.in_ladder_transit() {
+                break;
+            }
+        }
+        // Only dismount node is inside the solid box -> rejected; player
+        // detaches at the top without being teleported into solid.
+        assert!(!c.is_on_ladder());
+        assert!(!c.in_ladder_transit());
+        assert!(
+            !blocked_world
+                .sweep(
+                    hull_for(false),
+                    c.state.position + Vec3::Z * 36.0,
+                    c.state.position + Vec3::Z * 36.0
+                )
+                .startsolid,
+            "must never land inside solid geometry: {:?}",
+            c.state.position
+        );
+    }
+
+    #[test]
+    fn ladder_mount_gating_direction_range_los_fake_and_disabled() {
+        let base_ladder = test_ladder(
+            1,
+            Vec3::new(100.0, 0.0, 0.0),
+            Vec3::new(100.0, 0.0, 300.0),
+            &[],
+        );
+        let world = floor_world().with_ladders(vec![base_ladder.clone()]);
+        let climb = MoveInput {
+            forward: 1.0,
+            ..Default::default()
+        };
+        // Not moving forward: no mount.
+        let mut c = PlayerController::new(Vec3::new(80.0, 0.0, 0.0));
+        c.step(&MoveInput::default(), DT, &world);
+        assert!(!c.is_on_ladder(), "standing still must not mount");
+        // Facing away from ladder while moving forward: no mount.
+        let mut c = PlayerController::new(Vec3::new(80.0, 0.0, 0.0));
+        c.yaw = 180.0;
+        c.step(&climb, DT, &world);
+        assert!(!c.is_on_ladder(), "moving away from ladder must not mount");
+        // Too far (> 64 u): no mount even when facing it.
+        let mut c = PlayerController::new(Vec3::new(20.0, 0.0, 0.0));
+        c.step(&climb, DT, &world);
+        assert!(!c.is_on_ladder(), "out of range must not mount");
+        // Solid blocker between player and ladder blocks line of sight.
+        let blocked = BoxWorld::new(&[
+            (
+                Vec3::new(-2000.0, -2000.0, -100.0),
+                Vec3::new(2000.0, 2000.0, 0.0),
+            ),
+            (Vec3::new(94.0, -30.0, 0.0), Vec3::new(98.0, 30.0, 200.0)),
+        ])
+        .with_ladders(vec![base_ladder.clone()]);
+        let mut c = PlayerController::new(Vec3::new(70.0, 0.0, 0.0));
+        c.step(&climb, DT, &blocked);
+        assert!(!c.is_on_ladder(), "blocked line of sight must not mount");
+        // Disabled and fake (`SF_LADDER_DONTGETON`) ladders are ignored.
+        let mut disabled = base_ladder.clone();
+        disabled.disabled = true;
+        let mut fake = base_ladder;
+        fake.fake = true;
+        let world = floor_world().with_ladders(vec![disabled, fake]);
+        let mut c = PlayerController::new(Vec3::new(70.0, 0.0, 0.0));
+        c.step(&climb, DT, &world);
+        assert!(!c.is_on_ladder(), "disabled/fake ladders must not mount");
+        // Non-finite input is safe and does not attach.
+        let mut c = PlayerController::new(Vec3::new(70.0, 0.0, 0.0));
+        c.step(
+            &MoveInput {
+                forward: f32::NAN,
+                ..Default::default()
+            },
+            DT,
+            &world,
+        );
+        assert!(c.state.position.is_finite());
     }
 }
