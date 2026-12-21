@@ -54,6 +54,19 @@ pub const BROKEN_DEBRIS_LIFETIME: f32 = 14.0;
 /// Explosive barrel blast radius / damage.
 pub const EXPLOSIVE_RADIUS: f32 = 220.0;
 pub const EXPLOSIVE_DAMAGE: f32 = 55.0;
+/// Default health for explosive props whose map entity has no `health` key
+/// (shipped `oildrum001_explosive.mdl` entities omit it).
+pub const EXPLOSIVE_DEFAULT_HEALTH: f32 = 30.0;
+/// Fraction of max health lost before a barrel catches fire. Non-lethal
+/// damage below this threshold accumulates without igniting; crossing it
+/// starts the burn countdown instead of immediately detonating.
+pub const EXPLOSIVE_IGNITE_DAMAGE_FRACTION: f32 = 0.5;
+/// Seconds a burning explosive barrel burns before auto-detonating.
+pub const EXPLOSIVE_BURN_TIME: f32 = 4.0;
+/// High-speed physical impact thresholds for direct detonation:
+/// minimum pre-impact speed (u/s) and momentum (`speed * mass`).
+pub const EXPLOSIVE_IMPACT_MIN_SPEED: f32 = 360.0;
+pub const EXPLOSIVE_IMPACT_MIN_MOMENTUM: f32 = 6000.0;
 /// Model path sentinel for placeholder break debris (app maps it to a cube).
 pub const DEBRIS_MODEL: &str = "@debris";
 
@@ -164,9 +177,19 @@ pub struct PhysicsProp {
     pub alive: bool,
     pub breakable: Option<BreakableInfo>,
     pub loot: Option<LootSpec>,
+    /// Explosive props catch fire after enough non-lethal damage and burn
+    /// for [`EXPLOSIVE_BURN_TIME`] seconds before detonating.
+    pub burning: bool,
+    pub burn_timer: f32,
 }
 
 impl PhysicsProp {
+    /// True for an explosive prop still alive or already dead (checks the
+    /// breakable metadata).
+    pub fn is_explosive(&self) -> bool {
+        self.breakable.is_some_and(|info| info.explosive)
+    }
+
     pub fn local_center(&self) -> Vec3 {
         (self.local_mins + self.local_maxs) * 0.5
     }
@@ -382,6 +405,14 @@ pub enum InteractEvent {
         is_crate: bool,
         explosive: bool,
     },
+    /// An explosive prop caught fire and started its burn countdown.
+    ExplosiveIgnited {
+        entity: EntityId,
+        position: Vec3,
+        burn_time: f32,
+    },
+    /// Periodic burning cue (crackle/smoke sound hook) while a barrel burns.
+    ExplosiveBurning { position: Vec3 },
     /// Explosive barrel detonation (caller applies radial damage).
     Explosion {
         position: Vec3,
@@ -575,10 +606,11 @@ impl InteractWorld {
         let local_center = (bounds.0 + bounds.1) * 0.5;
         let origin = entity.world_origin;
         let center = origin + rotation * local_center;
-        let health = entity.key_f32("health").filter(|h| *h > 0.0);
-        let explosive = model.contains("explosive")
-            || entity.key_f32("ExplodeRadius").unwrap_or(0.0) > 0.0
-            || entity.key_f32("ExplodeDamage").unwrap_or(0.0) > 0.0;
+        let explosive = prop_is_explosive(entity, &model);
+        let health = entity
+            .key_f32("health")
+            .filter(|h| *h > 0.0)
+            .or_else(|| explosive.then_some(EXPLOSIVE_DEFAULT_HEALTH));
         let material = material_for_model(&model, entity.key_i64("material").map(|m| m as u8));
         let breakable = health.map(|hp| BreakableInfo {
             health: hp,
@@ -623,6 +655,8 @@ impl InteractWorld {
             alive: true,
             breakable,
             loot,
+            burning: false,
+            burn_timer: 0.0,
         });
     }
 
@@ -680,6 +714,8 @@ impl InteractWorld {
                 explosive: false,
             }),
             loot: Some(LootSpec::from_keys(item_class, count)),
+            burning: false,
+            burn_timer: 0.0,
         });
     }
 
@@ -915,6 +951,178 @@ impl InteractWorld {
         Some(index)
     }
 
+    /// Ignite an explosive prop (starts its burn countdown). Returns true
+    /// when the prop was alive, explosive and not already burning.
+    pub fn ignite_explosive_prop(&mut self, index: usize) -> bool {
+        let Some(prop) = self.props.get_mut(index) else {
+            return false;
+        };
+        if !prop.alive || prop.burning || !prop.is_explosive() {
+            return false;
+        }
+        prop.burning = true;
+        prop.burn_timer = EXPLOSIVE_BURN_TIME;
+        let event = InteractEvent::ExplosiveIgnited {
+            entity: prop.entity,
+            position: prop.center,
+            burn_time: EXPLOSIVE_BURN_TIME,
+        };
+        self.events.push(event);
+        true
+    }
+
+    /// Detonate an explosive prop immediately (damage, impact or chain
+    /// reaction). Returns true when a live explosive prop was destroyed.
+    pub fn detonate_explosive_prop(&mut self, index: usize) -> bool {
+        if self
+            .props
+            .get(index)
+            .is_some_and(|prop| prop.alive && prop.is_explosive())
+        {
+            self.break_prop(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Positions of live explosive props currently burning on fire, for the
+    /// app-side WorldFx burning emitter.
+    pub fn burning_explosive_positions(&self) -> Vec<Vec3> {
+        self.props
+            .iter()
+            .filter(|prop| prop.alive && prop.burning)
+            .map(|prop| prop.center)
+            .collect()
+    }
+
+    /// Advance burning barrel timers, emit periodic burn cues and detonate
+    /// any barrel whose fuse expires.
+    fn step_burning(&mut self, dt: f32) {
+        let mut detonate = Vec::new();
+        let mut burn_cues = Vec::new();
+        for (index, prop) in self.props.iter_mut().enumerate() {
+            if !prop.alive || !prop.burning {
+                continue;
+            }
+            let before = prop.burn_timer;
+            prop.burn_timer = (prop.burn_timer - dt).max(0.0);
+            if prop.burn_timer <= 1e-4 {
+                prop.burn_timer = 0.0;
+                detonate.push(index);
+            } else if prop.burn_timer.floor() < before.floor() {
+                burn_cues.push(prop.center);
+            }
+        }
+        for position in burn_cues {
+            self.events
+                .push(InteractEvent::ExplosiveBurning { position });
+        }
+        for index in detonate {
+            self.break_prop(index);
+        }
+    }
+
+    /// Apply radial blast damage to live breakable props and breakable
+    /// brushes within `radius`. Explosive barrels in range chain-detonate
+    /// directly (their own [`InteractEvent::Explosion`] events are emitted
+    /// for the caller to process recursively); other breakables take
+    /// distance-falloff explosive damage. Returns the number of targets hit.
+    pub fn apply_explosion_damage(
+        &mut self,
+        center: Vec3,
+        radius: f32,
+        damage: f32,
+        source: EntityId,
+    ) -> usize {
+        if !center.is_finite()
+            || !radius.is_finite()
+            || radius <= 0.0
+            || !damage.is_finite()
+            || damage <= 0.0
+        {
+            return 0;
+        }
+        let targets = self.targets_in_radius(center, radius);
+        let mut hit = 0usize;
+        for target in targets {
+            let Some((category, index)) = decode_interact_target(target) else {
+                continue;
+            };
+            match category {
+                TargetCategory::Prop => {
+                    let Some(prop) = self.props.get(index) else {
+                        continue;
+                    };
+                    if !prop.alive || prop.entity == source {
+                        continue;
+                    }
+                    let dist = (prop.center - center).length();
+                    if dist > radius {
+                        continue;
+                    }
+                    let falloff = (1.0 - dist / radius).clamp(0.0, 1.0).max(0.25);
+                    if prop.is_explosive() {
+                        if self.detonate_explosive_prop(index) {
+                            hit += 1;
+                        }
+                        continue;
+                    }
+                    if prop.breakable.is_none() {
+                        continue;
+                    }
+                    let direction = (prop.center - center).normalize_or_zero();
+                    let event = DamageEvent {
+                        target,
+                        attacker_weapon: engine_combat::WeaponId::FragGrenade,
+                        damage_type: engine_combat::DamageType::Explosive,
+                        damage: damage * falloff,
+                        position: center,
+                        direction,
+                        normal: Vec3::ZERO,
+                        distance: dist,
+                        secondary: false,
+                        explosive: true,
+                    };
+                    let result = self.apply_target_damage(&event);
+                    if result.damage_dealt > 0.0 || result.killed {
+                        hit += 1;
+                    }
+                }
+                TargetCategory::BreakableBrush => {
+                    let Some(brush) = self.breakables.get(index) else {
+                        continue;
+                    };
+                    if brush.broken || brush.entity == source {
+                        continue;
+                    }
+                    let dist = (brush.center - center).length();
+                    if dist > radius {
+                        continue;
+                    }
+                    let falloff = (1.0 - dist / radius).clamp(0.0, 1.0).max(0.25);
+                    let event = DamageEvent {
+                        target,
+                        attacker_weapon: engine_combat::WeaponId::FragGrenade,
+                        damage_type: engine_combat::DamageType::Explosive,
+                        damage: damage * falloff,
+                        position: center,
+                        direction: (brush.center - center).normalize_or_zero(),
+                        normal: Vec3::ZERO,
+                        distance: dist,
+                        secondary: false,
+                        explosive: true,
+                    };
+                    let result = self.apply_target_damage(&event);
+                    if result.damage_dealt > 0.0 || result.killed {
+                        hit += 1;
+                    }
+                }
+            }
+        }
+        hit
+    }
+
     /// Advance the interactable world by `dt`.
     ///
     /// Returns the accumulated player position correction (push-out from
@@ -949,6 +1157,7 @@ impl InteractWorld {
         }
         let dt = dt.min(0.1);
         self.time += dt;
+        self.step_burning(dt);
         let player_correction = if self.external_physics {
             Vec3::ZERO
         } else {
@@ -1550,7 +1759,15 @@ impl InteractWorld {
             };
         };
         let before = breakable.health;
-        let after = (before - damage).max(0.0);
+        let was_burning = self.props[index].burning;
+        // Any further positive damage while a barrel is already burning
+        // detonates it directly instead of waiting for the fuse.
+        let burning_direct = breakable.explosive && was_burning && damage > 0.0;
+        let after = if burning_direct {
+            0.0
+        } else {
+            (before - damage).max(0.0)
+        };
         let entity = self.props[index].entity;
         let classname = self.props[index].classname.clone();
         if let Some(info) = self.props[index].breakable.as_mut() {
@@ -1579,6 +1796,12 @@ impl InteractWorld {
                 remaining_health: Some(0.0),
             }
         } else {
+            if breakable.explosive
+                && !was_burning
+                && after <= breakable.max_health.max(1.0) * (1.0 - EXPLOSIVE_IGNITE_DAMAGE_FRACTION)
+            {
+                self.ignite_explosive_prop(index);
+            }
             DamageResult {
                 damage_dealt: damage.min(before),
                 killed: false,
@@ -1607,6 +1830,8 @@ impl InteractWorld {
                 return;
             }
             prop.alive = false;
+            prop.burning = false;
+            prop.burn_timer = 0.0;
             let info = prop.breakable.unwrap_or(BreakableInfo {
                 health: 0.0,
                 max_health: 0.0,
@@ -2378,6 +2603,27 @@ pub fn damaged_stage_model(model: &str, health_fraction: f32) -> Option<String> 
     }
 }
 
+/// Whether a `prop_physics` entity is explosive via model name or map keys
+/// (`ExplodeRadius` / `ExplodeDamage`).
+pub fn prop_is_explosive(entity: &Entity, model: &str) -> bool {
+    model.to_ascii_lowercase().contains("explosive")
+        || entity
+            .key_f32("ExplodeRadius")
+            .is_some_and(|v| v.is_finite() && v > 0.0)
+        || entity
+            .key_f32("ExplodeDamage")
+            .is_some_and(|v| v.is_finite() && v > 0.0)
+}
+
+/// High-speed physical impact predicate for explosive barrel detonation:
+/// both minimum speed and momentum (`speed * mass`) must be met.
+pub fn explosive_impact_detonates(speed: f32, mass: f32) -> bool {
+    speed.is_finite()
+        && mass.is_finite()
+        && speed >= EXPLOSIVE_IMPACT_MIN_SPEED
+        && speed * mass >= EXPLOSIVE_IMPACT_MIN_MOMENTUM
+}
+
 /// Whether a prop-entity can break in this slice (has health, or uses a
 /// crate/barricade/explosive model that breaks with map defaults).
 fn prop_is_breakable(entity: &Entity, model: &str) -> bool {
@@ -2386,7 +2632,7 @@ fn prop_is_breakable(entity: &Entity, model: &str) -> bool {
         || is_wooden_crate_model(model)
         || lower.contains("wood_board")
         || lower.contains("wood_pallet")
-        || lower.contains("explosive")
+        || prop_is_explosive(entity, model)
 }
 
 /// Insert the shipped broken/damaged model variants for a breakable prop.

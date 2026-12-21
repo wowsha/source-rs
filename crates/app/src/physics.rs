@@ -803,18 +803,21 @@ impl PhysicsRuntime {
             }
         }
 
-        // 5) Remember launched-body speeds before stepping (impacts slow them).
-        let min_speed = self.gravity_gun.config.min_impact_speed;
+        // 5) Remember pre-step speeds of launched bodies and any fast-moving
+        // prop (high-speed physical impacts may detonate explosive props).
+        // Impacts slow bodies during the step, so these must be sampled first.
+        let launched_min_speed = self.gravity_gun.config.min_impact_speed;
+        let fast_min_speed = engine_interact::EXPLOSIVE_IMPACT_MIN_SPEED;
         self.pre_speeds_scratch.clear();
         for body in self.prop_bodies.iter().flatten() {
-            if self.gravity_gun.is_launched_flag(*body)
-                && let Some(state) = self.world.body_state(*body)
-            {
-                let speed = state.linvel.length();
-                if speed >= min_speed {
-                    self.pre_speeds_scratch
-                        .insert(*body, (speed, state.linvel / speed));
-                }
+            let Some(state) = self.world.body_state(*body) else {
+                continue;
+            };
+            let speed = state.linvel.length();
+            let launched = self.gravity_gun.is_launched_flag(*body);
+            if (launched && speed >= launched_min_speed) || speed >= fast_min_speed {
+                self.pre_speeds_scratch
+                    .insert(*body, (speed, state.linvel / speed.max(1e-4)));
             }
         }
 
@@ -927,7 +930,63 @@ impl PhysicsRuntime {
             self.synced_prop_ang[index] = state.angvel;
         }
 
-        // 9) Impact damage from gravity-gun launches.
+        // 9) High-speed physical impacts with world geometry or other objects
+        // detonate explosive props using pre-impact speed/mass thresholds.
+        let mut impact_detonations: Vec<usize> = Vec::new();
+        for event in &events {
+            let PhysicsEvent::CollisionStarted { a, b } = event else {
+                continue;
+            };
+            let candidates = [*a, *b];
+            for (side, slot) in candidates.iter().enumerate() {
+                let Some(candidate_body) = *slot else {
+                    continue;
+                };
+                let Some(&prop_index) = self.body_to_prop.get(&candidate_body) else {
+                    continue;
+                };
+                let is_live_explosive = interact
+                    .props
+                    .get(prop_index)
+                    .is_some_and(|prop| prop.alive && prop.is_explosive());
+                if !is_live_explosive || impact_detonations.contains(&prop_index) {
+                    continue;
+                }
+                let own_speed = self
+                    .pre_speeds_scratch
+                    .get(&candidate_body)
+                    .map(|&(speed, _)| speed);
+                let own_mass = self.world.body_mass(candidate_body).max(1.0);
+                let own_hit = own_speed.is_some_and(|speed| {
+                    engine_interact::explosive_impact_detonates(speed, own_mass)
+                });
+                let other_body = candidates[1 - side];
+                let other_hit = match (
+                    other_body,
+                    other_body.and_then(|body| {
+                        self.pre_speeds_scratch.get(&body).map(|&(speed, _)| speed)
+                    }),
+                ) {
+                    (Some(other_body), Some(speed)) => {
+                        let other_mass = self.world.body_mass(other_body).max(1.0);
+                        engine_interact::explosive_impact_detonates(speed, other_mass)
+                    }
+                    _ => false,
+                };
+                if own_hit || other_hit {
+                    impact_detonations.push(prop_index);
+                }
+            }
+        }
+        for prop_index in impact_detonations {
+            if interact.detonate_explosive_prop(prop_index) {
+                self.notices.push(format!(
+                    "explosive prop#{prop_index} detonated on high-speed impact"
+                ));
+            }
+        }
+
+        // 9b) Impact damage from gravity-gun launches.
         let mut resolved: HashSet<BodyHandle> = HashSet::new();
         for event in events {
             let PhysicsEvent::CollisionStarted { a, b } = event else {
@@ -944,6 +1003,10 @@ impl PhysicsRuntime {
                 let Some(&prop_index) = self.body_to_prop.get(&src_body) else {
                     continue;
                 };
+                if !interact.props.get(prop_index).is_some_and(|p| p.alive) {
+                    self.gravity_gun.clear_launched(src_body);
+                    continue;
+                }
                 let mass = self.world.body_mass(src_body).max(1.0);
                 let src_pos = self
                     .world
@@ -1508,7 +1571,28 @@ mod tests {
             alive: true,
             breakable: None,
             loot: None,
+            burning: false,
+            burn_timer: 0.0,
         }
+    }
+
+    fn explosive_test_prop(id: u32, center: Vec3, mass: f32) -> PhysicsProp {
+        let mut prop = test_prop(id, center, 16.0, mass);
+        prop.model = "models/props_c17/oildrum001_explosive.mdl".to_string();
+        prop.local_mins = Vec3::new(-14.0, -14.0, 0.0);
+        prop.local_maxs = Vec3::new(14.0, 14.0, 47.0);
+        prop.center = center;
+        prop.mass = mass;
+        prop.breakable = Some(engine_interact::BreakableInfo {
+            health: engine_interact::EXPLOSIVE_DEFAULT_HEALTH,
+            max_health: engine_interact::EXPLOSIVE_DEFAULT_HEALTH,
+            material: 2,
+            is_crate: false,
+            explosive: true,
+        });
+        prop.burning = false;
+        prop.burn_timer = 0.0;
+        prop
     }
 
     fn player_at(feet: Vec3, forward: Vec3) -> PhysicsPlayer {
@@ -2901,6 +2985,98 @@ mod tests {
             "impact stat should count the launched hit"
         );
         let _ = runtime.take_notices();
+    }
+
+    #[test]
+    fn explosive_barrel_high_speed_impacts_detonate_but_low_speed_does_not() {
+        use engine_interact::InteractEvent;
+        let collision = synthetic_floor_world();
+        let player = player_at(Vec3::new(-400.0, 0.0, 0.0), Vec3::X);
+
+        // High-speed slam into the floor (e.g. gravity-gun throw): explodes.
+        let mut interact = InteractWorld::default();
+        interact
+            .props
+            .push(explosive_test_prop(1, Vec3::new(0.0, 0.0, 160.0), 36.0));
+        let mut runtime = PhysicsRuntime::new(&collision, &mut interact);
+        let mut npcs = NpcWorld::new();
+        let body = runtime.prop_body(0).expect("barrel body");
+        runtime.world.set_linvel(body, Vec3::new(0.0, 0.0, -900.0));
+        let mut exploded = false;
+        for _ in 0..120 {
+            runtime.step(DT, player, &mut npcs, &mut interact);
+            let _ = runtime.take_notices();
+            if interact
+                .drain_events()
+                .iter()
+                .any(|e| matches!(e, InteractEvent::Explosion { .. }))
+            {
+                exploded = true;
+                break;
+            }
+        }
+        assert!(
+            exploded,
+            "high-speed explosive barrel impact with world geometry must detonate"
+        );
+        assert!(!interact.props[0].alive);
+
+        // Low-speed drop: stays intact, no explosion event.
+        let mut interact = InteractWorld::default();
+        interact
+            .props
+            .push(explosive_test_prop(1, Vec3::new(0.0, 0.0, 40.0), 36.0));
+        let mut runtime = PhysicsRuntime::new(&collision, &mut interact);
+        let body = runtime.prop_body(0).expect("barrel body");
+        runtime.world.set_linvel(body, Vec3::new(0.0, 0.0, -150.0));
+        let mut low_exploded = false;
+        for _ in 0..120 {
+            runtime.step(DT, player, &mut npcs, &mut interact);
+            let _ = runtime.take_notices();
+            if interact
+                .drain_events()
+                .iter()
+                .any(|e| matches!(e, InteractEvent::Explosion { .. }))
+            {
+                low_exploded = true;
+            }
+        }
+        assert!(
+            !low_exploded && interact.props[0].alive,
+            "low-speed impact must not detonate the barrel"
+        );
+
+        // Fast prop striking a stationary explosive barrel also detonates it
+        // using the incoming body's speed/mass (not just gravity-gun flags).
+        let mut interact = InteractWorld::default();
+        interact
+            .props
+            .push(explosive_test_prop(2, Vec3::new(120.0, 0.0, 23.5), 36.0));
+        interact
+            .props
+            .push(test_prop(3, Vec3::new(30.0, 0.0, 16.0), 16.0, 25.0));
+        let mut runtime = PhysicsRuntime::new(&collision, &mut interact);
+        let crate_body = runtime.prop_body(1).expect("crate body");
+        runtime
+            .world
+            .set_linvel(crate_body, Vec3::new(800.0, 0.0, 0.0));
+        let mut struck_exploded = false;
+        for _ in 0..48 {
+            runtime.step(DT, player, &mut npcs, &mut interact);
+            let _ = runtime.take_notices();
+            if interact
+                .drain_events()
+                .iter()
+                .any(|e| matches!(e, InteractEvent::Explosion { .. }))
+            {
+                struck_exploded = true;
+                break;
+            }
+        }
+        assert!(
+            struck_exploded && !interact.props[0].alive,
+            "fast moving prop impact must detonate a struck explosive barrel"
+        );
     }
 
     #[test]

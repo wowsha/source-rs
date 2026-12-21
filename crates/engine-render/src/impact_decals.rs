@@ -10,7 +10,9 @@
 //! without depth writes.
 
 use bytemuck::{Pod, Zeroable};
-use engine_core::scene::{ImpactDecal, ImpactDecalBlend, ImpactDecalKind};
+use engine_core::scene::{
+    ImpactDecal, ImpactDecalAtlas, ImpactDecalBlend, ImpactDecalKind, RenderScene,
+};
 use glam::Vec3;
 
 use super::{ALPHA_BLEND, MODULATE_BLEND};
@@ -32,9 +34,16 @@ struct DecalVertex {
 pub struct ImpactDecalRenderer {
     alpha_pipeline: wgpu::RenderPipeline,
     modulate_pipeline: wgpu::RenderPipeline,
+    texture_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
     texture_bind_group: wgpu::BindGroup,
     #[allow(dead_code)]
     texture: super::UploadedTexture,
+    /// Content revision of the shipped atlas currently uploaded; `None` means
+    /// the procedural fallback atlas is bound.
+    atlas_revision: Option<u64>,
+    /// UV rects for the uploaded shipped atlas (indexed by kind + variant).
+    atlas_uv_rects: [Vec<[f32; 4]>; ImpactDecalKind::COUNT],
     vertex_buffer: wgpu::Buffer,
     vertex_capacity: usize,
     modulate_count: u32,
@@ -193,14 +202,15 @@ impl ImpactDecalRenderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // Keep the sampler alive via the bind group (wgpu bind groups own
-        // their referenced resources).
-        let _ = sampler;
         Self {
             alpha_pipeline,
             modulate_pipeline,
+            texture_layout,
+            sampler,
             texture_bind_group,
             texture,
+            atlas_revision: None,
+            atlas_uv_rects: Default::default(),
             vertex_buffer,
             vertex_capacity,
             modulate_count: 0,
@@ -208,18 +218,62 @@ impl ImpactDecalRenderer {
         }
     }
 
-    /// Expand the scene's decals into world-space quads and upload them.
-    /// Called once per frame before encoding.
+    fn bind_texture(&mut self, device: &wgpu::Device, texture: super::UploadedTexture) {
+        self.texture_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("engine-render:impact-decal-bind-group"),
+            layout: &self.texture_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&texture.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        self.texture = texture;
+    }
+
+    /// Upload the packed real decal atlas when the scene carries one (or
+    /// restore the procedural fallback when it does not) and expand the
+    /// scene's decals into world-space quads. Called once per frame.
     pub fn prepare_frame(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        decals: &[ImpactDecal],
+        scene: &RenderScene,
     ) {
+        if let Some(atlas) = scene.impact_decal_atlas.as_ref() {
+            if self.atlas_revision != Some(atlas.revision) {
+                self.upload_atlas(device, queue, atlas);
+            }
+        } else if self.atlas_revision.is_some()
+            && let Some(fallback) = super::upload_rgba8(
+                device,
+                queue,
+                ATLAS_TILE * ATLAS_COLS,
+                ATLAS_TILE * ATLAS_ROWS,
+                &decal_atlas_rgba8(),
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                "engine-render:impact-decal-fallback-atlas",
+            )
+        {
+            self.bind_texture(device, fallback);
+            self.atlas_revision = None;
+            self.atlas_uv_rects = Default::default();
+        }
+        let use_atlas = self.atlas_revision.is_some();
         let mut modulate = Vec::new();
         let mut alpha = Vec::new();
-        for decal in decals {
-            append_decal_vertices(decal, &mut modulate, &mut alpha);
+        for decal in &scene.impact_decals {
+            append_decal_vertices(
+                decal,
+                use_atlas.then_some(&self.atlas_uv_rects),
+                &mut modulate,
+                &mut alpha,
+            );
         }
         self.modulate_count = modulate.len() as u32;
         self.alpha_count = alpha.len() as u32;
@@ -241,6 +295,34 @@ impl ImpactDecalRenderer {
             self.vertex_capacity = capacity;
         }
         queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+    }
+
+    fn upload_atlas(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        atlas: &ImpactDecalAtlas,
+    ) {
+        let tex = &atlas.texture;
+        let Some(uploaded) = super::upload_rgba8(
+            device,
+            queue,
+            tex.width,
+            tex.height,
+            &tex.rgba8,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            "engine-render:impact-decal-atlas-shipped",
+        ) else {
+            return;
+        };
+        self.bind_texture(device, uploaded);
+        self.atlas_revision = Some(atlas.revision);
+        self.atlas_uv_rects = atlas.uv_rects.clone();
+    }
+
+    #[cfg(test)]
+    pub fn using_shipped_atlas(&self) -> bool {
+        self.atlas_revision.is_some()
     }
 
     pub fn draw_count(&self) -> u32 {
@@ -309,6 +391,7 @@ pub(crate) fn encode_decal_pass(
 
 fn append_decal_vertices(
     decal: &ImpactDecal,
+    atlas_uv_rects: Option<&[Vec<[f32; 4]>; ImpactDecalKind::COUNT]>,
     modulate: &mut Vec<DecalVertex>,
     alpha: &mut Vec<DecalVertex>,
 ) {
@@ -356,11 +439,24 @@ fn append_decal_vertices(
         center - axis_u * size + axis_v * size,
     ];
     let local_uv = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
-    let (col, row) = atlas_cell(decal.kind);
-    let u0 = col as f32 / ATLAS_COLS as f32;
-    let v0 = row as f32 / ATLAS_ROWS as f32;
-    let du = 1.0 / ATLAS_COLS as f32;
-    let dv = 1.0 / ATLAS_ROWS as f32;
+    let uv_rect = if let Some(kind_rects) = atlas_uv_rects {
+        let rects = &kind_rects[decal.kind.index()];
+        if rects.is_empty() {
+            return;
+        }
+        let variant = (decal.variant as usize).min(rects.len() - 1);
+        Some(rects[variant])
+    } else {
+        let (col, row) = atlas_cell(decal.kind);
+        let u0 = col as f32 / ATLAS_COLS as f32;
+        let v0 = row as f32 / ATLAS_ROWS as f32;
+        let du = 1.0 / ATLAS_COLS as f32;
+        let dv = 1.0 / ATLAS_ROWS as f32;
+        Some([u0, v0, u0 + du, v0 + dv])
+    };
+    let Some([u0, v0, u1, v1]) = uv_rect else {
+        return;
+    };
     let color = [
         decal.color[0].clamp(0.0, 4.0),
         decal.color[1].clamp(0.0, 4.0),
@@ -376,7 +472,7 @@ fn append_decal_vertices(
         let suv = local_uv[i];
         out.push(DecalVertex {
             position: corners[i].to_array(),
-            uv: [u0 + suv[0] * du, v0 + suv[1] * dv],
+            uv: [u0 + suv[0] * (u1 - u0), v0 + suv[1] * (v1 - v0)],
             color,
         });
     }

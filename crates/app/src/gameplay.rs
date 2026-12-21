@@ -377,6 +377,22 @@ pub enum GameplayEvent {
         brush: bool,
         is_crate: bool,
     },
+    /// Explosive prop caught fire (audio ignition / burning cue).
+    ExplosiveIgnited {
+        entity: EntityId,
+        position: [f32; 3],
+        burn_time: f32,
+    },
+    /// Periodic burning crackle cue while an explosive prop burns.
+    ExplosiveBurning {
+        position: [f32; 3],
+    },
+    /// Explosive prop detonation (audio explosion cue + app FX burst).
+    Explosion {
+        position: [f32; 3],
+        radius: f32,
+        source: EntityId,
+    },
     /// Story runtime event summary line (dialogue, sequence, fade, ...).
     Story {
         text: String,
@@ -459,6 +475,9 @@ pub struct Gameplay {
     interact: Option<interact::InteractRuntime>,
     pending_changelevel: Option<(String, String)>,
     app_interact_events: Vec<InteractEvent>,
+    /// One-shot barrel FX bursts queued for the app's WorldFx pass.
+    pending_fx_explosions: Vec<(Vec3, f32)>,
+    pending_fx_ignitions: Vec<Vec3>,
     use_held: bool,
     combat_health: f32,
     combat_armor: f32,
@@ -884,6 +903,8 @@ impl Gameplay {
             interact: Some(interact),
             pending_changelevel: None,
             app_interact_events: Vec::new(),
+            pending_fx_explosions: Vec::new(),
+            pending_fx_ignitions: Vec::new(),
             use_held: false,
             combat_health: PLAYER_MAX_HEALTH,
             combat_armor: 0.0,
@@ -1921,6 +1942,26 @@ impl Gameplay {
         std::mem::take(&mut self.app_interact_events)
     }
 
+    /// One-shot explosive barrel detonations queued for the app FX pass:
+    /// `(position, radius)` pairs.
+    pub fn drain_pending_fx_explosions(&mut self) -> Vec<(Vec3, f32)> {
+        std::mem::take(&mut self.pending_fx_explosions)
+    }
+
+    /// One-shot explosive barrel ignition bursts queued for the app FX pass.
+    pub fn drain_pending_fx_ignitions(&mut self) -> Vec<Vec3> {
+        std::mem::take(&mut self.pending_fx_ignitions)
+    }
+
+    /// World-space centers of live burning explosive barrels for continuous
+    /// fire/smoke/spark emission in the app FX pass.
+    pub fn burning_explosive_positions(&self) -> Vec<Vec3> {
+        self.interact
+            .as_ref()
+            .map(|runtime| runtime.world().burning_explosive_positions())
+            .unwrap_or_default()
+    }
+
     pub fn player_health(&self) -> f32 {
         self.player_health
     }
@@ -2264,88 +2305,135 @@ impl Gameplay {
     /// Route interact events: breakable outputs into the entity system,
     /// explosions into player damage, pickups/stations/notices to the app.
     fn pump_interact_events(&mut self, player: PlayerView) {
-        let events = match self.interact.as_mut() {
-            Some(runtime) => runtime.world_mut().drain_events(),
-            None => return,
-        };
-        for event in events {
-            match event {
-                InteractEvent::BreakableDamaged {
-                    entity,
-                    classname,
-                    damage,
-                    health,
-                    brush,
-                } => {
-                    self.entities
-                        .fire_output(entity, "OnDamaged", PLAYER_ENTITY);
-                    if self.io_log_lines < MAX_IO_LOG_LINES {
-                        let name = self.entity_display_name(entity);
-                        eprintln!(
-                            "[gameplay] breakable {}[{}] damaged {:.0} -> hp {:.1} (brush={})",
-                            name, classname, damage, health, brush
-                        );
-                        self.io_log_lines += 1;
-                    }
+        // Explosions can chain-detonate nearby barrels or break breakables,
+        // which enqueues more interact events; drain in bounded passes so the
+        // whole chain resolves deterministically without unbounded recursion.
+        let mut processed = 0usize;
+        loop {
+            let events = match self.interact.as_mut() {
+                Some(runtime) => runtime.world_mut().drain_events(),
+                None => return,
+            };
+            if events.is_empty() {
+                break;
+            }
+            for event in events {
+                processed += 1;
+                if processed > 2048 {
+                    break;
                 }
-                InteractEvent::BreakableBroken {
-                    entity,
-                    classname,
-                    targetname,
-                    position,
-                    brush,
-                    is_crate,
-                    explosive,
-                } => {
-                    self.entities.fire_output(entity, "OnBreak", PLAYER_ENTITY);
-                    if is_crate {
-                        self.entities
-                            .fire_output(entity, "OnCacheInteraction", PLAYER_ENTITY);
-                    }
-                    let name = if targetname.is_empty() {
-                        self.entity_display_name(entity)
-                    } else {
-                        format!("{}[{}]", targetname, classname)
-                    };
-                    eprintln!(
-                        "[gameplay] breakable {} broken at ({:.1},{:.1},{:.1}) brush={} crate={} explosive={}",
-                        name, position.x, position.y, position.z, brush, is_crate, explosive
-                    );
-                    let text = format!("broke {name}");
-                    self.push_event(GameplayEvent::Interact { text });
-                    self.push_event(GameplayEvent::BreakableBroken {
+                match event {
+                    InteractEvent::BreakableDamaged {
                         entity,
                         classname,
-                        position: position.to_array(),
+                        damage,
+                        health,
+                        brush,
+                    } => {
+                        self.entities
+                            .fire_output(entity, "OnDamaged", PLAYER_ENTITY);
+                        if self.io_log_lines < MAX_IO_LOG_LINES {
+                            let name = self.entity_display_name(entity);
+                            eprintln!(
+                                "[gameplay] breakable {}[{}] damaged {:.0} -> hp {:.1} (brush={})",
+                                name, classname, damage, health, brush
+                            );
+                            self.io_log_lines += 1;
+                        }
+                    }
+                    InteractEvent::BreakableBroken {
+                        entity,
+                        classname,
+                        targetname,
+                        position,
                         brush,
                         is_crate,
-                    });
-                }
-                InteractEvent::Explosion {
-                    position,
-                    radius,
-                    damage,
-                    source,
-                } => {
-                    self.apply_radial_explosion(
+                        explosive,
+                    } => {
+                        self.entities.fire_output(entity, "OnBreak", PLAYER_ENTITY);
+                        if is_crate {
+                            self.entities
+                                .fire_output(entity, "OnCacheInteraction", PLAYER_ENTITY);
+                        }
+                        let name = if targetname.is_empty() {
+                            self.entity_display_name(entity)
+                        } else {
+                            format!("{}[{}]", targetname, classname)
+                        };
+                        eprintln!(
+                            "[gameplay] breakable {} broken at ({:.1},{:.1},{:.1}) brush={} crate={} explosive={}",
+                            name, position.x, position.y, position.z, brush, is_crate, explosive
+                        );
+                        let text = format!("broke {name}");
+                        self.push_event(GameplayEvent::Interact { text });
+                        self.push_event(GameplayEvent::BreakableBroken {
+                            entity,
+                            classname,
+                            position: position.to_array(),
+                            brush,
+                            is_crate,
+                        });
+                    }
+                    InteractEvent::ExplosiveIgnited {
+                        entity,
+                        position,
+                        burn_time,
+                    } => {
+                        eprintln!(
+                            "[gameplay] explosive {} ignited at ({:.1},{:.1},{:.1}) burning for {:.1}s",
+                            self.entity_display_name(entity),
+                            position.x,
+                            position.y,
+                            position.z,
+                            burn_time
+                        );
+                        self.pending_fx_ignitions.push(position);
+                        self.push_event(GameplayEvent::ExplosiveIgnited {
+                            entity,
+                            position: position.to_array(),
+                            burn_time,
+                        });
+                    }
+                    InteractEvent::ExplosiveBurning { position } => {
+                        self.push_event(GameplayEvent::ExplosiveBurning {
+                            position: position.to_array(),
+                        });
+                    }
+                    InteractEvent::Explosion {
                         position,
                         radius,
                         damage,
-                        player.position,
-                        source.0,
-                    );
-                }
-                other @ (InteractEvent::PickupRequest { .. }
-                | InteractEvent::StationPulse { .. }
-                | InteractEvent::Notice { .. }) => {
-                    if let InteractEvent::Notice { text, .. } = &other {
-                        eprintln!("[gameplay] interact: {text}");
+                        source,
+                    } => {
+                        self.pending_fx_explosions.push((position, radius));
+                        self.push_event(GameplayEvent::Explosion {
+                            position: position.to_array(),
+                            radius,
+                            source,
+                        });
+                        self.apply_radial_explosion(
+                            position,
+                            radius,
+                            damage,
+                            player.position,
+                            source.0,
+                        );
                     }
-                    if self.app_interact_events.len() >= 1024 {
-                        self.app_interact_events.drain(0..256);
+                    other @ (InteractEvent::PickupRequest { .. }
+                    | InteractEvent::StationPulse { .. }
+                    | InteractEvent::Notice { .. }) => {
+                        if let InteractEvent::Notice { text, .. } = &other {
+                            eprintln!("[gameplay] interact: {text}");
+                        }
+                        if self.app_interact_events.len() >= 1024 {
+                            self.app_interact_events.drain(0..256);
+                        }
+                        self.app_interact_events.push(other);
                     }
-                    self.app_interact_events.push(other);
                 }
+            }
+            if processed > 2048 {
+                break;
             }
         }
     }
@@ -2385,6 +2473,19 @@ impl Gameplay {
         // world.
         if let Some(physics) = self.physics.as_mut() {
             physics.apply_explosion(position, radius, physics::EXPLOSION_STRENGTH);
+        }
+        // Breakable props/brushes in the blast take falloff explosive damage;
+        // nearby explosive barrels chain-detonate immediately (queues their
+        // Explosion events for the interact-event pump).
+        let source_entity = if source == 0 {
+            EntityId(u32::MAX)
+        } else {
+            EntityId(source)
+        };
+        if let Some(runtime) = self.interact.as_mut() {
+            runtime
+                .world_mut()
+                .apply_explosion_damage(position, radius, damage, source_entity);
         }
         // NPCs in the blast radius take radial damage too.
         let victims: Vec<(EntityId, Vec3)> = self
@@ -6217,5 +6318,257 @@ mod tests {
             (gameplay.entities().find_by_name("actor_cop").len() == 1),
             "actor map entity remains"
         );
+    }
+
+    #[test]
+    fn synthetic_explosive_chain_reaction_damages_breakables_props_npc_and_player() {
+        use engine_combat::{DamageEvent, DamageType, WeaponId};
+        use engine_interact::{TargetCategory, interact_target_id};
+        let text = r#"
+        { "classname" "prop_physics" "targetname" "barrel_a" "origin" "0 0 0"
+          "model" "models/props_c17/oildrum001_explosive.mdl" }
+        { "classname" "prop_physics" "targetname" "barrel_b" "origin" "120 0 0"
+          "model" "models/props_c17/oildrum001_explosive.mdl" }
+        { "classname" "prop_physics" "targetname" "barrel_c" "origin" "240 0 0"
+          "model" "models/props_c17/oildrum001_explosive.mdl" }
+        { "classname" "prop_physics" "targetname" "crate" "origin" "60 80 0"
+          "model" "models/props_junk/wood_crate001a.mdl" "health" "10" }
+        "#;
+        let map = synthetic_bsp(text);
+        let mut gameplay = Gameplay::new_with_options(
+            &map,
+            None,
+            "synthetic_explosive",
+            GameplayOptions { skip_intro: true },
+        )
+        .expect("synthetic explosive gameplay");
+        let collision = CollisionWorld::empty();
+        let npc_id = EntityId(990_001);
+        gameplay.npc_world_mut().spawn_npc(
+            npc_id,
+            NpcClass::Metropolice,
+            Vec3::new(140.0, 0.0, 0.0),
+            0.0,
+            None,
+            "",
+        );
+        let npc_health_before = gameplay
+            .npc_world()
+            .npc(npc_id)
+            .expect("spawned npc")
+            .health;
+        let health_before = gameplay.player_health();
+        let near = PlayerView {
+            position: Vec3::new(30.0, 0.0, 0.0),
+            velocity: Vec3::ZERO,
+            eye: Vec3::new(30.0, 0.0, 64.0),
+            hull: FEET_HULL,
+        };
+        let (a_index, a_center) = {
+            let world = gameplay.interact().unwrap().world();
+            let (index, prop) = world
+                .props
+                .iter()
+                .enumerate()
+                .find(|(_, prop)| prop.targetname == "barrel_a")
+                .expect("barrel_a");
+            (index, prop.center)
+        };
+        let event = DamageEvent {
+            target: interact_target_id(TargetCategory::Prop, a_index),
+            attacker_weapon: WeaponId::Pistol,
+            damage_type: DamageType::Bullet,
+            damage: 100.0,
+            position: a_center,
+            direction: Vec3::X,
+            normal: Vec3::NEG_X,
+            distance: 20.0,
+            secondary: false,
+            explosive: false,
+        };
+        gameplay
+            .interact_mut()
+            .unwrap()
+            .world_mut()
+            .apply_target_damage(&event);
+        gameplay.step(1.0 / 60.0, near, &collision);
+        {
+            let world = gameplay.interact().unwrap().world();
+            for name in ["barrel_a", "barrel_b", "barrel_c"] {
+                let prop = world
+                    .props
+                    .iter()
+                    .find(|prop| prop.targetname == name)
+                    .unwrap_or_else(|| panic!("{name} present"));
+                assert!(
+                    !prop.alive,
+                    "{name} should chain-detonate through the blast radius"
+                );
+            }
+            let crate_prop = world
+                .props
+                .iter()
+                .find(|prop| prop.targetname == "crate")
+                .expect("crate");
+            assert!(
+                !crate_prop.alive,
+                "nearby breakable crate should be destroyed by blast damage"
+            );
+        }
+        let npc = gameplay.npc_world().npc(npc_id).expect("npc");
+        assert!(
+            !npc.alive || npc.health < npc_health_before,
+            "nearby NPC should take explosion damage ({} -> {})",
+            npc_health_before,
+            npc.health
+        );
+        assert!(
+            gameplay.player_health() < health_before,
+            "nearby player should take explosion damage ({} -> {})",
+            health_before,
+            gameplay.player_health()
+        );
+        let explosion_events = gameplay
+            .event_log()
+            .iter()
+            .filter(|event| matches!(event, GameplayEvent::Explosion { .. }))
+            .count();
+        assert!(
+            explosion_events >= 3,
+            "all three barrels should emit explosion events, got {explosion_events}"
+        );
+        let fx_explosions = gameplay.drain_pending_fx_explosions();
+        assert_eq!(
+            fx_explosions.len(),
+            explosion_events,
+            "each explosion queues one WorldFx burst"
+        );
+        assert!(
+            fx_explosions
+                .iter()
+                .all(|(pos, radius)| pos.is_finite() && *radius > 0.0)
+        );
+    }
+
+    /// HL2_DIR-gated: a real `oildrum001_explosive.mdl` `prop_physics` on
+    /// `d1_canals_01` (no explicit `health` key) gets explosive metadata,
+    /// accumulates small hits without popping, catches fire at the ignite
+    /// threshold, burns, and auto-explodes with queued FX events.
+    #[test]
+    fn hl2_canals_01_real_explosive_barrel_ignites_burns_and_explodes() {
+        use engine_combat::{DamageEvent, DamageType, WeaponId};
+        use engine_interact::{EXPLOSIVE_DEFAULT_HEALTH, TargetCategory, interact_target_id};
+        let Some((_path, bytes)) = load_map_bytes("d1_canals_01") else {
+            eprintln!("HL2_DIR unset: skipping real explosive barrel probe");
+            return;
+        };
+        let db = open_db();
+        let collision = CollisionWorld::from_bytes(&bytes).expect("canals_01 collision");
+        let mut gameplay = Gameplay::new_with_options(
+            &bytes,
+            db.as_ref(),
+            "d1_canals_01",
+            GameplayOptions { skip_intro: true },
+        )
+        .expect("canals_01 gameplay");
+        let (index, model, center, health, explosive) = {
+            let world = gameplay.interact().unwrap().world();
+            let (index, prop) = world
+                .props
+                .iter()
+                .enumerate()
+                .find(|(_, prop)| {
+                    prop.alive && prop.is_explosive() && prop.model.contains("oildrum001_explosive")
+                })
+                .expect("real explosive barrel prop on d1_canals_01");
+            let info = prop.breakable.expect("explosive barrel breakable info");
+            (
+                index,
+                prop.model.clone(),
+                prop.center,
+                info.health,
+                info.explosive,
+            )
+        };
+        assert!(model.contains("oildrum001_explosive.mdl"));
+        assert!(explosive);
+        assert!(
+            (health - EXPLOSIVE_DEFAULT_HEALTH).abs() < 1e-4,
+            "shipped explosive barrel has no health key -> default {health}"
+        );
+        let damage = |amount: f32| DamageEvent {
+            target: interact_target_id(TargetCategory::Prop, index),
+            attacker_weapon: WeaponId::Pistol,
+            damage_type: DamageType::Bullet,
+            damage: amount,
+            position: center,
+            direction: Vec3::X,
+            normal: Vec3::NEG_X,
+            distance: 40.0,
+            secondary: false,
+            explosive: false,
+        };
+        let far = player_view_at(Vec3::new(100000.0, 100000.0, 100000.0));
+
+        // Small hits before the ignite threshold accumulate without burning.
+        for _ in 0..2 {
+            let result = gameplay
+                .interact_mut()
+                .unwrap()
+                .world_mut()
+                .apply_target_damage(&damage(5.0));
+            assert!(!result.killed);
+            let prop = &gameplay.interact().unwrap().world().props[index];
+            assert!(prop.alive && !prop.burning);
+        }
+        // Crossing half health ignites instead of exploding instantly.
+        let result = gameplay
+            .interact_mut()
+            .unwrap()
+            .world_mut()
+            .apply_target_damage(&damage(5.0));
+        assert!(!result.killed);
+        assert!(gameplay.interact().unwrap().world().props[index].burning);
+        gameplay.step(1.0 / 60.0, far, &collision);
+        assert!(
+            gameplay
+                .event_log()
+                .iter()
+                .any(|event| matches!(event, GameplayEvent::ExplosiveIgnited { .. }))
+        );
+        assert_eq!(
+            gameplay.drain_pending_fx_ignitions().len(),
+            1,
+            "ignition queues one FX burst"
+        );
+        assert!(
+            !gameplay.burning_explosive_positions().is_empty(),
+            "burning barrel reported for continuous flame FX"
+        );
+        // Burn timer auto-explodes after a few seconds.
+        for _ in 0..44 {
+            gameplay.step(0.1, far, &collision);
+        }
+        assert!(
+            !gameplay.interact().unwrap().world().props[index].alive,
+            "real barrel must auto-explode when its burn timer expires"
+        );
+        assert!(
+            gameplay
+                .event_log()
+                .iter()
+                .any(|event| matches!(event, GameplayEvent::Explosion { .. }))
+        );
+        let explosions = gameplay.drain_pending_fx_explosions();
+        assert!(
+            !explosions.is_empty(),
+            "barrel detonation queues an explosion FX burst"
+        );
+        assert!(
+            explosions
+                .iter()
+                .all(|(position, radius)| position.is_finite() && *radius > 0.0)
+        );
+        assert!(gameplay.drain_pending_fx_explosions().is_empty());
     }
 }

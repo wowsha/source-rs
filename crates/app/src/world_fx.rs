@@ -19,7 +19,7 @@ use asset_vmt::VmtMaterial;
 use engine_assets::AssetDb;
 use engine_combat::{CombatEvent, Grenade, ProjectileKind, SurfaceKind, WeaponId};
 use engine_core::scene::{
-    ImpactDecal, ImpactDecalBlend, ImpactDecalKind, RenderScene, TextureData,
+    ImpactDecal, ImpactDecalAtlas, ImpactDecalBlend, ImpactDecalKind, RenderScene, TextureData,
 };
 use engine_particles::{
     ControlPoints, ParticleDatabase, ParticleSystemDef, ParticleSystemInstance, Sheet,
@@ -104,6 +104,9 @@ pub struct WorldFx {
     runtime_particles: Vec<RuntimeParticle>,
     fx_rng: Rng,
     decals: Vec<ActiveDecal>,
+    /// Real shipped decal atlas (VMT/VTF) when content is available;
+    /// `None` keeps the renderer's procedural fallback.
+    decal_atlas: Option<ImpactDecalAtlas>,
 }
 
 struct ActiveSystem {
@@ -128,12 +131,19 @@ impl WorldFx {
             runtime_particles: Vec::new(),
             fx_rng: Rng::new(0x5eed_c0de_4711),
             decals: Vec::new(),
+            decal_atlas: None,
         }
     }
 
     #[cfg(test)]
     pub fn stats(&self) -> FxStats {
         self.stats
+    }
+
+    /// The packed shipped decal atlas loaded from HL2 content (if any).
+    #[cfg(test)]
+    pub fn decal_atlas(&self) -> Option<&ImpactDecalAtlas> {
+        self.decal_atlas.as_ref()
     }
 
     /// Enable/disable particle systems at runtime (console `particles`).
@@ -582,6 +592,156 @@ impl WorldFx {
         }
     }
 
+    /// One-shot ignition burst when an explosive prop catches fire: small
+    /// warm flash, fire tongues, smoke and sparks.
+    pub fn spawn_ignite_burst(&mut self, position: Vec3) {
+        if !position.is_finite() {
+            return;
+        }
+        let mats = self.runtime_materials;
+        self.spawn_particle(
+            mats.flash,
+            position + self.random_unit() * 3.0,
+            self.random_unit() * 12.0,
+            self.fx_rng.range(0.12, 0.22),
+            10.0,
+            28.0,
+            [1.0, 0.82, 0.48],
+            0.95,
+            0.0,
+            0.5,
+            1.3,
+            0.5,
+        );
+        for _ in 0..4 {
+            let dir = self.random_unit();
+            self.spawn_particle(
+                mats.fire,
+                position + dir * self.fx_rng.range(1.0, 5.0),
+                dir * self.fx_rng.range(14.0, 42.0) + Vec3::Z * 42.0,
+                self.fx_rng.range(0.28, 0.55),
+                6.0,
+                17.0,
+                [
+                    1.0,
+                    self.fx_rng.range(0.48, 0.72),
+                    self.fx_rng.range(0.08, 0.2),
+                ],
+                0.9,
+                -38.0,
+                1.45,
+                1.15,
+                1.4,
+            );
+        }
+        for _ in 0..3 {
+            let dir = self.random_unit();
+            self.spawn_particle(
+                mats.smoke,
+                position + dir * self.fx_rng.range(2.0, 6.0),
+                dir * self.fx_rng.range(8.0, 22.0) + Vec3::Z * 28.0,
+                self.fx_rng.range(0.7, 1.25),
+                6.0,
+                24.0,
+                [0.36, 0.35, 0.33],
+                0.5,
+                -14.0,
+                1.35,
+                1.2,
+                0.5,
+            );
+        }
+        for _ in 0..5 {
+            let dir = self.random_unit();
+            self.spawn_particle(
+                mats.spark,
+                position,
+                dir * self.fx_rng.range(70.0, 170.0) + Vec3::Z * 30.0,
+                self.fx_rng.range(0.2, 0.45),
+                1.7,
+                0.5,
+                [1.0, 0.75, 0.35],
+                0.92,
+                260.0,
+                0.6,
+                1.0,
+                2.2,
+            );
+        }
+    }
+
+    /// Emit continuous burning flame/smoke/spark particles for live burning
+    /// explosive barrels (called once per app frame with their centers).
+    pub fn emit_burning_props(&mut self, positions: &[Vec3]) {
+        let mats = self.runtime_materials;
+        for &position in positions {
+            if !position.is_finite() {
+                continue;
+            }
+            let base = position + Vec3::Z * 8.0;
+            let jitter = self.random_unit() * 3.0;
+            self.spawn_particle(
+                mats.fire,
+                base + jitter,
+                Vec3::new(
+                    self.fx_rng.range(-10.0, 10.0),
+                    self.fx_rng.range(-10.0, 10.0),
+                    self.fx_rng.range(26.0, 58.0),
+                ),
+                self.fx_rng.range(0.28, 0.52),
+                5.5,
+                14.0,
+                [
+                    1.0,
+                    self.fx_rng.range(0.42, 0.7),
+                    self.fx_rng.range(0.06, 0.18),
+                ],
+                0.85,
+                -32.0,
+                1.35,
+                1.15,
+                1.3,
+            );
+            if self.fx_rng.next_f32() < 0.55 {
+                self.spawn_particle(
+                    mats.smoke,
+                    base + jitter * 1.4 + Vec3::Z * 6.0,
+                    Vec3::new(
+                        self.fx_rng.range(-8.0, 8.0),
+                        self.fx_rng.range(-8.0, 8.0),
+                        self.fx_rng.range(22.0, 42.0),
+                    ),
+                    self.fx_rng.range(0.8, 1.45),
+                    7.0,
+                    23.0,
+                    [0.32, 0.31, 0.30],
+                    0.4,
+                    -12.0,
+                    1.25,
+                    1.2,
+                    0.4,
+                );
+            }
+            if self.fx_rng.next_f32() < 0.3 {
+                let dir = self.random_unit();
+                self.spawn_particle(
+                    mats.spark,
+                    base + jitter,
+                    dir * self.fx_rng.range(60.0, 150.0) + Vec3::Z * 35.0,
+                    self.fx_rng.range(0.18, 0.4),
+                    1.5,
+                    0.45,
+                    [1.0, 0.7, 0.3],
+                    0.9,
+                    240.0,
+                    0.6,
+                    1.0,
+                    2.0,
+                );
+            }
+        }
+    }
+
     /// Small impact puffs/sparks alongside the surface decal.
     pub fn spawn_impact_sparks(&mut self, weapon: WeaponId, point: Vec3, normal: Vec3) {
         if !point.is_finite() || !normal.is_finite() || normal.length_squared() < 1e-8 {
@@ -664,7 +824,7 @@ impl WorldFx {
         if nlen <= 1e-6 {
             return;
         }
-        let (kind, base_size, color, alpha, blend) = match weapon {
+        let (kind, base_size, color, alpha, fallback_blend) = match weapon {
             WeaponId::Pistol => (
                 ImpactDecalKind::Bullet,
                 3.2,
@@ -722,7 +882,31 @@ impl WorldFx {
             tangent = Vec3::Y;
         }
         let rotation = self.fx_rng.range(0.0, std::f32::consts::TAU);
-        let size = base_size * self.fx_rng.range(0.88, 1.12);
+        // With shipped content loaded, pick a real variant tile and use the
+        // VMT `$decalscale` * VTF dimensions for the quad half-extent and the
+        // VMT shader type (DecalModulate vs alpha) for blending.
+        let (variant, blend, size) = if let Some(atlas) = self.decal_atlas.as_ref() {
+            let kind_index = kind.index();
+            let variant_count = atlas.uv_rects[kind_index].len();
+            if variant_count > 0 {
+                let variant = ((self.fx_rng.next_f32() * variant_count as f32) as usize)
+                    .min(variant_count - 1);
+                let world_size = atlas.world_sizes[kind_index]
+                    .get(variant)
+                    .copied()
+                    .unwrap_or([base_size * 2.0, base_size * 2.0]);
+                let half = (world_size[0].max(world_size[1]) * 0.5).max(0.1);
+                let blend = atlas.blends[kind_index]
+                    .get(variant)
+                    .copied()
+                    .unwrap_or(fallback_blend);
+                (variant as u8, blend, half)
+            } else {
+                (0, fallback_blend, base_size * self.fx_rng.range(0.88, 1.12))
+            }
+        } else {
+            (0, fallback_blend, base_size * self.fx_rng.range(0.88, 1.12))
+        };
         let decal = ImpactDecal {
             position: point.to_array(),
             normal: normal.to_array(),
@@ -732,6 +916,7 @@ impl WorldFx {
             color,
             alpha,
             kind,
+            variant,
             blend,
         };
         if self.decals.len() >= MAX_IMPACT_DECALS {
@@ -771,6 +956,12 @@ impl WorldFx {
     /// Mirror the active bounded decal pool into the render scene's
     /// per-frame decal list (with end-of-life alpha fade).
     pub fn sync_decals(&self, scene: &mut RenderScene) {
+        if let Some(atlas) = &self.decal_atlas {
+            let current = scene.impact_decal_atlas.as_ref().map(|a| a.revision);
+            if current != Some(atlas.revision) {
+                scene.impact_decal_atlas = Some(atlas.clone());
+            }
+        }
         scene.impact_decals.clear();
         scene.impact_decals.reserve(self.decals.len());
         for active in &self.decals {
@@ -1152,6 +1343,9 @@ impl WorldFx {
             fire: loader.ensure_sprite("particle/fire.vmt", None, Some(true)),
             spark: loader.ensure_sprite("effects/spark.vmt", None, Some(true)),
         };
+        // Load the shipped HL2 impact-decal VMT/VTF assets into a packed
+        // real-texture atlas (procedural fallback stays when absent).
+        fx.decal_atlas = crate::decal_assets::load_real_decal_atlas(db);
         material_stats.missing_materials = missing_materials;
         fx.materials = std::mem::take(&mut material_set.materials);
         fx.systems = pending_systems;
@@ -2313,5 +2507,206 @@ mod tests {
         assert!(!draws.is_empty(), "explosion/impact produce sprite draws");
         assert!(draws.iter().all(|d| (d.material as usize) < material_count));
         assert!(runtime_materials.flash != runtime_materials.smoke);
+    }
+
+    #[test]
+    fn explosive_ignition_and_burning_emit_deterministic_bounded_fx() {
+        let mut fx = runtime_test_fx();
+        fx.spawn_ignite_burst(Vec3::new(10.0, 2.0, 20.0));
+        assert!(
+            fx.runtime_particle_count() > 0,
+            "ignition emits fire/smoke/sparks"
+        );
+        let after_ignite = fx.runtime_particle_count();
+        for _ in 0..6 {
+            fx.emit_burning_props(&[Vec3::new(10.0, 2.0, 20.0)]);
+        }
+        assert!(
+            fx.runtime_particle_count() > after_ignite,
+            "burning emits continuous particles"
+        );
+        let material_count = fx.materials.len();
+        let draws = fx.collect_draws(Vec3::ZERO);
+        assert!(!draws.is_empty());
+        assert!(draws.iter().all(|d| (d.material as usize) < material_count));
+
+        // Determinism: identical calls with a fresh WorldFx match first draw.
+        let mut replay = runtime_test_fx();
+        replay.spawn_ignite_burst(Vec3::new(10.0, 2.0, 20.0));
+        for _ in 0..6 {
+            replay.emit_burning_props(&[Vec3::new(10.0, 2.0, 20.0)]);
+        }
+        let replay_draws = replay.collect_draws(Vec3::ZERO);
+        let key = |d: &SpriteCardInstance| (d.pos, d.size, d.color, d.alpha, d.material);
+        assert_eq!(key(&draws[0]), key(&replay_draws[0]));
+
+        // Bounded pool + lifetime cleanup.
+        for _ in 0..400 {
+            fx.emit_burning_props(&[Vec3::ZERO, Vec3::new(50.0, 0.0, 0.0)]);
+        }
+        assert!(fx.runtime_particle_count() <= MAX_RUNTIME_PARTICLES);
+        for _ in 0..500 {
+            fx.advance_sim(0.1);
+        }
+        assert_eq!(fx.runtime_particle_count(), 0);
+    }
+
+    #[test]
+    fn hl2_shipped_impact_decal_atlas_resolves_and_drives_runtime_decals() {
+        use std::collections::HashSet;
+        let Some(root) = std::env::var_os("HL2_DIR").map(std::path::PathBuf::from) else {
+            eprintln!("HL2_DIR unset: skipping real impact decal atlas probe");
+            return;
+        };
+        let path = crate::resolve_map(Some(&root), "d1_trainstation_01")
+            .expect("d1_trainstation_01 resolves");
+        let bytes = std::fs::read(&path).expect("read map");
+        let db = AssetDb::open(&root).expect("open content db");
+        let mut fx = WorldFx::load(Some(&db), &bytes, false, false, false);
+        let atlas = fx
+            .decal_atlas()
+            .expect("shipped HL2 decal VMT/VTF atlas resolves")
+            .clone();
+        assert!(atlas.texture.width > 0 && atlas.texture.height > 0);
+        assert_eq!(
+            atlas.texture.rgba8.len(),
+            (atlas.texture.width * atlas.texture.height * 4) as usize
+        );
+        assert_ne!(atlas.revision, 0);
+        // Real shipped alpha masks: bullet-hole VTFs must carry varying alpha.
+        let alpha_values: HashSet<u8> = atlas
+            .texture
+            .rgba8
+            .chunks_exact(4)
+            .map(|px| px[3])
+            .collect();
+        assert!(
+            alpha_values.len() > 2,
+            "shipped decal atlas should preserve real VTF alpha, got {} values",
+            alpha_values.len()
+        );
+        // Bullet/SMG/shotgun/crossbow -> concrete shot1..5; AR2 -> smscorch; scorch.
+        for kind in [
+            ImpactDecalKind::Bullet,
+            ImpactDecalKind::Shotgun,
+            ImpactDecalKind::Crossbow,
+        ] {
+            let i = kind.index();
+            assert_eq!(atlas.uv_rects[i].len(), 5);
+            assert_eq!(atlas.sources[i].len(), 5);
+            assert!(
+                atlas.sources[i]
+                    .iter()
+                    .all(|s| s.contains("materials/decals/concrete/shot")),
+                "{kind:?} sources: {:?}",
+                atlas.sources[i]
+            );
+            assert!(
+                atlas.blends[i]
+                    .iter()
+                    .all(|b| *b == ImpactDecalBlend::Modulate)
+            );
+            assert!(
+                atlas.world_sizes[i]
+                    .iter()
+                    .all(|s| (s[0] - 6.4).abs() < 0.05 && (s[1] - 6.4).abs() < 0.05)
+            );
+        }
+        let energy = ImpactDecalKind::Energy.index();
+        assert_eq!(atlas.uv_rects[energy].len(), 3);
+        assert!(
+            atlas.sources[energy]
+                .iter()
+                .all(|s| s.contains("materials/decals/smscorch"))
+        );
+        assert!(
+            atlas.blends[energy]
+                .iter()
+                .all(|b| *b == ImpactDecalBlend::Alpha)
+        );
+        let scorch = ImpactDecalKind::Scorch.index();
+        assert_eq!(atlas.uv_rects[scorch].len(), 3);
+        assert!(
+            atlas.sources[scorch]
+                .iter()
+                .all(|s| s.contains("materials/decals/scorch"))
+        );
+        for rects in &atlas.uv_rects {
+            for rect in rects {
+                assert!(rect[0] >= 0.0 && rect[1] >= 0.0);
+                assert!(rect[2] > rect[0] && rect[3] > rect[1]);
+                assert!(rect[2] <= 1.0 && rect[3] <= 1.0);
+            }
+        }
+
+        // Runtime events choose real variants/blends/scales and mirror atlas.
+        fx.handle_combat_events(&[
+            CombatEvent::Impact {
+                weapon: WeaponId::Pistol,
+                secondary: false,
+                point: Vec3::new(10.0, 0.0, 2.0),
+                normal: Vec3::X,
+                surface: SurfaceKind::Brush,
+                distance: 50.0,
+            },
+            CombatEvent::Impact {
+                weapon: WeaponId::Smg1,
+                secondary: false,
+                point: Vec3::new(10.0, 5.0, 2.0),
+                normal: Vec3::X,
+                surface: SurfaceKind::Brush,
+                distance: 50.0,
+            },
+            CombatEvent::Impact {
+                weapon: WeaponId::Shotgun,
+                secondary: false,
+                point: Vec3::new(10.0, 10.0, 2.0),
+                normal: Vec3::X,
+                surface: SurfaceKind::Brush,
+                distance: 50.0,
+            },
+            CombatEvent::Impact {
+                weapon: WeaponId::Crossbow,
+                secondary: false,
+                point: Vec3::new(10.0, 15.0, 2.0),
+                normal: Vec3::X,
+                surface: SurfaceKind::Brush,
+                distance: 50.0,
+            },
+            CombatEvent::Impact {
+                weapon: WeaponId::Ar2,
+                secondary: false,
+                point: Vec3::new(10.0, 20.0, 2.0),
+                normal: Vec3::X,
+                surface: SurfaceKind::Brush,
+                distance: 50.0,
+            },
+        ]);
+        let mut scene = RenderScene::default();
+        fx.sync_decals(&mut scene);
+        assert_eq!(scene.impact_decals.len(), 5);
+        assert_eq!(
+            scene.impact_decal_atlas.as_ref().map(|a| a.revision),
+            Some(atlas.revision)
+        );
+        assert!(scene.impact_decals.iter().any(|d| {
+            d.kind == ImpactDecalKind::Bullet
+                && d.blend == ImpactDecalBlend::Modulate
+                && (d.size - 3.2).abs() < 0.05
+                && (d.variant as usize) < 5
+        }));
+        assert!(scene.impact_decals.iter().any(|d| {
+            d.kind == ImpactDecalKind::Energy
+                && d.blend == ImpactDecalBlend::Alpha
+                && (d.variant as usize) < 3
+                && (d.size - 4.0).abs() < 0.05
+        }));
+        // Second sync doesn't re-clone/replace the atlas.
+        let rev_before = scene.impact_decal_atlas.as_ref().unwrap().revision;
+        fx.sync_decals(&mut scene);
+        assert_eq!(
+            scene.impact_decal_atlas.as_ref().unwrap().revision,
+            rev_before
+        );
     }
 }

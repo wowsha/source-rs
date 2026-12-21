@@ -1592,6 +1592,8 @@ mod tests {
             alive: true,
             breakable,
             loot: None,
+            burning: false,
+            burn_timer: 0.0,
         }
     }
 

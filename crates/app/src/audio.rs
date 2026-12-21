@@ -1852,17 +1852,7 @@ impl AudioSystem {
                 );
             }
             CombatEvent::GrenadeExploded { position, .. } => {
-                self.play_sound_event(
-                    &SoundEvent::new("explode_1")
-                        .at(position)
-                        .reason("combat.explosion"),
-                );
-                self.play_sound_event(
-                    &SoundEvent::new("BaseGrenade.Explode")
-                        .at(position)
-                        .volume(0.8)
-                        .reason("combat.explosion_debris"),
-                );
+                self.play_explosion_sounds(position);
             }
             CombatEvent::PlayerDamaged { killed, .. } => {
                 if !killed {
@@ -1922,6 +1912,20 @@ impl AudioSystem {
             | CombatEvent::PhysicsGunPulse { .. }
             | CombatEvent::UnderwaterLeft => {}
         }
+    }
+
+    fn play_explosion_sounds(&mut self, position: Vec3) {
+        self.play_sound_event(
+            &SoundEvent::new("explode_1")
+                .at(position)
+                .reason("combat.explosion"),
+        );
+        self.play_sound_event(
+            &SoundEvent::new("BaseGrenade.Explode")
+                .at(position)
+                .volume(0.8)
+                .reason("combat.explosion_debris"),
+        );
     }
 
     #[allow(dead_code)] // direct/test hook; update() feeds event-batch dedup hints
@@ -2062,6 +2066,32 @@ impl AudioSystem {
                     1.0,
                     info.gender,
                 );
+            }
+            GameplayEvent::ExplosiveIgnited { position, .. } => {
+                let pos = Vec3::from_array(*position);
+                self.play_world_sound(
+                    "ambient/fire/ignite.wav",
+                    Some(pos),
+                    "explosive.ignite",
+                    0.9,
+                );
+                self.play_world_sound(
+                    "ambient/fire/fire_small_loop2.wav",
+                    Some(pos),
+                    "explosive.burning",
+                    0.55,
+                );
+            }
+            GameplayEvent::ExplosiveBurning { position } => {
+                self.play_world_sound(
+                    "ambient/fire/fire_small_loop2.wav",
+                    Some(Vec3::from_array(*position)),
+                    "explosive.burning",
+                    0.5,
+                );
+            }
+            GameplayEvent::Explosion { position, .. } => {
+                self.play_explosion_sounds(Vec3::from_array(*position));
             }
             GameplayEvent::ChangeLevel { .. }
             | GameplayEvent::PlayerInput { .. }
@@ -3170,6 +3200,71 @@ mod tests {
     }
 
     #[test]
+    fn explosive_gameplay_events_schedule_ignition_burning_and_explosion_sounds() {
+        let entities = b"{ \"classname\" \"worldspawn\" }\0";
+        let mut bsp = vec![0u8; 1036];
+        bsp[0..4].copy_from_slice(b"VBSP");
+        bsp[4..8].copy_from_slice(&20i32.to_le_bytes());
+        bsp[8..12].copy_from_slice(&1036i32.to_le_bytes());
+        bsp[12..16].copy_from_slice(&(entities.len() as i32).to_le_bytes());
+        bsp.extend_from_slice(entities);
+        let gameplay = Gameplay::new(&bsp, None, "synthetic_audio").expect("synthetic gameplay");
+        let mut audio = AudioSystem::new(None, AudioOptions::offline());
+        audio.handle_gameplay_event(
+            &GameplayEvent::ExplosiveIgnited {
+                entity: EntityId(7),
+                position: [1.0, 2.0, 3.0],
+                burn_time: 4.0,
+            },
+            &gameplay,
+        );
+        let log = audio.schedule_log();
+        let ignite = log
+            .iter()
+            .find(|entry| entry.reason == "explosive.ignite")
+            .expect("ignition cue scheduled");
+        assert_eq!(ignite.requested, "ambient/fire/ignite.wav");
+        assert!(ignite.position.is_some());
+        assert!(log.iter().any(|entry| entry.reason == "explosive.burning"
+            && entry.requested == "ambient/fire/fire_small_loop2.wav"));
+
+        audio.clear_schedule_log();
+        audio.handle_gameplay_event(
+            &GameplayEvent::ExplosiveBurning {
+                position: [4.0, 5.0, 6.0],
+            },
+            &gameplay,
+        );
+        assert!(
+            audio
+                .schedule_log()
+                .iter()
+                .any(|entry| entry.reason == "explosive.burning"
+                    && entry.requested == "ambient/fire/fire_small_loop2.wav")
+        );
+
+        audio.clear_schedule_log();
+        audio.handle_gameplay_event(
+            &GameplayEvent::Explosion {
+                position: [7.0, 8.0, 9.0],
+                radius: 220.0,
+                source: EntityId(7),
+            },
+            &gameplay,
+        );
+        let log = audio.schedule_log();
+        assert!(
+            log.iter()
+                .any(|entry| entry.reason == "combat.explosion" && entry.requested == "explode_1")
+        );
+        assert!(
+            log.iter()
+                .any(|entry| entry.reason == "combat.explosion_debris"
+                    && entry.requested == "BaseGrenade.Explode")
+        );
+    }
+
+    #[test]
     fn gman_and_entity_sound_events_without_content_log_requested_names() {
         let mut audio = AudioSystem::new(None, AudioOptions::offline());
         assert!(!audio.play_voice("GMan_Exit01", None));
@@ -3781,6 +3876,8 @@ mod tests {
             "weapons/slam/throw.wav",
             "doors/default_stop.wav",
             "sound/weapons/pistol/pistol_fire2.wav",
+            "ambient/fire/ignite.wav",
+            "ambient/fire/fire_small_loop2.wav",
         ];
         for name in names {
             let resolved = library

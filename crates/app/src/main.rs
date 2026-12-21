@@ -51,6 +51,7 @@ mod audio;
 mod campaign;
 mod census;
 mod combat;
+mod decal_assets;
 mod environment;
 mod gameplay;
 mod interact;
@@ -11509,5 +11510,95 @@ mod tests {
         assert_eq!(stats.bump_materials, 1);
         assert_eq!(stats.self_illum_materials, 1);
         assert_eq!(stats.refract_materials, 1);
+    }
+
+    /// HL2_DIR-gated GPU render probe: the real shipped decal VMT/VTF atlas
+    /// is loaded from HL2 content and actually rendered by the headless
+    /// renderer onto a world quad, darkening the centre where the bullet
+    /// hole lands.
+    #[test]
+    fn hl2_real_impact_decal_atlas_renders_in_gpu_probe() {
+        let Some(hl2_dir) = std::env::var_os("HL2_DIR") else {
+            println!("SKIP: HL2_DIR unset");
+            return;
+        };
+        let content = PathBuf::from(hl2_dir);
+        let path = resolve_map(Some(&content), "d1_trainstation_01")
+            .expect("d1_trainstation_01 resolves under HL2_DIR");
+        let bytes = std::fs::read(&path).expect("read map");
+        let db = AssetDb::open(&content).expect("open HL2 content");
+        let mut fx = world_fx::WorldFx::load(Some(&db), &bytes, false, false, false);
+        assert!(
+            fx.decal_atlas().is_some(),
+            "real shipped impact decal atlas loads"
+        );
+        let mut renderer = match Renderer::new_headless() {
+            Ok(renderer) => renderer,
+            Err(RenderError::NoAdapter) => {
+                println!("SKIP: no GPU adapter available");
+                return;
+            }
+            Err(e) => panic!("headless renderer creation failed: {e}"),
+        };
+        use engine_core::scene::MeshChunk;
+        let wall = |color: [f32; 3]| RenderScene {
+            chunks: vec![MeshChunk {
+                positions: vec![
+                    [10.0, -5.0, -5.0],
+                    [10.0, 5.0, -5.0],
+                    [10.0, 5.0, 5.0],
+                    [10.0, -5.0, 5.0],
+                ],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                color,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let camera = Camera {
+            eye: Vec3::ZERO,
+            forward: Vec3::X,
+            up: Vec3::Z,
+            fov_y_deg: 90.0,
+            aspect: 1.0,
+            znear: 1.0,
+            zfar: 1000.0,
+        };
+        let base = renderer
+            .render_rgba(&wall([0.0, 1.0, 0.0]), &camera, 64, 64)
+            .expect("baseline wall");
+        let mut scene = wall([0.0, 1.0, 0.0]);
+        fx.handle_combat_events(&[engine_combat::CombatEvent::Impact {
+            weapon: engine_combat::WeaponId::Pistol,
+            secondary: false,
+            point: Vec3::new(10.0, 0.0, 0.0),
+            normal: Vec3::NEG_X,
+            surface: engine_combat::SurfaceKind::Brush,
+            distance: 10.0,
+        }]);
+        fx.sync_decals(&mut scene);
+        assert_eq!(scene.impact_decals.len(), 1);
+        assert!(
+            scene.impact_decal_atlas.is_some(),
+            "runtime sync mirrors the real atlas into the scene"
+        );
+        let rendered = renderer
+            .render_rgba(&scene, &camera, 64, 64)
+            .expect("real decal atlas render");
+        let center_px = |img: &[u8]| {
+            let offset = ((32 * 64) + 32) * 4;
+            [img[offset], img[offset + 1], img[offset + 2]]
+        };
+        let base_px = center_px(&base);
+        let hole_px = center_px(&rendered);
+        println!("real decal atlas GPU probe: base={base_px:?} hole={hole_px:?}");
+        assert!(
+            base_px[1] > 150,
+            "green wall baseline should be bright: {base_px:?}"
+        );
+        assert!(
+            hole_px[1] < base_px[1].saturating_sub(25),
+            "real bullet-hole decal must darken the wall centre: base={base_px:?} hole={hole_px:?}"
+        );
     }
 }
