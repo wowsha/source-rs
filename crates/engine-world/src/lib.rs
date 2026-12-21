@@ -9,6 +9,7 @@ use thiserror::Error;
 pub mod collision;
 pub mod dynamic;
 pub mod geometry;
+pub mod ladder;
 pub mod lighting;
 pub mod lightmap;
 pub mod lightstyle;
@@ -39,6 +40,9 @@ pub use geometry::{
     build_scene_with_stats_excluding_with_breakable_chunks_and_lightmap,
     build_scene_with_stats_excluding_with_lightmap, build_scene_with_style_intensities, sky_region,
     sky_region_contains,
+};
+pub use ladder::{
+    LADDER_DEFAULT_HALF_WIDTH, LADDER_DISMOUNT_RADIUS, ladders_from_bytes, parse_ladders,
 };
 pub use lightmap::{
     LIGHTMAP_PADDING, LIGHTMAP_PAGE_SIZE, LightmapStyleAnimator, MAX_LIGHTSTYLES, RGBM_SCALE,

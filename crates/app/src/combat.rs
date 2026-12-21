@@ -318,6 +318,7 @@ impl AppCombat {
         player.state.velocity = Vec3::ZERO;
         player.yaw = spawn.yaw_deg;
         player.pitch = spawn.pitch_source_deg.clamp(-89.0, 89.0);
+        player.detach_ladder();
         self.clear_inputs();
         true
     }

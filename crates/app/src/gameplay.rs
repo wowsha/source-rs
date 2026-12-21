@@ -195,6 +195,10 @@ impl CollisionQuery for GameplayCollision<'_> {
     fn terrain_height(&self, x: f32, y: f32) -> Option<f32> {
         self.base.terrain_height_at(x, y)
     }
+
+    fn ladders(&self) -> &[engine_core::collision::Ladder] {
+        self.base.ladders()
+    }
 }
 
 /// Swept hull (hull offsets relative to the sweep reference point, matching

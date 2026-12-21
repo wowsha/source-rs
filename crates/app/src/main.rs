@@ -968,6 +968,7 @@ fn sync_player_from_fly(player: &mut PlayerController, fly: &FlyCamera) {
     player.state.velocity = Vec3::ZERO;
     player.yaw = fly.yaw_deg;
     player.pitch = clamp_pitch(-fly.pitch_deg);
+    player.detach_ladder();
 }
 
 /// Flip walk <-> fly, syncing the receiving camera from the giving one.
@@ -3603,6 +3604,18 @@ fn load_map_with_entities_progress(
 
     // Build the spatial grids once, now that terrain, prop hulls and
     // fallback colliders are in.
+    let ladders = collision.ladders();
+    if !ladders.is_empty() {
+        let climbable = ladders.iter().filter(|l| l.is_climbable()).count();
+        let dismounts: usize = ladders.iter().map(|l| l.dismounts.len()).sum();
+        let brush_ladders = ladders.iter().filter(|l| l.volume_bounds.is_some()).count();
+        eprintln!(
+            "ladders: {climbable} climbable of {} ({} func_ladder brush volumes), {} dismount node(s)",
+            ladders.len(),
+            brush_ladders,
+            dismounts,
+        );
+    }
     let grid_start = Instant::now();
     let grid_cells = collision.finalize();
     eprintln!(
@@ -4849,6 +4862,9 @@ impl App {
                         gameplay.intro_active() && gameplay.intro_locks_controls()
                     });
                     let driving = self.vehicles.is_driving();
+                    if driving || intro_locked {
+                        self.player.detach_ladder();
+                    }
                     let controls_live = !intro_locked && !story_locked && !driving;
                     let wish_moving = controls_live
                         && (base_input.forward.abs() > 1e-6 || base_input.side.abs() > 1e-6);
@@ -4920,6 +4936,7 @@ impl App {
                         self.player.state.velocity = Vec3::ZERO;
                         self.player.yaw = pose.yaw;
                         self.player.pitch = pose.pitch;
+                        self.player.detach_ladder();
                     }
                 }
             }
@@ -5858,7 +5875,7 @@ impl ApplicationHandler for App {
                                         .map(|gameplay| gameplay.dynamic_colliders().len())
                                         .unwrap_or(0);
                                     tracing::info!(
-                                        "player map={} mode={} pos=({:.2},{:.2},{:.2}) eye=({:.2},{:.2},{:.2}) vel=({:.2},{:.2},{:.2}) on_ground={} ducked={} yaw={:.1} pitch={:.1} startsolid={} dynamic_colliders={}",
+                                        "player map={} mode={} pos=({:.2},{:.2},{:.2}) eye=({:.2},{:.2},{:.2}) vel=({:.2},{:.2},{:.2}) on_ground={} ducked={} on_ladder={} ladder={:?} ladder_transit={} yaw={:.1} pitch={:.1} startsolid={} dynamic_colliders={}",
                                         if map_name.is_empty() { "-" } else { &map_name },
                                         mode_label,
                                         s.position.x,
@@ -5872,6 +5889,9 @@ impl ApplicationHandler for App {
                                         s.velocity.z,
                                         s.on_ground,
                                         s.ducked,
+                                        self.player.is_on_ladder(),
+                                        self.player.ladder_id(),
+                                        self.player.in_ladder_transit(),
                                         self.player.yaw,
                                         self.player.pitch,
                                         startsolid,
@@ -5891,6 +5911,13 @@ impl ApplicationHandler for App {
                                 // F4 dumps suit state, entity movers / NPCs / recent events.
                                 KeyCode::F4 => {
                                     eprintln!("{}", self.combat.suit_log_line());
+                                    eprintln!(
+                                        "ladder: on={} id={:?} transit={} normal={:?}",
+                                        self.player.is_on_ladder(),
+                                        self.player.ladder_id(),
+                                        self.player.in_ladder_transit(),
+                                        self.player.ladder_normal(),
+                                    );
                                     if let Some(gameplay) = &self.gameplay {
                                         eprintln!("{}", gameplay.dump_entities());
                                     }

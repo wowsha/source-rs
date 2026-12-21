@@ -270,13 +270,30 @@ to pop out, revisit if a test map needs it. Contents currents
 (CONTENTS_CURRENT_*) add base velocity - ignore in v1 (no base velocity
 at all: no trains/conveyors either; vel is world-relative only).
 
-Ladders `[SDK]`: LadderMove attaches when facing a climbable surface
-brush within trace, sets MOVETYPE_LADDER, ClimbSpeed = MAX_CLIMB_SPEED
-= 200 `[SDK]`, jump dismounts at 270 along plane normal. func_ladder
-entities are level data, not collision - WORLD.md must expose them if
-we later support them. v1 decision (§10): NO ladder support initially;
-maps with ladders will drop you past them. Revisit after ground/air/water
-parity passes, because several HL2 maps route through ladders.
+Ladders `[SDK]`: implemented from HL2 usable-ladder data. `engine-world`
+parses `func_useableladder` (`point0`/`point1` feet-origin endpoints ordered
+bottom->top, `StartDisabled`, spawnflag `1` fake ladders), paired
+`func_ladderendpoint` entities (`target` -> `targetname`, creating the same
+usable ladder at map start), legacy `func_ladder` brush entities (`model
+"*N"` AABB volume) and `info_ladder_dismount` nodes within Source's 100 u
+search radius; the list is exposed through `CollisionQuery::ladders()`.
+`PlayerController` attaches while moving forward (W) looking at a climbable
+ladder within 32 u (64 u when nearly aligned; line-of-sight trace required;
+8 u pull-back like HL2 `LookingAtLadder`), or looking along the axis within
+16 u of an endpoint. While attached (`MOVETYPE_LADDER` equivalent, gravity
+off): W/S climb vertically at `MAX_CLIMB_SPEED = 200`, A/D slide laterally
+(`150 u/s`) clamped to the ladder half-width (point ladders default 24 u;
+brush volumes use their AABB half-width across the face), crouch/duck
+retains the ladder with the ducked hull, and Jump detaches with
+`m_vecLadderNormal * 270` away from the face plus `+50 Z` unless looking
+down, with a 0.4 s reattach cooldown. Reaching the top/bottom endpoint while
+still pressing W/S selects a validated `info_ladder_dismount` node (node
+origin + 1 u hull-free, preferred in front / nearest on that endpoint side)
+and moves there via a short smooth forced-move transit (HL2
+`StartForcedMove`), preserving yaw/pitch for camera continuity; with no
+valid node the player simply detaches at the endpoint. Mounting is upward
+only (approaching from below); descending from a top platform via the ladder
+is not modelled (dropping/jumping down still works).
 
 Movetypes v1: MOVETYPE_WALK and MOVETYPE_NOCLIP only. NOCLIP
 `[SDK]` FullNoClipMove(sv_noclipspeed=5, sv_noclipaccelerate=5):
@@ -596,9 +613,10 @@ stutter. Validate in that order.
   in a map viewer; `+use` accepted-noop. Removes punch sources, zoom.
 - NPCs/entities beyond info_player_start spawn + func_ladder data
   exposure: no AI/physics/animation in scope; static world only.
-- Ladders (MOVETYPE_LADDER): deferred (see §3). func_ladder parsing is
-  WORLD.md's; menu: add after ground/air/water parity passes. Maps
-  needing ladders will have holes until then - accepted, documented.
+- Ladders (MOVETYPE_LADDER): implemented (see §3) for
+  `func_useableladder`, paired `func_ladderendpoint` entities and legacy
+  `func_ladder` brush volumes, including `info_ladder_dismount` transit;
+  auto-mount is forward/upward only (no +USE-only mount or top-down mount).
 - Triggers, doors, trains, conveyors (base velocity): world is static;
   trigger attempts are pass-through. Several HL2 sequences break -
   acceptable for a viewer; note in map-compat list.

@@ -40,6 +40,13 @@
 //! monsterclip brushes. `dmodel.origin` is not used: VBSP never
 //! writes it (always zero in shipped files).
 //!
+//! Ladder entities (`func_useableladder`, paired `func_ladderendpoint`,
+//! legacy `func_ladder` brush volumes and `info_ladder_dismount`) are parsed
+//! alongside collision and exposed through
+//! [`engine_core::collision::CollisionQuery::ladders`] (see
+//! [`crate::ladder`]); ladder brushes themselves are non-player-solid and
+//! excluded from the solid brush set.
+//!
 //! Known limitations (documented, not silent): brush entities
 //! are frozen at spawn pose, and `allsolid` is per-brush (a
 //! segment solid across a union of brushes with no single
@@ -96,7 +103,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use asset_bsp::{BspFile, DFace, EntityEntry};
-use engine_core::collision::{CollisionQuery, Hull, Trace};
+use engine_core::collision::{CollisionQuery, Hull, Ladder, Trace};
 use glam::{Mat3, Mat4, Vec3};
 
 use crate::WorldError;
@@ -520,6 +527,9 @@ pub struct CollisionWorld {
     /// entity brushes). Queries skip these models' brushes and terrain
     /// triangles; no rebuild or re-finalize is needed.
     disabled_models: DisabledModelSet,
+    /// Climbable ladders parsed from map entities (`func_useableladder`,
+    /// `func_ladderendpoint` pairs and `func_ladder` brush volumes).
+    ladders: Vec<Ladder>,
     stats: CollisionStats,
 }
 
@@ -1243,6 +1253,17 @@ impl CollisionWorld {
         self.brushes.len()
     }
 
+    /// Climbable ladders parsed from the map (Source `func_useableladder`,
+    /// paired `func_ladderendpoint` entities and `func_ladder` brush volumes).
+    pub fn ladders(&self) -> &[Ladder] {
+        &self.ladders
+    }
+
+    /// Append a ladder to the world (synthetic tests / runtime additions).
+    pub fn add_ladder(&mut self, ladder: Ladder) {
+        self.ladders.push(ladder);
+    }
+
     /// Number of displacement terrain triangles kept for tracing
     /// (prop triangles excluded; see [`Self::prop_triangle_count`]).
     pub fn terrain_triangle_count(&self) -> usize {
@@ -1881,6 +1902,7 @@ impl CollisionWorld {
             brushes_total: brushes.len(),
             ..CollisionStats::default()
         };
+        let ladders = crate::ladder::parse_ladders(&entities, models);
         if models.is_empty() {
             return Ok(Self {
                 brushes: Vec::new(),
@@ -1891,6 +1913,7 @@ impl CollisionWorld {
                 hulls: Vec::new(),
                 hull_grid: None,
                 disabled_models: DisabledModelSet::default(),
+                ladders,
                 stats,
             });
         }
@@ -2082,6 +2105,7 @@ impl CollisionWorld {
             hulls: Vec::new(),
             hull_grid: None,
             disabled_models: DisabledModelSet::with_models(models.len()),
+            ladders,
             stats,
         };
         // Build the spatial grid once, here, so BSP worlds are
@@ -2137,6 +2161,7 @@ impl CollisionWorld {
             hulls: Vec::new(),
             hull_grid: None,
             disabled_models: DisabledModelSet::with_models(model_count),
+            ladders: Vec::new(),
             stats,
         }
     }
@@ -2145,6 +2170,10 @@ impl CollisionWorld {
 impl CollisionQuery for CollisionWorld {
     fn terrain_height(&self, x: f32, y: f32) -> Option<f32> {
         self.terrain_height_at(x, y)
+    }
+
+    fn ladders(&self) -> &[Ladder] {
+        &self.ladders
     }
 
     fn sweep(&self, hull: Hull, start: Vec3, end: Vec3) -> Trace {
