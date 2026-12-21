@@ -9,8 +9,8 @@
 use std::path::Path;
 
 use engine_combat::{
-    AmmoType, CombatCarry, CombatEvent, CombatSnapshot, CombatState, CombatTargets, FrameInput,
-    WeaponCatalog, WeaponId, WorldTrace,
+    AmmoType, CombatCarry, CombatEvent, CombatSnapshot, CombatState, CombatTargets,
+    FlashlightToggle, FrameInput, SuitInput, SuitStep, WeaponCatalog, WeaponId, WorldTrace,
 };
 use engine_player::PlayerController;
 use engine_world::CollisionWorld;
@@ -55,6 +55,18 @@ impl AppCombat {
             state.give_all();
             state.refill_all_ammo();
         }
+        Self::from_state(state, god)
+    }
+
+    /// HL2 Chapter 1 (Point Insertion) campaign-start controller: no
+    /// weapons, no reserve ammo, no HEV suit/aux/health HUD, full internal
+    /// health/alive bookkeeping. Pickups/scripts can grant weapons and the
+    /// suit later.
+    pub fn campaign_start(catalog: WeaponCatalog, god: bool) -> Self {
+        Self::from_state(CombatState::campaign_start(catalog), god)
+    }
+
+    fn from_state(mut state: CombatState, god: bool) -> Self {
         state.set_god(god);
         // Initial WeaponGiven spam is not a gameplay event.
         let _ = state.take_events();
@@ -66,6 +78,13 @@ impl AppCombat {
             respawn_pending: false,
             sound_events: Vec::new(),
         }
+    }
+
+    /// Reset to the HL2 Chapter 1 campaign-start state (no weapons/ammo/HEV
+    /// suit/aux) used when a new campaign/Point Insertion session starts.
+    pub fn reset_campaign_start(&mut self, god: bool) {
+        let catalog = self.state.catalog().clone();
+        *self = Self::campaign_start(catalog, god);
     }
 
     /// Drain combat events mirrored for the audio director (oldest first).
@@ -212,6 +231,58 @@ impl AppCombat {
         added
     }
 
+    /// Whether the player owns the HEV suit (gates sprint/flashlight/aux HUD).
+    #[allow(dead_code)] // public hook for app gameplay / HUD tests
+    pub fn has_suit(&self) -> bool {
+        self.state.has_suit()
+    }
+
+    /// `F` key: toggle the player HEV flashlight (suit-only; drains aux while
+    /// on). Events are flushed so the audio director plays the click hook.
+    pub fn toggle_flashlight(&mut self) -> FlashlightToggle {
+        let result = self.state.toggle_flashlight();
+        self.flush_events();
+        result
+    }
+
+    /// Advance HEV suit devices/aux power one fixed step (sprint drain,
+    /// flashlight drain, underwater breather drain, idle recharge). Events
+    /// are flushed for audio cues.
+    pub fn step_suit(&mut self, dt: f32, input: SuitInput) -> SuitStep {
+        let step = self.state.step_suit(dt, input);
+        self.flush_events();
+        step
+    }
+
+    /// Campaign session start: Chapter 1 (index 0) starts without the suit;
+    /// later chapters start suit-equipped with full aux.
+    pub fn reset_suit_for_campaign(&mut self, chapter_index: usize) {
+        self.state.reset_suit_for_campaign(chapter_index);
+        self.flush_events();
+    }
+
+    /// Debug/console hook to force aux power (clamped, suit-only).
+    #[allow(dead_code)] // public hook for console commands/tests
+    pub fn set_aux_power(&mut self, value: f32) {
+        self.state.set_aux_power(value);
+        self.flush_events();
+    }
+
+    /// One-line HEV suit status for F2/F4 debug dumps and changelevel logs.
+    pub fn suit_log_line(&self) -> String {
+        let s = self.state.snapshot();
+        format!(
+            "suit: equipped={} aux={:.1}/{:.0} flashlight={} sprinting={} underwater={} drain={:.2}/s",
+            s.has_suit,
+            s.aux_power,
+            s.max_aux_power,
+            if s.flashlight_on { "on" } else { "off" },
+            if s.sprinting { "on" } else { "off" },
+            if s.underwater { "on" } else { "off" },
+            s.aux_drain_rate,
+        )
+    }
+
     /// Remember where the player spawned so a respawn hook can reset the
     /// controller. `pitch_source_deg` uses Source convention (+down).
     pub fn set_spawn(&mut self, feet: Vec3, pitch_source_deg: f32, yaw_deg: f32) {
@@ -294,7 +365,7 @@ impl AppCombat {
             (None, _) => ("none".to_string(), "None".to_string()),
         };
         format!(
-            "combat: weapon={} \"{}\" clip={}/{} reserve={}/{} alt_ammo={}/{} health={}/{} armor={}/{} god={} alive={} reloading={} switching={} scoped={} spread={:.2}deg punch=({:.2},{:.2}) hit_marker={:.2}{} shots={} hits={} kills={} damage={:.1} grenades={} viewmodel={} last=\"{}\"",
+            "combat: weapon={} \"{}\" clip={}/{} reserve={}/{} alt_ammo={}/{} health={}/{} armor={}/{} suit={} aux={:.1}/{:.0} flashlight={} sprinting={} underwater={} god={} alive={} reloading={} switching={} scoped={} spread={:.2}deg punch=({:.2},{:.2}) hit_marker={:.2}{} shots={} hits={} kills={} damage={:.1} grenades={} viewmodel={} last=\"{}\"",
             weapon,
             name,
             s.clip,
@@ -307,6 +378,12 @@ impl AppCombat {
             s.max_health,
             s.armor,
             s.max_armor,
+            s.has_suit,
+            s.aux_power,
+            s.max_aux_power,
+            if s.flashlight_on { "on" } else { "off" },
+            if s.sprinting { "on" } else { "off" },
+            if s.underwater { "on" } else { "off" },
             s.god,
             s.alive,
             s.reloading,
@@ -325,6 +402,39 @@ impl AppCombat {
             s.viewmodel.as_deref().unwrap_or("-"),
             s.last_event_text,
         )
+    }
+}
+
+impl crate::App {
+    /// Sync HUD combat fields from the live combat snapshot: health readout
+    /// visibility follows HEV suit ownership, weapon/ammo/crosshair are
+    /// hidden when no weapon is selected (Chapter 1 start), and suit
+    /// armor/aux/flashlight/sprint/underwater rows come from the HEV state.
+    pub(crate) fn sync_combat_hud_fields(&mut self) {
+        let snapshot = self.combat.snapshot();
+        self.ui.hud.health = snapshot.health.max(0.0).round() as i32;
+        self.ui.hud.armor = snapshot.armor.max(0.0).round() as i32;
+        self.ui.hud.has_suit = snapshot.has_suit;
+        self.ui.hud.show_health = snapshot.has_suit;
+        self.ui.hud.aux_power = snapshot.aux_power;
+        self.ui.hud.flashlight_on = snapshot.flashlight_on;
+        self.ui.hud.sprinting = snapshot.sprinting;
+        self.ui.hud.underwater = snapshot.underwater;
+        if snapshot.weapon.is_some() {
+            self.ui.hud.weapon = snapshot.weapon_name.clone();
+            self.ui.hud.ammo = snapshot.clip.max(0);
+            self.ui.hud.ammo_reserve = if snapshot.clip >= 0 {
+                Some(i32::try_from(snapshot.reserve).unwrap_or(i32::MAX))
+            } else {
+                None
+            };
+            self.ui.hud.crosshair = snapshot.alive;
+        } else {
+            self.ui.hud.weapon.clear();
+            self.ui.hud.ammo = 0;
+            self.ui.hud.ammo_reserve = None;
+            self.ui.hud.crosshair = false;
+        }
     }
 }
 
@@ -493,6 +603,194 @@ mod tests {
         assert_eq!(player.yaw, 90.0);
         assert!((player.pitch - 5.0).abs() < 1e-5);
         assert!(!combat.apply_respawn(&mut player), "respawn applies once");
+    }
+
+    #[test]
+    fn suit_flashlight_sprint_underwater_gating_logging_and_carry() {
+        let mut combat = AppCombat::new(WeaponCatalog::builtin(), true, false);
+        let snap = combat.snapshot();
+        assert!(snap.has_suit);
+        assert_eq!(snap.aux_power, engine_combat::MAX_AUX_POWER);
+        assert!(!snap.flashlight_on);
+        let line = combat.log_line();
+        assert!(line.contains("suit=true"), "{line}");
+        assert!(line.contains("aux=100.0/100"), "{line}");
+        assert!(line.contains("flashlight=off"), "{line}");
+        assert!(combat.suit_log_line().contains("equipped=true"));
+
+        // F toggle: on -> event drained for audio, drains aux only.
+        assert_eq!(combat.toggle_flashlight(), FlashlightToggle::TurnedOn);
+        assert!(combat.snapshot().flashlight_on);
+        let events = combat.drain_sound_events();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, CombatEvent::FlashlightToggled { on: true })),
+            "flashlight on event queued for audio"
+        );
+        let armor_before = combat.snapshot().armor;
+        for _ in 0..10 {
+            combat.step_suit(0.1, SuitInput::default());
+        }
+        let snap = combat.snapshot();
+        assert!(
+            (snap.aux_power - (100.0 - 10.0 * 0.1 * engine_combat::FLASHLIGHT_DRAIN_PER_SEC)).abs()
+                < 0.05,
+            "aux after 1s flashlight {}",
+            snap.aux_power
+        );
+        assert_eq!(snap.armor, armor_before, "aux drain never touches armor");
+        assert_eq!(snap.health, 100.0, "aux drain never touches health");
+
+        // Sprint device starts with suit+aux and drains while moving.
+        let mut sprint = AppCombat::new(WeaponCatalog::builtin(), true, false);
+        let held = SuitInput {
+            sprint_held: true,
+            moving: true,
+            underwater: false,
+        };
+        let step = sprint.step_suit(0.1, held);
+        assert!(step.sprinting);
+        assert!(sprint.snapshot().sprinting);
+        let _ = sprint.drain_sound_events();
+        let aux_before = sprint.snapshot().aux_power;
+        for _ in 0..10 {
+            sprint.step_suit(0.1, held);
+        }
+        assert!(
+            (aux_before
+                - sprint.snapshot().aux_power
+                - 10.0 * 0.1 * engine_combat::SPRINT_DRAIN_PER_SEC)
+                .abs()
+                < 0.05,
+            "sprint drain {} -> {}",
+            aux_before,
+            sprint.snapshot().aux_power
+        );
+
+        // Underwater breather drains aux while submerged (suit-only).
+        let mut swimmer = AppCombat::new(WeaponCatalog::builtin(), true, false);
+        let under = SuitInput {
+            sprint_held: false,
+            moving: false,
+            underwater: true,
+        };
+        swimmer.step_suit(0.1, under);
+        assert!(swimmer.snapshot().underwater);
+        let aux_before = swimmer.snapshot().aux_power;
+        for _ in 0..10 {
+            swimmer.step_suit(0.1, under);
+        }
+        assert!(
+            (aux_before
+                - swimmer.snapshot().aux_power
+                - 10.0 * 0.1 * engine_combat::BREATHER_DRAIN_PER_SEC)
+                .abs()
+                < 0.05,
+            "breather drain"
+        );
+        let events = swimmer.drain_sound_events();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, CombatEvent::UnderwaterEntered))
+        );
+
+        // Campaign Chapter 1 starts without the suit: no flashlight/sprint/
+        // aux; later chapters start suit-equipped with full aux.
+        combat.reset_suit_for_campaign(0);
+        let snap = combat.snapshot();
+        assert!(!snap.has_suit);
+        assert_eq!(snap.aux_power, 0.0);
+        assert!(!snap.flashlight_on);
+        assert_eq!(combat.toggle_flashlight(), FlashlightToggle::Denied);
+        let step = combat.step_suit(0.1, held);
+        assert!(!step.sprinting);
+        assert_eq!(combat.snapshot().aux_power, 0.0);
+        assert!(combat.log_line().contains("suit=false"));
+        assert!(combat.suit_log_line().contains("equipped=false"));
+        combat.reset_suit_for_campaign(1);
+        assert!(combat.has_suit());
+        assert_eq!(combat.snapshot().aux_power, engine_combat::MAX_AUX_POWER);
+
+        // Suit + aux + flashlight state persist through combat carry.
+        combat.set_aux_power(55.0);
+        assert_eq!(combat.toggle_flashlight(), FlashlightToggle::TurnedOn);
+        let carry = combat.export_carry();
+        let mut dest = AppCombat::new(WeaponCatalog::builtin(), true, false);
+        dest.apply_carry(&carry);
+        let snap = dest.snapshot();
+        assert!(snap.has_suit);
+        assert!((snap.aux_power - 55.0).abs() < 1e-6);
+        assert!(snap.flashlight_on);
+        let log = dest.suit_log_line();
+        assert!(
+            log.contains("aux=55.0/100") && log.contains("flashlight=on"),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn campaign_start_has_no_weapons_no_ammo_no_suit_and_pickups_restore_them() {
+        let catalog = WeaponCatalog::builtin();
+        let mut combat = AppCombat::campaign_start(catalog.clone(), false);
+        let snap = combat.snapshot();
+        assert!(snap.weapon.is_none());
+        assert!(snap.owned.iter().all(|owned| !owned));
+        assert_eq!(snap.clip, -1);
+        assert_eq!(snap.reserve, 0);
+        assert!(!snap.has_suit);
+        assert_eq!(snap.aux_power, 0.0);
+        assert_eq!(snap.health, 100.0);
+        assert!(snap.alive);
+        assert!(combat.log_line().contains("weapon=none"));
+
+        // A weapon pickup grants the weapon, selects it and gives a clip;
+        // an ammo pickup adds reserve ammo (no HUD until sync).
+        let weapon = engine_interact::apply_pickup(
+            engine_interact::PickupKind::Weapon(WeaponId::Pistol),
+            combat.state_mut(),
+        )
+        .expect("pistol pickup");
+        assert!(weapon.text.contains("PISTOL"), "{}", weapon.text);
+        let snap = combat.snapshot();
+        assert_eq!(snap.weapon, Some(WeaponId::Pistol));
+        assert!(!snap.owned[WeaponId::Crowbar.index()]);
+        assert!(snap.clip > 0);
+        assert_eq!(snap.reserve, 0, "no reserve ammo until an ammo pickup");
+        combat.give_ammo(AmmoType::Pistol, 30);
+        assert_eq!(combat.snapshot().reserve, 30);
+
+        // Suit pickup grants the HEV suit + armor + aux (health HUD unlock).
+        let suit = combat
+            .apply_pickup(engine_interact::PickupKind::Suit)
+            .expect("suit pickup");
+        assert_eq!(suit.text, "HEV SUIT");
+        let snap = combat.snapshot();
+        assert!(snap.has_suit);
+        assert_eq!(snap.armor, 100.0);
+        assert_eq!(snap.aux_power, engine_combat::MAX_AUX_POWER);
+
+        // Carry persists weapons/ammo/suit/aux across chapter transitions.
+        combat.set_aux_power(64.0);
+        let carry = combat.export_carry();
+        assert!(carry.suit_equipped);
+        let mut next = AppCombat::campaign_start(catalog, false);
+        next.apply_carry(&carry);
+        let snap = next.snapshot();
+        assert_eq!(snap.weapon, Some(WeaponId::Pistol));
+        assert_eq!(snap.reserve, 30);
+        assert!(snap.has_suit);
+        assert!((snap.armor - 100.0).abs() < 1e-4);
+        assert!((snap.aux_power - 64.0).abs() < 1e-4);
+
+        // Resetting for a new campaign start clears weapons/ammo/suit/aux.
+        next.reset_campaign_start(false);
+        let snap = next.snapshot();
+        assert!(snap.weapon.is_none());
+        assert_eq!(snap.reserve, 0);
+        assert!(!snap.has_suit);
+        assert_eq!(snap.aux_power, 0.0);
     }
 
     #[test]

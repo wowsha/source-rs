@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use engine_core::collision::Hull;
 use engine_core::ids::EntityId;
-use engine_entities::{Entity, EntitySystem, Obb, PLAYER_ENTITY};
+use engine_entities::{Entity, EntitySystem, Obb, PLAYER_ENTITY, template_entity_names};
 use glam::Vec3;
 
 use crate::campaign::{
@@ -115,6 +115,28 @@ pub struct StoryNpc {
 pub struct StoryTickContext<'a> {
     pub player: Option<StoryPlayer>,
     pub npcs: &'a [StoryNpc],
+}
+
+/// Concrete template-spawn request emitted by `point_template` /
+/// `env_entity_maker` inputs. The host forwards it to
+/// `EntitySystem::spawn_template_from` so template source entities are cloned
+/// into the live entity world. `origin` / `angles` are the relocation anchor:
+/// the referenced `point_template` origin/angles map onto them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemplateSpawnRequest {
+    /// The entity that received the spawn input (point_template or maker).
+    pub caller: EntityId,
+    /// The `point_template` whose template slots should be cloned.
+    pub template_entity: Option<EntityId>,
+    /// Template slot names (may include trailing `*` wildcard patterns).
+    pub templates: Vec<String>,
+    /// Relocation target origin for the point_template origin.
+    pub origin: Vec3,
+    /// Relocation target angles for the point_template angles.
+    pub angles: [f32; 3],
+    pub activator: EntityId,
+    /// True when spawned through an `env_entity_maker` input.
+    pub by_maker: bool,
 }
 
 /// Output request queued by the story runtime; the host forwards it to
@@ -222,10 +244,22 @@ pub enum StoryEvent {
         preserve_velocity: bool,
     },
     /// `scripted_sequence` actor animation/pose hook for engine-anim/AI.
+    ///
+    /// `waiting` is true while the actor is playing the pre-action idle
+    /// (`idle`, or `ACT_IDLE`) before `BeginSequence` (or after
+    /// `MoveToPosition`). `post_idle`/`loop_post_idle` describe the pose the
+    /// actor should hold once the action finishes.
     NpcSequence {
         entity: EntityId,
         sequence_entity: EntityId,
+        actor_name: String,
         action: String,
+        idle: Option<String>,
+        post_idle: Option<String>,
+        waiting: bool,
+        loop_action: bool,
+        loop_post_idle: bool,
+        move_to: i32,
         phase: SequencePhase,
         origin: Option<Vec3>,
         angles: Option<[f32; 3]>,
@@ -389,6 +423,17 @@ struct SequenceState {
     started_count: u32,
     completed_count: u32,
     cancelled_count: u32,
+    // Source scripted_sequence spawnflags / keyvalues.
+    start_on_spawn: bool,
+    wait_for_begin: bool,
+    post_idle_active: bool,
+    loop_action: bool,
+    loop_post_idle: bool,
+    no_interrupt: bool,
+    override_state: bool,
+    priority: bool,
+    dont_teleport: bool,
+    repeatable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -753,8 +798,14 @@ pub struct StoryRuntime {
     events_emitted: u64,
     outputs: Vec<StoryOutput>,
     outputs_fired: u64,
+    template_requests: Vec<TemplateSpawnRequest>,
     scheduled: Vec<ScheduledOutput>,
     dialogue: DialogueQueue,
+    /// Non-blocking scripted narration queue (e.g. the G-Man opening lines
+    /// queued during the train intro). Entity speaker/scripted-sentence
+    /// dialogue keeps its own interruptible queue so a long narration line
+    /// never delays or blocks station dialogue.
+    narration: DialogueQueue,
     fade: FadeRuntime,
     flash: FlashRuntime,
     shakes: Vec<ActiveShake>,
@@ -794,8 +845,10 @@ impl StoryRuntime {
             events_emitted: 0,
             outputs: Vec::new(),
             outputs_fired: 0,
+            template_requests: Vec::new(),
             scheduled: Vec::new(),
             dialogue: DialogueQueue::new(),
+            narration: DialogueQueue::new(),
             fade: FadeRuntime::default(),
             flash: FlashRuntime {
                 active: false,
@@ -833,7 +886,66 @@ impl StoryRuntime {
                 runtime.states.insert(entity.id, state);
             }
         }
+        runtime.start_spawn_sequences(entities);
         runtime
+    }
+
+    /// `scripted_sequence` entities flagged `Start on Spawn` (spawnflags 16)
+    /// immediately claim their actor and play their pre-action idle until
+    /// `BeginSequence` arrives. This is what puts train-ride citizens into
+    /// their sitting/standing poses at map load.
+    fn start_spawn_sequences(&mut self, entities: &EntitySystem) {
+        let ids: Vec<EntityId> = self
+            .states
+            .iter()
+            .filter_map(|(id, state)| match state {
+                StoryState::Sequence(seq) if seq.start_on_spawn && !seq.killed => Some(*id),
+                _ => None,
+            })
+            .collect();
+        for entity in ids {
+            let Some(mut state) = self.states.remove(&entity) else {
+                continue;
+            };
+            if let StoryState::Sequence(seq) = &mut state {
+                let actor = resolve_sequence_actor(
+                    entities,
+                    &seq.actor_name,
+                    seq.entity_origin,
+                    seq.radius,
+                );
+                seq.actor = actor;
+                seq.wait_for_begin = true;
+                seq.phase = SeqPhase::Idle;
+                let actor_id = actor.unwrap_or(entity);
+                let (origin, angles) = if actor.is_some() && seq.move_to != 0 {
+                    (Some(seq.entity_origin), Some(seq.entity_angles))
+                } else {
+                    (None, None)
+                };
+                let event = StoryEvent::NpcSequence {
+                    entity: actor_id,
+                    sequence_entity: entity,
+                    actor_name: seq.actor_name.clone(),
+                    action: seq.action.clone(),
+                    idle: seq.idle.clone(),
+                    post_idle: seq.post_idle.clone(),
+                    waiting: true,
+                    loop_action: seq.loop_action,
+                    loop_post_idle: seq.loop_post_idle,
+                    move_to: seq.move_to,
+                    phase: SequencePhase::Start,
+                    origin,
+                    angles,
+                    duration: seq.duration,
+                };
+                self.emit(event);
+                if seq.lock_player {
+                    self.add_sequence_lock(entity);
+                }
+            }
+            self.states.insert(entity, state);
+        }
     }
 
     /// Build the runtime and initialize the campaign chapter / title card
@@ -965,7 +1077,9 @@ impl StoryRuntime {
     }
 
     pub fn current_subtitle(&self) -> Option<String> {
-        self.dialogue.current_subtitle()
+        self.dialogue
+            .current_subtitle()
+            .or_else(|| self.narration.current_subtitle())
     }
 
     pub fn dialogue(&self) -> &DialogueQueue {
@@ -1116,6 +1230,33 @@ impl StoryRuntime {
         std::mem::take(&mut self.outputs)
     }
 
+    /// Drain concrete template spawn requests for the host to apply to the
+    /// entity world (after which `OnEntitySpawned` outputs can resolve clones).
+    pub fn take_template_spawn_requests(&mut self) -> Vec<TemplateSpawnRequest> {
+        std::mem::take(&mut self.template_requests)
+    }
+
+    /// Number of template spawn requests waiting to be consumed.
+    pub fn pending_template_spawn_requests(&self) -> usize {
+        self.template_requests.len()
+    }
+
+    /// Register a runtime-spawned entity in the story state map if its class
+    /// is owned by this runtime (used for template clones). Existing states
+    /// are left untouched; returns true when a new state was inserted.
+    pub fn register_entity(&mut self, entity: &Entity) -> bool {
+        if self.states.contains_key(&entity.id) {
+            return false;
+        }
+        match build_state(entity) {
+            Some(state) => {
+                self.states.insert(entity.id, state);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Whether output requests are waiting to be forwarded.
     pub fn has_pending_outputs(&self) -> bool {
         !self.outputs.is_empty()
@@ -1167,6 +1308,29 @@ impl StoryRuntime {
     }
 
     // ---- Dialogue ----------------------------------------------------------
+
+    /// Queue a non-blocking scripted narration line (speaker, caption,
+    /// optional voice sound/alias, duration, source entity/origin). Used by
+    /// the app's intro sequences for shipped voice lines that are not
+    /// triggered by an entity output chain (e.g. the d1_trainstation_01
+    /// G-Man intro). Narration has its own queue so it never delays entity
+    /// speaker dialogue; the main dialogue queue's subtitle takes priority.
+    #[allow(clippy::too_many_arguments)]
+    pub fn speak_dialogue(
+        &mut self,
+        speaker: &str,
+        text: &str,
+        sound: Option<&str>,
+        duration: f32,
+        entity: Option<EntityId>,
+        origin: Vec3,
+    ) {
+        let line = DialogueLine::new(speaker, text, sound.map(str::to_string), duration, entity)
+            .with_origin(origin);
+        if let Some(started) = self.narration.enqueue(line) {
+            self.emit_dialogue_started(&started);
+        }
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn speak(
@@ -1272,10 +1436,15 @@ impl StoryRuntime {
                     if seq.killed || matches!(seq.phase, SeqPhase::Playing) {
                         return;
                     }
-                    let actor = (!seq.actor_name.is_empty())
-                        .then(|| entities.find_by_name(&seq.actor_name).first().copied())
-                        .flatten();
+                    let actor = resolve_sequence_actor(
+                        entities,
+                        &seq.actor_name,
+                        seq.entity_origin,
+                        seq.radius,
+                    );
                     seq.actor = actor;
+                    seq.wait_for_begin = false;
+                    seq.post_idle_active = false;
                     seq.phase = SeqPhase::Playing;
                     seq.elapsed = 0.0;
                     seq.started_count += 1;
@@ -1286,72 +1455,139 @@ impl StoryRuntime {
                         (None, None)
                     };
                     let actor_id = actor.unwrap_or(entity);
-                    self.emit(StoryEvent::NpcSequence {
-                        entity: actor_id,
-                        sequence_entity: entity,
-                        action: seq.action.clone(),
-                        phase: SequencePhase::Start,
+                    self.emit_sequence_event(
+                        entity,
+                        seq,
+                        actor_id,
+                        SequencePhase::Start,
+                        false,
                         origin,
                         angles,
-                        duration: seq.duration,
-                    });
+                        seq.duration,
+                    );
                     self.fire_output(entity, "OnBeginSequence", None, activator);
                     if seq.lock_player {
                         self.add_sequence_lock(entity);
                     }
-                    if seq.duration <= 0.0 {
+                    if seq.duration <= 0.0 && !seq.loop_action {
                         self.complete_sequence(entity, seq, activator);
                     }
                 }
                 "movetoposition" | "moveto" => {
-                    let actor = (!seq.actor_name.is_empty())
-                        .then(|| entities.find_by_name(&seq.actor_name).first().copied())
-                        .flatten()
-                        .unwrap_or(entity);
-                    self.emit(StoryEvent::NpcSequence {
-                        entity: actor,
-                        sequence_entity: entity,
-                        action: seq.action.clone(),
-                        phase: SequencePhase::Move,
-                        origin: Some(seq.entity_origin),
-                        angles: Some(seq.entity_angles),
-                        duration: seq.duration,
-                    });
+                    let actor = resolve_sequence_actor(
+                        entities,
+                        &seq.actor_name,
+                        seq.entity_origin,
+                        seq.radius,
+                    );
+                    seq.actor = actor;
+                    if !matches!(seq.phase, SeqPhase::Playing) {
+                        seq.wait_for_begin = true;
+                    }
+                    let actor_id = actor.unwrap_or(entity);
+                    self.emit_sequence_event(
+                        entity,
+                        seq,
+                        actor_id,
+                        SequencePhase::Move,
+                        true,
+                        Some(seq.entity_origin),
+                        Some(seq.entity_angles),
+                        seq.duration,
+                    );
+                }
+                "loop" | "setloop" | "looppostidle" => {
+                    let enable = if param_trim.is_empty() {
+                        true
+                    } else {
+                        !matches!(
+                            param_trim.to_ascii_lowercase().as_str(),
+                            "0" | "false" | "no" | "off"
+                        )
+                    };
+                    seq.loop_action = enable;
+                    seq.loop_post_idle = enable;
+                    if matches!(seq.phase, SeqPhase::Playing) || seq.wait_for_begin {
+                        let actor_id = seq.actor.unwrap_or(entity);
+                        let waiting = seq.wait_for_begin;
+                        let origin = (seq.move_to != 0).then_some(seq.entity_origin);
+                        let angles = (seq.move_to != 0).then_some(seq.entity_angles);
+                        self.emit_sequence_event(
+                            entity,
+                            seq,
+                            actor_id,
+                            if waiting {
+                                SequencePhase::Move
+                            } else {
+                                SequencePhase::Start
+                            },
+                            waiting,
+                            origin,
+                            angles,
+                            seq.duration,
+                        );
+                    }
+                }
+                "loopaction" | "setloopaction" => {
+                    let enable = if param_trim.is_empty() {
+                        true
+                    } else {
+                        !matches!(
+                            param_trim.to_ascii_lowercase().as_str(),
+                            "0" | "false" | "no" | "off"
+                        )
+                    };
+                    seq.loop_action = enable;
                 }
                 "cancelsequence" | "cancel" => {
-                    if matches!(seq.phase, SeqPhase::Playing) {
+                    let had_work = matches!(seq.phase, SeqPhase::Playing)
+                        || seq.wait_for_begin
+                        || seq.post_idle_active;
+                    if had_work {
+                        let was_playing = matches!(seq.phase, SeqPhase::Playing);
                         seq.phase = SeqPhase::Idle;
+                        seq.wait_for_begin = false;
+                        seq.post_idle_active = false;
                         seq.cancelled_count += 1;
                         let actor_id = seq.actor.unwrap_or(entity);
-                        self.emit(StoryEvent::NpcSequence {
-                            entity: actor_id,
-                            sequence_entity: entity,
-                            action: seq.action.clone(),
-                            phase: SequencePhase::Cancelled,
-                            origin: None,
-                            angles: None,
-                            duration: seq.elapsed,
-                        });
+                        self.emit_sequence_event(
+                            entity,
+                            seq,
+                            actor_id,
+                            SequencePhase::Cancelled,
+                            false,
+                            None,
+                            None,
+                            seq.elapsed,
+                        );
                         self.remove_sequence_lock(entity);
-                        self.fire_output(entity, "OnEndSequence", None, activator);
-                        self.fire_output(entity, "OnIdle", None, activator);
+                        if was_playing {
+                            self.fire_output(entity, "OnEndSequence", None, activator);
+                            self.fire_output(entity, "OnIdle", None, activator);
+                        }
                     }
                 }
                 "kill" => {
-                    if matches!(seq.phase, SeqPhase::Playing) {
+                    let had_work = matches!(seq.phase, SeqPhase::Playing)
+                        || seq.wait_for_begin
+                        || seq.post_idle_active;
+                    if had_work {
                         seq.phase = SeqPhase::Idle;
+                        seq.wait_for_begin = false;
+                        seq.post_idle_active = false;
                         seq.cancelled_count += 1;
                         self.remove_sequence_lock(entity);
                         let actor_id = seq.actor.unwrap_or(entity);
-                        self.emit(StoryEvent::NpcSequence {
-                            entity: actor_id,
-                            sequence_entity: entity,
-                            action: seq.action.clone(),
-                            phase: SequencePhase::Cancelled,
-                            origin: None,
-                            angles: None,
-                            duration: seq.elapsed,
-                        });
+                        self.emit_sequence_event(
+                            entity,
+                            seq,
+                            actor_id,
+                            SequencePhase::Cancelled,
+                            false,
+                            None,
+                            None,
+                            seq.elapsed,
+                        );
                     }
                     seq.killed = true;
                 }
@@ -2129,36 +2365,94 @@ impl StoryRuntime {
                         return;
                     }
                     template.spawn_count += 1;
+                    let names =
+                        resolved_template_names(entities, Some(entity), template.names.clone());
+                    let origin = ent.world_origin;
+                    let angles = ent.angles;
                     self.emit(StoryEvent::TemplateSpawn {
                         entity,
-                        templates: template.names.clone(),
-                        origin: ent.world_origin,
-                        angles: ent.angles,
+                        templates: names.clone(),
+                        origin,
+                        angles,
                     });
-                    self.fire_output(
-                        entity,
-                        "OnEntitySpawned",
-                        Some(&template.names.join(",")),
+                    self.template_requests.push(TemplateSpawnRequest {
+                        caller: entity,
+                        template_entity: Some(entity),
+                        templates: names.clone(),
+                        origin,
+                        angles,
                         activator,
-                    );
+                        by_maker: false,
+                    });
+                    self.fire_output(entity, "OnEntitySpawned", Some(&names.join(",")), activator);
                 }
                 "kill" => template.killed = true,
                 _ => {}
             },
             StoryState::EntityMaker(maker) => match lower.as_str() {
-                "forcespawn" | "spawn" => {
+                "forcespawn" | "spawn" | "forcespawnatentity" | "forcespawnatposition" => {
                     if maker.killed {
                         return;
                     }
                     maker.spawn_count += 1;
-                    let names = template_names_for(entities, &maker.template);
+                    let template_id =
+                        entities
+                            .find_by_name(&maker.template)
+                            .into_iter()
+                            .find(|id| {
+                                entities.entity(*id).is_some_and(|e| {
+                                    e.classname.eq_ignore_ascii_case("point_template")
+                                })
+                            });
+                    let names = resolved_template_names(
+                        entities,
+                        template_id,
+                        template_names_for(entities, &maker.template),
+                    );
+                    let mut origin = ent.world_origin;
+                    let mut angles = ent.angles;
+                    if lower == "forcespawnatentity" && !param_trim.is_empty() {
+                        let target = entities
+                            .find_by_name(param_trim)
+                            .into_iter()
+                            .find(|id| !entities.is_template_source(*id))
+                            .or_else(|| entities.find_by_name(param_trim).first().copied());
+                        if let Some(target) = target.and_then(|id| entities.entity(id)) {
+                            origin = target.world_origin;
+                            angles = target.angles;
+                        }
+                    } else if lower == "forcespawnatposition"
+                        && let Some((pos, parsed_angles)) = parse_spawn_position_param(param_trim)
+                    {
+                        origin = pos;
+                        if let Some(parsed) = parsed_angles {
+                            angles = parsed;
+                        }
+                    }
                     self.emit(StoryEvent::TemplateSpawn {
                         entity,
-                        templates: names,
-                        origin: ent.world_origin,
-                        angles: ent.angles,
+                        templates: names.clone(),
+                        origin,
+                        angles,
+                    });
+                    self.template_requests.push(TemplateSpawnRequest {
+                        caller: entity,
+                        template_entity: template_id,
+                        templates: names.clone(),
+                        origin,
+                        angles,
+                        activator,
+                        by_maker: true,
                     });
                     self.fire_output(entity, "OnEntitySpawned", None, activator);
+                    if let Some(template_id) = template_id {
+                        self.fire_output(
+                            template_id,
+                            "OnEntitySpawned",
+                            Some(&names.join(",")),
+                            activator,
+                        );
+                    }
                 }
                 "kill" => maker.killed = true,
                 _ => {}
@@ -2322,6 +2616,36 @@ impl StoryRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn emit_sequence_event(
+        &mut self,
+        sequence_entity: EntityId,
+        seq: &SequenceState,
+        actor: EntityId,
+        phase: SequencePhase,
+        waiting: bool,
+        origin: Option<Vec3>,
+        angles: Option<[f32; 3]>,
+        duration: f32,
+    ) {
+        self.emit(StoryEvent::NpcSequence {
+            entity: actor,
+            sequence_entity,
+            actor_name: seq.actor_name.clone(),
+            action: seq.action.clone(),
+            idle: seq.idle.clone(),
+            post_idle: seq.post_idle.clone(),
+            waiting,
+            loop_action: seq.loop_action,
+            loop_post_idle: seq.loop_post_idle,
+            move_to: seq.move_to,
+            phase,
+            origin,
+            angles,
+            duration,
+        });
+    }
+
     fn complete_sequence(
         &mut self,
         entity: EntityId,
@@ -2334,16 +2658,22 @@ impl StoryRuntime {
         seq.phase = SeqPhase::Idle;
         seq.completed_count += 1;
         self.sequences_completed += 1;
+        seq.post_idle_active = seq
+            .post_idle
+            .as_deref()
+            .is_some_and(|name| !name.trim().is_empty())
+            || seq.loop_post_idle;
         let actor = seq.actor.unwrap_or(entity);
-        self.emit(StoryEvent::NpcSequence {
-            entity: actor,
-            sequence_entity: entity,
-            action: seq.action.clone(),
-            phase: SequencePhase::End,
-            origin: None,
-            angles: None,
-            duration: seq.duration,
-        });
+        self.emit_sequence_event(
+            entity,
+            seq,
+            actor,
+            SequencePhase::End,
+            false,
+            None,
+            None,
+            seq.duration,
+        );
         self.remove_sequence_lock(entity);
         self.fire_output(entity, "OnEndSequence", None, activator);
     }
@@ -2477,12 +2807,20 @@ impl StoryRuntime {
         self.time += dt;
         self.process_scheduled_outputs();
 
-        // Dialogue queue advance.
+        // Dialogue queue advance (interruptible entity dialogue first, then
+        // the non-blocking intro narration queue).
         let d = self.dialogue.tick(dt);
         if let Some(started) = &d.started {
             self.emit_dialogue_started(started);
         }
-        if d.ended.is_some() && !self.dialogue.is_active() {
+        let n = self.narration.tick(dt);
+        if let Some(started) = &n.started {
+            self.emit_dialogue_started(started);
+        }
+        if (d.ended.is_some() || n.ended.is_some())
+            && !self.dialogue.is_active()
+            && !self.narration.is_active()
+        {
             self.emit(StoryEvent::SubtitleCleared);
         }
 
@@ -2588,7 +2926,7 @@ impl StoryRuntime {
             StoryState::Sequence(seq) => {
                 if matches!(seq.phase, SeqPhase::Playing) {
                     seq.elapsed += dt;
-                    if seq.elapsed + 1e-6 >= seq.duration {
+                    if !seq.loop_action && seq.elapsed + 1e-6 >= seq.duration {
                         self.complete_sequence(entity, seq, entity);
                     }
                 }
@@ -3091,10 +3429,20 @@ fn build_state(entity: &Entity) -> Option<StoryState> {
         "scripted_sequence" => {
             let actor_name = key_str(entity, &["m_iszEntity", "target", "actor"])
                 .unwrap_or_default()
+                .trim()
                 .to_string();
             let action = key_str(entity, &["m_iszPlay", "action", "sequence"])
                 .unwrap_or_default()
+                .trim()
                 .to_string();
+            let idle = key_str(entity, &["m_iszIdle", "m_iszEntry"])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let post_idle = key_str(entity, &["m_iszPostIdle"])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let duration = key_f32(
                 entity,
                 &["duration", "m_flDuration", "SequenceDuration"],
@@ -3107,8 +3455,8 @@ fn build_state(entity: &Entity) -> Option<StoryState> {
             StoryState::Sequence(SequenceState {
                 actor_name,
                 action,
-                idle: key_str(entity, &["m_iszIdle"]).map(str::to_string),
-                post_idle: key_str(entity, &["m_iszPostIdle"]).map(str::to_string),
+                idle,
+                post_idle,
                 entity_origin: origin,
                 entity_angles: angles,
                 move_to: entity.key_i64("m_fMoveTo").unwrap_or(0) as i32,
@@ -3122,6 +3470,18 @@ fn build_state(entity: &Entity) -> Option<StoryState> {
                 started_count: 0,
                 completed_count: 0,
                 cancelled_count: 0,
+                start_on_spawn: spawn_flags & 16 != 0,
+                wait_for_begin: false,
+                post_idle_active: false,
+                loop_action: key_bool(entity, "m_bLoopActionSequence").unwrap_or(false)
+                    || entity.key_i64("m_bLoopActionSequence").unwrap_or(0) != 0,
+                loop_post_idle: spawn_flags & 256 != 0
+                    || key_bool(entity, "LoopPostIdle").unwrap_or(false),
+                no_interrupt: spawn_flags & 32 != 0,
+                override_state: spawn_flags & 64 != 0,
+                priority: spawn_flags & 512 != 0,
+                dont_teleport: spawn_flags & 128 != 0,
+                repeatable: spawn_flags & 4 != 0,
             })
         }
         "scripted_sentence" => {
@@ -3366,27 +3726,12 @@ fn build_state(entity: &Entity) -> Option<StoryState> {
                 .unwrap_or_default()
                 .to_string(),
         }),
-        "point_template" => {
-            let mut names = Vec::new();
-            for i in 1..=16 {
-                for key in [format!("template{i:02}"), format!("Template{i:02}")] {
-                    if let Some(name) = entity
-                        .key_str(&key)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        names.push(name.to_string());
-                        break;
-                    }
-                }
-            }
-            StoryState::PointTemplate(PointTemplateState {
-                names,
-                spawn_flags,
-                spawn_count: 0,
-                killed: false,
-            })
-        }
+        "point_template" => StoryState::PointTemplate(PointTemplateState {
+            names: template_entity_names(entity),
+            spawn_flags,
+            spawn_count: 0,
+            killed: false,
+        }),
         "env_entity_maker" => StoryState::EntityMaker(EntityMakerState {
             template: key_str(entity, &["EntityTemplate", "entitytemplate"])
                 .unwrap_or_default()
@@ -3510,6 +3855,68 @@ fn state_class_name(state: &StoryState) -> &'static str {
     }
 }
 
+fn script_wildcard_match(pattern: &str, name: &str) -> bool {
+    let pattern = pattern.to_ascii_lowercase();
+    let name = name.to_ascii_lowercase();
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        name.starts_with(prefix)
+    } else if let Some(suffix) = pattern.strip_prefix('*') {
+        name.ends_with(suffix)
+    } else {
+        pattern == name
+    }
+}
+
+/// Resolve a `scripted_sequence` target (`m_iszEntity`): exact targetname,
+/// classname, `prefix*`/`*suffix` wildcard, or nearest match within radius.
+fn resolve_sequence_actor(
+    entities: &EntitySystem,
+    actor_name: &str,
+    origin: Vec3,
+    radius: f32,
+) -> Option<EntityId> {
+    let name = actor_name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut candidates: Vec<EntityId> = entities.find_by_name(name);
+    if candidates.is_empty() {
+        let wildcard = name.contains('*') || name.contains('?');
+        for entity in entities.entities() {
+            let matched = if wildcard {
+                script_wildcard_match(name, &entity.targetname)
+            } else {
+                entity.classname.eq_ignore_ascii_case(name)
+            };
+            if matched {
+                candidates.push(entity.id);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    let max_dist_sq = if radius.is_finite() && radius > 0.0 {
+        radius * radius
+    } else {
+        f32::INFINITY
+    };
+    candidates
+        .into_iter()
+        .filter_map(|id| {
+            let entity = entities.entity(id)?;
+            let pos = if entity.world_origin.is_finite() {
+                entity.world_origin
+            } else {
+                Vec3::ZERO
+            };
+            let dist_sq = (pos - origin).length_squared();
+            (dist_sq <= max_dist_sq).then_some((id, dist_sq))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.0.cmp(&b.0.0)))
+        .map(|(id, _)| id)
+}
+
 fn key_str<'a>(entity: &'a Entity, keys: &[&str]) -> Option<&'a str> {
     for key in keys {
         if let Some(value) = entity.key_str(key) {
@@ -3612,26 +4019,65 @@ fn first_origin(entities: &EntitySystem, name: &str) -> Option<Vec3> {
 fn template_names_for(entities: &EntitySystem, template_name: &str) -> Vec<String> {
     let Some(entity) = entities
         .find_by_name(template_name)
-        .first()
-        .copied()
+        .into_iter()
+        .find(|id| {
+            entities
+                .entity(*id)
+                .is_some_and(|e| e.classname.eq_ignore_ascii_case("point_template"))
+        })
+        .or_else(|| entities.find_by_name(template_name).first().copied())
         .and_then(|id| entities.entity(id))
     else {
         return Vec::new();
     };
-    let mut names = Vec::new();
-    for i in 1..=16 {
-        for key in [format!("template{i:02}"), format!("Template{i:02}")] {
-            if let Some(name) = entity
-                .key_str(&key)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                names.push(name.to_string());
-                break;
-            }
+    template_entity_names(entity)
+}
+
+/// Expand template slot names (including wildcard slots) to the concrete
+/// targetnames of the referenced source entities when the template exists in
+/// the map; otherwise keep the raw slot names for synthetic / missing data.
+fn resolved_template_names(
+    entities: &EntitySystem,
+    template_id: Option<EntityId>,
+    raw: Vec<String>,
+) -> Vec<String> {
+    let Some(template_id) = template_id else {
+        return raw;
+    };
+    let mut resolved: Vec<String> = Vec::new();
+    for entity in entities
+        .template_entity_ids(template_id)
+        .into_iter()
+        .filter_map(|id| entities.entity(id))
+    {
+        let name = entity.targetname.trim();
+        if name.is_empty()
+            || resolved
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            continue;
         }
+        resolved.push(name.to_string());
     }
-    names
+    if resolved.is_empty() { raw } else { resolved }
+}
+
+/// Parse an `env_entity_maker` `ForceSpawnAtPosition` parameter: whitespace
+/// or comma separated `x y z` with optional `pitch yaw roll` angles.
+fn parse_spawn_position_param(param: &str) -> Option<(Vec3, Option<[f32; 3]>)> {
+    let values: Vec<f32> = param
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .collect();
+    if values.len() < 3 {
+        return None;
+    }
+    let origin = Vec3::new(values[0], values[1], values[2]);
+    let angles = (values.len() >= 6).then(|| [values[3], values[4], values[5]]);
+    Some((origin, angles))
 }
 
 fn compute_viewcontrol_camera(

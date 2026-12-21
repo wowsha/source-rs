@@ -23,7 +23,7 @@ use engine_physics::gravity_gun::{GravityGunDenied, GravityGunEvent, GravityGunS
 use engine_physics::ragdoll::{Ragdoll, RagdollSpec};
 use engine_physics::{
     BodyDesc, BodyHandle, BodyKind, GravityGun, GravityGunConfig, GravityGunSnapshot, PhysicsEvent,
-    PhysicsWorld, PlayerResponse, ShapeDesc, StaticBuildReport,
+    PhysicsWorld, PlayerResponse, RagdollPose, ShapeDesc, StaticBuildReport,
 };
 use engine_world::CollisionWorld;
 use glam::{Mat3, Mat4, Quat, Vec3};
@@ -37,6 +37,17 @@ pub const PLAYER_PROXY_HULL: Hull = Hull {
     mins: Vec3::new(-16.0, -16.0, 0.0),
     maxs: Vec3::new(16.0, 16.0, 72.0),
 };
+
+/// One live physics-prop obstacle for vehicle collision queries.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehiclePropObstacle {
+    /// Index into `InteractWorld::props`.
+    pub prop_index: usize,
+    pub mins: Vec3,
+    pub maxs: Vec3,
+    pub velocity: Vec3,
+    pub mass: f32,
+}
 
 /// Player state sampled for the physics bridge.
 #[derive(Debug, Clone, Copy)]
@@ -142,6 +153,16 @@ impl CollisionQuery for PropAwareCollision<'_> {
 pub struct RagdollRenderPart {
     pub class: NpcClass,
     pub transform: Mat4,
+}
+
+/// Snapshot of one active ragdoll for skinned rendering: entity identity,
+/// spawn frame (model matrix derivation) and rest/current part transforms.
+#[derive(Debug, Clone, Copy)]
+pub struct RagdollRenderPose {
+    pub id: EntityId,
+    pub origin: Vec3,
+    pub yaw: f32,
+    pub pose: RagdollPose,
 }
 
 struct RagdollRecord {
@@ -278,6 +299,68 @@ impl PhysicsRuntime {
     #[allow(dead_code)]
     pub fn prop_body(&self, index: usize) -> Option<BodyHandle> {
         self.prop_bodies.get(index).copied().flatten()
+    }
+
+    /// Live physics props whose body AABB overlaps `[mins, maxs]` (existing
+    /// bodies only; no new bodies are created). Used by the vehicle dynamic
+    /// collision query so props are pushed through their normal Rapier bodies.
+    pub fn vehicle_prop_obstacles(&self, mins: Vec3, maxs: Vec3) -> Vec<VehiclePropObstacle> {
+        let mut out = Vec::new();
+        if !mins.is_finite() || !maxs.is_finite() {
+            return out;
+        }
+        for (prop_index, body) in self.prop_bodies.iter().enumerate() {
+            let Some(body) = *body else {
+                continue;
+            };
+            if !self.world.contains_body(body) {
+                continue;
+            }
+            let Some((bmin, bmax)) = self.world.body_aabb(body) else {
+                continue;
+            };
+            if bmax.x < mins.x
+                || bmin.x > maxs.x
+                || bmax.y < mins.y
+                || bmin.y > maxs.y
+                || bmax.z < mins.z
+                || bmin.z > maxs.z
+            {
+                continue;
+            }
+            let Some(state) = self.world.body_state(body) else {
+                continue;
+            };
+            out.push(VehiclePropObstacle {
+                prop_index,
+                mins: bmin,
+                maxs: bmax,
+                velocity: state.linvel,
+                mass: state.mass.max(1.0),
+            });
+        }
+        out
+    }
+
+    /// Apply a vehicle collision impulse to an existing bound prop body
+    /// (waking dormant props). Returns the prop index when the body existed.
+    pub fn apply_vehicle_prop_hit(
+        &mut self,
+        prop_index: usize,
+        impulse: Vec3,
+        point: Vec3,
+    ) -> Option<usize> {
+        if !impulse.is_finite() {
+            return None;
+        }
+        let body = (*self.prop_bodies.get(prop_index)?)?;
+        if !self.world.contains_body(body) {
+            return None;
+        }
+        self.wake_prop(prop_index);
+        let point = if point.is_finite() { Some(point) } else { None };
+        self.world.apply_impulse(body, impulse, point);
+        Some(prop_index)
     }
 
     pub fn ragdoll_count(&self) -> usize {
@@ -524,6 +607,25 @@ impl PhysicsRuntime {
             return PlayerResponse::default();
         }
         self.time += dt;
+
+        // Runtime-spawned template props may extend the interact prop list
+        // after the physics world was built: grow the per-prop side tables.
+        if interact.props.len() > self.prop_bodies.len() {
+            let extra = interact.props.len() - self.prop_bodies.len();
+            self.prop_bodies
+                .resize(self.prop_bodies.len() + extra, None);
+            self.synced_prop_vel
+                .resize(self.synced_prop_vel.len() + extra, Vec3::ZERO);
+            self.synced_prop_ang
+                .resize(self.synced_prop_ang.len() + extra, Vec3::ZERO);
+            self.dormant.resize(self.dormant.len() + extra, false);
+            self.dormant_pose.resize(
+                self.dormant_pose.len() + extra,
+                (Vec3::ZERO, Quat::IDENTITY),
+            );
+            self.dormant_aabb
+                .resize(self.dormant_aabb.len() + extra, (Vec3::ZERO, Vec3::ZERO));
+        }
 
         // 1) Reconcile interact props with physics bodies + forward external
         // impulses (weapon hits / G-push / interact damage) into Rapier.
@@ -1048,11 +1150,30 @@ impl PhysicsRuntime {
         true
     }
 
-    /// Proxy-box parts for every live ragdoll (rendered with the shared cube
-    /// dynamic model + class tint until the skinned renderer lands).
+    /// Proxy-box parts for every live ragdoll (fallback rendering with the
+    /// shared cube dynamic model + class tint).
     pub fn ragdoll_render_parts(&self) -> Vec<RagdollRenderPart> {
+        self.collect_ragdoll_render_parts(None)
+    }
+
+    /// Proxy-box parts excluding ragdolls that already render through the
+    /// skinned world pass (unmapped models keep the proxy fallback).
+    pub fn ragdoll_render_parts_excluding(
+        &self,
+        skip_ids: &HashSet<EntityId>,
+    ) -> Vec<RagdollRenderPart> {
+        self.collect_ragdoll_render_parts(Some(skip_ids))
+    }
+
+    fn collect_ragdoll_render_parts(
+        &self,
+        skip_ids: Option<&HashSet<EntityId>>,
+    ) -> Vec<RagdollRenderPart> {
         let mut out = Vec::new();
         for record in &self.ragdolls {
+            if skip_ids.is_some_and(|ids| ids.contains(&record.id)) {
+                continue;
+            }
             for part in &record.ragdoll.parts {
                 let Some(state) = self.world.body_state(part.body) else {
                     continue;
@@ -1067,6 +1188,20 @@ impl PhysicsRuntime {
             }
         }
         out
+    }
+
+    /// Rest/current rigid part snapshots for every live ragdoll, in spawn
+    /// order. Used by the per-frame skinned ragdoll draw runtime.
+    pub fn ragdoll_poses(&self) -> Vec<RagdollRenderPose> {
+        self.ragdolls
+            .iter()
+            .map(|record| RagdollRenderPose {
+                id: record.id,
+                origin: record.ragdoll.origin,
+                yaw: record.ragdoll.yaw,
+                pose: record.ragdoll.pose(&self.world),
+            })
+            .collect()
     }
 }
 
@@ -1101,7 +1236,7 @@ fn make_prop_body(
     world.add_body(&desc)
 }
 
-fn damage_prop_from_physics(
+pub(crate) fn damage_prop_from_physics(
     interact: &mut InteractWorld,
     prop_index: usize,
     amount: f32,

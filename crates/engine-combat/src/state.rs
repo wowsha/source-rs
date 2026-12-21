@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use glam::{Vec2, Vec3};
 
 use crate::rng::{CombatRng, spread_direction};
+use crate::suit::{FlashlightToggle, MAX_AUX_POWER, SuitInput, SuitState, SuitStep};
 use crate::trace::{
     CombatTargets, DamageEvent, DamageType, SurfaceKind, TargetHit, TargetId, WorldHit, WorldTrace,
 };
@@ -229,6 +230,20 @@ pub enum CombatEvent {
     },
     PlayerDied,
     PlayerRespawned,
+    /// HEV suit flashlight toggled on/off (including auto-off at empty aux).
+    FlashlightToggled {
+        on: bool,
+    },
+    /// Sprint device started (HL2 `HL2Player.SprintStart` hook).
+    SprintStarted,
+    /// Sprint request denied because aux was below the start threshold.
+    SprintDenied,
+    /// Player/camera entered an underwater volume.
+    UnderwaterEntered,
+    /// Player/camera left an underwater volume.
+    UnderwaterLeft,
+    /// Suit breather ran aux dry while submerged.
+    BreatherDepleted,
 }
 
 impl CombatEvent {
@@ -415,6 +430,14 @@ impl CombatEvent {
             ),
             CombatEvent::PlayerDied => "player died".to_string(),
             CombatEvent::PlayerRespawned => "player respawned".to_string(),
+            CombatEvent::FlashlightToggled { on } => {
+                format!("flashlight {}", if *on { "on" } else { "off" })
+            }
+            CombatEvent::SprintStarted => "suit sprint started".to_string(),
+            CombatEvent::SprintDenied => "suit sprint denied (low aux)".to_string(),
+            CombatEvent::UnderwaterEntered => "underwater entered".to_string(),
+            CombatEvent::UnderwaterLeft => "underwater left".to_string(),
+            CombatEvent::BreatherDepleted => "suit breather depleted".to_string(),
         }
     }
 }
@@ -435,6 +458,12 @@ pub struct CombatCarry {
     pub armor: f32,
     pub alive: bool,
     pub god: bool,
+    /// HEV suit ownership (granted by `item_suit`).
+    pub suit_equipped: bool,
+    /// Auxiliary power `0..=100` (separate from armor/battery).
+    pub aux_power: f32,
+    /// Flashlight toggle state.
+    pub flashlight_on: bool,
 }
 
 /// HUD/gameplay snapshot (public API for the UI, console and tests).
@@ -447,6 +476,19 @@ pub struct CombatSnapshot {
     pub max_armor: f32,
     pub alive: bool,
     pub god: bool,
+    /// HEV suit ownership (controls sprint/flashlight/aux HUD).
+    pub has_suit: bool,
+    /// Auxiliary power resource `0..=MAX_AUX_POWER` (independent of armor).
+    pub aux_power: f32,
+    pub max_aux_power: f32,
+    /// Flashlight toggle state.
+    pub flashlight_on: bool,
+    /// Sprint device currently active (Shift held with suit + aux).
+    pub sprinting: bool,
+    /// Camera/player currently submerged (breather device active with suit).
+    pub underwater: bool,
+    /// Current aux drain rate in percent/second (diagnostics/HUD).
+    pub aux_drain_rate: f32,
     pub weapon: Option<WeaponId>,
     pub weapon_name: String,
     pub weapon_classname: String,
@@ -576,6 +618,8 @@ pub struct CombatState {
     rng: CombatRng,
     time: f32,
     vitals: PlayerVitals,
+    /// HEV suit + auxiliary power state (separate from health/armor/battery).
+    suit: SuitState,
     respawn_delay: Option<f32>,
     respawn_timer: Option<f32>,
     /// `[pitch_up_deg, yaw_right_deg]`.
@@ -616,6 +660,7 @@ impl CombatState {
             rng: CombatRng::new(seed),
             time: 0.0,
             vitals: PlayerVitals::new(),
+            suit: SuitState::new(),
             respawn_delay: Some(DEFAULT_RESPAWN_DELAY),
             respawn_timer: None,
             view_punch: Vec2::ZERO,
@@ -640,12 +685,26 @@ impl CombatState {
     pub fn with_loadout(catalog: WeaponCatalog) -> Self {
         let mut state = Self::new(catalog);
         state.give_all();
+        // Sandbox/default loadout is suit-equipped (campaign Chapter 1
+        // explicitly resets the suit off when a session starts).
+        state.suit.grant_suit();
+        state
+    }
+
+    /// HL2 Chapter 1 (Point Insertion) campaign-start state: no weapons, no
+    /// reserve ammo, no HEV suit/auxiliary power and no armor, while keeping
+    /// full internal health/alive bookkeeping so pickups and scripts work.
+    /// Pickups (`weapon_*`, `item_suit`) grant gear later.
+    pub fn campaign_start(catalog: WeaponCatalog) -> Self {
+        let state = Self::new(catalog);
+        debug_assert!(!state.has_suit());
         state
     }
 
     pub fn with_loadout_seed(catalog: WeaponCatalog, seed: u64) -> Self {
         let mut state = Self::with_seed(catalog, seed);
         state.give_all();
+        state.suit.grant_suit();
         state
     }
 
@@ -1111,12 +1170,93 @@ impl CombatState {
         self.vitals.add_armor(amount)
     }
 
+    // ---- HEV suit / auxiliary power --------------------------------------
+
+    /// Current HEV suit + auxiliary power state.
+    pub fn suit(&self) -> &SuitState {
+        &self.suit
+    }
+
+    /// Whether the player owns the HEV suit (`item_suit`).
+    pub fn has_suit(&self) -> bool {
+        self.suit.equipped
+    }
+
+    /// Grant the HEV suit (`item_suit`); returns true when newly equipped.
+    /// Auxiliary power starts at 100 and is tracked separately from armor.
+    pub fn grant_suit(&mut self) -> bool {
+        self.suit.grant_suit()
+    }
+
+    /// Remove the HEV suit (campaign Chapter 1 starts without it).
+    pub fn remove_suit(&mut self) {
+        self.suit.remove_suit();
+    }
+
+    /// Campaign session start: Chapter 1 (index 0) begins without the suit;
+    /// later chapters start suit-equipped with full aux.
+    pub fn reset_suit_for_campaign(&mut self, chapter_index: usize) {
+        if chapter_index == 0 {
+            self.suit.remove_suit();
+        } else {
+            self.suit.equip_full();
+        }
+    }
+
+    /// Force auxiliary power for debug hooks/tests (clamped, suit-only).
+    pub fn set_aux_power(&mut self, value: f32) {
+        self.suit.set_aux_power(value);
+    }
+
+    /// F key: toggle the flashlight. Emits `FlashlightToggled` on actual
+    /// on/off transitions; denied without the suit or at empty aux.
+    pub fn toggle_flashlight(&mut self) -> FlashlightToggle {
+        let result = self.suit.toggle_flashlight();
+        match result {
+            FlashlightToggle::TurnedOn => {
+                self.emit(CombatEvent::FlashlightToggled { on: true });
+            }
+            FlashlightToggle::TurnedOff => {
+                self.emit(CombatEvent::FlashlightToggled { on: false });
+            }
+            FlashlightToggle::Denied => {}
+        }
+        result
+    }
+
+    /// Advance HEV suit devices / aux drain / recharge one step and emit the
+    /// matching sound hooks. Called by the app per fixed movement step.
+    pub fn step_suit(&mut self, dt: f32, input: SuitInput) -> SuitStep {
+        let step = self.suit.step(dt, input);
+        if step.sprint_started {
+            self.emit(CombatEvent::SprintStarted);
+        }
+        if step.sprint_denied {
+            self.emit(CombatEvent::SprintDenied);
+        }
+        if step.underwater_entered {
+            self.emit(CombatEvent::UnderwaterEntered);
+        }
+        if step.underwater_left {
+            self.emit(CombatEvent::UnderwaterLeft);
+        }
+        if step.breather_depleted {
+            self.emit(CombatEvent::BreatherDepleted);
+        }
+        if step.flashlight_auto_off {
+            self.emit(CombatEvent::FlashlightToggled { on: false });
+        }
+        step
+    }
+
     /// Manual respawn hook: restores full health, clears armor, cancels
     /// reload/switch/punch and emits `PlayerRespawned` if the player was
-    /// dead. Inventory and ammo are kept (sandbox-friendly).
+    /// dead. Inventory and ammo are kept (sandbox-friendly); the suit is
+    /// kept and refilled to full aux with devices off.
     pub fn respawn(&mut self) {
         let was_dead = !self.vitals.alive;
         self.vitals.respawn();
+        self.suit.on_respawn();
         self.respawn_timer = None;
         self.reload = None;
         self.switch = SwitchPhase::Ready;
@@ -1142,6 +1282,9 @@ impl CombatState {
             armor: self.vitals.armor,
             alive: self.vitals.alive,
             god: self.vitals.god,
+            suit_equipped: self.suit.equipped,
+            aux_power: self.suit.aux_power,
+            flashlight_on: self.suit.flashlight_on,
         }
     }
 
@@ -1203,6 +1346,8 @@ impl CombatState {
         };
         self.vitals.alive = carry.alive && self.vitals.health > 0.0;
         self.vitals.god = carry.god;
+        self.suit
+            .restore(carry.suit_equipped, carry.aux_power, carry.flashlight_on);
         self.respawn_timer = if self.vitals.alive {
             None
         } else {
@@ -1312,6 +1457,13 @@ impl CombatState {
             max_armor: self.vitals.max_armor,
             alive: self.vitals.alive,
             god: self.vitals.god,
+            has_suit: self.suit.equipped,
+            aux_power: self.suit.aux_power,
+            max_aux_power: MAX_AUX_POWER,
+            flashlight_on: self.suit.flashlight_on,
+            sprinting: self.suit.sprinting,
+            underwater: self.suit.underwater,
+            aux_drain_rate: self.suit.drain_rate_per_sec,
             weapon,
             weapon_name,
             weapon_classname,
@@ -2229,5 +2381,152 @@ fn sanitize_direction(forward: Vec3) -> Vec3 {
         Vec3::X
     } else {
         normalized
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::suit::SuitInput;
+
+    #[test]
+    fn aux_drain_and_regen_are_independent_of_armor_health_and_battery() {
+        let mut state = CombatState::with_loadout(WeaponCatalog::builtin());
+        assert!(state.has_suit());
+        assert_eq!(state.snapshot().aux_power, MAX_AUX_POWER);
+        state.give_player_armor(35.0);
+        let health_before = state.vitals().health;
+        let armor_before = state.vitals().armor;
+
+        // Flashlight drains aux only; health/armor/battery are untouched.
+        assert_eq!(state.toggle_flashlight(), FlashlightToggle::TurnedOn);
+        for _ in 0..120 {
+            state.step_suit(1.0 / 120.0, SuitInput::default());
+        }
+        let snap = state.snapshot();
+        assert!(snap.flashlight_on);
+        assert!(snap.aux_power < MAX_AUX_POWER);
+        assert_eq!(snap.health, health_before);
+        assert_eq!(snap.armor, armor_before);
+
+        // Damage/heal/armor pickups do not touch aux power.
+        let aux_before = snap.aux_power;
+        let damage = state.apply_player_damage(20.0, DamageType::Bullet);
+        assert!(!damage.blocked);
+        assert!((state.snapshot().aux_power - aux_before).abs() < 1e-6);
+        state.heal_player(100.0);
+        state.give_player_armor(100.0);
+        assert!((state.snapshot().aux_power - aux_before).abs() < 1e-6);
+        assert_eq!(state.vitals().armor, 100.0);
+
+        // Turning the flashlight off starts recharge; armor/health stay put.
+        assert_eq!(state.toggle_flashlight(), FlashlightToggle::TurnedOff);
+        let aux_off = state.snapshot().aux_power;
+        for _ in 0..120 {
+            state.step_suit(1.0 / 120.0, SuitInput::default());
+        }
+        let after = state.snapshot();
+        assert!(after.aux_power > aux_off, "aux regenerates while idle");
+        assert_eq!(after.health, 100.0);
+        assert_eq!(after.armor, 100.0);
+    }
+
+    #[test]
+    fn suit_gating_and_campaign_carry_preserve_suit_and_aux() {
+        // Fresh state (campaign Chapter 1) has no suit and no aux use.
+        let mut fresh = CombatState::new(WeaponCatalog::builtin());
+        assert!(!fresh.has_suit());
+        assert_eq!(fresh.toggle_flashlight(), FlashlightToggle::Denied);
+        assert_eq!(fresh.snapshot().aux_power, 0.0);
+        let step = fresh.step_suit(
+            0.1,
+            SuitInput {
+                sprint_held: true,
+                moving: true,
+                underwater: false,
+            },
+        );
+        assert!(!step.sprinting);
+        assert_eq!(fresh.snapshot().aux_power, 0.0);
+
+        // Grant suit, burn some aux, turn flashlight on, export carry.
+        fresh.grant_suit();
+        fresh.set_aux_power(64.0);
+        assert_eq!(fresh.toggle_flashlight(), FlashlightToggle::TurnedOn);
+        let carry = fresh.export_carry();
+        assert!(carry.suit_equipped);
+        assert!((carry.aux_power - 64.0).abs() < 1e-6);
+        assert!(carry.flashlight_on);
+
+        // Restore on a destination state with different vitals: suit/aux
+        // transfer independently of health/armor.
+        let mut dest = CombatState::with_loadout(WeaponCatalog::builtin());
+        dest.apply_player_damage(30.0, DamageType::Bullet);
+        dest.give_player_armor(17.0);
+        dest.apply_carry(&carry);
+        let snap = dest.snapshot();
+        assert!(snap.has_suit);
+        assert!((snap.aux_power - 64.0).abs() < 1e-6);
+        assert!(snap.flashlight_on);
+        assert!(!snap.sprinting, "transient sprint state resets on carry");
+        assert!(!snap.underwater, "transient submerge state resets on carry");
+
+        // Carrying a suitless state removes the suit.
+        let suitless = CombatState::new(WeaponCatalog::builtin()).export_carry();
+        dest.apply_carry(&suitless);
+        assert!(!dest.snapshot().has_suit);
+        assert_eq!(dest.snapshot().aux_power, 0.0);
+        assert!(!dest.snapshot().flashlight_on);
+
+        // Campaign reset: Chapter 1 starts without suit; later chapters with.
+        dest.reset_suit_for_campaign(1);
+        assert!(dest.has_suit());
+        assert_eq!(dest.snapshot().aux_power, MAX_AUX_POWER);
+        dest.reset_suit_for_campaign(0);
+        assert!(!dest.has_suit());
+        assert_eq!(dest.snapshot().aux_power, 0.0);
+
+        // Respawn keeps suit ownership and refills aux, devices off.
+        fresh.set_aux_power(12.0);
+        fresh.respawn();
+        let snap = fresh.snapshot();
+        assert!(snap.has_suit);
+        assert_eq!(snap.aux_power, MAX_AUX_POWER);
+        assert!(!snap.flashlight_on);
+    }
+
+    #[test]
+    fn suit_events_emit_for_flashlight_sprint_and_underwater() {
+        let mut state = CombatState::with_loadout(WeaponCatalog::builtin());
+        let _ = state.take_events();
+        assert_eq!(state.toggle_flashlight(), FlashlightToggle::TurnedOn);
+        let events = state.take_events();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, CombatEvent::FlashlightToggled { on: true }))
+        );
+        let step = state.step_suit(
+            1.0 / 120.0,
+            SuitInput {
+                sprint_held: true,
+                moving: true,
+                underwater: true,
+            },
+        );
+        assert!(step.sprinting && step.sprint_started && step.underwater_entered);
+        let events = state.take_events();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, CombatEvent::SprintStarted))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, CombatEvent::UnderwaterEntered))
+        );
+        let step = state.step_suit(1.0 / 120.0, SuitInput::default());
+        assert!(step.underwater_left);
     }
 }

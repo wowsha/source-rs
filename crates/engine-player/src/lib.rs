@@ -59,6 +59,28 @@ pub struct MoveInput {
     pub walk: bool,
 }
 
+impl MoveInput {
+    /// Apply HL2 HEV-suit speed-tier gating without coupling the movement
+    /// controller to combat state:
+    /// - Without the suit, sprint is unavailable and walking speed (150) is
+    ///   forced (`HandleSpeedChanges`: `bWantWalking = true` when suitless).
+    /// - With the suit, sprint only applies when the caller's suit/aux state
+    ///   reports `sprint_active` (Shift held with aux available); otherwise
+    ///   the normal/walk tiers apply unchanged.
+    pub fn gate_for_suit(mut self, has_suit: bool, sprint_active: bool) -> Self {
+        if !has_suit {
+            self.sprint = false;
+            self.walk = true;
+        } else {
+            self.sprint = self.sprint && sprint_active;
+            if self.sprint {
+                self.walk = false;
+            }
+        }
+        self
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct PlayerState {
     /// Feet origin: bottom-centre of the hull (Source player origin).
@@ -1590,5 +1612,46 @@ mod tests {
             player.state.position
         );
         assert!(!player.state.on_ground);
+    }
+
+    /// Suit speed-tier gating helper: without the suit the controller is
+    /// forced to walk (150) and sprint is blocked; with the suit, sprint is
+    /// only honoured when the suit/aux state reports sprint active (320),
+    /// otherwise normal 190 or Alt-walk 150.
+    #[test]
+    fn suit_gating_forces_walk_without_suit_and_gates_sprint() {
+        let world = floor_world();
+        let run_with = |input: MoveInput| {
+            let mut c = PlayerController::new(Vec3::ZERO);
+            run(&mut c, &input, 240, &world);
+            speed2d(&c)
+        };
+        let base = MoveInput {
+            forward: 1.0,
+            sprint: true,
+            ..Default::default()
+        };
+        // No suit: forced walk 150 despite Shift being held.
+        let v = run_with(base.gate_for_suit(false, true));
+        assert!((v - 150.0).abs() <= 2.0, "suitless forced walk {v}");
+        // Suit + aux/device active: sprint 320.
+        let v = run_with(base.gate_for_suit(true, true));
+        assert!((v - 320.0).abs() <= 2.0, "suit sprint {v}");
+        // Suit without active sprint device (e.g. aux empty/start denied):
+        // falls back to normal 190, not 320.
+        let v = run_with(base.gate_for_suit(true, false));
+        assert!((v - 190.0).abs() <= 2.0, "suit gated sprint {v}");
+        // Suit + Alt walk without an active sprint device walks at 150.
+        let alt = MoveInput {
+            forward: 1.0,
+            walk: true,
+            sprint: true,
+            ..Default::default()
+        };
+        let v = run_with(alt.gate_for_suit(true, false));
+        assert!((v - 150.0).abs() <= 2.0, "alt walk {v}");
+        // When sprint is active, HL2 lets sprint win over Alt-walk (320).
+        let v = run_with(alt.gate_for_suit(true, true));
+        assert!((v - 320.0).abs() <= 2.0, "alt walk + active sprint {v}");
     }
 }

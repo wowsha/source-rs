@@ -21,8 +21,6 @@ use engine_ui::{DrawList, console as ui_console};
 use glam::Vec3;
 use winit::keyboard::KeyCode;
 
-/// Default map loaded by the main menu's PLAY entry when available.
-pub const DEFAULT_PLAY_MAP: &str = "d1_trainstation_01";
 /// Shipped HL2 menu background maps, cycled in order.
 pub const BACKGROUND_MAPS: [&str; 7] = [
     "background01",
@@ -598,22 +596,6 @@ impl UiHost {
         self.status = status;
     }
 
-    /// Map loaded by PLAY: `d1_trainstation_01` if shipped, else the first
-    /// discovered map, else the default name (load will report the error).
-    pub fn default_play_map(&self) -> String {
-        if self.menu.map_list.is_empty()
-            || self
-                .menu
-                .map_list
-                .iter()
-                .any(|m| m.eq_ignore_ascii_case(DEFAULT_PLAY_MAP))
-        {
-            DEFAULT_PLAY_MAP.to_string()
-        } else {
-            self.menu.map_list[0].clone()
-        }
-    }
-
     pub fn refresh_menu_options(&mut self) {
         let exposure = match self.settings.exposure_override {
             Some(v) => format!("{v:.2}"),
@@ -693,9 +675,12 @@ impl UiHost {
     pub fn handle_menu_action(&mut self, action: MenuAction) {
         match action {
             MenuAction::StartGame => {
-                let map = self.default_play_map();
+                // Main-menu PLAY starts the HL2 campaign from Chapter 1
+                // (Point Insertion) so campaign start state (no weapons/HEV
+                // HUD) and chapter progression apply. Direct map select /
+                // `--map` remain sandbox loads.
                 self.error_banner = None;
-                self.actions.push(UiAction::LoadMap(map));
+                self.actions.push(UiAction::NewCampaign);
             }
             MenuAction::NewCampaign => {
                 self.error_banner = None;
@@ -1311,12 +1296,9 @@ mod tests {
         let mut host = host_with_maps();
         host.menu.open_main();
         host.in_main_menu = true;
-        // PLAY loads the default playable map.
+        // PLAY starts the HL2 campaign (Chapter 1 / Point Insertion).
         host.menu_key(MenuKey::Enter);
-        assert_eq!(
-            host.actions,
-            vec![UiAction::LoadMap("d1_trainstation_01".to_string())]
-        );
+        assert_eq!(host.actions, vec![UiAction::NewCampaign]);
         // Campaign screen: NEW GAME/Continue/chapter actions.
         host.actions.clear();
         host.menu.open_main();
@@ -1401,10 +1383,7 @@ mod tests {
         let play = layout.items[0].rect;
         host.menu_mouse_move(play.x + 2.0, play.y + 2.0, 1280, 720);
         host.menu_click(play.x + 2.0, play.y + 2.0, 1280, 720);
-        assert_eq!(
-            host.actions,
-            vec![UiAction::LoadMap("d1_trainstation_01".to_string())]
-        );
+        assert_eq!(host.actions, vec![UiAction::NewCampaign]);
         // Main-menu draw includes menu, gameplay HUD does not.
         let menu_draw = host.draw(1280, 720, true);
         assert!(menu_draw.vertex_count() > 100);

@@ -28,6 +28,7 @@
 pub mod character;
 pub mod gravity_gun;
 pub mod ragdoll;
+pub mod ragdoll_skin;
 pub mod world;
 
 pub use character::{PlayerResponse, SupportInfo};
@@ -36,6 +37,10 @@ pub use gravity_gun::{
     GravityGunState, HeldInfo,
 };
 pub use ragdoll::{Ragdoll, RagdollBuilder, RagdollPart, RagdollSpec};
+pub use ragdoll_skin::{
+    RAGDOLL_PART_COUNT, RagdollPartKind, RagdollPartPose, RagdollPose, RagdollSkinRig,
+    normalize_rigid_transform, rigid_transform,
+};
 pub use world::{
     BodyDesc, BodyHandle, BodyKind, BodyState, JointDesc, JointHandle, PhysicsEvent, PhysicsWorld,
     RayHit, ShapeDesc, StaticBuildReport,

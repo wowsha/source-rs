@@ -176,6 +176,12 @@ pub fn default_save_path() -> PathBuf {
 }
 
 /// How a campaign session is started from the menu/CLI.
+///
+/// Starting on the campaign's opening map (Chapter 1 / Point Insertion,
+/// `d1_trainstation_01` — menu PLAY, NEW GAME, CONTINUE at the start map,
+/// chapter 1, `--campaign`/`--chapter 1`) also applies the HL2 Chapter 1
+/// start loadout: no weapons selected, no reserve ammo, no HEV suit/health
+/// HUD. Direct sandbox `--map` / map-select loads keep the sandbox loadout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CampaignStart {
     /// Start from chapter 1's start map.
@@ -286,6 +292,21 @@ impl CampaignState {
                 self.save_path.display()
             )
         })
+    }
+
+    /// True when `map_label` is the campaign's opening map (Chapter 1 /
+    /// Point Insertion, `d1_trainstation_01`). The HL2 Chapter 1 start
+    /// loadout (no weapons, no HEV suit/health HUD) applies only there.
+    pub fn is_campaign_start_map(&self, map_label: &str) -> bool {
+        let canonical = self
+            .campaign
+            .canonical_map_name(map_label)
+            .unwrap_or(map_label);
+        self.campaign
+            .chapters
+            .first()
+            .is_some_and(|chapter| chapter.start_map.eq_ignore_ascii_case(canonical))
+            || canonical.eq_ignore_ascii_case("d1_trainstation_01")
     }
 
     /// Build the title card for a map/chapter.
@@ -469,12 +490,32 @@ impl crate::App {
                 (map, Some(index), true, None)
             }
         };
+        // HL2 Chapter 1 campaign flow starts with no weapons, no reserve
+        // ammo and no HEV suit/health HUD. Sandbox `--map`/map-select loads
+        // keep the usable sandbox loadout; later-chapter starts keep the
+        // existing loadout behaviour.
+        if self.campaign.is_campaign_start_map(&map) {
+            self.reset_campaign_combat_start();
+        }
         self.campaign.pending = Some(PendingCampaignStart {
             chapter_hint,
             show_card,
             visited_seed,
         });
-        match self.start_runtime_map_load(&map, true) {
+        let result = if self.renderer.is_none() {
+            // Headless callers (tests/headless campaign flows) keep the
+            // deterministic synchronous destination load.
+            self.load_runtime_map_sync(&map).map(|()| {
+                self.in_main_menu = false;
+                self.ui.in_main_menu = false;
+                self.ui.menu.close();
+                self.ui.hud.visible = true;
+                self.ui.clear_error_banner();
+            })
+        } else {
+            self.start_runtime_map_load(&map, true)
+        };
+        match result {
             Ok(()) => Ok(()),
             Err(e) => {
                 self.campaign.pending = None;
@@ -486,7 +527,15 @@ impl crate::App {
     /// Called from `apply_loaded_map` after a map is installed so campaign
     /// transitions / initial starts update chapter cards and the save file.
     pub(crate) fn campaign_on_map_loaded(&mut self, map_label: &str, flow: &MapFlow) {
+        let starting_session = self.campaign.pending.is_some();
         self.campaign.on_map_installed(map_label, flow);
+        if starting_session {
+            // Campaign Chapter 1 starts without the HEV suit; later chapter
+            // starts are suit-equipped with full aux. In-session map
+            // transitions keep the carried suit state via CombatCarry.
+            self.combat
+                .reset_suit_for_campaign(self.campaign.chapter_index);
+        }
         self.refresh_campaign_menu_entries();
     }
 
@@ -498,12 +547,32 @@ impl crate::App {
         chapter_hint: Option<usize>,
         flow: &MapFlow,
     ) {
+        if chapter_hint == Some(0) && self.campaign.is_campaign_start_map(map_label) {
+            self.reset_campaign_combat_start();
+        }
         self.campaign.pending = Some(PendingCampaignStart {
             chapter_hint,
             show_card: true,
             visited_seed: None,
         });
         self.campaign_on_map_loaded(map_label, flow);
+    }
+
+    /// Reset the live combat/loadout/viewmodel/HUD to HL2's Chapter 1
+    /// campaign start state (no weapons selectable, no reserve ammo, no
+    /// HEV suit/health HUD). Internal health/alive bookkeeping stays full.
+    pub(crate) fn reset_campaign_combat_start(&mut self) {
+        let god = self.combat.god() || self.ui.god;
+        self.combat.reset_campaign_start(god);
+        let snapshot = self.combat.snapshot();
+        self.viewmodel.update(0.0, &snapshot);
+        self.sync_combat_hud_fields();
+        self.combat.clear_inputs();
+        self.combat.set_spawn(
+            self.player.state.position,
+            self.player.pitch,
+            self.player.yaw,
+        );
     }
 
     /// Refresh the Campaign menu labels (chapter titles + CONTINUE summary).
@@ -833,6 +902,25 @@ mod tests {
         assert_eq!(card.subtitle, "d1_trainstation_05");
         assert_eq!(card.heading, "CHAPTER 2");
         let _ = std::fs::remove_dir_all(save.parent().unwrap());
+    }
+
+    #[test]
+    fn campaign_start_map_detection_and_loadout_gate() {
+        let campaign = fallback_campaign();
+        let start_map = campaign
+            .chapters
+            .first()
+            .map(|chapter| chapter.start_map.clone())
+            .unwrap_or_default();
+        let state = CampaignState::new(None, None);
+        assert!(
+            state.is_campaign_start_map(&start_map.to_ascii_uppercase()),
+            "chapter 1 start map canonicalizes case-insensitively"
+        );
+        assert!(state.is_campaign_start_map("d1_trainstation_01"));
+        assert!(state.is_campaign_start_map("D1_TRAINSTATION_01.BSP"));
+        assert!(!state.is_campaign_start_map("d1_trainstation_02"));
+        assert!(!state.is_campaign_start_map("d1_trainstation_05"));
     }
 
     #[test]

@@ -15,8 +15,9 @@
 | UI / shell | main menu over live `background01..07` maps, map select, options, pause, HUD, developer console, M8 frame pacing/vsync/focus pause |
 | Interactables | physics props, auto-collect pickups, hold-E stations, loot crates, breakables with shipped chunk debris, runtime breakable-brush collision disabling + static chunk hiding, `trigger_changelevel` transitions with landmark landing |
 | Physics / NPCs | `engine-physics` (Rapier 3D, Hammer units): static brush/terrain/prop collision, `.phy` hull world, dynamic props, ragdolls, gravity gun (slot 6); 13-class `engine-ai` roster with allies, turrets, flying manhacks and `NpcAnimator` |
-| Vehicles | `engine-vehicle`: deterministic jeep/airboat simulation (land/slope/water, boost, health, seats); `app/vehicle.rs` spawns map entities, loads shipped buggy/airboat MDLs, enter/exit + chase camera + HUD/F2/F4 + soundscript events, content probes on `d2_coast_01` and `d1_canals_07` (`docs/VEHICLES.md`) |
+| Vehicles | `engine-vehicle`: deterministic jeep/airboat simulation (land/slope/water, boost, health, seats, swept dynamic prop/NPC collisions with momentum exchange, visual suspension/hover tilt); `app/vehicle.rs` spawns map entities, loads shipped buggy/airboat MDLs, enter/exit with safe dry-ground/ring exit + chase camera/HUD health-boost meters/F2/F4 + soundscript events, routes prop impulses/breakable damage/NPC hurt/knock/ragdoll and destruction blasts through existing physics/interact/NPC paths, content probes on `d2_coast_01` and `d1_canals_07` (`docs/VEHICLES.md`) |
 | Animation / audio | `engine-anim` MDL studio tables + GPU skinning, animated weapon viewmodels with spring sway/bob/inertia, `engine-audio` (cpal/symphonia, 3D mixer with optional per-voice occlusion, soundscripts/soundscapes with `playrandom` one-shots + positional layers, talker/response rules + `sentences.txt` parser, citizen gender placeholders, ambient_generic volume/flags/fades) |
+| Templates | `engine-entities`/`engine-story`/app: `point_template` template slots (numbered keys/wildcards), runtime entity cloning with relocated origins/angles, parent/output/AddOutput preservation, `OnEntitySpawned` outputs, `env_entity_maker` `ForceSpawn`/`ForceSpawnAtEntity`/`ForceSpawnAtPosition`; spawned clones register as NPCs, interactables, dynamic/brush renders, story states and vehicles (`docs/TEMPLATES.md`) |
 | Story / combat | 10-weapon roster + projectiles/traces/vitals, `engine-story` chapter table, scripted sequences/scenes, dialogue, triggers, logic classes, env effects; turnstile + train arrival intro (`--skip-intro`) |
 
 ### Landed waves (2026-12-16 to 2026-12-20)
@@ -38,6 +39,9 @@
 | **Post-processing** | `wave-postfx` | HDR `Rgba16Float` scene target + post pass, GPU luminance-histogram auto-exposure (`TonemapDesc`/`env_tonemap_controller` live limits, percent target, rate; fixed exposure remains deterministic for headless screenshots/tests), HDR-gated quarter-res bloom (`bloom_scale`), Source 32³ RGB888 `.raw` colour-correction LUT decode/weighted apply (identity fallback; static entities + runtime events); UI stays LDR after tonemap |
 | **Vehicles** | `wave-vehicles-w10` | New `engine-vehicle` crate (deterministic jeep/airboat physics: throttle/steer/brake/handbrake, gravity + slope tangent/terrain following via `engine_world::CollisionWorld` sweeps, obstacle/wall collision response, airboat water buoyancy/drag/thrust from water scene chunks, jeep boost meter, health/damage, driver seats, entity parsing, bit-identical replay tests) + `app/vehicle.rs` bridge (content-gated `models/buggy.mdl`/`models/airboat.mdl` models in the shared dynamic palette, proximity `E` prompt enter/exit with safe player restore, chase camera + mouse orbit, HUD status, F2/F4 logs, soundscript events via existing `AudioSystem`); APC-model `prop_vehicle_jeep` entries skipped. See `docs/VEHICLES.md` for controls/limitations. |
 | **Visuals wave 2** | `wave-visuals2` | HDR-compressed sky decode + per-face fallback (P20), 3D-sky brush/prop/entity routing (P21), planar water reflection RT + flowmap alignment (P18), leaf-water underwater / `fog_volume` behavior (P39), runtime light-style animation via in-place lightmap repack (P1), top-4 dynamic world lights for props (P6); evidence in §6 |
+| **Intro / campaign start** | `wave-intro-trains` | Point Insertion train intro: train-parented `prop_dynamic` shell/interior props excluded from the static scene so the arriving cars no longer overlap an idle duplicate car (live dynamic transforms only, final stops non-intersecting); map `cycler_actor` G-Man rendered via the world skinned pass with the shipped `models/gman_high.mdl` + idle pose and positional audio watcher; shipped G-Man opening lines (`GMan_RiseShine`, `GMan_02..04` → real `sound/vo/gman_misc/*.wav`) queued through the story dialogue/subtitle/log path during the intro with no duplicate triggers; HL2 Chapter 1 campaign-start loadout (no weapons selected/ammo/HEV suit or health HUD; internal vitals safe) applied for `--campaign`/Point Insertion/menu PLAY, while direct `--map`/map-select stay sandbox; weapon/suit pickups restore HUD/viewmodel and `CombatCarry` persists suit/loadout across chapter transitions |
+| **Vehicle polish** | `wave-vehicle-polish` | Swept vehicle-vs-dynamic prop/NPC collisions with inelastic momentum exchange, prop pushing via existing Rapier bodies + breakable damage at speed, NPC hurt/knock + ragdoll event path, high-speed no-tunneling, impact damage/damping; deterministic suspension pitch/roll/heave + airboat hover bob/tilt in model transform; HUD vehicle health/boost meters; destruction radial explosion through shared physics/NPC/player blast path; safe exit dry-footing + ring bank search with open-water/air refusal and forced destruction ejection; synthetic + `d2_coast_01`/`d1_canals_07` probes (`docs/VEHICLES.md`). APC/crane classes, wheel animation and map-template airboat relocation remain. |
+| **Map templates** | `wave-template-spawn` | `point_template` runtime cloning (numbered keys/wildcards, relocated clone ids, parent/output relinking, `AddOutput`, `OnEntitySpawned`, latent template sources) + `env_entity_maker` `ForceSpawn`/`ForceSpawnAtEntity`/`ForceSpawnAtPosition`; app registers spawned NPCs, interactables, dynamic/brush renders, story states and template/relocated airboats (toxic-slime water, embedded-hull fallback relocation, source fallback replacement); content probes on `d1_canals_05`/`d1_canals_06`/`d1_canals_07`. See `docs/TEMPLATES.md`. |
 | **Docs cleanup** | `ca37da7` | Generic documentation without machine-specific paths or operational notes |
 | **Loading / perf / stuck** | `wave-loading-perf` | Async windowed map loading overlay (map name, phase, animated progress bar; startup/campaign/menu/changelevel/background paths; headless-safe), perf passes + `--benchmark-sim-frames` profile harness + release launch docs, `d1_trainstation_01` route/stair/door/AIN/prop probes + anti-stuck corner escapes + richer F2 line, and deterministic lifetime/look-away despawning of broken remains/debris/ragdolls with physics + skinned cleanup (persistent map entities untouched) |
 
@@ -120,11 +124,13 @@ brake/handbrake, `Shift` jeep boost, mouse orbits the chase camera. Flags:
    use placeholder cubes). Ragdolls render as proxy parts rather than skinned
    MDLs; jeep/airboat vehicles, squads/cover, NPC-vs-NPC faction combat, A*
    follower pathing and simplified boss NPC classes
-   (helicopter/gunship/strider/dropship) are landed
-   (`docs/VEHICLES.md`). Remaining: large scripted boss/set-piece parity
-   (spawnflags/leg IK/deployment scripting/passengers), vehicle-vs-prop/NPC
-   collision, APC/crane classes, wheel animation and map-template airboat
-   relocation.
+   (helicopter/gunship/strider/dropship) are landed; vehicles now include
+   swept dynamic prop/NPC collisions, prop pushing/breakable damage, NPC
+   hurt/knock/ragdoll events, suspension/hover visual tilt, HUD health/boost
+   meters, destruction blasts and safe exit (`docs/VEHICLES.md`). Remaining:
+   large scripted boss/set-piece parity (spawnflags/leg IK/deployment
+   scripting/passengers), APC/crane vehicle classes, wheel animation and
+   additional scripted set-piece parity; map-template spawning/relocation is landed (`docs/TEMPLATES.md`).
 7. **Campaign / props scope**: campaign flow/chapter cards/menu/census plus
    the full-map chain audit are landed (`engine-campaign` `CampaignAudit`,
    story chapter table aligned with the shipped chapter configs including
@@ -349,3 +355,37 @@ brake/handbrake, `Shift` jeep boost, mouse orbits the chase camera. Flags:
   frame times depend on driver/machine load. Debug launches (`cargo run -p
   source-rs`) are far slower than the documented release launch
   (`cargo run-release -- ...`).
+## 8. NPC scripted sequences and held weapon attachments
+
+- **Scripted sequences**: `engine-story` `scripted_sequence` now parses the
+  Source keyvalues/flags (`m_iszEntity`, `m_iszIdle`, `m_iszPlay`,
+  `m_iszPostIdle`, `m_fMoveTo`, `m_flRadius`, start-on-spawn, loop-in-post-idle,
+  loop-action), matches actors by targetname/classname/wildcard/nearest, and
+  emits start/move/end/cancel events with waiting/idle/post-idle/loop metadata
+  plus `OnBeginSequence`/`OnEndSequence`/`OnScriptEventNN` outputs.
+- **NPC lock/pose**: `engine-ai` adds an additive per-NPC scripted lock that
+  freezes AI/movement, snapshots and restores the prior AI state/schedule/path,
+  teleports/turns actors for `MoveToPosition`/`m_fMoveTo`, and exposes a
+  scripted pose request. `logic_choreographed_scene` actor events use the same
+  lock (`ACT_IDLE` fallback). The app chooses exact model sequence labels,
+  activity names, token/sit fallbacks, or nearest idle, so sitting/standing
+  trainstation actors hold their poses despite player proximity.
+- **Held weapons**: armed Combine/Metropolice/citizens with
+  `additionalequipment` (and class defaults when the key is absent) render
+  shipped world models attached through the animated hand attachment
+  (`anim_attachment_RH`/`RHand`, with hand-bone fallback): stunstick carriers
+  use `models/weapons/w_stunbaton.mdl`, plus `w_pistol`, `w_smg1`,
+  `w_shotgun`, `w_crowbar`, `w_irifle`, `w_crossbow`, `w_rocket_launcher`.
+  Weapon models are cached once per path, follow scripted/death/live body and
+  scale transforms, and fall back gracefully when missing. Explicit `"0"`
+  equipment means no held weapon and drops nothing; stunstick carriers do not
+  drop a phantom pistol (other weapons drop matching pickups).
+- **Evidence/limits**: synthetic story→gameplay lock/pose/output and weapon
+  attachment-matrix/cache tests; content-gated `d1_trainstation_01` probe
+  checks start-on-spawn sit/stand actors hold position under proximity, scene
+  lock/release, `ss_luggageShove` MoveToPosition/BeginSequence, held stunbatons
+  and pistols in skinned draws, and two cached weapon models. VCD scene files
+  are not parsed: choreographed scenes lock actors to an idle pose rather than
+  per-scene animation; mapped skinned ragdolls keep the held weapon attached to
+  the ragdoll hand bone (unmapped/no-content proxy ragdolls still fall back to
+  proxy boxes without a held weapon; pickup drops remain).

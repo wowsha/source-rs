@@ -267,6 +267,125 @@ fn scripted_sequence_timing_outputs_lock_and_cancel() {
 }
 
 #[test]
+fn scripted_sequence_start_on_spawn_class_actor_and_loop_post_idle() {
+    let text = r#"
+    { "classname" "npc_citizen" "targetname" "citizen_a" "origin" "100 0 0" }
+    { "classname" "npc_metropolice" "targetname" "cop_a" "origin" "50 0 0" }
+    { "classname" "scripted_sequence" "targetname" "sitseq"
+      "m_iszEntity" "citizen_a" "m_iszIdle" "d1_t01_TrainRide_Sit_Idle"
+      "m_iszPlay" "sit_action" "m_iszPostIdle" "sit_idle"
+      "spawnflags" "272" "duration" "1.0" "m_fMoveTo" "4"
+      "origin" "120 10 0" "angles" "0 90 0"
+      "OnBeginSequence" "counter,Add,1,0,-1"
+      "OnEndSequence" "counter,Add,10,0,-1"
+      "OnScriptEvent01" "counter,Add,100,0,-1" }
+    { "classname" "scripted_sequence" "targetname" "classseq"
+      "m_iszEntity" "npc_metropolice" "m_iszIdle" "guard_idle"
+      "spawnflags" "16" "m_fMoveTo" "0" "origin" "50 0 0" "angles" "0 180 0" }
+    { "classname" "scripted_sequence" "targetname" "wildseq"
+      "m_iszEntity" "citizen_*" "m_iszIdle" "wild_idle"
+      "spawnflags" "16" "m_fMoveTo" "0" "origin" "100 0 0" "angles" "0 0 0" }
+    { "classname" "math_counter" "targetname" "counter" "max" "1000" }
+    "#;
+    let mut h = Harness::new(text, "background01");
+    let events = h.story_events();
+    let actor = h.id("citizen_a");
+    let cop = h.id("cop_a");
+    // Start-on-spawn claims its actor, emits pre-idle pose/origin/yaw and
+    // does not fire OnBeginSequence before BeginSequence is sent.
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            StoryEvent::NpcSequence {
+                entity,
+                action,
+                idle,
+                waiting: true,
+                post_idle,
+                loop_post_idle: true,
+                origin: Some(_),
+                angles: Some(_),
+                phase: SequencePhase::Start,
+                ..
+            } if *entity == actor && action == "sit_action"
+                && idle.as_deref() == Some("d1_t01_TrainRide_Sit_Idle")
+                && post_idle.as_deref() == Some("sit_idle")
+        )),
+        "{events:?}"
+    );
+    // Classname and wildcard actor matching resolve to nearest matching NPCs.
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StoryEvent::NpcSequence { entity, idle, waiting: true, .. }
+            if *entity == cop && idle.as_deref() == Some("guard_idle")
+    )));
+    assert!(
+        events
+            .iter()
+            .filter(|e| matches!(
+                e,
+                StoryEvent::NpcSequence { entity, idle, waiting: true, .. }
+                    if *entity == actor && idle.as_deref() == Some("wild_idle")
+            ))
+            .count()
+            == 1
+    );
+    let counter = h.id("counter");
+    assert!(matches!(
+        &h.entities.entity(counter).unwrap().state,
+        engine_entities::EntityState::Counter(c) if c.value == 0.0
+    ));
+    // BeginSequence starts the action, fires OnBeginSequence once.
+    let _ = h.input("sitseq", "BeginSequence", "");
+    let counter_value = |h: &Harness| match &h.entities.entity(h.id("counter")).unwrap().state {
+        engine_entities::EntityState::Counter(c) => c.value,
+        _ => panic!("counter"),
+    };
+    assert_eq!(counter_value(&h), 1.0);
+    let _ = h.story_events();
+    h.step(1.1);
+    // End event carries the loop-in-post-idle metadata; OnEndSequence fires.
+    let events = h.story_events();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StoryEvent::NpcSequence {
+            phase: SequencePhase::End,
+            post_idle: Some(post),
+            loop_post_idle: true,
+            ..
+        } if post == "sit_idle"
+    )));
+    assert_eq!(counter_value(&h), 11.0);
+    // Cancelling the looped post-idle releases it with a Cancelled event.
+    let _ = h.input("sitseq", "CancelSequence", "");
+    assert!(h.story_events().iter().any(|e| matches!(
+        e,
+        StoryEvent::NpcSequence {
+            phase: SequencePhase::Cancelled,
+            ..
+        }
+    )));
+    // MoveToPosition emits Move with origin/angles and waiting pre-idle pose.
+    let events = h.input("sitseq", "MoveToPosition", "");
+    assert!(events.is_empty());
+    let events = h.story_events();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StoryEvent::NpcSequence {
+            phase: SequencePhase::Move,
+            waiting: true,
+            origin: Some(_),
+            angles: Some(_),
+            ..
+        }
+    )));
+    // Loop input updates loop metadata and ScriptEvent fires OnScriptEvent01.
+    let _ = h.input("sitseq", "Loop", "");
+    let _ = h.input("sitseq", "ScriptEvent", "1");
+    assert_eq!(counter_value(&h), 111.0);
+}
+
+#[test]
 fn point_viewcontrol_camera_override_lock_and_wait_timeout() {
     let text = r#"
     { "classname" "info_target" "targetname" "gman" "origin" "100 0 64" }
@@ -1078,5 +1197,98 @@ fn credits_map_sets_credits_state() {
         events
             .iter()
             .any(|e| matches!(e, StoryEvent::CameraOverride { active: true, .. }))
+    );
+}
+
+#[test]
+fn template_spawn_requests_capture_maker_relocation_targets_and_register_clones() {
+    let text = r#"
+    { "classname" "point_template" "targetname" "tmpl" "origin" "10 20 30" "angles" "0 0 0"
+      "template01" "prop_a" "template02" "seq_a"
+      "OnEntitySpawned" "relay_spawn,Trigger,,0,-1" }
+    { "classname" "prop_physics" "targetname" "prop_a" "origin" "15 20 30"
+      "model" "models/test.mdl" }
+    { "classname" "scripted_sequence" "targetname" "seq_a" "origin" "20 20 30"
+      "target" "prop_a" }
+    { "classname" "logic_relay" "targetname" "relay_spawn" }
+    { "classname" "env_entity_maker" "targetname" "maker" "origin" "50 60 70"
+      "EntityTemplate" "tmpl" "angles" "0 10 0"
+      "OnEntitySpawned" "relay_spawn,Trigger,,0,-1" }
+    { "classname" "info_target" "targetname" "spawn_at" "origin" "100 200 300"
+      "angles" "0 45 0" }
+    "#;
+    let mut h = Harness::new(text, "background01");
+    let _ = h.story_events();
+    let initial_seq = h.story.class_count("scripted_sequence");
+
+    // Direct point_template ForceSpawn keeps the template's own pose as the
+    // relocation anchor.
+    let _ = h.input("tmpl", "ForceSpawn", "");
+    let requests = h.story.take_template_spawn_requests();
+    assert_eq!(requests.len(), 1);
+    let req = &requests[0];
+    assert_eq!(req.caller, h.id("tmpl"));
+    assert_eq!(req.template_entity, Some(h.id("tmpl")));
+    assert!(!req.by_maker);
+    assert_eq!(req.origin, Vec3::new(10.0, 20.0, 30.0));
+    assert_eq!(h.story.pending_template_spawn_requests(), 0);
+
+    // env_entity_maker ForceSpawn relocates to the maker pose; the template
+    // OnEntitySpawned output now fires through the story output pipeline too.
+    let events = h.input("maker", "ForceSpawn", "");
+    assert!(
+        output_fired(&events, "relay_spawn", "Trigger"),
+        "{events:?}"
+    );
+    let requests = h.story.take_template_spawn_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].by_maker);
+    assert_eq!(requests[0].origin, Vec3::new(50.0, 60.0, 70.0));
+    assert!((requests[0].angles[1] - 10.0).abs() < 1e-4);
+
+    // ForceSpawnAtEntity uses the target entity's origin/angles.
+    let _ = h.input("maker", "ForceSpawnAtEntity", "spawn_at");
+    let requests = h.story.take_template_spawn_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].origin, Vec3::new(100.0, 200.0, 300.0));
+    assert!((requests[0].angles[1] - 45.0).abs() < 1e-4);
+
+    // ForceSpawnAtPosition parses x y z with optional pitch yaw roll.
+    let _ = h.input("maker", "ForceSpawnAtPosition", "400 500 600 0 90 0");
+    let requests = h.story.take_template_spawn_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].origin, Vec3::new(400.0, 500.0, 600.0));
+    assert_eq!(requests[0].angles, [0.0, 90.0, 0.0]);
+
+    // Applying a request clones entities into the entity world; the story
+    // runtime registers story-class clones (e.g. scripted_sequence).
+    let tmpl = h.id("tmpl");
+    let cloned =
+        h.entities
+            .spawn_template_from(tmpl, Vec3::new(400.0, 500.0, 600.0), [0.0, 90.0, 0.0]);
+    assert_eq!(cloned.len(), 2);
+    for id in &cloned {
+        assert!(!h.entities.is_template_source(*id));
+        if let Some(entity) = h.entities.entity(*id).cloned() {
+            h.story.register_entity(&entity);
+        }
+    }
+    assert_eq!(h.story.class_count("scripted_sequence"), initial_seq + 1);
+    let prop_clone = cloned
+        .iter()
+        .copied()
+        .find(|id| {
+            h.entities
+                .entity(*id)
+                .is_some_and(|e| e.targetname == "prop_a")
+        })
+        .expect("prop clone");
+    let ent = h.entities.entity(prop_clone).expect("clone");
+    // Template origin (10,20,30) maps to (400,500,600); prop authored at
+    // (15,20,30) lands 5 units along +X.
+    assert!((ent.world_origin - Vec3::new(405.0, 500.0, 600.0)).length() < 1e-3);
+    assert!(
+        h.entities.template_source_has_spawned(h.id("prop_a")),
+        "spawn recorded"
     );
 }

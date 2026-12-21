@@ -37,6 +37,9 @@ only received small integration hooks.
   crates and breakable brush volumes (`GameplayTargets` replaces
   `NoTargets` in the app loop). F2 shows prop/pickup/station/broken counts;
   F4 dumps every prop, pickup, station and breakable.
+- **Map templates**: `point_template` / `env_entity_maker` runtime spawning
+  (including template-spawned props/pickups and relocated canal airboats) is
+  documented in `docs/TEMPLATES.md`.
 - **Vehicles**: when a `prop_vehicle_jeep`/`prop_vehicle_airboat` is in
   range, `E` is intercepted to enter/exit it instead of hold-Use stations;
   elsewhere hold-`E` interactables behave unchanged. See `docs/VEHICLES.md`.

@@ -1,12 +1,13 @@
-# Vehicles (Jeep / Airboat Slice)
+# Vehicles (Jeep / Airboat)
 
 Headless deterministic surface-vehicle simulation plus app bridge for
 `prop_vehicle_jeep` and `prop_vehicle_airboat` map entities (Phase 2 P5).
-The simulation lives in the new `engine-vehicle` crate; model loading, HUD,
-camera, input, audio events and player seat state live in
-`crates/app/src/vehicle.rs`. Integration hooks are additive: a small
-external-instance/model registration path in `gameplay.rs`, a persistent HUD
-prompt line in `engine-ui`, and routing in `main.rs`.
+The simulation lives in the `engine-vehicle` crate; model loading, HUD,
+camera, input, dynamic prop/NPC collision routing, audio events and player
+seat state live in `crates/app/src/vehicle.rs`. Integration hooks are
+additive: a small external-instance/model registration path in `gameplay.rs`,
+a persistent HUD prompt line plus vehicle health/boost meters in `engine-ui`,
+and routing in `main.rs`.
 
 ## Map entities
 
@@ -23,13 +24,18 @@ non-jeep model/script (`models/combine_apc.mdl` / `apc_*.txt`, used by
 Combine APCs in shipped maps, or crane models) are skipped; `prop_vehicle_crane`
 and `prop_vehicle_apc` are out of scope.
 
-Shipped maps use `prop_vehicle_airboat` named
-`global_newgame_spawner_airboat`; the entity is spawned at its authored map
-origin. Maps where that fixture sits inside water (for example
-`d1_canals_07`) float and drive normally. On maps where the authored fixture
-is inside a sealed spawner/template room or outside the water mesh (for
-example `d1_canals_06`), the vehicle remains at that authored origin; map
-logic that would relocate/re-spawn the airboat is not implemented yet.
+Shipped canal maps use `prop_vehicle_airboat` named
+`global_newgame_spawner_airboat` inside a `point_template`; canal maps that
+continue the airboat route also carry a `logic_auto` `OnNewGame` output to
+`global_newgame_entmaker` (`env_entity_maker`), which spawns and relocates
+the template group to the maker pose. The app applies those template spawn
+requests to the entity world, registers the spawned airboat with the vehicle
+runtime, and replaces the latent source-entity fallback without duplicating
+it. `d1_canals_05` keeps the fallback active until its trigger fires
+`template_airboat,ForceSpawn`. Toxic-slime surfaces are included in the
+airboat water field, and a template-spawned airboat whose hull is embedded
+in brush geometry is relocated to the nearest clear water surface. See
+`docs/TEMPLATES.md` for the full template lifecycle and limitations.
 
 ## Controls
 
@@ -49,14 +55,24 @@ logic that would relocate/re-spawn the airboat is not implemented yet.
 - **Mouse**: orbit the third-person chase camera while driving (click to
   grab the pointer first as in walk mode).
 - **`F2`**: logs `[vehicle] ...` status (counts, active vehicle speed,
-  health, boost, water state). **`F4`**: dumps every vehicle line plus the
-  app bridge state. **`F3`** exits the vehicle before switching walk/fly.
+  health, boost, water state, dynamic prop/NPC/breakable impact counters).
+  **`F4`**: dumps every vehicle line (including tilt/heave and dynamic hit
+  totals) plus the app bridge state. **`F3`** force-exits the vehicle before
+  switching walk/fly.
+- **HUD**: while driving, the bottom-centre HUD shows a vehicle health meter
+  (and a jeep boost meter); the weapon line shows the vehicle name and speed.
+  The persistent prompt shows enter/exit text when in range.
 - Weapons, gravity gun input, reload, weapon switching and viewmodel are
-  suppressed while driving. Exiting places the player beside the vehicle at
-  the first collision-free candidate (left/right, then lifted probes); if
-  boxed in, the exact pre-entry pose is restored. The player controller is
-  moved with the driven vehicle every fixed 120 Hz step so triggers, AI and
-  physics proxies continue to see the player.
+  suppressed while driving. Exiting searches for a clear, dry, standable
+  position beside the vehicle (left/right candidates with a downward footing
+  probe), then concentric rings around the vehicle to find a nearby bank/solid
+  ground when over water or air. If boxed in, the exact pre-entry pose is
+  restored when that pose is still safe; otherwise over open water/air with
+  no safe footing the driver stays seated and a `no safe place to exit`
+  notice is queued. A destroyed vehicle force-ejects the player (falling back
+  to any clear lifted candidate, the pre-entry pose, or the hull top). The
+  player controller is moved with the driven vehicle every fixed 120 Hz step
+  so triggers, AI and physics proxies continue to see the player.
 
 ## Simulation model
 
@@ -75,6 +91,7 @@ bit-identical.
 | Acceleration (u/s²) | 520 (988 boosted) | 360 | 700 |
 | Turn rate cap (deg/s) | 95 | 85 | 85 |
 | Health | 750 | 500 | 500 |
+| Effective mass | 900 | 650 | 650 |
 
 - **Ground**: a hull downward probe gets the contact normal; velocity is
   constrained to the ground tangent plane, throttle/brake forces act along
@@ -88,12 +105,43 @@ bit-identical.
   Water depth drives a buoyancy spring with vertical damping around a 14 u
   draft; horizontal water thrust/drag/lateral drag replace land forces while
   in water. Entering/leaving water emits events (splash/stop sounds).
-- **Collision response**: velocity is clipped against each contact plane
-  (inelastic, no bounce), crease/head-on hits stop, wall impacts above
+- **Static collision response**: velocity is clipped against each contact
+  plane (inelastic, no bounce), crease/head-on hits stop, wall impacts above
   90 u/s emit `Impact` events and impacts above 300 u/s deal damage
-  (`(speed - 300) * 0.12`). `apply_damage` or reaching zero health marks the
-  vehicle destroyed (immobile, dark tint); a driven vehicle ejects the
-  player safely.
+  (`(speed - 300) * 0.12`).
+- **Dynamic collisions**: the host implements `DynamicObstacleQuery`
+  (`PhysicsVehicleObstacles` in the app bridge) to expose every live
+  physics prop body as its existing Rapier AABB/velocity/mass and every live
+  NPC as its hull AABB/velocity. Each step the vehicle hull is swept against
+  expanded obstacle AABBs, so thin props and NPCs cannot be tunneled through
+  at high speed or large dt. Impacts exchange inelastic momentum using the
+  vehicle/obstacle masses: light props barely slow the vehicle, heavy props
+  damp it strongly, and NPCs cost a smaller human-mass fraction. Prop hits
+  stop the vehicle at the contact plane for that step and emit
+  `DynamicImpact { obstacle, speed, position, normal, impulse }`; the app
+  applies the impulse at the contact point to the existing Rapier body
+  (`PhysicsRuntime::apply_vehicle_prop_hit`, waking dormant props and never
+  creating duplicate bodies) and routes speed-scaled damage to breakable
+  props through the normal interact target-damage path. NPC hits plow
+  through with momentum loss, call `NpcWorld::damage_npc` with vehicle-scaled
+  damage, shove living survivors along a collision-clipped knockback delta,
+  and rely on the normal `Died` event -> ragdoll spawn path; a 0.5 s
+  per-NPC cooldown suppresses duplicate hits. Dynamic impacts above 350 u/s
+  deal small mass-ratio vehicle damage and emit the normal `Damaged` /
+  `Destroyed` events.
+- **Destruction**: `apply_damage` or reaching zero health marks the vehicle
+  destroyed (immobile, dark tint); a driven vehicle force-ejects the player
+  safely. The app's `Destroyed` event plays the impact sound, notifies the
+  HUD, and routes a radial blast (radius 280 u, damage 90) through the shared
+  gameplay explosion path: physics impulses for props/ragdolls, radial NPC
+  damage, and player damage with distance falloff.
+- **Visual suspension / hover**: deterministic spring-damper pitch, roll and
+  heave respond to longitudinal/lateral acceleration, braking, steering and
+  landing transitions (jeep) or gentle hover bob/tilt on water (airboat).
+  `Vehicle::render_transform` applies the local pitch/roll and heave offset on
+  top of the logical ground-aligned orientation; collision, player sync and
+  chase camera use the logical transform. `wheel_spin_deg` accumulates
+  forward-speed wheel rotation diagnostics.
 - **Boost**: jeep only; requires throttle, no brake/handbrake, meter above
   0.15; drains at 0.5/s, recharges at 0.22/s, emits start/stop events.
 
@@ -107,45 +155,62 @@ reimplementation; see the tuning table in `VehicleConfig::for_kind`.
   materials). Without content a coloured hull-box placeholder is used. Model
   geometry is appended to the shared gameplay dynamic palette once per map
   load; each fixed frame the app appends one instance per vehicle using the
-  live transform (yaw + ground-normal alignment), so vehicles render through
-  the existing dynamic model pass.
+  live transform (yaw + ground-normal alignment + suspension/hover
+  pitch/roll/heave), so vehicles render through the existing dynamic model
+  pass.
 - Vehicle sound events use the existing `AudioSystem` public
   `play_sound_event` API (no changes to `audio.rs`): `ATV_engine_start/stop`,
   `ATV_turbo_on/off`, `ATV_impact_heavy/medium`, `Airboat_engine_start/stop`,
-  `Airboat_impact_hard/soft/splash`, `Airboat_water_stopped`.
+  `Airboat_impact_hard/soft/splash`, `Airboat_water_stopped`; dynamic
+  prop/NPC impacts reuse the same impact sound events.
 
 ## Tests
 
 - `crates/engine-vehicle/tests/vehicle.rs`: synthetic flat acceleration,
   cruise, reverse, steering, foot brake vs handbrake, boost/recharge, sloped
-  ramp terrain following + normal alignment, obstacle collision/impact
-  damage, airboat buoyancy equilibrium + water vs land speed + water entry
-  and exit events, deterministic bit-identical replay, NaN/zero-dt safety,
-  entity parsing (including skipping APC `prop_vehicle_jeep`), enter/exit
-  state errors and locked/destroyed seats.
+  ramp terrain following + normal alignment, static obstacle collision/impact
+  damage, dynamic prop collision impulse/damping (light vs heavy mass),
+  NPC plow-through with hit cooldown, high-speed thin-prop no-tunneling swept
+  test, deterministic dynamic replay, jeep suspension pitch/roll/render
+  transform tilt, airboat hover bob/tilt/heave, dynamic impact
+  destruction events, entity adoption, airboat buoyancy equilibrium + water vs
+  land speed + water entry/exit events, NaN/zero-dt safety, entity parsing
+  (including skipping APC `prop_vehicle_jeep`), enter/exit state errors and
+  locked/destroyed seats.
 - `crates/app/src/vehicle.rs` tests: synthetic placeholder-model spawn,
   prompt/enter/drive/exit with player sync and collision-free exit, boxed-in
-  exit fallback; HL2_DIR-gated probes on `d2_coast_01` (real `buggy.mdl`
-  model, enter, drive, exit, load_map dynamic-frame instance) and
+  exit fallback, vehicle pushing a prop through its existing physics body
+  (no duplicate bodies), breakable prop shattering at speed through the
+  interact event path, lethal and non-lethal NPC hits with death impulse /
+  ragdoll spawn events, refusal to exit into open water or air, forced
+  destroyed-vehicle exit, dry-bank ring search exit, destroyed-vehicle
+  ejection events; HL2_DIR-gated probes on `d2_coast_01` (real `buggy.mdl`
+  model, enter, drive, suspension tilt in render transform, exit, load_map
+  dynamic-frame instance, vehicle explosion into physics/NPC damage) and
   `d1_canals_07` (real `airboat.mdl`, water field from scene water chunks,
-  float, enter, drive, exit).
+  float, hover bob/tilt, enter, drive, safe non-submerged exit).
+- `crates/engine-ui/src/hud.rs` tests cover vehicle meter clamping/clearing
+  and meter HUD drawing.
 
 ## Limitations
 
-- Collision is against the static `CollisionWorld` only: vehicles do not
-  push, damage or collide with dynamic physics props, NPCs or each other.
-- Rigid single-hull model: no wheels/suspension/roll/pitch body dynamics, no
-  wheel/track animation or skinned vehicle animation, no tilt from
-  acceleration/braking; the hull is axis-aligned (yaw does not change the
-  hull footprint).
-- No passenger seats, mounted guns, crane hook, APC or helicopter vehicle
-  classes; map entity outputs (`PlayerOn`/`PlayerOff`, `OnTrigger`) are not
-  fired by entering/driving.
-- No water-exit restrictions, drowning/underwater handling for the player,
-  engine loop audio, gear shifts, damage smoke/fire or explosion effects.
-- Some canal maps author the airboat spawner fixture inside a sealed template
-  room/out of water; without map-template relocation logic such vehicles stay
-  at their authored origin and may not be reachable or floating.
-- Driving uses a third-person chase camera; first-person vehicle viewmodels
-  and per-vehicle HUD art are not implemented (HUD shows speed label, health
-  stays the player's combat HUD, boost/health appear in F2/F4 logs).
+- Extra vehicle classes are still out of scope: `prop_vehicle_apc`/crane
+  remain unsupported and `prop_vehicle_jeep` entries using APC/crane
+  models/scripts are skipped. No passenger seats, mounted guns or crane hook;
+  map entity outputs (`PlayerOn`/`PlayerOff`, `OnTrigger`) are not fired by
+  entering/driving.
+- Rigid single-hull model: the hull stays axis-aligned (yaw does not change
+  the footprint); suspension pitch/roll/heave and airboat hover bob are
+  visual model offsets only (no per-wheel body dynamics, wheel/track
+  animation or skinned vehicle animation; `wheel_spin_deg` is diagnostic).
+- Dynamic obstacle collision uses each prop/NPC's AABB and the existing
+  prop/NPC bodies (no new vehicle rigid body or prop duplication); NPC
+  collisions are plow-through with damage/knock/ragdoll events rather than
+  continuous rigid-body contact.
+- No swimming/underwater player handling, engine loop audio, gear shifts,
+  damage smoke/fire particles, or first-person vehicle viewmodels.
+- Driving uses a third-person chase camera; HUD shows a speed/vehicle label
+  plus health/boost meters, while player combat health remains separate.
+- Map template spawning/relocation is textual/entity-based (see
+  variance keys are not applied, and only airboat spawns get the
+

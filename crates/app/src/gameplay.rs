@@ -13,25 +13,29 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use engine_ai::{
-    AiTickInput, AttackKind, DamageInfo, NavGraph, NpcAnimator, NpcClass, NpcEvent, NpcWorld,
-    PlayerTarget, config_for,
+    AiTickInput, AttackKind, DamageInfo, NavGraph, NpcAnimator, NpcClass, NpcEvent, NpcScriptSpec,
+    NpcWorld, PlayerTarget, config_for,
 };
 use engine_core::collision::{CollisionQuery, Hull, Trace};
 use engine_core::ids::EntityId;
 use engine_core::scene::TextureData;
 use engine_entities::{
-    DoorState, EntityEvent, EntityState, EntitySystem, NpcActor, PLAYER_ENTITY, PlayerActor,
-    TickContext,
+    DoorState, Entity, EntityEvent, EntityState, EntitySystem, NpcActor, PLAYER_ENTITY,
+    PlayerActor, TickContext,
 };
 use engine_interact::{InteractEvent, Vitals};
 use engine_render::skinned::SkinnedFrame;
 use engine_render::{DynamicModel, DynamicModelFrame, DynamicModelInstance, DynamicModelMesh};
-use engine_story::{StoryEvent, StoryNpc, StoryPlayer, StoryRuntime, StoryTickContext};
+use engine_story::{
+    ScenePhase, SequencePhase, StoryEvent, StoryNpc, StoryPlayer, StoryRuntime, StoryTickContext,
+};
 use engine_world::CollisionWorld;
 use glam::{Mat4, Vec3};
 
 use crate::interact;
-use crate::npc_skinned::{NpcSkinnedRuntime, parse_bodygroup_selection};
+use crate::npc_skinned::{
+    MapActorPose, NpcSkinnedRuntime, npc_held_weapon, parse_bodygroup_selection,
+};
 use crate::physics::{self, PhysicsRuntime, PropAwareCollision};
 
 /// Maximum console `[gameplay] io: ...` lines emitted before suppressing them.
@@ -40,6 +44,48 @@ const MAX_IO_LOG_LINES: usize = 250;
 const MAX_EVENT_LOG: usize = 512;
 /// Initial player health for the sandbox slice.
 pub const PLAYER_MAX_HEALTH: f32 = 100.0;
+
+/// Shipped G-Man opening lines (Point Insertion intro): `(voice alias,
+/// subtitle caption, duration seconds)`. All aliases resolve to real
+/// `sound/vo/gman_misc/*.wav` waves in the shipped VO VPK; durations match
+/// the decoded wave lengths so queued subtitles/voices line up.
+pub const GMAN_INTRO_LINES: [(&str, &str, f32); 4] = [
+    (
+        "GMan_RiseShine",
+        "Rise and shine, Mr. Freeman. Rise and shine.",
+        6.65,
+    ),
+    (
+        "GMan_02",
+        "Not that I wish to imply you have been sleeping on the job. No one is more deserving of a rest. And all the effort in the world would have gone to waste until... well, let's just say your hour has come again.",
+        20.98,
+    ),
+    (
+        "GMan_03",
+        "The right man in the wrong place can make all the difference in the world.",
+        6.47,
+    ),
+    (
+        "GMan_04",
+        "So, wake up, Mr. Freeman. Wake up and smell the ashes.",
+        7.3,
+    ),
+];
+
+/// Static/map `cycler_actor` entity (e.g. the Point Insertion G-Man) that
+/// should render with its shipped studio model and idle pose.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapActor {
+    pub id: EntityId,
+    pub name: String,
+    pub classname: String,
+    pub model: String,
+    pub position: Vec3,
+    pub yaw: f32,
+    /// True when the actor has a GPU-skinned idle model in the world pass;
+    /// false uses the dynamic-model fallback path.
+    pub skinned: bool,
+}
 
 /// Player pose sampled by gameplay each fixed step (feet origin + feet hull).
 #[derive(Debug, Clone, Copy)]
@@ -407,6 +453,13 @@ pub struct Gameplay {
     app_story_events: Vec<StoryEvent>,
     story_log_lines: usize,
     story_player_forward: Vec3,
+    /// Dynamic-model palette indices preloaded for template-source entities
+    /// so runtime-spawned clones can render.
+    template_render_models: HashMap<EntityId, u32>,
+    /// NPC model path -> palette index cache (also covers template sources).
+    npc_model_by_path: HashMap<String, u32>,
+    /// Entity ids created by successful runtime template spawns.
+    spawned_template_entities: Vec<EntityId>,
     // Simulated weapon projectile visuals (placeholder dynamic models).
     projectile_model_indices: [u32; 4],
     projectile_instances: Vec<DynamicModelInstance>,
@@ -427,6 +480,10 @@ pub struct Gameplay {
     npc_skins: HashMap<EntityId, u32>,
     /// Map entity `body` bodygroup selection per NPC id (default empty).
     npc_bodygroups: HashMap<EntityId, Vec<u8>>,
+    /// Map entity `modelscale` per NPC id (default 1.0).
+    npc_scales: HashMap<EntityId, f32>,
+    /// Map `cycler_actor` entities (e.g. G-Man) rendered with real models.
+    map_actors: Vec<MapActor>,
     cube_model_index: u32,
     physgun_viewmodel_index: Option<u32>,
     /// Externally owned dynamic instances (e.g. vehicles app bridge) drawn
@@ -496,6 +553,7 @@ impl Gameplay {
         let mut npc_equipment: HashMap<EntityId, String> = HashMap::new();
         let mut npc_skins: HashMap<EntityId, u32> = HashMap::new();
         let mut npc_bodygroups: HashMap<EntityId, Vec<u8>> = HashMap::new();
+        let mut npc_scales: HashMap<EntityId, f32> = HashMap::new();
         for entity in entities.entities() {
             let Some(class) = NpcClass::from_classname(&entity.classname) else {
                 continue;
@@ -504,11 +562,14 @@ impl Gameplay {
                 .key_str("model")
                 .map(|m| m.trim())
                 .filter(|m| !m.is_empty());
+            // Preserve an explicit "0" (carries nothing); only a missing key
+            // falls back to the class default weapon.
             if let Some(equipment) = entity
                 .key_str("additionalequipment")
-                .filter(|e| !e.trim().is_empty() && e.trim() != "0")
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
             {
-                npc_equipment.insert(entity.id, equipment.trim().to_ascii_lowercase());
+                npc_equipment.insert(entity.id, equipment.to_ascii_lowercase());
             }
             if let Some(skin) = entity.key_i64("skin") {
                 npc_skins.insert(entity.id, skin.clamp(0, u32::MAX as i64) as u32);
@@ -518,6 +579,13 @@ impl Gameplay {
                 if !parsed.is_empty() {
                     npc_bodygroups.insert(entity.id, parsed);
                 }
+            }
+            if let Some(scale) = entity
+                .key_str("modelscale")
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|s| s.is_finite() && *s > 0.0)
+            {
+                npc_scales.insert(entity.id, scale);
             }
             if npc_world
                 .spawn_from_classname(
@@ -583,10 +651,10 @@ impl Gameplay {
 
         // Resolve the model for each spawned NPC (real MDL when content is
         // available, else its class placeholder).
-        let mut path_to_index: HashMap<String, u32> = HashMap::new();
+        let mut npc_model_by_path: HashMap<String, u32> = HashMap::new();
         for npc in npc_world.npcs() {
             let key = normalize_model_key(&npc.model);
-            if let Some(&index) = path_to_index.get(&key) {
+            if let Some(&index) = npc_model_by_path.get(&key) {
                 npc_model_indices.push(index);
                 continue;
             }
@@ -595,15 +663,48 @@ impl Gameplay {
                 Some(model) => {
                     let index = model_assets.len() as u32;
                     model_assets.push(model);
-                    path_to_index.insert(key, index);
+                    npc_model_by_path.insert(key, index);
                     loaded_real_models += 1;
                     npc_model_indices.push(index);
                 }
                 None => {
                     let placeholder = placeholder_indices[class_slot(npc.class)];
-                    path_to_index.insert(key, placeholder);
+                    npc_model_by_path.insert(key, placeholder);
                     placeholder_models_used += 1;
                     npc_model_indices.push(placeholder);
+                }
+            }
+        }
+        // Preload models for latent template-source NPCs so runtime clones
+        // can spawn with their real MDL (or class placeholder) immediately.
+        for entity in entities.entities() {
+            let Some(class) = NpcClass::from_classname(&entity.classname) else {
+                continue;
+            };
+            if !entities.is_template_source(entity.id) {
+                continue;
+            }
+            let model = entity
+                .key_str("model")
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| config_for(class).default_model.to_string());
+            let key = normalize_model_key(&model);
+            if npc_model_by_path.contains_key(&key) {
+                continue;
+            }
+            match db.and_then(|db| build_real_model(db, &model)) {
+                Some(real) => {
+                    let index = model_assets.len() as u32;
+                    model_assets.push(real);
+                    npc_model_by_path.insert(key, index);
+                    loaded_real_models += 1;
+                }
+                None => {
+                    let placeholder = placeholder_indices[class_slot(class)];
+                    npc_model_by_path.insert(key, placeholder);
+                    placeholder_models_used += 1;
                 }
             }
         }
@@ -623,12 +724,26 @@ impl Gameplay {
             for npc in npc_world.npcs() {
                 npc_skinned.ensure_model_from_db(db, &npc.model);
             }
+            for npc in npc_world.npcs() {
+                if let Some(kind) =
+                    npc_held_weapon(npc.class, npc_equipment.get(&npc.id).map(String::as_str))
+                {
+                    npc_skinned.ensure_weapon_model_from_db(db, kind);
+                }
+            }
         }
-        npc_skinned.sync_npcs(npc_world.npcs(), &npc_skins, &npc_bodygroups);
+        npc_skinned.sync_npcs(
+            npc_world.npcs(),
+            &npc_skins,
+            &npc_bodygroups,
+            &npc_scales,
+            &npc_equipment,
+        );
         if npc_count > 0 {
             eprintln!(
-                "[gameplay] npc skinned runtime: {} distinct model(s), {}/{} NPC(s) on GPU skinning path",
+                "[gameplay] npc skinned runtime: {} distinct model(s), {} held weapon model(s), {}/{} NPC(s) on GPU skinning path",
                 npc_skinned.loaded_model_count(),
+                npc_skinned.loaded_weapon_model_count(),
                 npc_skinned.skinned_npc_count(),
                 npc_count
             );
@@ -729,6 +844,9 @@ impl Gameplay {
             app_story_events: Vec::new(),
             story_log_lines: 0,
             story_player_forward: Vec3::X,
+            template_render_models: HashMap::new(),
+            npc_model_by_path,
+            spawned_template_entities: Vec::new(),
             projectile_model_indices,
             projectile_instances: Vec::new(),
             physics: None,
@@ -743,6 +861,8 @@ impl Gameplay {
             npc_skinned,
             npc_skins,
             npc_bodygroups,
+            npc_scales,
+            map_actors: Vec::new(),
             cube_model_index,
             physgun_viewmodel_index,
             external_instances: Vec::new(),
@@ -750,7 +870,17 @@ impl Gameplay {
             story_npcs_scratch: Vec::new(),
             npc_prop_boxes: Vec::new(),
         };
+        // Register map `cycler_actor` entities first so the dynamic world
+        // asset pass knows which ones will be drawn through the skinned pass
+        // (no dynamic-model duplicate for skinned G-Man).
+        game.setup_map_actors(db);
+        // Preload dynamic brush/prop models (including latent template
+        // sources) before the initial OnNewGame/OnMapSpawn tick can spawn
+        // template clones that need to render.
+        game.build_dynamic_world_assets(map_bytes, db);
         game.collect_story_events();
+        game.npc_skinned
+            .refresh_scripted_poses(game.npc_world.npcs());
         // Spawn-time map logic: logic_auto fires OnNewGame/OnMapSpawn on its
         // first think (time 0). Train path initialization and parent
         // transforms also run on this first think.
@@ -764,7 +894,6 @@ impl Gameplay {
         // destination inside intro_train_2 and drive the ride through the
         // map's actual logic_relay/path_track/func_door outputs.
         game.setup_train_intro(options.skip_intro);
-        game.build_dynamic_world_assets(map_bytes, db);
         game.rebuild_dynamic_colliders();
 
         eprintln!(
@@ -782,6 +911,95 @@ impl Gameplay {
                 .label(),
         );
         Ok(game)
+    }
+
+    /// Register map `cycler_actor` entities (the d1_trainstation_01 G-Man)
+    /// so they render through the world skinned pass at their map transform
+    /// with the real shipped studio model and a looping idle pose. Falls back
+    /// to the dynamic-model path if the skinned model cannot be loaded.
+    fn setup_map_actors(&mut self, db: Option<&engine_assets::AssetDb>) {
+        struct RawActor {
+            id: EntityId,
+            name: String,
+            classname: String,
+            model: String,
+            position: Vec3,
+            yaw: f32,
+            skin: u32,
+            bodygroups: Vec<u8>,
+        }
+        let raw: Vec<RawActor> = self
+            .entities
+            .entities()
+            .iter()
+            .filter(|entity| entity.classname.eq_ignore_ascii_case("cycler_actor"))
+            .filter_map(|entity| {
+                let model = entity
+                    .key_str("model")
+                    .map(|m| m.trim().replace('\\', "/"))
+                    .filter(|m| !m.is_empty())?;
+                let skin = entity
+                    .key_i64("skin")
+                    .filter(|v| *v >= 0)
+                    .unwrap_or(0)
+                    .min(u32::MAX as i64) as u32;
+                let bodygroups = entity
+                    .key_str("body")
+                    .map(parse_bodygroup_selection)
+                    .unwrap_or_default();
+                Some(RawActor {
+                    id: entity.id,
+                    name: entity.targetname.trim().to_string(),
+                    classname: entity.classname.clone(),
+                    model,
+                    position: entity.world_origin,
+                    yaw: entity.angles[1],
+                    skin,
+                    bodygroups,
+                })
+            })
+            .collect();
+        for actor in raw {
+            let mut skinned = false;
+            if let Some(db) = db
+                && self.npc_skinned.ensure_model_from_db(db, &actor.model)
+            {
+                skinned = self.npc_skinned.register_cycler_actor(
+                    actor.id,
+                    &actor.model,
+                    actor.skin,
+                    actor.bodygroups,
+                );
+            }
+            if !skinned {
+                eprintln!(
+                    "[gameplay] map actor {}[{}] model {} using dynamic fallback",
+                    actor.name, actor.classname, actor.model
+                );
+            }
+            self.map_actors.push(MapActor {
+                id: actor.id,
+                name: actor.name,
+                classname: actor.classname,
+                model: actor.model,
+                position: actor.position,
+                yaw: actor.yaw,
+                skinned,
+            });
+        }
+        if !self.map_actors.is_empty() {
+            let names: Vec<&str> = self
+                .map_actors
+                .iter()
+                .map(|actor| actor.name.as_str())
+                .collect();
+            eprintln!(
+                "[gameplay] map actors: {} ({} skinned draw state(s), {})",
+                self.map_actors.len(),
+                self.npc_skinned.cycler_actor_count(),
+                names.join(", ")
+            );
+        }
     }
 
     fn setup_train_intro(&mut self, skip_intro: bool) {
@@ -907,6 +1125,27 @@ impl Gameplay {
             .accept_input(start_train_id, "Trigger", "", PLAYER_ENTITY, PLAYER_ENTITY);
         intro.time = 0.0;
         self.intro = Some(intro);
+        // Queue the shipped G-Man opening lines through the story dialogue
+        // queue so subtitles + logs run during the intro window. The map's
+        // own delayed `scene1_start -> scene2_lcs_intro` relay chain was
+        // cancelled above, so this is the single trigger for these lines.
+        let gman = self.entities.find_by_name("gman").into_iter().find(|id| {
+            self.entities
+                .entity(*id)
+                .is_some_and(|entity| entity.classname.eq_ignore_ascii_case("cycler_actor"))
+        });
+        let gman_origin = gman
+            .and_then(|id| self.entities.entity(id))
+            .map(|entity| entity.world_origin)
+            .unwrap_or(Vec3::ZERO);
+        for (alias, caption, duration) in GMAN_INTRO_LINES {
+            self.story
+                .speak_dialogue("G-Man", caption, Some(alias), duration, gman, gman_origin);
+        }
+        eprintln!(
+            "[gameplay] intro: queued {} G-Man voice line(s) in the intro window",
+            GMAN_INTRO_LINES.len()
+        );
     }
 
     fn build_dynamic_world_assets(
@@ -914,11 +1153,18 @@ impl Gameplay {
         map_bytes: &[u8],
         db: Option<&engine_assets::AssetDb>,
     ) {
-        let candidates: Vec<(EntityId, String, Option<String>)> = self
+        let skinned_actor_ids: HashSet<EntityId> = self
+            .map_actors
+            .iter()
+            .filter(|actor| actor.skinned)
+            .map(|actor| actor.id)
+            .collect();
+        let candidates: Vec<(EntityId, String, Option<String>, bool, bool)> = self
             .entities
             .entities()
             .iter()
             .filter_map(|entity| {
+                let is_template = self.entities.is_template_source(entity.id);
                 let is_train = matches!(entity.state, EntityState::TrackTrain(_));
                 let is_hinged = matches!(entity.state, EntityState::HingedBox(_));
                 let has_train_ancestor = self
@@ -928,19 +1174,32 @@ impl Gameplay {
                     .model
                     .as_deref()
                     .is_some_and(|m| m.trim().starts_with('*'));
-                let take = is_train
+                let is_dynamic_child_prop =
+                    entity.classname == "prop_dynamic" || entity.classname == "cycler_actor";
+                let is_unskinned_cycler =
+                    entity.classname == "cycler_actor" && !skinned_actor_ids.contains(&entity.id);
+                let active_render = is_train
                     || is_hinged
                     || (has_train_ancestor && is_model)
-                    || (entity.classname == "prop_dynamic" && has_train_ancestor);
-                if !take {
+                    || (is_dynamic_child_prop && has_train_ancestor)
+                    || is_unskinned_cycler;
+                let preload_template = is_template
+                    && template_dynamic_renderable(&entity.classname, entity.model.as_deref());
+                if !active_render && !preload_template {
                     return None;
                 }
-                Some((entity.id, entity.classname.clone(), entity.model.clone()))
+                Some((
+                    entity.id,
+                    entity.classname.clone(),
+                    entity.model.clone(),
+                    active_render,
+                    preload_template,
+                ))
             })
             .collect();
         let mut brush_cache: HashMap<usize, Option<u32>> = HashMap::new();
         let mut prop_cache: HashMap<String, Option<u32>> = HashMap::new();
-        for (entity_id, _classname, model) in candidates {
+        for (entity_id, _classname, model, active_render, preload_template) in candidates {
             let Some(model) = model else {
                 continue;
             };
@@ -1022,15 +1281,21 @@ impl Gameplay {
                     Some(index)
                 });
                 if let Some(model_asset) = asset {
-                    self.dynamic_render_entities.push(DynamicRenderEntity {
-                        entity: entity_id,
-                        model: model_asset,
-                    });
+                    if preload_template {
+                        self.template_render_models.insert(entity_id, model_asset);
+                    }
+                    if active_render {
+                        self.dynamic_render_entities.push(DynamicRenderEntity {
+                            entity: entity_id,
+                            model: model_asset,
+                        });
+                    }
                 }
             } else if self
                 .entities
                 .entity(entity_id)
-                .is_some_and(|e| e.classname == "prop_dynamic")
+                .is_some_and(|e| e.classname == "prop_dynamic" || e.classname == "cycler_actor")
+                || preload_template
             {
                 let key = normalize_model_key(model);
                 let asset = *prop_cache.entry(key).or_insert_with(|| {
@@ -1051,17 +1316,151 @@ impl Gameplay {
                     }
                 });
                 if let Some(model_asset) = asset {
-                    self.dynamic_render_entities.push(DynamicRenderEntity {
-                        entity: entity_id,
-                        model: model_asset,
-                    });
+                    if preload_template {
+                        self.template_render_models.insert(entity_id, model_asset);
+                    }
+                    if active_render {
+                        self.dynamic_render_entities.push(DynamicRenderEntity {
+                            entity: entity_id,
+                            model: model_asset,
+                        });
+                    }
                 }
             }
         }
     }
 
+    /// Clone entities requested by `point_template` / `env_entity_maker`
+    /// story inputs into the entity world and register them with NPC,
+    /// interactable, dynamic-render and story subsystems.
+    fn apply_template_spawn_requests(&mut self) {
+        let requests = self.story.take_template_spawn_requests();
+        if requests.is_empty() {
+            return;
+        }
+        for request in requests {
+            let Some(template_id) = request.template_entity else {
+                eprintln!(
+                    "[gameplay] template spawn skipped: no point_template for caller #{}",
+                    request.caller.0
+                );
+                continue;
+            };
+            let spawned =
+                self.entities
+                    .spawn_template_from(template_id, request.origin, request.angles);
+            for clone_id in &spawned {
+                self.register_spawned_template_entity(*clone_id);
+            }
+            if !spawned.is_empty() {
+                eprintln!(
+                    "[gameplay] template spawn [{}] -> {} entities at ({:.1},{:.1},{:.1}) from caller #{}",
+                    request.templates.join(","),
+                    spawned.len(),
+                    request.origin.x,
+                    request.origin.y,
+                    request.origin.z,
+                    request.caller.0
+                );
+                self.spawned_template_entities.extend(spawned);
+            }
+        }
+    }
+
+    fn register_spawned_template_entity(&mut self, clone_id: EntityId) {
+        let Some(entity) = self.entities.entity(clone_id).cloned() else {
+            return;
+        };
+        let source_id = self.entities.template_source_of(clone_id);
+        if let Some(source_id) = source_id
+            && let Some(model) = self.template_render_models.get(&source_id).copied()
+            && !self
+                .dynamic_render_entities
+                .iter()
+                .any(|render| render.entity == clone_id)
+        {
+            self.dynamic_render_entities.push(DynamicRenderEntity {
+                entity: clone_id,
+                model,
+            });
+        }
+        if let Some(interact) = self.interact.as_mut() {
+            interact.register_entity(&entity);
+        }
+        if NpcClass::from_classname(&entity.classname).is_some() {
+            self.spawn_npc_from_template_entity(&entity);
+        }
+        self.story.register_entity(&entity);
+    }
+
+    fn spawn_npc_from_template_entity(&mut self, entity: &Entity) -> bool {
+        let Some(class) = NpcClass::from_classname(&entity.classname) else {
+            return false;
+        };
+        if self.npc_world.npc(entity.id).is_some() {
+            return false;
+        }
+        let model = entity
+            .key_str("model")
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| config_for(class).default_model.to_string());
+        if let Some(equipment) = entity
+            .key_str("additionalequipment")
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+        {
+            self.npc_equipment
+                .insert(entity.id, equipment.to_ascii_lowercase());
+        }
+        if let Some(scale) = entity
+            .key_str("modelscale")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|s| s.is_finite() && *s > 0.0)
+        {
+            self.npc_scales.insert(entity.id, scale);
+        }
+        if let Some(skin) = entity.key_i64("skin") {
+            self.npc_skins
+                .insert(entity.id, skin.clamp(0, u32::MAX as i64) as u32);
+        }
+        if let Some(body) = entity.key_str("body") {
+            let parsed = parse_bodygroup_selection(body);
+            if !parsed.is_empty() {
+                self.npc_bodygroups.insert(entity.id, parsed);
+            }
+        }
+        let model_index = self
+            .npc_model_by_path
+            .get(&normalize_model_key(&model))
+            .copied()
+            .unwrap_or(self.placeholder_indices[class_slot(class)]);
+        if self
+            .npc_world
+            .spawn_from_classname(
+                entity.id,
+                &entity.classname,
+                entity.world_origin,
+                entity.angles[1],
+                Some(&model),
+                &entity.targetname,
+            )
+            .is_none()
+        {
+            return false;
+        }
+        self.npc_model_indices.push(model_index);
+        self.animators.push(NpcAnimator::new());
+        true
+    }
     pub fn time(&self) -> f32 {
         self.entities.time()
+    }
+
+    /// Entity ids created by runtime template spawns since map load.
+    pub fn spawned_template_entities(&self) -> &[EntityId] {
+        &self.spawned_template_entities
     }
 
     pub fn entities(&self) -> &EntitySystem {
@@ -1074,6 +1473,26 @@ impl Gameplay {
 
     pub fn npc_world(&self) -> &NpcWorld {
         &self.npc_world
+    }
+
+    /// Map `cycler_actor` entities (e.g. G-Man) with their render state.
+    pub fn map_actors(&self) -> &[MapActor] {
+        &self.map_actors
+    }
+
+    pub fn map_actor(&self, id: EntityId) -> Option<&MapActor> {
+        self.map_actors.iter().find(|actor| actor.id == id)
+    }
+
+    /// True for the map's G-Man `cycler_actor` entity (used to route its
+    /// story dialogue line to the audio director without double-playing
+    /// speaker/scripted-sentence voices).
+    pub fn is_gman_actor(&self, id: EntityId) -> bool {
+        self.map_actors.iter().any(|actor| {
+            actor.id == id
+                && (actor.name.eq_ignore_ascii_case("gman")
+                    || actor.model.to_ascii_lowercase().contains("gman"))
+        })
     }
 
     pub fn npc_world_mut(&mut self) -> &mut NpcWorld {
@@ -1147,6 +1566,16 @@ impl Gameplay {
     /// Story / sequence / environment runtime.
     pub fn story(&self) -> &StoryRuntime {
         &self.story
+    }
+
+    #[cfg(test)]
+    pub(crate) fn npc_skinned_runtime(&self) -> &NpcSkinnedRuntime {
+        &self.npc_skinned
+    }
+
+    #[cfg(test)]
+    pub(crate) fn npc_skinned_runtime_mut(&mut self) -> &mut NpcSkinnedRuntime {
+        &mut self.npc_skinned
     }
 
     pub fn story_mut(&mut self) -> &mut StoryRuntime {
@@ -1263,6 +1692,40 @@ impl Gameplay {
 
     pub fn physics_mut(&mut self) -> Option<&mut PhysicsRuntime> {
         self.physics.as_mut()
+    }
+
+    /// Step the vehicle runtime with dynamic props/NPCs as obstacles and
+    /// route vehicle impacts through this gameplay's existing physics,
+    /// interact and NPC state. Kept in `gameplay` so the physics / NPC /
+    /// interact borrows stay disjoint.
+    pub fn step_vehicles_fixed(
+        &mut self,
+        vehicles: &mut crate::vehicle::VehicleRuntime,
+        dt: f32,
+        active_input: engine_vehicle::VehicleInput,
+        collision: &CollisionWorld,
+        player: &mut engine_player::PlayerController,
+    ) -> Vec<engine_vehicle::VehicleEvent> {
+        let Gameplay {
+            physics,
+            npc_world,
+            interact,
+            ..
+        } = self;
+        let mut fallback_interact = engine_interact::InteractWorld::default();
+        let interact_world = match interact.as_mut() {
+            Some(runtime) => runtime.world_mut(),
+            None => &mut fallback_interact,
+        };
+        vehicles.step_fixed_with_physics(
+            dt,
+            active_input,
+            collision,
+            player,
+            physics.as_mut(),
+            npc_world,
+            interact_world,
+        )
     }
 
     /// View forward used by the gravity-gun hold controller (set by the app
@@ -1582,15 +2045,24 @@ impl Gameplay {
                 npc_skinned,
                 npc_skins,
                 npc_bodygroups,
+                npc_scales,
+                npc_equipment,
                 ..
             } = self;
-            npc_skinned.sync_npcs(npc_world.npcs(), npc_skins, npc_bodygroups);
+            npc_skinned.sync_npcs(
+                npc_world.npcs(),
+                npc_skins,
+                npc_bodygroups,
+                npc_scales,
+                npc_equipment,
+            );
             for (npc, animator) in npc_world.npcs().iter().zip(animators.iter_mut()) {
                 if npc.alive && !npc_skinned.has_skinned_state(npc.id) {
                     animator.update(npc.activity, npc.activity_time, dt);
                 }
             }
             npc_skinned.step(dt, npc_world.npcs());
+            npc_skinned.step_cycler_actors(dt);
         }
         self.pump_events(collision);
         self.step_interact(dt, player, collision);
@@ -1757,56 +2229,13 @@ impl Gameplay {
                     damage,
                     source,
                 } => {
-                    // Ragdolls + props get radial physics impulses from the
-                    // full physics world.
-                    if let Some(physics) = self.physics.as_mut() {
-                        physics.apply_explosion(position, radius, physics::EXPLOSION_STRENGTH);
-                    }
-                    // NPCs in the blast radius take radial damage too.
-                    let victims: Vec<(EntityId, Vec3)> = self
-                        .npc_world
-                        .npcs()
-                        .iter()
-                        .filter(|npc| npc.alive)
-                        .filter_map(|npc| {
-                            let center = npc.position + Vec3::Z * 36.0;
-                            let dist = (center - position).length();
-                            (dist < radius).then_some((npc.id, center - position))
-                        })
-                        .collect();
-                    for (victim, delta) in victims {
-                        let dist = delta.length();
-                        let falloff = (1.0 - dist / radius).clamp(0.0, 1.0);
-                        let amount = damage * falloff.max(0.25);
-                        let dir = delta.normalize_or_zero();
-                        let info = DamageInfo {
-                            amount,
-                            attacker: Some(engine_ai::PLAYER_ID),
-                            attacker_position: Some(position),
-                            damage_type: 0,
-                            direction: dir,
-                        };
-                        let _ = self.npc_world.damage_npc(victim, &info);
-                    }
-                    let center = player.position + Vec3::Z * 36.0;
-                    let distance = (center - position).length();
-                    if distance < radius {
-                        let falloff = (1.0 - distance / radius).clamp(0.0, 1.0);
-                        let amount = damage * falloff.max(0.25);
-                        self.apply_player_damage(amount);
-                        eprintln!(
-                            "[gameplay] explosion at ({:.1},{:.1},{:.1}) hits player for {:.1} (source #{}) -> health {:.1}",
-                            position.x,
-                            position.y,
-                            position.z,
-                            amount,
-                            source.0,
-                            self.player_health
-                        );
-                        self.push_event(GameplayEvent::Interact {
-                            text: format!("explosion hit for {amount:.0}"),
-                        });
-                    }
+                    self.apply_radial_explosion(
+                        position,
+                        radius,
+                        damage,
+                        player.position,
+                        source.0,
+                    );
                 }
                 other @ (InteractEvent::PickupRequest { .. }
                 | InteractEvent::StationPulse { .. }
@@ -1820,6 +2249,84 @@ impl Gameplay {
                     self.app_interact_events.push(other);
                 }
             }
+        }
+    }
+
+    /// Apply a vehicle destruction blast through the same radial physics /
+    /// NPC / player damage path as interactable explosions.
+    pub fn apply_vehicle_explosion(
+        &mut self,
+        position: Vec3,
+        radius: f32,
+        damage: f32,
+        player_position: Vec3,
+    ) {
+        self.apply_radial_explosion(position, radius, damage, player_position, 0);
+        self.push_event(GameplayEvent::Interact {
+            text: "vehicle exploded".to_string(),
+        });
+    }
+
+    fn apply_radial_explosion(
+        &mut self,
+        position: Vec3,
+        radius: f32,
+        damage: f32,
+        player_position: Vec3,
+        source: u32,
+    ) {
+        if !position.is_finite()
+            || !radius.is_finite()
+            || radius <= 0.0
+            || !damage.is_finite()
+            || damage <= 0.0
+        {
+            return;
+        }
+        // Ragdolls + props get radial physics impulses from the full physics
+        // world.
+        if let Some(physics) = self.physics.as_mut() {
+            physics.apply_explosion(position, radius, physics::EXPLOSION_STRENGTH);
+        }
+        // NPCs in the blast radius take radial damage too.
+        let victims: Vec<(EntityId, Vec3)> = self
+            .npc_world
+            .npcs()
+            .iter()
+            .filter(|npc| npc.alive)
+            .filter_map(|npc| {
+                let center = npc.position + Vec3::Z * 36.0;
+                let dist = (center - position).length();
+                (dist < radius).then_some((npc.id, center - position))
+            })
+            .collect();
+        for (victim, delta) in victims {
+            let dist = delta.length();
+            let falloff = (1.0 - dist / radius).clamp(0.0, 1.0);
+            let amount = damage * falloff.max(0.25);
+            let dir = delta.normalize_or_zero();
+            let info = DamageInfo {
+                amount,
+                attacker: Some(engine_ai::PLAYER_ID),
+                attacker_position: Some(position),
+                damage_type: 0,
+                direction: dir,
+            };
+            let _ = self.npc_world.damage_npc(victim, &info);
+        }
+        let center = player_position + Vec3::Z * 36.0;
+        let distance = (center - position).length();
+        if distance < radius {
+            let falloff = (1.0 - distance / radius).clamp(0.0, 1.0);
+            let amount = damage * falloff.max(0.25);
+            self.apply_player_damage(amount);
+            eprintln!(
+                "[gameplay] explosion at ({:.1},{:.1},{:.1}) hits player for {:.1} (source #{}) -> health {:.1}",
+                position.x, position.y, position.z, amount, source, self.player_health
+            );
+            self.push_event(GameplayEvent::Interact {
+                text: format!("explosion hit for {amount:.0}"),
+            });
         }
     }
 
@@ -1999,6 +2506,9 @@ impl Gameplay {
     /// Forward story outputs back into the entity system and collect story
     /// events for the app/HUD/log.
     fn flush_story(&mut self) {
+        // Spawn template clones before forwarding OnEntitySpawned outputs so
+        // outputs targeting spawned entities resolve to the new live clones.
+        self.apply_template_spawn_requests();
         loop {
             let outputs = self.story.take_outputs();
             if outputs.is_empty() {
@@ -2024,6 +2534,7 @@ impl Gameplay {
     fn collect_story_events(&mut self) {
         let events = self.story.drain_events();
         for event in events {
+            self.apply_scripted_story_event(&event);
             let line = story_event_summary(&event);
             if self.story_log_lines < MAX_STORY_LOG_LINES {
                 eprintln!("[story] {line}");
@@ -2034,6 +2545,161 @@ impl Gameplay {
                 self.app_story_events.drain(0..256);
             }
             self.app_story_events.push(event);
+        }
+    }
+
+    fn wildcard_name_match(pattern: &str, name: &str) -> bool {
+        let pattern = pattern.to_ascii_lowercase();
+        let name = name.to_ascii_lowercase();
+        if let Some(prefix) = pattern.strip_suffix('*') {
+            name.starts_with(prefix)
+        } else if let Some(suffix) = pattern.strip_prefix('*') {
+            name.ends_with(suffix)
+        } else {
+            pattern == name
+        }
+    }
+
+    /// Deterministic list of live/dead NPC ids matching a story actor name:
+    /// exact targetname, `prefix*` wildcard, or NPC classname.
+    fn resolve_npc_actors(&self, name: &str) -> Vec<EntityId> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Vec::new();
+        }
+        self.npc_world
+            .npcs()
+            .iter()
+            .filter(|npc| {
+                (!npc.targetname.is_empty() && Self::wildcard_name_match(name, &npc.targetname))
+                    || npc.class.classname().eq_ignore_ascii_case(name)
+            })
+            .map(|npc| npc.id)
+            .collect()
+    }
+
+    fn resolve_scripted_actor(&self, entity: EntityId, actor_name: &str) -> Option<EntityId> {
+        if self.npc_world.npc(entity).is_some() {
+            return Some(entity);
+        }
+        let mut matches = self.resolve_npc_actors(actor_name);
+        if matches.is_empty() {
+            return None;
+        }
+        // Prefer the NPC nearest the story actor entity when available.
+        if let Some(origin) = self
+            .entities
+            .entity(entity)
+            .map(|ent| ent.world_origin)
+            .filter(|p| p.is_finite())
+        {
+            matches.sort_by(|a, b| {
+                let da = self
+                    .npc_world
+                    .npc(*a)
+                    .map(|n| (n.position - origin).length_squared())
+                    .unwrap_or(f32::INFINITY);
+                let db = self
+                    .npc_world
+                    .npc(*b)
+                    .map(|n| (n.position - origin).length_squared())
+                    .unwrap_or(f32::INFINITY);
+                da.total_cmp(&db).then_with(|| a.0.cmp(&b.0))
+            });
+        }
+        matches.first().copied()
+    }
+
+    /// Apply a story `NpcSequence` / `Scene` event to the NPC world: lock
+    /// actors, place them at `MoveToPosition` targets/angles, play the
+    /// requested scripted pose, hold looping post-idle poses and release the
+    /// saved AI state on completion/cancel.
+    fn apply_scripted_story_event(&mut self, event: &StoryEvent) {
+        match event {
+            StoryEvent::NpcSequence {
+                entity,
+                sequence_entity,
+                actor_name,
+                action,
+                idle,
+                post_idle,
+                waiting,
+                loop_action,
+                loop_post_idle,
+                move_to,
+                phase,
+                origin,
+                angles,
+                ..
+            } => {
+                let Some(actor_id) = self.resolve_scripted_actor(*entity, actor_name) else {
+                    return;
+                };
+                match phase {
+                    SequencePhase::Start | SequencePhase::Move => {
+                        let mut spec = NpcScriptSpec::new(*sequence_entity);
+                        spec.action = action.clone();
+                        spec.idle = idle.clone();
+                        spec.post_idle = post_idle.clone();
+                        spec.waiting = *waiting || matches!(phase, SequencePhase::Move);
+                        spec.loop_action = *loop_action;
+                        spec.loop_post_idle = *loop_post_idle;
+                        spec.move_to = *move_to;
+                        spec.origin = *origin;
+                        spec.angles = *angles;
+                        self.npc_world.begin_scripted_sequence(actor_id, &spec);
+                    }
+                    SequencePhase::End => {
+                        if *loop_post_idle {
+                            let mut spec = NpcScriptSpec::new(*sequence_entity);
+                            spec.action = action.clone();
+                            spec.idle = idle.clone();
+                            spec.post_idle = post_idle.clone();
+                            spec.waiting = false;
+                            spec.post_idle_active = true;
+                            spec.loop_action = *loop_action;
+                            spec.loop_post_idle = true;
+                            spec.move_to = *move_to;
+                            self.npc_world.begin_scripted_sequence(actor_id, &spec);
+                        } else {
+                            self.npc_world
+                                .end_scripted_sequence(actor_id, *sequence_entity);
+                        }
+                    }
+                    SequencePhase::Cancelled => {
+                        self.npc_world
+                            .end_scripted_sequence(actor_id, *sequence_entity);
+                    }
+                }
+            }
+            StoryEvent::Scene {
+                entity,
+                phase,
+                actors,
+                ..
+            } => match phase {
+                ScenePhase::Start | ScenePhase::Resumed => {
+                    for name in actors {
+                        for id in self.resolve_npc_actors(name) {
+                            self.npc_world.begin_scene_script(id, *entity);
+                        }
+                    }
+                }
+                ScenePhase::Completed | ScenePhase::Cancelled => {
+                    let locked: Vec<EntityId> = self
+                        .npc_world
+                        .npcs()
+                        .iter()
+                        .filter(|npc| npc.scripted_sequence_id() == Some(*entity))
+                        .map(|npc| npc.id)
+                        .collect();
+                    for id in locked {
+                        self.npc_world.end_scene_script(id, *entity);
+                    }
+                }
+                ScenePhase::Paused => {}
+            },
+            _ => {}
         }
     }
 
@@ -2452,39 +3118,19 @@ impl Gameplay {
     }
 
     /// Weapon pickup dropped by a dying NPC based on its map
-    /// `additionalequipment` key or class default.
+    /// `additionalequipment` key or class default. Uses the same held-weapon
+    /// resolution as the rendered hand attachment so drops stay consistent
+    /// (an explicit `"0"` drops nothing; stunstick carriers do not drop a
+    /// phantom pistol).
     fn weapon_drop_for(
         &self,
         id: EntityId,
         class: NpcClass,
     ) -> Option<engine_interact::PickupKind> {
-        use engine_combat::WeaponId;
         use engine_interact::PickupKind;
-        let equipment = self
-            .npc_equipment
-            .get(&id)
-            .map(String::as_str)
-            .unwrap_or("");
-        if equipment.contains("smg1") {
-            return Some(PickupKind::Weapon(WeaponId::Smg1));
-        }
-        if equipment.contains("pistol") {
-            return Some(PickupKind::Weapon(WeaponId::Pistol));
-        }
-        if equipment.contains("shotgun") {
-            return Some(PickupKind::Weapon(WeaponId::Shotgun));
-        }
-        if equipment.contains("crowbar") {
-            return Some(PickupKind::Weapon(WeaponId::Crowbar));
-        }
-        match class {
-            NpcClass::Combine => Some(PickupKind::Weapon(WeaponId::Smg1)),
-            NpcClass::Metropolice => Some(PickupKind::Weapon(WeaponId::Pistol)),
-            NpcClass::Citizen if !equipment.is_empty() => {
-                Some(PickupKind::Weapon(WeaponId::Pistol))
-            }
-            _ => None,
-        }
+        let equipment = self.npc_equipment.get(&id).map(String::as_str);
+        let kind = npc_held_weapon(class, equipment)?;
+        kind.pickup_weapon().map(PickupKind::Weapon)
     }
 
     /// Build the dynamic model frame for the current NPCs (real MDL meshes
@@ -2496,7 +3142,8 @@ impl Gameplay {
     /// instance; [`Self::with_render_frames`] skips static NPCs whose skinned
     /// draw is actually supplied.
     pub fn dynamic_frame(&mut self) -> DynamicModelFrame<'_> {
-        self.build_dynamic_instances(false, false);
+        let no_skinned_ragdolls = HashSet::new();
+        self.build_dynamic_instances(false, false, &no_skinned_ragdolls);
         DynamicModelFrame {
             models: &self.model_assets,
             instances: &self.model_instances,
@@ -2508,7 +3155,8 @@ impl Gameplay {
     /// instances (physics props, pickups, stations, break debris) from the
     /// shared dynamic-model palette. Used by the viewer and screenshots.
     pub fn dynamic_frame_with_interact(&mut self) -> DynamicModelFrame<'_> {
-        self.build_dynamic_instances(true, false);
+        let no_skinned_ragdolls = HashSet::new();
+        self.build_dynamic_instances(true, false, &no_skinned_ragdolls);
         DynamicModelFrame {
             models: &self.model_assets,
             instances: &self.model_instances,
@@ -2518,7 +3166,9 @@ impl Gameplay {
 
     /// Build both render frames for the live map: the dynamic-model frame
     /// (skipping static NPC instances whose skinned equivalent is present in
-    /// the skinned frame) and the world NPC skinned frame. The callback runs
+    /// the skinned frame) and the world NPC skinned frame (live animated NPCs
+    /// plus dead ragdolled NPCs whose model maps onto the physics ragdoll;
+    /// proxy boxes remain for unmapped/no-content ragdolls). The callback runs
     /// while both borrows are live so hosts can combine the skinned world
     /// draws with the viewmodel pass and render a single frame.
     pub fn with_render_frames<R>(
@@ -2527,11 +3177,40 @@ impl Gameplay {
         f: impl FnOnce(&DynamicModelFrame<'_>, &SkinnedFrame<'_>) -> R,
     ) -> R {
         self.sync_npc_skinned();
-        self.build_dynamic_instances(include_interact, true);
+        let ragdoll_poses = self
+            .physics
+            .as_ref()
+            .map(|physics| physics.ragdoll_poses())
+            .unwrap_or_default();
+        let skinned_ragdolls = {
+            let Gameplay {
+                npc_skinned,
+                npc_world,
+                ..
+            } = self;
+            npc_skinned.prepare_ragdoll_draws(npc_world.npcs(), &ragdoll_poses)
+        };
+        self.build_dynamic_instances(include_interact, true, &skinned_ragdolls);
         let fade = self.intro_fade();
-        let draws = self
-            .npc_skinned
-            .build_draws(self.npc_world.npcs(), &self.ragdolled);
+        let actor_poses: Vec<MapActorPose> = self
+            .map_actors
+            .iter()
+            .filter(|actor| actor.skinned)
+            .filter_map(|actor| {
+                let entity = self.entities.entity(actor.id)?;
+                Some(MapActorPose {
+                    id: actor.id,
+                    position: entity.world_origin,
+                    yaw: entity.angles[1],
+                })
+            })
+            .collect();
+        let mut draws = self.npc_skinned.build_draws_with_actors(
+            self.npc_world.npcs(),
+            &self.ragdolled,
+            &actor_poses,
+        );
+        draws.extend(self.npc_skinned.build_ragdoll_draws());
         let model_frame = DynamicModelFrame {
             models: &self.model_assets,
             instances: &self.model_instances,
@@ -2550,12 +3229,26 @@ impl Gameplay {
             npc_world,
             npc_skins,
             npc_bodygroups,
+            npc_scales,
+            npc_equipment,
             ..
         } = self;
-        npc_skinned.sync_npcs(npc_world.npcs(), npc_skins, npc_bodygroups);
+        npc_skinned.sync_npcs(
+            npc_world.npcs(),
+            npc_skins,
+            npc_bodygroups,
+            npc_scales,
+            npc_equipment,
+        );
+        npc_skinned.refresh_scripted_poses(npc_world.npcs());
     }
 
-    fn build_dynamic_instances(&mut self, include_interact: bool, skip_skinned_npcs: bool) {
+    fn build_dynamic_instances(
+        &mut self,
+        include_interact: bool,
+        skip_skinned_npcs: bool,
+        skinned_ragdolls: &HashSet<EntityId>,
+    ) {
         self.model_instances.clear();
         for (index, npc) in self.npc_world.npcs().iter().enumerate() {
             if self.despawned_npcs.contains(&npc.id) {
@@ -2652,7 +3345,12 @@ impl Gameplay {
         }
         if let Some(physics) = &self.physics {
             let cube = self.cube_model_index;
-            for part in physics.ragdoll_render_parts() {
+            let proxy_parts = if skinned_ragdolls.is_empty() {
+                physics.ragdoll_render_parts()
+            } else {
+                physics.ragdoll_render_parts_excluding(skinned_ragdolls)
+            };
+            for part in proxy_parts {
                 self.model_instances.push(DynamicModelInstance {
                     model: cube,
                     transform: part.transform,
@@ -3159,6 +3857,30 @@ fn count_entities(system: &EntitySystem) -> EntityCounts {
 // Dynamic NPC model assets
 // ---------------------------------------------------------------------------
 
+fn template_dynamic_renderable(classname: &str, model: Option<&str>) -> bool {
+    let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return false;
+    };
+    if classname == "prop_dynamic" {
+        return true;
+    }
+    if model.starts_with('*') {
+        return matches!(
+            classname,
+            "func_door"
+                | "func_door_rotating"
+                | "func_button"
+                | "func_tracktrain"
+                | "func_physbox"
+                | "func_brush"
+                | "func_wall"
+                | "func_movelinear"
+                | "func_rotating"
+        );
+    }
+    false
+}
+
 fn normalize_model_key(model: &str) -> String {
     model.trim().replace('\\', "/").to_ascii_lowercase()
 }
@@ -3605,6 +4327,41 @@ mod tests {
             "intro_train_2 final stop {:?}",
             train2.current_origin
         );
+        // All three cars stop at the platform in a clean, non-intersecting
+        // line (no moving car runs into a parked/static car duplicate).
+        let expected_stops = [
+            ("intro_train_1", Vec3::new(-4680.0, -1856.0, -31.0), 2.0),
+            ("intro_train_2", Vec3::new(-5352.63, -1856.0, -31.0), 2.0),
+            ("intro_train_3", Vec3::new(-5957.51, -1856.0, -31.0), 3.0),
+        ];
+        let mut train_boxes: Vec<(&str, Vec3, Vec3)> = Vec::with_capacity(3);
+        for (name, expected, tolerance) in expected_stops {
+            let id = id_by_name(gameplay.entities(), name);
+            let snap = gameplay.entities().track_train_snapshot(id).unwrap();
+            assert!(
+                (snap.current_origin - expected).length() < tolerance,
+                "{name} final stop {:?}, expected near {expected:?}",
+                snap.current_origin
+            );
+            let entity = gameplay.entities().entity(id).unwrap();
+            let (local_mins, local_maxs) = entity.model_bounds.expect("train model bounds");
+            let (world_mins, world_maxs) = transform_aabb(entity.transform, local_mins, local_maxs);
+            train_boxes.push((name, world_mins, world_maxs));
+        }
+        for i in 0..train_boxes.len() {
+            for j in (i + 1)..train_boxes.len() {
+                let (a_name, a_min, a_max) = train_boxes[i];
+                let (b_name, b_min, b_max) = train_boxes[j];
+                let overlap_x = a_max.x.min(b_max.x) - a_min.x.max(b_min.x);
+                let overlap_y = a_max.y.min(b_max.y) - a_min.y.max(b_min.y);
+                let overlap_z = a_max.z.min(b_max.z) - a_min.z.max(b_min.z);
+                assert!(
+                    overlap_x <= 0.0 || overlap_y <= 0.0 || overlap_z <= 0.0,
+                    "{a_name} and {b_name} car bounds overlap at final stop: \
+                     x={overlap_x:.2} y={overlap_y:.2} z={overlap_z:.2}"
+                );
+            }
+        }
         let relay = id_by_name(gameplay.entities(), "relay_train_reached_station");
         assert!(gameplay.event_log().iter().any(|e| matches!(
             e,
@@ -3650,6 +4407,268 @@ mod tests {
             "skip-intro train must stay parked at path_0: {:?}",
             train.current_origin
         );
+    }
+
+    #[test]
+    fn gman_intro_lines_resolve_to_shipped_wave_aliases() {
+        assert_eq!(GMAN_INTRO_LINES.len(), 4);
+        let mut aliases = HashSet::new();
+        let mut waves = HashSet::new();
+        for (alias, caption, duration) in GMAN_INTRO_LINES {
+            assert!(
+                !caption.trim().is_empty(),
+                "{alias} needs a subtitle caption"
+            );
+            assert!(duration > 1.0 && duration.is_finite(), "{alias} duration");
+            assert!(aliases.insert(alias), "duplicate alias {alias}");
+            let wave = engine_audio::gman_alias_wave(alias)
+                .unwrap_or_else(|| panic!("{alias} missing shipped wave alias"));
+            assert!(wave.starts_with("sound/vo/gman_misc/"), "{alias} -> {wave}");
+            assert!(waves.insert(wave), "aliases share wave {wave}");
+        }
+    }
+
+    #[test]
+    fn real_map_trainstation_01_train_child_props_follow_live_trains_once() {
+        let Some((_path, bytes)) = load_map_bytes("d1_trainstation_01") else {
+            eprintln!("HL2_DIR unset: skipping train child prop test");
+            return;
+        };
+        let Some(db) = open_db() else {
+            eprintln!("HL2_DIR unavailable: skipping train child prop test");
+            return;
+        };
+        let gameplay = Gameplay::new(&bytes, Some(&db), "d1_trainstation_01").expect("gameplay");
+        let train_children: Vec<EntityId> = gameplay
+            .entities()
+            .entities()
+            .iter()
+            .filter(|entity| {
+                entity.classname.eq_ignore_ascii_case("prop_dynamic")
+                    && gameplay
+                        .entities()
+                        .has_ancestor_with_class(entity.id, "func_tracktrain")
+            })
+            .map(|entity| entity.id)
+            .collect();
+        assert!(
+            train_children.len() >= 20,
+            "expected train shell/interior children, got {}",
+            train_children.len()
+        );
+        let rendered_ids: HashSet<EntityId> = gameplay
+            .dynamic_render_entities
+            .iter()
+            .map(|entry| entry.entity)
+            .collect();
+        for id in &train_children {
+            assert!(
+                rendered_ids.contains(id),
+                "train child prop {id:?} missing from dynamic render pass"
+            );
+            assert_eq!(
+                gameplay
+                    .dynamic_render_entities
+                    .iter()
+                    .filter(|entry| entry.entity == *id)
+                    .count(),
+                1,
+                "train child prop {id:?} rendered more than once"
+            );
+        }
+        // A train_2 interior prop follows the live train transform at path_0,
+        // not its map-authored station origin (which would be a static-scene
+        // duplicate left sitting in the arriving car).
+        let child = gameplay
+            .entities()
+            .entities()
+            .iter()
+            .find(|entity| {
+                entity.classname.eq_ignore_ascii_case("prop_dynamic")
+                    && entity
+                        .parentname
+                        .as_deref()
+                        .is_some_and(|parent| parent.eq_ignore_ascii_case("intro_train_2"))
+            })
+            .expect("train_2 interior prop");
+        assert!(
+            (child.world_origin - child.origin).length() > 1000.0,
+            "train child did not follow live train transform: world={:?} authored={:?}",
+            child.world_origin,
+            child.origin
+        );
+    }
+
+    #[test]
+    fn real_map_trainstation_01_gman_actor_renders_and_speaks_during_intro() {
+        let Some((_path, bytes)) = load_map_bytes("d1_trainstation_01") else {
+            eprintln!("HL2_DIR unset: skipping G-Man intro actor/speech test");
+            return;
+        };
+        let db = open_db();
+        let mut gameplay =
+            Gameplay::new(&bytes, db.as_ref(), "d1_trainstation_01").expect("gameplay");
+        let actor = gameplay
+            .map_actors()
+            .iter()
+            .find(|actor| actor.name.eq_ignore_ascii_case("gman"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "map G-Man cycler_actor missing: {:?}",
+                    gameplay.map_actors()
+                )
+            })
+            .clone();
+        assert_eq!(actor.classname, "cycler_actor");
+        assert!(
+            actor
+                .model
+                .to_ascii_lowercase()
+                .ends_with("models/gman_high.mdl"),
+            "G-Man model path {}",
+            actor.model
+        );
+        assert!(
+            (actor.position - Vec3::new(-14576.0, -13860.0, -1277.0)).length() < 2.0,
+            "G-Man actor position {:?}",
+            actor.position
+        );
+        assert!(
+            (actor.yaw - 272.0).abs() < 1.0,
+            "G-Man actor yaw {}",
+            actor.yaw
+        );
+        if db.is_some() {
+            assert!(actor.skinned, "G-Man should load the real skinned model");
+            assert!(gameplay.npc_skinned.has_cycler_actor(actor.id));
+            assert!(gameplay.npc_skinned.cycler_actor_count() >= 1);
+            let mut found = false;
+            gameplay.with_render_frames(true, |model_frame, skinned| {
+                for instance in model_frame.instances {
+                    let key = model_frame.models[instance.model as usize]
+                        .key
+                        .to_ascii_lowercase();
+                    assert!(
+                        !key.contains("gman_high"),
+                        "G-Man must not be duplicated in the dynamic model frame: {key}"
+                    );
+                }
+                for draw in skinned.draws {
+                    let model = &skinned.models[draw.model];
+                    if model.name.to_ascii_lowercase().contains("gman_high") {
+                        assert!(!model.meshes.is_empty(), "G-Man skinned meshes missing");
+                        assert!(!draw.bone_matrices.is_empty(), "G-Man pose bones missing");
+                        assert!(draw.bone_matrices.iter().all(|matrix| {
+                            matrix.to_cols_array().iter().all(|value| value.is_finite())
+                        }));
+                        let center = draw.model_matrix.w_axis.truncate();
+                        assert!(
+                            (center - actor.position).length() < 1.0,
+                            "G-Man skinned draw at {center:?}, expected {:?}",
+                            actor.position
+                        );
+                        found = true;
+                    }
+                }
+            });
+            assert!(found, "G-Man skinned draw missing from world render frame");
+        }
+
+        // Step the intro and verify the shipped G-Man lines are emitted once
+        // through the story dialogue/subtitle/log path in the intro window.
+        let collision = CollisionWorld::empty();
+        let dt = 0.05;
+        let mut gman_lines: Vec<(f32, String, f32)> = Vec::new();
+        let mut first_line_phase = None;
+        let mut subtitle_seen = false;
+        let mut current_subtitle_seen = false;
+        let mut log_seen = false;
+        for step in 1..=((40.0 / dt) as usize) {
+            let pose = gameplay.intro_player_pose().expect("pose");
+            gameplay.step(dt, intro_view(pose), &collision);
+            let phase = gameplay.intro_phase();
+            let events = gameplay.drain_story_events();
+            for event in events {
+                match event {
+                    StoryEvent::Dialogue {
+                        speaker,
+                        sound: Some(sound),
+                        entity,
+                        duration,
+                        ..
+                    } if speaker == "G-Man" => {
+                        if gman_lines.is_empty() {
+                            first_line_phase = Some(phase);
+                        }
+                        assert_eq!(entity, Some(actor.id), "G-Man dialogue entity id");
+                        gman_lines.push((step as f32 * dt, sound, duration));
+                    }
+                    StoryEvent::Subtitle { speaker, .. } if speaker == "G-Man" => {
+                        subtitle_seen = true;
+                    }
+                    _ => {}
+                }
+            }
+            if gameplay
+                .story()
+                .current_subtitle()
+                .is_some_and(|subtitle| subtitle.starts_with("G-Man:"))
+            {
+                current_subtitle_seen = true;
+            }
+            if !log_seen
+                && gameplay.event_log().iter().any(|event| {
+                    matches!(
+                        event,
+                        GameplayEvent::Story { text }
+                            if text.contains("G-Man") && text.contains("GMan_RiseShine")
+                    )
+                })
+            {
+                log_seen = true;
+            }
+            if gman_lines.len() == GMAN_INTRO_LINES.len() {
+                break;
+            }
+        }
+        assert!(
+            matches!(
+                first_line_phase,
+                Some(IntroPhase::FadeIn) | Some(IntroPhase::Riding)
+            ),
+            "first G-Man line should start in the intro window: {first_line_phase:?}"
+        );
+        assert_eq!(
+            gman_lines.len(),
+            GMAN_INTRO_LINES.len(),
+            "G-Man intro lines emitted once each: {gman_lines:?}"
+        );
+        let mut unique = HashSet::new();
+        for (index, ((alias, _caption, duration), (at, sound, got_duration))) in
+            GMAN_INTRO_LINES.iter().zip(gman_lines.iter()).enumerate()
+        {
+            assert_eq!(sound.as_str(), *alias, "line {index} alias");
+            assert!(
+                (got_duration - duration).abs() < 1e-3,
+                "line {alias} duration {got_duration} vs {duration}"
+            );
+            assert!(unique.insert(sound.as_str()), "duplicate line {sound}");
+            if index > 0 {
+                assert!(
+                    *at >= gman_lines[index - 1].0,
+                    "G-Man lines should start monotonically"
+                );
+            }
+            if index == 0 {
+                assert!(*at < 1.5, "first G-Man line at {at:.2}s");
+            }
+        }
+        assert!(subtitle_seen, "G-Man subtitle event emitted");
+        assert!(
+            current_subtitle_seen,
+            "HUD current subtitle carries the G-Man line"
+        );
+        assert!(log_seen, "G-Man voice line appears in the story event log");
     }
 
     #[test]
@@ -4641,5 +5660,168 @@ mod tests {
                     .all(|p| p.iter().all(|v| v.is_finite()))
             );
         }
+    }
+
+    fn synthetic_bsp(entity_text: &str) -> Vec<u8> {
+        let mut entities = entity_text.as_bytes().to_vec();
+        entities.push(0);
+        let mut bytes = vec![0u8; 1036];
+        bytes[0..4].copy_from_slice(b"VBSP");
+        bytes[4..8].copy_from_slice(&20i32.to_le_bytes());
+        // Lump 0 = entity lump (offset/length/version at 8/12/16).
+        bytes[8..12].copy_from_slice(&1036i32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&(entities.len() as i32).to_le_bytes());
+        bytes.extend_from_slice(&entities);
+        bytes
+    }
+
+    #[test]
+    fn synthetic_story_gameplay_scripted_sequence_lock_pose_output_and_drop_equipment() {
+        use engine_combat::WeaponId;
+        use engine_interact::PickupKind;
+        let text = r#"
+        { "classname" "npc_metropolice" "targetname" "actor_cop" "origin" "0 0 0"
+          "additionalequipment" "weapon_stunstick" }
+        { "classname" "npc_metropolice" "targetname" "actor_default" "origin" "300 0 0"
+          "additionalequipment" "weapon_stunstick" }
+        { "classname" "npc_metropolice" "targetname" "actor_unarmed" "origin" "400 0 0"
+          "additionalequipment" "0" }
+        { "classname" "npc_citizen" "targetname" "actor_citizen" "origin" "500 0 0"
+          "additionalequipment" "0" }
+        { "classname" "scripted_sequence" "targetname" "ss_sit"
+          "m_iszEntity" "actor_cop" "m_iszIdle" "batonidle1"
+          "m_iszPlay" "activatebaton" "m_iszPostIdle" "batonidle1"
+          "spawnflags" "272" "duration" "0.25" "m_fMoveTo" "4"
+          "origin" "20 0 0" "angles" "0 90 0"
+          "OnBeginSequence" "counter,Add,1,0,-1"
+          "OnEndSequence" "counter,Add,10,0,-1"
+          "OnScriptEvent01" "counter,Add,100,0,-1" }
+        { "classname" "logic_relay" "targetname" "relay" }
+        { "classname" "math_counter" "targetname" "counter" "max" "1000" }
+        "#;
+        let map = synthetic_bsp(text);
+        let mut gameplay = Gameplay::new_with_options(
+            &map,
+            None,
+            "synthetic_story",
+            GameplayOptions { skip_intro: true },
+        )
+        .expect("synthetic gameplay");
+        let actor_id = gameplay
+            .npc_world()
+            .npcs()
+            .iter()
+            .find(|npc| npc.targetname == "actor_cop")
+            .map(|npc| npc.id)
+            .expect("actor_cop");
+        let actor = gameplay.npc_world().npc(actor_id).expect("actor");
+        // Start on Spawn: actor moved/turned to the sequence spot and locked in
+        // its pre-action idle before BeginSequence arrives.
+        assert!(actor.is_scripted());
+        assert_eq!(actor.scripted_pose_request(), Some("batonidle1"));
+        assert!((actor.position - Vec3::new(20.0, 0.0, 0.0)).length() < 1e-4);
+        assert!((actor.yaw - 90.0).abs() < 1e-4);
+        assert_eq!(
+            gameplay.weapon_drop_for(actor_id, NpcClass::Metropolice),
+            None,
+            "stunstick carrier must not drop a phantom pistol"
+        );
+        let default_id = gameplay
+            .npc_world()
+            .npcs()
+            .iter()
+            .find(|npc| npc.targetname == "actor_default")
+            .map(|npc| npc.id)
+            .expect("actor_default");
+        // Remove the explicit weapon key from this entity's stored equipment
+        // to exercise the class default path (Combine/Metropolice default).
+        gameplay.npc_equipment.remove(&default_id);
+        assert_eq!(
+            gameplay.weapon_drop_for(default_id, NpcClass::Metropolice),
+            Some(PickupKind::Weapon(WeaponId::Pistol))
+        );
+        let unarmed_id = gameplay
+            .npc_world()
+            .npcs()
+            .iter()
+            .find(|npc| npc.targetname == "actor_unarmed")
+            .map(|npc| npc.id)
+            .expect("actor_unarmed");
+        assert_eq!(
+            gameplay.weapon_drop_for(unarmed_id, NpcClass::Metropolice),
+            None
+        );
+
+        let near = PlayerView {
+            position: Vec3::new(35.0, 0.0, 0.0),
+            velocity: Vec3::ZERO,
+            eye: Vec3::new(35.0, 0.0, 64.0),
+            hull: FEET_HULL,
+        };
+        let collision = CollisionWorld::empty();
+        for _ in 0..90 {
+            gameplay.step(1.0 / 60.0, near, &collision);
+        }
+        let actor = gameplay.npc_world().npc(actor_id).expect("actor");
+        assert!(
+            (actor.position - Vec3::new(20.0, 0.0, 0.0)).length() < 0.01,
+            "scripted actor must hold position despite player proximity"
+        );
+        assert_eq!(actor.scripted_pose_request(), Some("batonidle1"));
+        let counter_value = |gameplay: &Gameplay| {
+            let counter = gameplay.entities().find_by_name("counter")[0];
+            match &gameplay.entities().entity(counter).unwrap().state {
+                EntityState::Counter(c) => c.value,
+                _ => panic!("counter"),
+            }
+        };
+        assert_eq!(counter_value(&gameplay), 0.0, "OnBegin not fired yet");
+
+        let seq = gameplay.entities().find_by_name("ss_sit")[0];
+        gameplay.entities_mut().accept_input(
+            seq,
+            "BeginSequence",
+            "",
+            PLAYER_ENTITY,
+            PLAYER_ENTITY,
+        );
+        gameplay.step(1.0 / 60.0, near, &collision);
+        let actor = gameplay.npc_world().npc(actor_id).expect("actor");
+        assert_eq!(actor.scripted_pose_request(), Some("activatebaton"));
+        assert_eq!(counter_value(&gameplay), 1.0, "OnBeginSequence output");
+        gameplay
+            .entities_mut()
+            .accept_input(seq, "ScriptEvent", "1", PLAYER_ENTITY, PLAYER_ENTITY);
+        gameplay.step(1.0 / 60.0, near, &collision);
+        assert_eq!(counter_value(&gameplay), 101.0, "OnScriptEvent01 output");
+        for _ in 0..20 {
+            gameplay.step(1.0 / 60.0, near, &collision);
+        }
+        assert_eq!(counter_value(&gameplay), 111.0, "OnEndSequence output");
+        // Loop in Post Idle keeps the actor locked in its post idle pose until
+        // CancelSequence releases the saved AI state.
+        let actor = gameplay.npc_world().npc(actor_id).expect("actor");
+        assert!(actor.is_scripted());
+        assert_eq!(actor.scripted_pose_request(), Some("batonidle1"));
+        gameplay.entities_mut().accept_input(
+            seq,
+            "CancelSequence",
+            "",
+            PLAYER_ENTITY,
+            PLAYER_ENTITY,
+        );
+        gameplay.step(1.0 / 60.0, near, &collision);
+        assert!(
+            !gameplay
+                .npc_world()
+                .npc(actor_id)
+                .expect("actor")
+                .is_scripted(),
+            "CancelSequence must release the scripted lock"
+        );
+        assert!(
+            (gameplay.entities().find_by_name("actor_cop").len() == 1),
+            "actor map entity remains"
+        );
     }
 }
