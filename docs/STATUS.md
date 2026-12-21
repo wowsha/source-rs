@@ -1,7 +1,7 @@
 # STATUS - autonomous session summary
 
 **Status:** living document
-**Last updated:** 2026-12-20 (visuals wave 2 + vehicles + prop lighting/FX landed)
+**Last updated:** 2026-12-21 (explosive props + shipped impact decal textures landed)
 **Purpose:** what changed, what it measures, what is still wrong.
 
 ---
@@ -40,6 +40,7 @@
 | **Vehicles** | `wave-vehicles-w10` | New `engine-vehicle` crate (deterministic jeep/airboat physics: throttle/steer/brake/handbrake, gravity + slope tangent/terrain following via `engine_world::CollisionWorld` sweeps, obstacle/wall collision response, airboat water buoyancy/drag/thrust from water scene chunks, jeep boost meter, health/damage, driver seats, entity parsing, bit-identical replay tests) + `app/vehicle.rs` bridge (content-gated `models/buggy.mdl`/`models/airboat.mdl` models in the shared dynamic palette, proximity `E` prompt enter/exit with safe player restore, chase camera + mouse orbit, HUD status, F2/F4 logs, soundscript events via existing `AudioSystem`); APC-model `prop_vehicle_jeep` entries skipped. See `docs/VEHICLES.md` for controls/limitations. |
 | **Visuals wave 2** | `wave-visuals2` | HDR-compressed sky decode + per-face fallback (P20), 3D-sky brush/prop/entity routing (P21), planar water reflection RT + flowmap alignment (P18), leaf-water underwater / `fog_volume` behavior (P39), runtime light-style animation via in-place lightmap repack (P1), top-4 dynamic world lights for props (P6); evidence in §6 |
 | **Prop lighting / visual FX** | `wave-prop-lighting` | Dynamic props/pickups/debris/vehicles sample leaf ambient cubes, top-4 P6 world lights and occlusion-folded sun shading; `$additive` materials render as additive translucent shafts (fixes trainstation concourse `vol_light*` geometry); runtime impact decal pass (bullet/shotgun/crossbow/AR2 holes + modulate scorch, bounded pool/lifetime); visible projectile models/trails for all projectile kinds with crossbow bolt fly visuals and deterministic explosion bursts; evidence in §7 |
+| **Explosive props / shipped decals** | `wave-explosive-props` | Explosive `prop_physics` barrels (including shipped `oildrum001_explosive.mdl` entities without a `health` key) catch fire after accumulated non-lethal damage, burn with fire/smoke/sparks and sound cues before auto-exploding, detonate directly on extra/lethal damage, detonate on high-speed physics impacts using speed/mass thresholds, damage nearby breakables/props/NPCs/player and chain-detonate barrels with existing explosion audio/FX; impact decals now load real shipped HL2 VMT/VTF decal textures (`decals/concrete/shot1..5`, `decals/smscorch1..3`, `decals/scorch1..3`) with VMT blend/`$decalscale` and VTF alpha handling; evidence in §10 |
 | **Intro / campaign start** | `wave-intro-trains` | Point Insertion train intro: train-parented `prop_dynamic` shell/interior props excluded from the static scene so the arriving cars no longer overlap an idle duplicate car (live dynamic transforms only, final stops non-intersecting); map `cycler_actor` G-Man rendered via the world skinned pass with the shipped `models/gman_high.mdl` + idle pose and positional audio watcher; shipped G-Man opening lines (`GMan_RiseShine`, `GMan_02..04` → real `sound/vo/gman_misc/*.wav`) queued through the story dialogue/subtitle/log path during the intro with no duplicate triggers; HL2 Chapter 1 campaign-start loadout (no weapons selected/ammo/HEV suit or health HUD; internal vitals safe) applied for `--campaign`/Point Insertion/menu PLAY, while direct `--map`/map-select stay sandbox; weapon/suit pickups restore HUD/viewmodel and `CombatCarry` persists suit/loadout across chapter transitions |
 | **Vehicle polish** | `wave-vehicle-polish` | Swept vehicle-vs-dynamic prop/NPC collisions with inelastic momentum exchange, prop pushing via existing Rapier bodies + breakable damage at speed, NPC hurt/knock + ragdoll event path, high-speed no-tunneling, impact damage/damping; deterministic suspension pitch/roll/heave + airboat hover bob/tilt in model transform; HUD vehicle health/boost meters; destruction radial explosion through shared physics/NPC/player blast path; safe exit dry-footing + ring bank search with open-water/air refusal and forced destruction ejection; synthetic + `d2_coast_01`/`d1_canals_07` probes (`docs/VEHICLES.md`). APC/crane classes, wheel animation and map-template airboat relocation remain. |
 | **Map templates** | `wave-template-spawn` | `point_template` runtime cloning (numbered keys/wildcards, relocated clone ids, parent/output relinking, `AddOutput`, `OnEntitySpawned`, latent template sources) + `env_entity_maker` `ForceSpawn`/`ForceSpawnAtEntity`/`ForceSpawnAtPosition`; app registers spawned NPCs, interactables, dynamic/brush renders, story states and template/relocated airboats (toxic-slime water, embedded-hull fallback relocation, source fallback replacement); content probes on `d1_canals_05`/`d1_canals_06`/`d1_canals_07`. See `docs/TEMPLATES.md`. |
@@ -453,3 +454,64 @@ brake/handbrake, `Shift` jeep boost, mouse orbits the chase camera. Flags:
   per-scene animation; mapped skinned ragdolls keep the held weapon attached to
   the ragdoll hand bone (unmapped/no-content proxy ragdolls still fall back to
   proxy boxes without a held weapon; pickup drops remain).
+
+## 10. Explosive props and shipped HL2 impact-decal textures (2026-12-21)
+
+- **Explosive prop state**: `engine-interact` detects explosive props from the
+  `explosive` model name or positive `ExplodeRadius`/`ExplodeDamage` keys and
+  supplies `EXPLOSIVE_DEFAULT_HEALTH = 30` when the map omits `health`
+  (shipped `oildrum001_explosive.mdl` `prop_physics` entities do). Small
+  hits accumulate without igniting; crossing 50% damage starts a 4 s burn
+  (`ExplosiveIgnited` + periodic `ExplosiveBurning` events) instead of popping
+  immediately. Any further positive hit while burning, or any lethal hit,
+  detonates directly; otherwise the burn timer auto-detonates.
+- **Impacts, chain blasts**: physics pre-step speed and body mass are sampled
+  for fast bodies; an explosive prop detonating on a collision with world
+  geometry or another body requires both speed >= 360 u/s and momentum >=
+  6000 (`speed * mass`), covering gravity-gun throws and fast props striking
+  a stationary barrel. `apply_explosion_damage` applies falloff blast damage
+  to nearby breakable props/brushes, directly chain-detonates explosive
+  barrels, and the gameplay event pump drains chained events in bounded
+  passes; `apply_radial_explosion` still applies physics impulses and
+  NPC/player damage. Burning/detonation emits `GameplayEvent` cues mapped by
+  audio to `ambient/fire/ignite.wav`, `ambient/fire/fire_small_loop2.wav`
+  and the existing explosion sounds, and `WorldFx` emits ignition bursts,
+  continuous burning fire/smoke/spark sprite cards and the existing explosion
+  burst with deterministic bounded pools.
+- **Evidence**: synthetic tests cover damage ignition -> burn timer -> auto
+  explosion, extra hit/lethal direct detonation, no premature explosion from
+  small hits, blast damage to breakable props/brushes, chain-detonation,
+  fast-vs-low-speed world impacts and fast props striking a barrel, plus a
+  synthetic gameplay chain blast damaging a crate, an NPC and the player and
+  queueing FX bursts. The `HL2_DIR`-gated `d1_canals_01` probe loads the real
+  map, finds shipped `oildrum001_explosive.mdl` barrels with default health,
+  verifies small hits do not ignite, three 5-damage hits ignite, burning is
+  reported to FX, the timer auto-explodes after ~4 s and chain-detonates the
+  neighbouring shipped barrel.
+- **Shipped decal textures**: following `scripts/decals_subrect.txt`
+  (`Impact.Concrete` -> `decals/concrete/shot1..5`, `EnergyBall.Impact` ->
+  `decals/smscorch1..3`, generic scorch -> `decals/scorch1..3`) and the VMT
+  conventions (`DecalModulate` multiplicative vs `$translucent` alpha,
+  `$decalscale 0.10`, VTF straight alpha), the app loads the real VMT/VTF
+  assets through `AssetDb`, decodes them to RGBA8, packs unique tiles into a
+  padded RGBA8 atlas with half-texel UV insets, preserves per-variant
+  world-space size (`VTF dimensions * $decalscale`, default 0.25 when absent)
+  and blend mode, and selects a real variant per impact. The renderer uploads
+  the packed atlas when its content digest changes and maps `(kind, variant)`
+  UV rects through both alpha and multiplicative pipelines; the procedural
+  atlas remains only as the content-less fallback. Evidence: synthetic GPU
+  atlas UV/variant/blend probe; `HL2_DIR`-gated resolution test checks the
+  concrete/smscorch/scorch source groups, UV bounds, world sizes, blend modes
+  and real VTF alpha variation; a headless GPU probe renders the real atlas
+  on a green wall (centre green 255 -> 75 at the bullet hole). Bounded decal
+  pool/lifetime/depth/fade behavior is unchanged.
+- **Limitations**: decal selection still uses the concrete `shot1..5` group
+  for bullet-style weapons (pistol/SMG/shotgun/crossbow) because the combat
+  event carries only coarse surface kind, not the hit surface material
+  (wood/metal/glass shot groups are not selected yet); `CombatEvent::TargetHit`
+  on NPCs/interactable props does not spawn decals; explosion scorch decals
+  are not projected onto surfaces. Explosive barrels use fixed blast
+  radius/damage constants (220/55) rather than per-entity `ExplodeRadius`/
+  `ExplodeDamage` amounts, have no line-of-sight occlusion for blast damage,
+  chain-detonate immediately without a fuse delay, and burning visuals are
+  emitted-only (the prop model itself does not char/swap to a burned texture).

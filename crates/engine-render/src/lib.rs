@@ -5703,8 +5703,7 @@ impl Renderer {
             self.particles
                 .prepare_frame(&device, &queue, particle_frame, camera);
             self.dynamic.prepare_frame(&device, &queue, model_frame);
-            self.impact_decals
-                .prepare_frame(&device, &queue, &scene.impact_decals);
+            self.impact_decals.prepare_frame(&device, &queue, scene);
             self.skinned
                 .prepare_frame(&device, &queue, skinned_frame, camera);
         }
@@ -6136,8 +6135,7 @@ impl Renderer {
                     .prepare_frame(&device, &queue, particle_frame, camera);
                 self.dynamic
                     .prepare_frame(&device, &queue, &DynamicModelFrame::default());
-                self.impact_decals
-                    .prepare_frame(&device, &queue, &scene.impact_decals);
+                self.impact_decals.prepare_frame(&device, &queue, scene);
                 self.skinned.prepare_frame(
                     &device,
                     &queue,
@@ -7149,8 +7147,7 @@ impl WindowRenderer {
             self.particles
                 .prepare_frame(&device, &queue, particle_frame, camera);
             self.dynamic.prepare_frame(&device, &queue, model_frame);
-            self.impact_decals
-                .prepare_frame(&device, &queue, &scene.impact_decals);
+            self.impact_decals.prepare_frame(&device, &queue, scene);
             self.skinned
                 .prepare_frame(&device, &queue, skinned_frame, camera);
         }
@@ -13022,6 +13019,7 @@ mod tests {
             color: [1.0, 1.0, 1.0],
             alpha: 1.0,
             kind: engine_core::scene::ImpactDecalKind::Bullet,
+            variant: 0,
             blend: engine_core::scene::ImpactDecalBlend::Alpha,
         });
         let with_hole = renderer
@@ -13076,6 +13074,7 @@ mod tests {
             color: [1.0, 1.0, 1.0],
             alpha: 1.0,
             kind: engine_core::scene::ImpactDecalKind::Scorch,
+            variant: 0,
             blend: engine_core::scene::ImpactDecalBlend::Modulate,
         });
         let scorch_px = center(
@@ -13086,6 +13085,120 @@ mod tests {
         assert!(
             scorch_px[0] < 220,
             "modulate scorch must darken white wall: {white_px:?} -> {scorch_px:?}"
+        );
+    }
+
+    /// GPU: a shipped-style packed decal atlas with per-variant UV rects
+    /// samples the selected real-texture cell (variant 0 black hole vs
+    /// variant 1 red tile) through both alpha and DecalModulate pipelines;
+    /// the procedural atlas remains only the fallback when no atlas is set.
+    #[test]
+    fn impact_decal_shipped_atlas_uv_variant_and_blend_gpu_probe() {
+        let Some(mut renderer) = try_renderer() else {
+            return;
+        };
+        let camera = camera_looking_plus_x();
+        let mut rgba = Vec::with_capacity(8 * 8 * 4);
+        for _y in 0..8 {
+            for x in 0..8 {
+                if x < 4 {
+                    rgba.extend_from_slice(&[0, 0, 0, 255]);
+                } else {
+                    rgba.extend_from_slice(&[255, 0, 0, 255]);
+                }
+            }
+        }
+        let mut atlas = engine_core::scene::ImpactDecalAtlas {
+            texture: TextureData {
+                name: "synthetic-shipped-impact-decal-atlas".to_string(),
+                width: 8,
+                height: 8,
+                rgba8: rgba,
+                mips: Vec::new(),
+            },
+            revision: 0x5eed_deca1,
+            ..Default::default()
+        };
+        use engine_core::scene::{ImpactDecalBlend, ImpactDecalKind};
+        atlas.uv_rects[ImpactDecalKind::Bullet.index()] =
+            vec![[0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 1.0, 1.0]];
+        atlas.uv_rects[ImpactDecalKind::Energy.index()] = vec![[0.5, 0.0, 1.0, 1.0]];
+        let green_wall = RenderScene {
+            chunks: vec![quad_at(10.0, 5.0, [0.0, 1.0, 0.0], Vec::new(), None)],
+            impact_decal_atlas: Some(atlas.clone()),
+            ..Default::default()
+        };
+        let base_px = center(
+            &renderer
+                .render_rgba(&green_wall, &camera, SIZE, SIZE)
+                .expect("baseline wall"),
+        );
+        let wall_with = |variant: u8| {
+            let mut scene = green_wall.clone();
+            scene.impact_decals.push(ImpactDecal {
+                position: [10.0, 0.0, 0.0],
+                normal: [-1.0, 0.0, 0.0],
+                tangent: [0.0, 0.0, 1.0],
+                size: 4.0,
+                rotation: 0.0,
+                color: [1.0, 1.0, 1.0],
+                alpha: 1.0,
+                kind: ImpactDecalKind::Bullet,
+                variant,
+                blend: ImpactDecalBlend::Alpha,
+            });
+            scene
+        };
+        let black_px = center(
+            &renderer
+                .render_rgba(&wall_with(0), &camera, SIZE, SIZE)
+                .expect("variant 0"),
+        );
+        assert!(
+            renderer.impact_decals.using_shipped_atlas(),
+            "renderer uploads the shipped atlas"
+        );
+        assert!(
+            black_px[1] < base_px[1].saturating_sub(80),
+            "variant 0 samples the black tile: base={base_px:?} black={black_px:?}"
+        );
+        let red_px = center(
+            &renderer
+                .render_rgba(&wall_with(1), &camera, SIZE, SIZE)
+                .expect("variant 1"),
+        );
+        assert!(
+            red_px[0] > 150 && red_px[1] < 100,
+            "variant 1 samples the red atlas tile: base={base_px:?} red={red_px:?}"
+        );
+
+        // DecalModulate on a white wall samples the red tile via the same
+        // atlas UV mapping (multiplicative: white * red = red).
+        let mut white = RenderScene {
+            chunks: vec![quad_at(10.0, 5.0, [1.0, 1.0, 1.0], Vec::new(), None)],
+            impact_decal_atlas: Some(atlas),
+            ..Default::default()
+        };
+        white.impact_decals.push(ImpactDecal {
+            position: [10.0, 0.0, 0.0],
+            normal: [-1.0, 0.0, 0.0],
+            tangent: [0.0, 1.0, 0.0],
+            size: 4.0,
+            rotation: 0.0,
+            color: [1.0, 1.0, 1.0],
+            alpha: 1.0,
+            kind: ImpactDecalKind::Energy,
+            variant: 0,
+            blend: ImpactDecalBlend::Modulate,
+        });
+        let mod_px = center(
+            &renderer
+                .render_rgba(&white, &camera, SIZE, SIZE)
+                .expect("modulate atlas"),
+        );
+        assert!(
+            mod_px[0] > 150 && mod_px[1] < 100,
+            "modulate atlas tile must tint white wall red: {mod_px:?}"
         );
     }
 

@@ -1060,3 +1060,305 @@ fn breakable_brushes_track_models_material_debris_and_persist_after_steps() {
     assert!(interact.take_pending_brush_breaks().is_empty());
     assert_eq!(interact.debris.len(), 15);
 }
+
+fn explosive_bounds() -> (Vec3, Vec3) {
+    (Vec3::new(-14.0, -14.0, 0.0), Vec3::new(14.0, 14.0, 47.0))
+}
+
+fn synthetic_barrel_world() -> InteractWorld {
+    let entities = EntitySystem::from_entity_lump_text(
+        r#"
+        {
+            "classname" "prop_physics"
+            "targetname" "explosive_barrel"
+            "origin" "0 0 0"
+            "model" "models/props_c17/oildrum001_explosive.mdl"
+        }
+        "#,
+    )
+    .expect("entities");
+    let bounds = lookup_for(&[(
+        "models/props_c17/oildrum001_explosive.mdl",
+        explosive_bounds(),
+    )]);
+    InteractWorld::new(&entities, &bounds)
+}
+
+fn barrel_damage(index: usize, damage: f32, center: Vec3) -> DamageEvent {
+    DamageEvent {
+        target: interact_target_id(TargetCategory::Prop, index),
+        attacker_weapon: WeaponId::Pistol,
+        damage_type: DamageType::Bullet,
+        damage,
+        position: center + Vec3::new(0.0, -14.0, 0.0),
+        direction: Vec3::X,
+        normal: Vec3::NEG_Y,
+        distance: 20.0,
+        secondary: false,
+        explosive: false,
+    }
+}
+
+#[test]
+fn explosive_barrel_damage_ignites_burns_then_auto_explodes() {
+    let mut interact = synthetic_barrel_world();
+    assert_eq!(interact.props.len(), 1);
+    assert!(interact.props[0].is_explosive());
+    let info = interact.props[0].breakable.expect("explosive breakable");
+    assert_eq!(info.health, EXPLOSIVE_DEFAULT_HEALTH);
+    assert_eq!(info.max_health, EXPLOSIVE_DEFAULT_HEALTH);
+    assert!(!interact.props[0].burning);
+    let center = interact.props[0].center;
+    interact.external_physics = true;
+    let empty = CollisionWorld::empty();
+    let mut vitals = Vitals::default();
+
+    // Two small hits accumulate damage but neither ignite nor explode.
+    for _ in 0..2 {
+        let result = interact.apply_target_damage(&barrel_damage(0, 5.0, center));
+        assert!(!result.killed);
+        assert!(interact.props[0].alive);
+        assert!(!interact.props[0].burning);
+        let events = interact.drain_events();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, InteractEvent::Explosion { .. })),
+            "small hits must not prematurely explode"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, InteractEvent::ExplosiveIgnited { .. }))
+        );
+    }
+    // Third 5-damage hit crosses the 50% ignite threshold -> burning, no boom.
+    let result = interact.apply_target_damage(&barrel_damage(0, 5.0, center));
+    assert!(!result.killed);
+    assert!(interact.props[0].alive);
+    assert!(interact.props[0].burning);
+    assert!(interact.props[0].burn_timer > 0.0);
+    let events = interact.drain_events();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        InteractEvent::ExplosiveIgnited {
+            burn_time,
+            ..
+        } if (*burn_time - EXPLOSIVE_BURN_TIME).abs() < 1e-4
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, InteractEvent::Explosion { .. }))
+    );
+    assert_eq!(interact.burning_explosive_positions(), vec![center]);
+
+    // Burning takes the full burn window; periodic crackle events fire.
+    for _ in 0..39 {
+        interact.step(0.1, None, &empty, false, &mut vitals);
+    }
+    assert!(interact.props[0].alive && interact.props[0].burning);
+    let events = interact.drain_events();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, InteractEvent::ExplosiveBurning { .. })),
+        "burning emits periodic burn cues"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, InteractEvent::Explosion { .. }))
+    );
+
+    interact.step(0.2, None, &empty, false, &mut vitals);
+    assert!(!interact.props[0].alive);
+    assert!(!interact.props[0].burning);
+    assert_eq!(interact.props[0].burn_timer, 0.0);
+    let events = interact.drain_events();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        InteractEvent::Explosion {
+            source,
+            radius,
+            damage,
+            ..
+        } if *source == interact.props[0].entity
+            && (*radius - EXPLOSIVE_RADIUS).abs() < 1e-4
+            && (*damage - EXPLOSIVE_DAMAGE).abs() < 1e-4
+    )));
+    assert!(interact.burning_explosive_positions().is_empty());
+}
+
+#[test]
+fn explosive_barrel_extra_hit_while_burning_or_lethal_hit_explodes_directly() {
+    let empty = CollisionWorld::empty();
+    let mut vitals = Vitals::default();
+
+    // Extra hit while burning -> immediate detonation without waiting.
+    let mut interact = synthetic_barrel_world();
+    interact.external_physics = true;
+    let center = interact.props[0].center;
+    interact.apply_target_damage(&barrel_damage(0, 15.0, center));
+    assert!(interact.props[0].burning && interact.props[0].alive);
+    interact.drain_events();
+    let result = interact.apply_target_damage(&barrel_damage(0, 4.0, center));
+    assert!(result.killed);
+    assert!(!interact.props[0].alive);
+    let events = interact.drain_events();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, InteractEvent::Explosion { .. })),
+        "extra hit while burning detonates directly"
+    );
+
+    // Single lethal hit from full health -> direct explosion, never burning.
+    let mut direct = synthetic_barrel_world();
+    direct.external_physics = true;
+    let center = direct.props[0].center;
+    let result =
+        direct.apply_target_damage(&barrel_damage(0, EXPLOSIVE_DEFAULT_HEALTH + 5.0, center));
+    assert!(result.killed);
+    assert!(!direct.props[0].alive && !direct.props[0].burning);
+    let events = direct.drain_events();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, InteractEvent::Explosion { .. }))
+    );
+    let _ = (empty, &mut vitals);
+}
+
+#[test]
+fn explosive_blast_damages_breakables_and_chain_detonates_nearby_barrels() {
+    let mut entities = EntitySystem::from_entity_lump_text(
+        r#"
+        {
+            "classname" "prop_physics"
+            "targetname" "barrel_b"
+            "origin" "150 0 0"
+            "model" "models/props_c17/oildrum001_explosive.mdl"
+        }
+        {
+            "classname" "prop_physics"
+            "targetname" "crate"
+            "origin" "0 130 0"
+            "model" "models/props_junk/wood_crate001a.mdl"
+            "health" "10"
+        }
+        {
+            "classname" "func_breakable"
+            "targetname" "board_brush"
+            "model" "*1"
+            "health" "10"
+        }
+        "#,
+    )
+    .expect("entities");
+    let entities_list: Vec<EntityId> = entities.entities().iter().map(|e| e.id).collect();
+    for id in entities_list {
+        if entities
+            .entity(id)
+            .is_some_and(|e| e.classname == "func_breakable")
+        {
+            let ent = entities.entity_mut(id).expect("brush entity");
+            ent.model_bounds = Some((Vec3::new(-10.0, -40.0, 0.0), Vec3::new(10.0, 40.0, 30.0)));
+            ent.base_transform = glam::Mat4::IDENTITY;
+            ent.transform = glam::Mat4::IDENTITY;
+        }
+    }
+    let bounds = lookup_for(&[
+        (
+            "models/props_c17/oildrum001_explosive.mdl",
+            explosive_bounds(),
+        ),
+        ("models/props_junk/wood_crate001a.mdl", crate_bounds()),
+    ]);
+    let mut interact = InteractWorld::new(&entities, &bounds);
+    // Add a primary barrel at the origin by injecting it through the same
+    // spawn path (synthetic entity text with no targetname is easier: push a
+    // cloned prop).
+    let mut primary = interact.props[0].clone();
+    primary.entity = EntityId(9001);
+    primary.targetname = "barrel_a".to_string();
+    primary.model = "models/props_c17/oildrum001_explosive.mdl".to_string();
+    primary.center = Vec3::new(0.0, 0.0, 23.5);
+    primary.origin_spawn = Vec3::ZERO;
+    primary.alive = true;
+    primary.burning = false;
+    primary.burn_timer = 0.0;
+    primary.breakable = Some(BreakableInfo {
+        health: EXPLOSIVE_DEFAULT_HEALTH,
+        max_health: EXPLOSIVE_DEFAULT_HEALTH,
+        material: 2,
+        is_crate: false,
+        explosive: true,
+    });
+    interact.props.push(primary);
+    let a_index = interact.props.len() - 1;
+    let a_entity = interact.props[a_index].entity;
+    let a_center = interact.props[a_index].center;
+    assert!(interact.detonate_explosive_prop(a_index));
+    interact.drain_events();
+    let hit =
+        interact.apply_explosion_damage(a_center, EXPLOSIVE_RADIUS, EXPLOSIVE_DAMAGE, a_entity);
+    assert!(hit >= 2, "blast hits barrel B, crate and brush: {hit}");
+    let events = interact.drain_events();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, InteractEvent::Explosion { source, .. } if *source == interact.props[0].entity)),
+        "chain detonation emitted Explosion for barrel B"
+    );
+    assert!(!interact.props[0].alive, "barrel B chain-detonated");
+    assert!(!interact.props[1].alive, "wood crate broke from blast");
+    assert!(
+        interact.breakables[0].broken,
+        "breakable brush broke from blast"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, InteractEvent::BreakableBroken { brush: true, .. }))
+    );
+    let _ = a_index;
+}
+
+#[test]
+fn explosive_impact_threshold_requires_speed_and_mass() {
+    assert!(explosive_impact_detonates(
+        EXPLOSIVE_IMPACT_MIN_SPEED,
+        EXPLOSIVE_IMPACT_MIN_MOMENTUM / EXPLOSIVE_IMPACT_MIN_SPEED
+    ));
+    assert!(!explosive_impact_detonates(
+        EXPLOSIVE_IMPACT_MIN_SPEED - 1.0,
+        100.0
+    ));
+    assert!(!explosive_impact_detonates(EXPLOSIVE_IMPACT_MIN_SPEED, 1.0));
+    let entities = EntitySystem::from_entity_lump_text(
+        r#"{ "classname" "prop_physics" "model" "models/props_c17/oildrum001_explosive.mdl" }"#,
+    )
+    .expect("entities");
+    let bounds = lookup_for(&[(
+        "models/props_c17/oildrum001_explosive.mdl",
+        explosive_bounds(),
+    )]);
+    assert!(prop_is_explosive(
+        entities.entities().first().expect("entity"),
+        "models/props_c17/oildrum001_explosive.mdl"
+    ));
+    let mut keyed = EntitySystem::from_entity_lump_text(
+        r#"{ "classname" "prop_physics" "model" "models/props_junk/oildrum001.mdl" "ExplodeDamage" "55" }"#,
+    )
+    .expect("keyed entities");
+    assert!(prop_is_explosive(
+        keyed.entities().first().expect("entity"),
+        "models/props_junk/oildrum001.mdl"
+    ));
+    let keyed_world = InteractWorld::new(&keyed, &bounds);
+    assert!(keyed_world.props[0].is_explosive());
+    assert!(keyed_world.props[0].breakable.is_some());
+    let _ = &mut keyed;
+    let _ = bounds;
+}

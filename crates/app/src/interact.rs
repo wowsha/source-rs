@@ -14,7 +14,9 @@
 use std::collections::HashMap;
 
 use engine_assets::AssetDb;
-use engine_combat::{CombatTargets, DamageEvent, DamageResult, TargetHit, TargetId};
+use engine_combat::{
+    CombatTargets, DamageEvent, DamageResult, ProjectileKind, TargetHit, TargetId,
+};
 use engine_core::ids::EntityId;
 use engine_entities::{Entity, EntitySystem, PLAYER_ENTITY};
 use engine_interact::{DEBRIS_MODEL, InteractEvent, InteractWorld, StationKind};
@@ -621,6 +623,7 @@ impl App {
     /// Drain interact events (pickups/stations/notices), apply them to
     /// combat/vitals, surface HUD toasts and pick up changelevel requests.
     pub fn process_interact_events(&mut self, dt: f32) {
+        self.sync_explosive_prop_fx();
         self.apply_interact_app_events();
         let request = self
             .gameplay
@@ -651,6 +654,29 @@ impl App {
             .hud
             .set_objective((!objective.is_empty()).then_some(objective.as_str()));
         let _ = dt;
+    }
+
+    /// Route explosive-barrel ignitions, continuous burning flames and
+    /// detonation bursts into the app's WorldFx particle/sprite pass.
+    fn sync_explosive_prop_fx(&mut self) {
+        let (explosions, ignitions, burning) = match self.gameplay.as_mut() {
+            Some(gameplay) => (
+                gameplay.drain_pending_fx_explosions(),
+                gameplay.drain_pending_fx_ignitions(),
+                gameplay.burning_explosive_positions(),
+            ),
+            None => return,
+        };
+        for (position, radius) in explosions {
+            self.fx
+                .spawn_explosion(position, radius, ProjectileKind::FragGrenade);
+        }
+        for position in ignitions {
+            self.fx.spawn_ignite_burst(position);
+        }
+        if !burning.is_empty() {
+            self.fx.emit_burning_props(&burning);
+        }
     }
 
     fn apply_interact_app_events(&mut self) {
@@ -712,6 +738,8 @@ impl App {
                 }
                 InteractEvent::BreakableDamaged { .. }
                 | InteractEvent::BreakableBroken { .. }
+                | InteractEvent::ExplosiveIgnited { .. }
+                | InteractEvent::ExplosiveBurning { .. }
                 | InteractEvent::Explosion { .. } => {}
             }
         }

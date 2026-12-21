@@ -822,8 +822,9 @@ pub struct SkyDesc {
     pub chunks: Vec<MeshChunk>,
 }
 
-/// Runtime surface decal shape (selects one tile of the renderer's
-/// procedural decal atlas; see `engine-render::impact_decals`).
+/// Runtime surface decal shape; selects the matching variant group in the
+/// shipped decal atlas (or the legacy procedural fallback when no atlas is
+/// supplied).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ImpactDecalKind {
     #[default]
@@ -832,6 +833,20 @@ pub enum ImpactDecalKind {
     Crossbow,
     Energy,
     Scorch,
+}
+
+impl ImpactDecalKind {
+    pub const COUNT: usize = 5;
+
+    pub fn index(self) -> usize {
+        match self {
+            ImpactDecalKind::Bullet => 0,
+            ImpactDecalKind::Shotgun => 1,
+            ImpactDecalKind::Crossbow => 2,
+            ImpactDecalKind::Energy => 3,
+            ImpactDecalKind::Scorch => 4,
+        }
+    }
 }
 
 /// Blend mode for a runtime impact decal. `Alpha` is standard source-alpha
@@ -865,6 +880,10 @@ pub struct ImpactDecal {
     /// Opacity multiplier in `[0, 1]`.
     pub alpha: f32,
     pub kind: ImpactDecalKind,
+    /// Variant index within `kind`'s shipped decal texture group (e.g.
+    /// `decals/concrete/shot1..5` -> 0..4). Ignored by the procedural
+    /// fallback atlas.
+    pub variant: u8,
     pub blend: ImpactDecalBlend,
 }
 
@@ -879,9 +898,33 @@ impl Default for ImpactDecal {
             color: [1.0, 1.0, 1.0],
             alpha: 1.0,
             kind: ImpactDecalKind::Bullet,
+            variant: 0,
             blend: ImpactDecalBlend::Alpha,
         }
     }
+}
+
+/// Packed real decal textures loaded from the shipped HL2 `materials/decals`
+/// VMT/VTF assets and mirrored into [`RenderScene`] for the runtime impact
+/// decal pass.
+#[derive(Debug, Clone, Default)]
+pub struct ImpactDecalAtlas {
+    /// Packed RGBA8 atlas (sRGB colour + straight alpha).
+    pub texture: TextureData,
+    /// `[u0, v0, u1, v1]` UV rectangles per variant for each
+    /// [`ImpactDecalKind`] index (Bullet, Shotgun, Crossbow, Energy, Scorch).
+    pub uv_rects: [Vec<[f32; 4]>; ImpactDecalKind::COUNT],
+    /// Full world-space `[width, height]` per variant, derived from the VTF
+    /// pixel dimensions and VMT `$decalscale`.
+    pub world_sizes: [Vec<[f32; 2]>; ImpactDecalKind::COUNT],
+    /// Blend mode derived from each variant's VMT shader (`DecalModulate`
+    /// vs `$translucent` alpha).
+    pub blends: [Vec<ImpactDecalBlend>; ImpactDecalKind::COUNT],
+    /// Source material names (`materials/decals/...vmt`) per variant.
+    pub sources: [Vec<String>; ImpactDecalKind::COUNT],
+    /// Content digest used by the renderer to re-upload only when the atlas
+    /// actually changes.
+    pub revision: u64,
 }
 
 /// Everything the renderer needs for one frame.
@@ -920,6 +963,9 @@ pub struct RenderScene {
     /// per-frame decal pass after the static world. Kept outside the scene
     /// cache signature: changing this list never rebuilds cached geometry.
     pub impact_decals: Vec<ImpactDecal>,
+    /// Real shipped decal textures packed by the app. `None` keeps the
+    /// renderer's procedural fallback atlas (tests / content-less runs).
+    pub impact_decal_atlas: Option<ImpactDecalAtlas>,
 }
 
 impl RenderScene {

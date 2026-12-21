@@ -28,10 +28,13 @@ pub use pickups::{
 };
 pub use world::{
     BROKEN_DEBRIS_LIFETIME, BRUSH_CONCRETE_DEBRIS_MODELS, BRUSH_METAL_DEBRIS_MODELS, BreakableInfo,
-    BrokenRemain, DEBRIS_MODEL, Debris, EXPLOSIVE_DAMAGE, EXPLOSIVE_RADIUS, GRAVITY, InteractEvent,
-    InteractSummary, InteractWorld, PICKUP_INFLATE, PICKUP_REJECT_COOLDOWN, PROP_GROUND_FRICTION,
-    PROP_MAX_SPEED, PROP_RESTITUTION, PROP_SLEEP_ANGVEL, PROP_SLEEP_SPEED, PROP_SLEEP_TIME,
-    PhysicsProp, Pickup, PlayerContact, STATION_USE_RANGE, Station, TARGET_TAG, TargetCategory,
-    Vitals, broken_debris_models, brush_debris_models, damaged_stage_model, decode_interact_target,
-    heuristic_prop_bounds, interact_target_id, required_models,
+    BrokenRemain, DEBRIS_MODEL, Debris, EXPLOSIVE_BURN_TIME, EXPLOSIVE_DAMAGE,
+    EXPLOSIVE_DEFAULT_HEALTH, EXPLOSIVE_IGNITE_DAMAGE_FRACTION, EXPLOSIVE_IMPACT_MIN_MOMENTUM,
+    EXPLOSIVE_IMPACT_MIN_SPEED, EXPLOSIVE_RADIUS, GRAVITY, InteractEvent, InteractSummary,
+    InteractWorld, PICKUP_INFLATE, PICKUP_REJECT_COOLDOWN, PROP_GROUND_FRICTION, PROP_MAX_SPEED,
+    PROP_RESTITUTION, PROP_SLEEP_ANGVEL, PROP_SLEEP_SPEED, PROP_SLEEP_TIME, PhysicsProp, Pickup,
+    PlayerContact, STATION_USE_RANGE, Station, TARGET_TAG, TargetCategory, Vitals,
+    broken_debris_models, brush_debris_models, damaged_stage_model, decode_interact_target,
+    explosive_impact_detonates, heuristic_prop_bounds, interact_target_id, prop_is_explosive,
+    required_models,
 };
