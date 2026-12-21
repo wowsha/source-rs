@@ -215,34 +215,33 @@ impl PlayerController {
             self.last_good = pos;
             self.last_good_ducked = ducked;
         }
-        if !on_ground {
-            if embedded_at_start {
-                self.stuck_frames = self.stuck_frames.saturating_add(1);
-            } else {
-                self.stuck_frames = 0;
-            }
-            if self.stuck_frames >= 2 {
-                match unstick(hull_start, pos, world) {
-                    Some(freed) => {
-                        pos = freed;
-                        vel = Vec3::ZERO;
-                        on_ground = false;
-                        self.stuck_frames = 0;
-                        self.last_good = pos;
-                        self.last_good_ducked = ducked;
-                    }
-                    None => {
-                        // No probe found a free spot: never hang embedded.
-                        pos = self.last_good;
-                        ducked = self.last_good_ducked;
-                        vel = Vec3::ZERO;
-                        on_ground = false;
-                        self.stuck_frames = 0;
-                    }
-                }
-            }
+        // Embedded recovery is not gated on `on_ground`: a grounded player
+        // can still be pushed into a wall/thin fence by a prop or mover, and
+        // resting floor contact alone is never `is_embedded` (up-sweep free).
+        if embedded_at_start {
+            self.stuck_frames = self.stuck_frames.saturating_add(1);
         } else {
             self.stuck_frames = 0;
+        }
+        if self.stuck_frames >= 2 {
+            match unstick(hull_start, pos, world) {
+                Some(freed) => {
+                    pos = freed;
+                    vel = Vec3::ZERO;
+                    on_ground = false;
+                    self.stuck_frames = 0;
+                    self.last_good = pos;
+                    self.last_good_ducked = ducked;
+                }
+                None => {
+                    // No probe found a free spot: never hang embedded.
+                    pos = self.last_good;
+                    ducked = self.last_good_ducked;
+                    vel = Vec3::ZERO;
+                    on_ground = false;
+                    self.stuck_frames = 0;
+                }
+            }
         }
 
         // --- Duck ------------------------------------------------------
@@ -490,6 +489,18 @@ fn unstick<W: CollisionQuery>(hull: Hull, pos: Vec3, world: &W) -> Option<Vec3> 
         let candidate = pos + Vec3::Z * dz;
         if !startsolid_at(world, hull, candidate) {
             return Some(candidate);
+        }
+    }
+    // Corner/ledge escape: lateral movement alone and pure upward movement
+    // can both be blocked while a small step-up + sideways nudge is free.
+    for radius in [4.0f32, 8.0, 16.0, 32.0, 64.0] {
+        for dz in [4.0f32, 8.0, 16.0, 32.0, 64.0] {
+            for (dx, dy) in DIRS {
+                let candidate = pos + Vec3::new(dx, dy, 0.0) * radius + Vec3::Z * dz;
+                if !startsolid_at(world, hull, candidate) {
+                    return Some(candidate);
+                }
+            }
         }
     }
     None

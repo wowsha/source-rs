@@ -502,15 +502,21 @@ impl crate::App {
             show_card,
             visited_seed,
         });
-        match self.load_runtime_map(&map) {
-            Ok(()) => {
+        let result = if self.renderer.is_none() {
+            // Headless callers (tests/headless campaign flows) keep the
+            // deterministic synchronous destination load.
+            self.load_runtime_map_sync(&map).map(|()| {
                 self.in_main_menu = false;
                 self.ui.in_main_menu = false;
                 self.ui.menu.close();
                 self.ui.hud.visible = true;
-                self.ui.error_banner = None;
-                Ok(())
-            }
+                self.ui.clear_error_banner();
+            })
+        } else {
+            self.start_runtime_map_load(&map, true)
+        };
+        match result {
+            Ok(()) => Ok(()),
             Err(e) => {
                 self.campaign.pending = None;
                 Err(e)

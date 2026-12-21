@@ -17,6 +17,7 @@ use engine_ai::{DamageInfo, Npc, NpcClass, NpcWorld, PLAYER_ID};
 use engine_combat::{DamageEvent, DamageType, WeaponId};
 use engine_core::collision::{CollisionQuery, Hull, Trace};
 use engine_core::ids::EntityId;
+use engine_interact::despawn::{DespawnPolicy, DespawnTracker, ViewCull};
 use engine_interact::{InteractWorld, PhysicsProp, TargetCategory, interact_target_id};
 use engine_physics::gravity_gun::{GravityGunDenied, GravityGunEvent, GravityGunState};
 use engine_physics::ragdoll::{Ragdoll, RagdollSpec};
@@ -25,7 +26,7 @@ use engine_physics::{
     PhysicsWorld, PlayerResponse, RagdollPose, ShapeDesc, StaticBuildReport,
 };
 use engine_world::CollisionWorld;
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3};
 
 /// Maximum simultaneous ragdolls kept in the physics world (oldest removed).
 pub const MAX_RAGDOLLS: usize = 24;
@@ -168,7 +169,7 @@ struct RagdollRecord {
     id: EntityId,
     class: NpcClass,
     ragdoll: Ragdoll,
-    age: f32,
+    tracker: DespawnTracker,
 }
 
 /// Per-map physics runtime (owned by [`crate::gameplay::Gameplay`]).
@@ -187,9 +188,28 @@ pub struct PhysicsRuntime {
     /// every prop on the first tick.
     dormant: Vec<bool>,
     dormant_pose: Vec<(Vec3, Quat)>,
+    /// Cached world AABB of each dormant prop (avoids a Rapier AABB query per
+    /// prop per fixed step during player/NPC wake checks).
+    dormant_aabb: Vec<(Vec3, Vec3)>,
+    // Reusable scratch buffers (cleared each step, capacity retained) so the
+    // fixed 120 Hz physics bridge does not allocate temporary maps/sets/vecs.
+    pre_speeds_scratch: HashMap<BodyHandle, (f32, Vec3)>,
+    dormant_set_scratch: HashSet<BodyHandle>,
+    activators_scratch: HashSet<BodyHandle>,
+    touched_scratch: HashSet<BodyHandle>,
+    mover_boxes_scratch: Vec<(Vec3, Vec3)>,
+    dormant_candidates_scratch: Vec<(usize, Vec3, Vec3)>,
+    wake_indices_scratch: Vec<usize>,
+    alive_ids_scratch: HashSet<EntityId>,
+    dead_ids_scratch: Vec<EntityId>,
+    npc_pose_scratch: HashMap<EntityId, (Vec3, Vec3)>,
     npc_bodies: HashMap<EntityId, BodyHandle>,
     npc_body_to_id: HashMap<BodyHandle, EntityId>,
     ragdolls: Vec<RagdollRecord>,
+    /// Dead NPC ids whose ragdolls were removed this map (despawned by
+    /// lifetime/look-away or evicted by `MAX_RAGDOLLS`) so gameplay can clean
+    /// up skinned state/rendering.
+    despawned_ragdolls: Vec<EntityId>,
     static_report: StaticBuildReport,
     rotate_input: f32,
     pub time: f32,
@@ -217,9 +237,21 @@ impl PhysicsRuntime {
             synced_prop_ang: Vec::new(),
             dormant: Vec::new(),
             dormant_pose: Vec::new(),
+            dormant_aabb: Vec::new(),
+            pre_speeds_scratch: HashMap::new(),
+            dormant_set_scratch: HashSet::new(),
+            activators_scratch: HashSet::new(),
+            touched_scratch: HashSet::new(),
+            mover_boxes_scratch: Vec::new(),
+            dormant_candidates_scratch: Vec::new(),
+            wake_indices_scratch: Vec::new(),
+            alive_ids_scratch: HashSet::new(),
+            dead_ids_scratch: Vec::new(),
+            npc_pose_scratch: HashMap::new(),
             npc_bodies: HashMap::new(),
             npc_body_to_id: HashMap::new(),
             ragdolls: Vec::new(),
+            despawned_ragdolls: Vec::new(),
             static_report,
             rotate_input: 0.0,
             time: 0.0,
@@ -233,6 +265,7 @@ impl PhysicsRuntime {
         runtime.synced_prop_ang = vec![Vec3::ZERO; interact.props.len()];
         runtime.dormant = vec![false; interact.props.len()];
         runtime.dormant_pose = vec![(Vec3::ZERO, Quat::IDENTITY); interact.props.len()];
+        runtime.dormant_aabb = vec![(Vec3::ZERO, Vec3::ZERO); interact.props.len()];
         for index in 0..interact.props.len() {
             let prop = &interact.props[index];
             if !prop.alive {
@@ -245,6 +278,7 @@ impl PhysicsRuntime {
                 runtime.synced_prop_ang[index] = prop.angular_velocity;
                 runtime.dormant[index] = prop.asleep;
                 runtime.dormant_pose[index] = (prop.center, prop.rotation);
+                runtime.dormant_aabb[index] = prop_dormant_aabb(prop);
             }
         }
         runtime
@@ -333,6 +367,11 @@ impl PhysicsRuntime {
         self.ragdolls.len()
     }
 
+    /// Drain dead NPC ids whose ragdoll bodies were removed this step.
+    pub fn take_despawned_ragdolls(&mut self) -> Vec<EntityId> {
+        std::mem::take(&mut self.despawned_ragdolls)
+    }
+
     pub fn body_count(&self) -> usize {
         self.world.body_count()
     }
@@ -402,6 +441,7 @@ impl PhysicsRuntime {
     }
 
     /// Tall dynamic prop AABBs for the NPC collision query.
+    #[allow(dead_code)]
     pub fn prop_boxes(&self) -> Vec<(Vec3, Vec3)> {
         let mut out = Vec::new();
         for body in self.prop_bodies.iter().flatten() {
@@ -583,6 +623,8 @@ impl PhysicsRuntime {
                 self.dormant_pose.len() + extra,
                 (Vec3::ZERO, Quat::IDENTITY),
             );
+            self.dormant_aabb
+                .resize(self.dormant_aabb.len() + extra, (Vec3::ZERO, Vec3::ZERO));
         }
 
         // 1) Reconcile interact props with physics bodies + forward external
@@ -611,12 +653,12 @@ impl PhysicsRuntime {
                     if let Some(pose) = self.dormant_pose.get_mut(index) {
                         *pose = (prop.center, prop.rotation);
                     }
+                    if let Some(aabb) = self.dormant_aabb.get_mut(index) {
+                        *aabb = prop_dormant_aabb(prop);
+                    }
                 }
             }
             let Some(body) = self.prop_bodies[index] else {
-                continue;
-            };
-            let Some(state) = self.world.body_state(body) else {
                 continue;
             };
             let prop = &interact.props[index];
@@ -624,6 +666,18 @@ impl PhysicsRuntime {
             let dw = prop.angular_velocity - self.synced_prop_ang[index];
             let has_dv = dv.is_finite() && dv.length_squared() > 0.02;
             let has_dw = dw.is_finite() && dw.length_squared() > 0.002;
+            // Fast path: an undisturbed dormant prop needs no Rapier state
+            // read, impulse or wake check (it stays frozen/asleep).
+            if self.dormant.get(index).copied().unwrap_or(false)
+                && prop.asleep
+                && !has_dv
+                && !has_dw
+            {
+                continue;
+            }
+            let Some(state) = self.world.body_state(body) else {
+                continue;
+            };
             let explicit_wake = !prop.asleep || has_dv || has_dw;
             if explicit_wake && self.dormant.get(index).copied().unwrap_or(false) {
                 self.wake_prop(index);
@@ -682,7 +736,8 @@ impl PhysicsRuntime {
         if self.dormant.iter().any(|d| *d) {
             let pmin = player.feet + player.hull.mins.min(player.hull.maxs) - Vec3::splat(1.5);
             let pmax = player.feet + player.hull.mins.max(player.hull.maxs) + Vec3::splat(1.5);
-            let mut mover_boxes: Vec<(Vec3, Vec3)> = Vec::new();
+            let mut mover_boxes = std::mem::take(&mut self.mover_boxes_scratch);
+            mover_boxes.clear();
             for npc in npc_world.npcs() {
                 if !npc.alive || npc.velocity.length_squared() < 4.0 {
                     continue;
@@ -692,18 +747,19 @@ impl PhysicsRuntime {
                 let maxs = npc.position + h.mins.max(h.maxs) + Vec3::splat(3.0);
                 mover_boxes.push((mins, maxs));
             }
-            let boxes: Vec<(usize, Vec3, Vec3)> = self
-                .prop_bodies
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| self.dormant.get(*i).copied().unwrap_or(false))
-                .filter_map(|(i, body)| {
-                    let b = (*body)?;
-                    let (a, c) = self.world.body_aabb(b)?;
-                    Some((i, a, c))
-                })
-                .collect();
-            for (index, bmin, bmax) in boxes {
+            let mut boxes = std::mem::take(&mut self.dormant_candidates_scratch);
+            boxes.clear();
+            for (index, body) in self.prop_bodies.iter().enumerate() {
+                if !self.dormant.get(index).copied().unwrap_or(false) || body.is_none() {
+                    continue;
+                }
+                if let Some(&(a, c)) = self.dormant_aabb.get(index) {
+                    boxes.push((index, a, c));
+                }
+            }
+            let mut wake_indices = std::mem::take(&mut self.wake_indices_scratch);
+            wake_indices.clear();
+            for &(index, bmin, bmax) in &boxes {
                 let player_overlap = bmax.x >= pmin.x
                     && bmin.x <= pmax.x
                     && bmax.y >= pmin.y
@@ -719,9 +775,15 @@ impl PhysicsRuntime {
                         && bmin.z <= nmax.z
                 });
                 if player_overlap || npc_overlap {
-                    self.wake_prop(index);
+                    wake_indices.push(index);
                 }
             }
+            for index in wake_indices.iter().copied() {
+                self.wake_prop(index);
+            }
+            self.mover_boxes_scratch = mover_boxes;
+            self.dormant_candidates_scratch = boxes;
+            self.wake_indices_scratch = wake_indices;
         }
         // Keep the remaining dormant authored props frozen at their spawn
         // pose (Rapier's static-contact penetration correction would
@@ -739,14 +801,15 @@ impl PhysicsRuntime {
 
         // 5) Remember launched-body speeds before stepping (impacts slow them).
         let min_speed = self.gravity_gun.config.min_impact_speed;
-        let mut pre_speeds: HashMap<BodyHandle, (f32, Vec3)> = HashMap::new();
+        self.pre_speeds_scratch.clear();
         for body in self.prop_bodies.iter().flatten() {
             if self.gravity_gun.is_launched_flag(*body)
                 && let Some(state) = self.world.body_state(*body)
             {
                 let speed = state.linvel.length();
                 if speed >= min_speed {
-                    pre_speeds.insert(*body, (speed, state.linvel / speed));
+                    self.pre_speeds_scratch
+                        .insert(*body, (speed, state.linvel / speed));
                 }
             }
         }
@@ -759,32 +822,28 @@ impl PhysicsRuntime {
         // them during this step. "Moving bodies" are the player proxy, NPC
         // proxies that are actually moving, and already-active dynamic bodies
         // (awake props / ragdoll parts) - never still-dormant props.
-        let dormant_set: HashSet<BodyHandle> = self
-            .prop_bodies
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| self.dormant.get(*i).copied().unwrap_or(false))
-            .filter_map(|(_, b)| *b)
-            .collect();
-        let mut activators: HashSet<BodyHandle> = self
-            .prop_bodies
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !self.dormant.get(*i).copied().unwrap_or(false))
-            .filter_map(|(_, b)| *b)
-            .collect();
+        self.dormant_set_scratch.clear();
+        self.activators_scratch.clear();
+        self.touched_scratch.clear();
+        for (i, body) in self.prop_bodies.iter().enumerate() {
+            let Some(body) = *body else { continue };
+            if self.dormant.get(i).copied().unwrap_or(false) {
+                self.dormant_set_scratch.insert(body);
+            } else {
+                self.activators_scratch.insert(body);
+            }
+        }
         if let Some(player_body) = self.player_body {
-            activators.insert(player_body);
+            self.activators_scratch.insert(player_body);
         }
         for npc in npc_world.npcs() {
             if npc.alive
                 && npc.velocity.length_squared() > 4.0
                 && let Some(body) = self.npc_bodies.get(&npc.id)
             {
-                activators.insert(*body);
+                self.activators_scratch.insert(*body);
             }
         }
-        let mut touched: HashSet<BodyHandle> = HashSet::new();
         for event in &events {
             match *event {
                 PhysicsEvent::CollisionStarted {
@@ -796,17 +855,20 @@ impl PhysicsRuntime {
                     b: Some(b),
                     ..
                 } => {
-                    if dormant_set.contains(&a) && activators.contains(&b) {
-                        touched.insert(a);
+                    if self.dormant_set_scratch.contains(&a) && self.activators_scratch.contains(&b)
+                    {
+                        self.touched_scratch.insert(a);
                     }
-                    if dormant_set.contains(&b) && activators.contains(&a) {
-                        touched.insert(b);
+                    if self.dormant_set_scratch.contains(&b) && self.activators_scratch.contains(&a)
+                    {
+                        self.touched_scratch.insert(b);
                     }
                 }
                 _ => {}
             }
         }
-        let mut newly_active: Vec<usize> = Vec::new();
+        let mut newly_active = std::mem::take(&mut self.wake_indices_scratch);
+        newly_active.clear();
         for index in 0..self.prop_bodies.len().min(interact.props.len()) {
             if !self.dormant.get(index).copied().unwrap_or(false) {
                 continue;
@@ -814,7 +876,7 @@ impl PhysicsRuntime {
             let Some(body) = self.prop_bodies[index] else {
                 continue;
             };
-            if touched.contains(&body) || !interact.props[index].alive {
+            if self.touched_scratch.contains(&body) || !interact.props[index].alive {
                 self.dormant[index] = false;
                 newly_active.push(index);
                 continue;
@@ -823,9 +885,10 @@ impl PhysicsRuntime {
                 self.world.freeze_body(body, pos, rot);
             }
         }
-        for index in newly_active {
+        for index in newly_active.iter().copied() {
             self.wake_prop(index);
         }
+        self.wake_indices_scratch = newly_active;
 
         // 7) Player support / push-out against dynamic props.
         let response = self
@@ -833,8 +896,12 @@ impl PhysicsRuntime {
             .player_response(player.feet, player.hull, player.velocity);
         self.last_response = response;
 
-        // 8) Physics -> interact prop state write-back.
+        // 8) Physics -> interact prop state write-back (dormant props remain
+        // at their cached authored pose, so only active bodies sync back).
         for index in 0..self.prop_bodies.len().min(interact.props.len()) {
+            if self.dormant.get(index).copied().unwrap_or(false) {
+                continue;
+            }
             let Some(body) = self.prop_bodies[index] else {
                 continue;
             };
@@ -864,7 +931,7 @@ impl PhysicsRuntime {
             };
             for (src, other) in [(a, b), (b, a)] {
                 let Some(src_body) = src else { continue };
-                let Some(&(pre_speed, dir)) = pre_speeds.get(&src_body) else {
+                let Some(&(pre_speed, dir)) = self.pre_speeds_scratch.get(&src_body) else {
                     continue;
                 };
                 if !resolved.insert(src_body) {
@@ -932,16 +999,34 @@ impl PhysicsRuntime {
                 self.gravity_gun.clear_launched(src_body);
             }
         }
-        for record in &mut self.ragdolls {
-            record.age += dt;
+        // Ragdoll lifetime + look-away despawning: keep bodies while clearly
+        // in view, then free physics bodies/joints once unseen past the grace
+        // window (after a minimum lifetime) or at the hard max lifetime.
+        if !self.ragdolls.is_empty() {
+            let view = ViewCull::from_eye_forward(player.eye, player.forward, 90.0, 16.0 / 9.0);
+            let ragdolls = std::mem::take(&mut self.ragdolls);
+            let mut kept = Vec::with_capacity(ragdolls.len());
+            for mut record in ragdolls {
+                let center = record.ragdoll.center(&self.world).unwrap_or(Vec3::ZERO);
+                let despawn = !record.ragdoll.is_alive(&self.world)
+                    || record
+                        .tracker
+                        .tick(dt, Some(&view), center, 48.0, DespawnPolicy::RAGDOLL);
+                if despawn {
+                    record.ragdoll.remove(&mut self.world);
+                    self.despawned_ragdolls.push(record.id);
+                } else {
+                    kept.push(record);
+                }
+            }
+            self.ragdolls = kept;
         }
-        // Safety: remove ragdolls that somehow lost all parts.
-        self.ragdolls.retain(|r| r.ragdoll.is_alive(&self.world));
         response
     }
 
     fn sync_npc_bodies(&mut self, npc_world: &NpcWorld) {
-        let mut alive_ids: HashSet<EntityId> = HashSet::new();
+        let mut alive_ids = std::mem::take(&mut self.alive_ids_scratch);
+        alive_ids.clear();
         for npc in npc_world.npcs() {
             if !npc.alive {
                 continue;
@@ -971,22 +1056,29 @@ impl PhysicsRuntime {
                     body
                 }
             };
-            self.world.set_position(body, pos);
-            self.world.set_linvel(body, npc.velocity);
-            self.world.set_rotation(body, Quat::IDENTITY);
+            let desired_pose = (pos, npc.velocity);
+            if self.npc_pose_scratch.get(&npc.id).copied() != Some(desired_pose) {
+                self.world.set_position(body, pos);
+                self.world.set_linvel(body, npc.velocity);
+                self.npc_pose_scratch.insert(npc.id, desired_pose);
+            }
         }
-        let dead: Vec<EntityId> = self
-            .npc_bodies
-            .keys()
-            .filter(|id| !alive_ids.contains(id))
-            .copied()
-            .collect();
-        for id in dead {
+        let mut dead_ids = std::mem::take(&mut self.dead_ids_scratch);
+        dead_ids.clear();
+        for id in self.npc_bodies.keys() {
+            if !alive_ids.contains(id) {
+                dead_ids.push(*id);
+            }
+        }
+        for &id in &dead_ids {
             if let Some(body) = self.npc_bodies.remove(&id) {
                 self.npc_body_to_id.remove(&body);
+                self.npc_pose_scratch.remove(&id);
                 self.world.remove_body(body);
             }
         }
+        self.alive_ids_scratch = alive_ids;
+        self.dead_ids_scratch = dead_ids;
     }
 
     /// Spawn a jointed ragdoll for a dead NPC (if its class leaves one).
@@ -1048,11 +1140,12 @@ impl PhysicsRuntime {
             id: npc.id,
             class: npc.class,
             ragdoll,
-            age: 0.0,
+            tracker: DespawnTracker::new(),
         });
         while self.ragdolls.len() > MAX_RAGDOLLS {
             let old = self.ragdolls.remove(0);
             old.ragdoll.remove(&mut self.world);
+            self.despawned_ragdolls.push(old.id);
         }
         true
     }
@@ -1110,6 +1203,17 @@ impl PhysicsRuntime {
             })
             .collect()
     }
+}
+
+fn prop_dormant_aabb(prop: &PhysicsProp) -> (Vec3, Vec3) {
+    let half = prop.local_half().max(Vec3::splat(0.5));
+    let m = Mat3::from_quat(prop.rotation);
+    let ext = Vec3::new(
+        m.x_axis.x.abs() * half.x + m.y_axis.x.abs() * half.y + m.z_axis.x.abs() * half.z,
+        m.x_axis.y.abs() * half.x + m.y_axis.y.abs() * half.y + m.z_axis.y.abs() * half.z,
+        m.x_axis.z.abs() * half.x + m.y_axis.z.abs() * half.y + m.z_axis.z.abs() * half.z,
+    );
+    (prop.center - ext, prop.center + ext)
 }
 
 fn make_prop_body(
@@ -1358,7 +1462,7 @@ mod tests {
     use engine_core::ids::EntityId;
     use engine_interact::{InteractWorld, PhysicsProp};
     use engine_world::collision::CollisionSource;
-    use glam::Mat3;
+    use glam::{Mat3, Vec3Swizzles};
 
     const DT: f32 = 1.0 / 120.0;
     const FEET_HULL: Hull = Hull {
@@ -1885,6 +1989,445 @@ mod tests {
         assert!(alive_bound, "remaining props must stay bound to physics");
     }
 
+    /// HL2_DIR-gated: `d1_trainstation_01` route probes covering spawn,
+    /// station concourse / turnstile corridor, stairs/escalators, doors,
+    /// platform/plaza boundaries, prop push-out and AIN ground-node collision
+    /// audits. Guards the playtest "stuck unable to walk forward" report.
+    #[test]
+    fn real_map_trainstation_01_route_probes_and_ain_nodes() {
+        use engine_core::collision::CollisionQuery;
+        let Some(root) = std::env::var_os("HL2_DIR").map(std::path::PathBuf::from) else {
+            eprintln!("HL2_DIR unset: skipping trainstation_01 route probe test");
+            return;
+        };
+        let path = root.join("hl2").join("maps").join("d1_trainstation_01.bsp");
+        let Ok(bytes) = std::fs::read(&path) else {
+            eprintln!("d1_trainstation_01 missing: skipping route probe test");
+            return;
+        };
+        let db = engine_assets::AssetDb::open(&root).ok();
+        let skip = engine_world::dynamic_brush_model_indices_from_bytes(&bytes).unwrap_or_default();
+        let collision = CollisionWorld::from_bytes_excluding(&bytes, &skip).expect("collision");
+        let mut gameplay = crate::gameplay::Gameplay::new_with_options(
+            &bytes,
+            db.as_ref(),
+            "d1_trainstation_01",
+            crate::gameplay::GameplayOptions { skip_intro: true },
+        )
+        .expect("gameplay");
+        gameplay.init_physics(&collision);
+        let (ain_nodes, ain_links) = {
+            let nav = gameplay
+                .npc_world()
+                .graph()
+                .expect("d1_trainstation_01 .ain graph");
+            let graph = nav.graph();
+            let nodes: Vec<(usize, Vec3)> = graph
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| node.is_ground())
+                .filter_map(|(index, _)| {
+                    nav.node_position(index, engine_ai::HULL_HUMAN)
+                        .map(|pos| (index, pos))
+                })
+                .collect();
+            let links: Vec<(u16, u16, Vec3, Vec3)> = graph
+                .links
+                .iter()
+                .filter_map(|link| {
+                    let src = usize::from(link.src);
+                    let dest = usize::from(link.dest);
+                    if !graph.nodes.get(src).is_some_and(|n| n.is_ground())
+                        || !graph.nodes.get(dest).is_some_and(|n| n.is_ground())
+                        || !link.accepts_ground(engine_ai::HULL_HUMAN)
+                    {
+                        return None;
+                    }
+                    let pa = nav.node_position(src, engine_ai::HULL_HUMAN)?;
+                    let pb = nav.node_position(dest, engine_ai::HULL_HUMAN)?;
+                    Some((link.src, link.dest, pa, pb))
+                })
+                .collect();
+            (nodes, links)
+        };
+        let h = crate::FEET_HULL_STANDING;
+
+        // ---- AIN ground-node + ground-link audit: no non-solid prop blocks,
+        // no startsolid wedge nodes beyond an allowed solid-brush count.
+        let prps = asset_bsp::BspFile::parse(&bytes)
+            .ok()
+            .and_then(|bsp| bsp.static_props().ok().flatten());
+        let prop_info = |id: u32| -> (u8, String) {
+            let Some(prps) = prps.as_ref() else {
+                return (1, String::new());
+            };
+            let Some(prop) = prps.props.get(id as usize) else {
+                return (255, String::new());
+            };
+            let model = prps
+                .dict
+                .get(usize::from(prop.prop_type))
+                .cloned()
+                .unwrap_or_default();
+            (prop.solid, model)
+        };
+        let ground_nodes = ain_nodes.len();
+        let mut brush_stuck = 0usize;
+        let mut brush_stuck_nodes = Vec::new();
+        let mut non_solid_prop_stuck = Vec::new();
+        for &(index, pos) in &ain_nodes {
+            let feet = pos + Vec3::Z * 0.1;
+            if collision.sweep(h, feet, feet).startsolid {
+                let hits = collision.debug_hits(h, feet, feet + Vec3::Z * 0.1);
+                let mut had_prop = false;
+                for hit in &hits {
+                    if let CollisionSource::Prop(id) = hit.source {
+                        had_prop = true;
+                        let (solid, model) = prop_info(id);
+                        if solid == 0 {
+                            non_solid_prop_stuck.push((index, feet, id, model));
+                        }
+                    }
+                }
+                if !had_prop {
+                    brush_stuck += 1;
+                    let hit_desc: Vec<String> = hits
+                        .iter()
+                        .map(|hit| {
+                            format!(
+                                "model={} brush={} src={:?}",
+                                hit.model_index, hit.brush_index, hit.source
+                            )
+                        })
+                        .collect();
+                    brush_stuck_nodes.push((index, feet, hit_desc));
+                }
+            }
+        }
+        eprintln!(
+            "trainstation_01 AIN audit: {ground_nodes} ground nodes, brush_stuck={brush_stuck}, non_solid_prop_stuck={}",
+            non_solid_prop_stuck.len()
+        );
+        for (index, feet, hits) in &brush_stuck_nodes {
+            eprintln!(
+                "  world-brush-stuck AIN node {index} at ({:.1},{:.1},{:.1}): {:?}",
+                feet.x, feet.y, feet.z, hits
+            );
+        }
+        assert!(ground_nodes >= 100, "ground nodes {ground_nodes}");
+        assert!(
+            non_solid_prop_stuck.is_empty(),
+            "non-solid props wedge ground AIN nodes: {:?}",
+            &non_solid_prop_stuck[..non_solid_prop_stuck.len().min(8)]
+        );
+        // The shipped .ain graph has a handful of legacy ground nodes authored
+        // inside static world brushes; the active route/stair/door/plaza/prop
+        // probes below are the authoritative walkability checks.
+        assert!(
+            brush_stuck <= 8,
+            "unexpected world-brush-stuck ground nodes: {brush_stuck}: {brush_stuck_nodes:?}"
+        );
+        let mut bad_links = Vec::new();
+        for &(src, dest, pa, pb) in &ain_links {
+            let pa = pa + Vec3::Z * 0.1;
+            let pb = pb + Vec3::Z * 0.1;
+            let trace = collision.sweep(h, pa, pb);
+            if trace.startsolid || trace.fraction < 0.99 {
+                for hit in collision.debug_hits(h, pa, pb) {
+                    if let CollisionSource::Prop(id) = hit.source {
+                        let (solid, model) = prop_info(id);
+                        if solid == 0 {
+                            bad_links.push((src, dest, id, model));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            bad_links.is_empty(),
+            "non-solid prop blocks AIN ground links: {:?}",
+            &bad_links[..bad_links.len().min(8)]
+        );
+
+        // ---- Spawn forward progression probe.
+        let spawn = crate::resolve_player_spawn(
+            &engine_core::scene::RenderScene::default(),
+            &bytes,
+            Some(&collision),
+            None,
+            None,
+        );
+        let spawn_feet = spawn.feet;
+        assert!(
+            !collision.sweep(h, spawn_feet, spawn_feet).startsolid,
+            "info_player_start must be free after spawn nudging: {spawn_feet:?}"
+        );
+        let yaw = spawn.yaw_deg.to_radians();
+        let spawn_dir = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
+        let (ok, end, ticks, lifts) = route_walk(
+            &collision,
+            &mut gameplay,
+            spawn_feet,
+            spawn_feet + spawn_dir * 280.0,
+            720,
+            70.0,
+            true,
+        );
+        let progress = (end - spawn_feet).dot(spawn_dir);
+        eprintln!(
+            "trainstation_01 spawn probe: ok={ok} progress={progress:.0} end={end:?} ticks={ticks} lifts={lifts}"
+        );
+        assert!(
+            progress > 120.0,
+            "spawn must allow forward movement (progress {progress:.0}, end {end:?})"
+        );
+        assert!(!collision.sweep(h, end, end).startsolid);
+
+        // ---- Turnstile corridor route (spins through the gate to concourse).
+        let turnstile_start = Vec3::new(-4102.31, -1395.97, -31.97);
+        let turnstile_goal = Vec3::new(-4102.31, -1600.0, -31.97);
+        assert!(
+            !collision
+                .sweep(h, turnstile_start, turnstile_start)
+                .startsolid,
+            "turnstile corridor entry free"
+        );
+        let (ok, end, ticks, lifts) = route_walk(
+            &collision,
+            &mut gameplay,
+            turnstile_start,
+            turnstile_goal,
+            360,
+            60.0,
+            false,
+        );
+        let progress = turnstile_start.y - end.y;
+        eprintln!(
+            "trainstation_01 turnstile probe: ok={ok} progress={progress:.0} end={end:?} ticks={ticks} lifts={lifts}"
+        );
+        assert!(
+            ok || progress > 140.0,
+            "turnstile corridor should pass into concourse (end {end:?})"
+        );
+        assert!(!collision.sweep(h, end, end).startsolid);
+
+        // ---- Stair/escalator/ramp links from the .ain graph: walk every
+        // substantial vertical ground link (ramps/stairs up and down) and
+        // verify the player changes elevation without jump or a startsolid
+        // wedge.
+        let mut stair_probes = 0usize;
+        let mut stair_passed = 0usize;
+        let mut stair_pairs: Vec<(u16, u16)> = Vec::new();
+        for &(src, dest, pa, pb) in &ain_links {
+            if stair_probes >= 4 {
+                break;
+            }
+            let pair = (src.min(dest), src.max(dest));
+            if stair_pairs.contains(&pair) {
+                continue;
+            }
+            let pa = pa + Vec3::Z * 0.1;
+            let pb = pb + Vec3::Z * 0.1;
+            let dz = (pb.z - pa.z).abs();
+            let horizontal = (pb - pa).xy().length();
+            if !(4.0..=80.0).contains(&dz) || horizontal > 220.0 || horizontal < 8.0 {
+                continue;
+            }
+            if collision.sweep(h, pa, pa).startsolid || collision.sweep(h, pb, pb).startsolid {
+                continue;
+            }
+            stair_pairs.push(pair);
+            stair_probes += 1;
+            let (ok, end, ticks, lifts) =
+                route_walk(&collision, &mut gameplay, pa, pb, 480, 24.0, false);
+            let z_delta = (end.z - pa.z) * (pb.z - pa.z).signum();
+            eprintln!(
+                "trainstation_01 vertical link {src} -> {dest}: pa={pa:?} pb={pb:?} ok={ok} end={end:?} ticks={ticks} z_delta={z_delta:.1} lifts={lifts}"
+            );
+            assert!(!collision.sweep(h, end, end).startsolid);
+            assert!(
+                ok && (end.z - pb.z).abs() <= 24.0,
+                "vertical ground link {src} -> {dest} not traversable: end={end:?} target={pb:?} ticks={ticks} z_delta={z_delta:.1} lifts={lifts}"
+            );
+            stair_passed += 1;
+        }
+        assert!(
+            stair_probes > 0,
+            "expected vertical AIN ground links (stairs/escalators) on d1_trainstation_01"
+        );
+        assert_eq!(
+            stair_passed, stair_probes,
+            "stair/escalator AIN links should be traversable"
+        );
+
+        // ---- Doorway probes: static doorway positions of dynamic doors are
+        // open/free when their dynamic brush model is excluded; verify hull
+        // clearance at nearby floor points.
+        let mut door_probes = 0usize;
+        for entity in gameplay.entities().entities() {
+            if door_probes >= 4 {
+                break;
+            }
+            let is_door = entity.classname.contains("door")
+                || entity.classname == "func_door_rotating"
+                || entity.classname == "prop_door_rotating";
+            if !is_door {
+                continue;
+            }
+            let origin = entity.world_origin;
+            let Some(feet) = floor_at(&collision, origin.x, origin.y, origin.z + 80.0, 160.0)
+            else {
+                continue;
+            };
+            if collision.sweep(h, feet, feet).startsolid {
+                continue;
+            }
+            door_probes += 1;
+            let best_dir = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y]
+                .iter()
+                .any(|dir| collision.sweep(h, feet, feet + *dir * 48.0).fraction > 0.5);
+            assert!(
+                best_dir,
+                "doorway at {feet:?} ({}) should allow movement",
+                entity.classname
+            );
+        }
+        eprintln!("trainstation_01 door probes: {door_probes}");
+        assert!(
+            door_probes >= 1,
+            "expected at least one dynamic doorway probe"
+        );
+
+        // ---- Plaza boundary probes: extreme-quadrant AIN ground nodes must be
+        // free and allow a 64u horizontal move.
+        let mut boundary_probes = 0usize;
+        for quadrant in 0..4 {
+            let want_x = if quadrant % 2 == 0 { 1.0 } else { -1.0 };
+            let want_y = if quadrant / 2 == 0 { 1.0 } else { -1.0 };
+            let node = ain_nodes
+                .iter()
+                .map(|&(_, pos)| pos)
+                .filter(|pos| {
+                    let feet = *pos + Vec3::Z * 0.1;
+                    !collision.sweep(h, feet, feet).startsolid
+                })
+                .max_by(|a, b| {
+                    (a.x * want_x + a.y * want_y).total_cmp(&(b.x * want_x + b.y * want_y))
+                });
+            let Some(node_pos) = node else {
+                continue;
+            };
+            let feet = node_pos + Vec3::Z * 0.1;
+            assert!(
+                !collision.sweep(h, feet, feet).startsolid,
+                "plaza boundary node {feet:?} startsolid"
+            );
+            let diag = std::f32::consts::FRAC_1_SQRT_2;
+            let dirs = [
+                Vec3::X,
+                Vec3::NEG_X,
+                Vec3::Y,
+                Vec3::NEG_Y,
+                Vec3::new(diag, diag, 0.0),
+                Vec3::new(diag, -diag, 0.0),
+                Vec3::new(-diag, diag, 0.0),
+                Vec3::new(-diag, -diag, 0.0),
+            ];
+            let best_fraction = dirs
+                .iter()
+                .map(|dir| collision.sweep(h, feet, feet + *dir * 64.0).fraction)
+                .fold(0.0f32, f32::max);
+            assert!(
+                best_fraction > 0.25,
+                "plaza boundary node {feet:?} wedged (best 64u fraction {best_fraction:.3})"
+            );
+            boundary_probes += 1;
+        }
+        eprintln!("trainstation_01 plaza boundary probes: {boundary_probes}");
+        assert_eq!(boundary_probes, 4, "four quadrant boundary probes");
+
+        // ---- Dynamic prop push-out probe: walk into a real station prop and
+        // verify the player/prop resolve without startsolid embedding.
+        let prop_candidates: Vec<(usize, Vec3, Vec3)> = gameplay
+            .interact()
+            .unwrap()
+            .world()
+            .props
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.alive && !p.classname.contains("crate"))
+            .map(|(i, p)| {
+                let (mins, maxs) = p.world_aabb();
+                (i, mins, maxs)
+            })
+            .collect();
+        let mut pushed_probe = false;
+        for (prop_index, mins, maxs) in prop_candidates {
+            let center = (mins + maxs) * 0.5;
+            let half_x = ((maxs.x - mins.x) * 0.5).max(4.0);
+            let start = Vec3::new(center.x - half_x - 48.0, center.y, mins.z);
+            let target = Vec3::new(center.x + half_x + 32.0, center.y, mins.z);
+            if collision.sweep(h, start, start).startsolid
+                || collision.sweep(h, target, target).startsolid
+            {
+                continue;
+            }
+            // Skip props whose approach/crossing line is blocked by static
+            // geometry; the push probe needs a clear line into the prop.
+            let line = collision.sweep(h, start, target);
+            if line.startsolid || line.fraction < 0.99 {
+                continue;
+            }
+            // Only consider props whose base sits on a standable surface.
+            let ground = collision.sweep(h, start, start - Vec3::Z * 120.0);
+            if ground.startsolid || ground.fraction >= 1.0 {
+                continue;
+            }
+            let before_center = gameplay
+                .interact()
+                .unwrap()
+                .world()
+                .props
+                .get(prop_index)
+                .map(|p| p.center)
+                .unwrap_or(center);
+            let (ok, end, ticks, lifts) = route_walk(
+                &collision,
+                &mut gameplay,
+                start + Vec3::Z * 0.1,
+                target,
+                300,
+                56.0,
+                false,
+            );
+            let after_center = gameplay
+                .interact()
+                .unwrap()
+                .world()
+                .props
+                .get(prop_index)
+                .map(|p| p.center)
+                .unwrap_or(before_center);
+            let moved = (after_center - before_center).length();
+            let progress_x = end.x - start.x;
+            eprintln!(
+                "trainstation_01 prop push probe prop#{prop_index}: ok={ok} progress_x={progress_x:.1} prop_moved={moved:.1} end={end:?} ticks={ticks} lifts={lifts}"
+            );
+            assert!(!collision.sweep(h, end, end).startsolid);
+            assert!(
+                ok || progress_x > 20.0 || moved > 0.5,
+                "walking into a prop must push around it or shove the prop"
+            );
+            pushed_probe = true;
+            break;
+        }
+        assert!(
+            pushed_probe,
+            "expected at least one real prop push-out probe"
+        );
+    }
+
     #[test]
     fn gravity_gun_bridge_picks_holds_launches_and_ragdoll_spawns() {
         let collision = synthetic_floor_world();
@@ -2016,6 +2559,93 @@ mod tests {
         let parts = runtime.ragdoll_render_parts();
         assert!(parts.len() >= 10);
         assert!(parts.iter().all(|p| p.transform.w_axis.z > -20.0));
+    }
+
+    #[test]
+    fn ragdoll_despawns_after_look_away_with_hysteresis_and_frees_bodies() {
+        let collision = synthetic_floor_world();
+        let mut interact = InteractWorld::default();
+        let mut runtime = PhysicsRuntime::new(&collision, &mut interact);
+        let mut npcs = NpcWorld::new();
+        npcs.spawn_npc(
+            EntityId(9),
+            NpcClass::Metropolice,
+            Vec3::new(300.0, 0.0, 0.0),
+            0.0,
+            None,
+            "",
+        );
+        let mut player = player_at(Vec3::ZERO, Vec3::X);
+        player.eye = Vec3::new(0.0, 0.0, 64.0);
+        for _ in 0..5 {
+            runtime.step(DT, player, &mut npcs, &mut interact);
+        }
+        npcs.damage_npc(
+            EntityId(9),
+            &DamageInfo {
+                amount: 100.0,
+                attacker: Some(PLAYER_ID),
+                attacker_position: Some(Vec3::new(0.0, 0.0, 64.0)),
+                damage_type: 0,
+                direction: Vec3::X,
+            },
+        );
+        let dead = npcs.npc(EntityId(9)).expect("npc").clone();
+        assert!(runtime.spawn_ragdoll(&dead));
+        assert_eq!(runtime.ragdoll_count(), 1);
+        let bodies_with_ragdoll = runtime.world.body_count();
+        let colliders_with_ragdoll = runtime.world.collider_count();
+
+        // Looking at the ragdoll for > minimum lifetime keeps it alive.
+        for _ in 0..90 {
+            runtime.step(0.1, player, &mut npcs, &mut interact);
+        }
+        assert_eq!(
+            runtime.ragdoll_count(),
+            1,
+            "visible ragdoll must not despawn"
+        );
+
+        // Brief look-away followed by looking back resets the unseen timer.
+        player.forward = Vec3::NEG_X;
+        for _ in 0..8 {
+            runtime.step(0.1, player, &mut npcs, &mut interact);
+        }
+        player.forward = Vec3::X;
+        runtime.step(0.1, player, &mut npcs, &mut interact);
+        player.forward = Vec3::NEG_X;
+        for _ in 0..8 {
+            runtime.step(0.1, player, &mut npcs, &mut interact);
+        }
+        assert_eq!(
+            runtime.ragdoll_count(),
+            1,
+            "returning to view must reset unseen grace"
+        );
+
+        // Continuous out-of-view time past grace despawns the ragdoll and
+        // frees its physics bodies/colliders.
+        for _ in 0..24 {
+            runtime.step(0.1, player, &mut npcs, &mut interact);
+        }
+        assert_eq!(runtime.ragdoll_count(), 0, "unseen ragdoll despawns");
+        let despawned = runtime.take_despawned_ragdolls();
+        assert!(
+            despawned.contains(&EntityId(9)),
+            "dead NPC id reported for skinned cleanup: {despawned:?}"
+        );
+        assert!(
+            runtime.world.body_count() < bodies_with_ragdoll,
+            "ragdoll bodies freed: {} -> {}",
+            bodies_with_ragdoll,
+            runtime.world.body_count()
+        );
+        assert!(
+            runtime.world.collider_count() < colliders_with_ragdoll,
+            "ragdoll colliders freed: {} -> {}",
+            colliders_with_ragdoll,
+            runtime.world.collider_count()
+        );
     }
 
     #[test]

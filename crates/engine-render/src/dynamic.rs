@@ -187,52 +187,47 @@ struct DrawBatch {
     count: u32,
 }
 
-#[derive(Debug, PartialEq)]
-struct MeshSignature {
-    material: String,
-    positions: usize,
-    normals: usize,
-    uv: usize,
-    indices: usize,
-    texture: Option<(String, u32, u32, usize)>,
-    color: [u32; 3],
+fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
 }
 
-#[derive(Debug, PartialEq)]
-struct ModelSignature {
-    key: String,
-    revision: u64,
-    meshes: Vec<MeshSignature>,
+fn hash_u64(hash: &mut u64, value: u64) {
+    hash_bytes(hash, &value.to_le_bytes());
 }
 
-fn model_signatures(models: &[DynamicModel]) -> Vec<ModelSignature> {
-    models
-        .iter()
-        .map(|model| ModelSignature {
-            key: model.key.clone(),
-            revision: model.revision,
-            meshes: model
-                .meshes
-                .iter()
-                .map(|mesh| MeshSignature {
-                    material: mesh.material.clone(),
-                    positions: mesh.positions.len(),
-                    normals: mesh.normals.len(),
-                    uv: mesh.uv.len(),
-                    indices: mesh.indices.len(),
-                    texture: mesh
-                        .texture
-                        .as_ref()
-                        .map(|t| (t.name.clone(), t.width, t.height, t.rgba8.len())),
-                    color: [
-                        mesh.color[0].to_bits(),
-                        mesh.color[1].to_bits(),
-                        mesh.color[2].to_bits(),
-                    ],
-                })
-                .collect(),
-        })
-        .collect()
+/// Allocation-free structural digest for the per-frame dynamic model
+/// palette (avoids cloning every model/mesh/texture key string each frame).
+fn model_signature_hash(models: &[DynamicModel]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    hash_u64(&mut hash, models.len() as u64);
+    for model in models {
+        hash_bytes(&mut hash, model.key.as_bytes());
+        hash_u64(&mut hash, model.revision);
+        hash_u64(&mut hash, model.meshes.len() as u64);
+        for mesh in &model.meshes {
+            hash_bytes(&mut hash, mesh.material.as_bytes());
+            hash_u64(&mut hash, mesh.positions.len() as u64);
+            hash_u64(&mut hash, mesh.normals.len() as u64);
+            hash_u64(&mut hash, mesh.uv.len() as u64);
+            hash_u64(&mut hash, mesh.indices.len() as u64);
+            if let Some(texture) = &mesh.texture {
+                hash_bytes(&mut hash, texture.name.as_bytes());
+                hash_u64(&mut hash, u64::from(texture.width));
+                hash_u64(&mut hash, u64::from(texture.height));
+                hash_u64(&mut hash, texture.rgba8.len() as u64);
+                hash_u64(&mut hash, texture.mips.len() as u64);
+            } else {
+                hash_u64(&mut hash, u64::MAX);
+            }
+            for channel in mesh.color {
+                hash_u64(&mut hash, u64::from(channel.to_bits()));
+            }
+        }
+    }
+    hash
 }
 
 pub struct DynamicModelRenderer {
@@ -244,7 +239,7 @@ pub struct DynamicModelRenderer {
     fade_bind_group: wgpu::BindGroup,
     fade_alpha: f32,
     sampler: wgpu::Sampler,
-    signature: Option<Vec<ModelSignature>>,
+    signature_hash: Option<u64>,
     models: Vec<UploadedModel>,
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
@@ -531,7 +526,7 @@ impl DynamicModelRenderer {
             fade_bind_group,
             fade_alpha: 0.0,
             sampler,
-            signature: None,
+            signature_hash: None,
             models: Vec::new(),
             instance_buffer,
             instance_capacity,
@@ -591,11 +586,11 @@ impl DynamicModelRenderer {
     }
 
     fn sync_models(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, models: &[DynamicModel]) {
-        let signature = model_signatures(models);
-        if self.signature.as_ref() == Some(&signature) {
+        let signature = model_signature_hash(models);
+        if self.signature_hash == Some(signature) {
             return;
         }
-        self.signature = Some(signature);
+        self.signature_hash = Some(signature);
         self.models.clear();
         for model in models {
             let mut uploaded_meshes = Vec::new();
@@ -953,10 +948,10 @@ mod tests {
                 color: [1.0, 1.0, 1.0],
             }],
         };
-        let sig1 = model_signatures(std::slice::from_ref(&model));
-        assert_eq!(sig1, model_signatures(std::slice::from_ref(&model)));
+        let sig1 = model_signature_hash(std::slice::from_ref(&model));
+        assert_eq!(sig1, model_signature_hash(std::slice::from_ref(&model)));
         let mut changed = model.clone();
         changed.revision = 2;
-        assert_ne!(sig1, model_signatures(&[changed]));
+        assert_ne!(sig1, model_signature_hash(&[changed]));
     }
 }

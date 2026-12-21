@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod changelevel;
+pub mod despawn;
 pub mod pickups;
 pub mod world;
 
@@ -19,6 +20,7 @@ pub use changelevel::{
     LANDMARK_NUDGE_HEIGHT, MAX_LANDMARK_NUDGES, TransitionSpawn, find_landmark,
     resolve_landmark_spawn, transition_volumes,
 };
+pub use despawn::{DespawnPolicy, DespawnTracker, VIEW_HYSTERESIS_MARGIN, ViewCull};
 pub use pickups::{
     AMMO_CRATE_COOLDOWN, BATTERY_AMOUNT, CHARGER_DEFAULT_SUPPLY, CHARGER_RATE_PER_SEC,
     HEALTHKIT_AMOUNT, HEALTHVIAL_AMOUNT, LootSpec, PickupKind, PickupOutcome, SUIT_AMOUNT,

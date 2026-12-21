@@ -677,14 +677,21 @@ impl StudioModel {
 
     /// Bind pose local transforms (pos, quat) for every bone.
     pub fn bind_pose(&self) -> Vec<BoneTransform> {
-        self.tables
-            .bones
-            .iter()
-            .map(|b| BoneTransform {
+        let mut out = Vec::with_capacity(self.tables.bones.len());
+        self.bind_pose_into(&mut out);
+        out
+    }
+
+    /// Fill `out` with the bind pose, reusing its allocation when possible.
+    pub fn bind_pose_into(&self, out: &mut Vec<BoneTransform>) {
+        out.clear();
+        out.reserve(self.tables.bones.len());
+        for b in &self.tables.bones {
+            out.push(BoneTransform {
                 pos: Vec3::from_array(b.pos),
                 rot: bone_bind_quat(b.quat, b.rot),
-            })
-            .collect()
+            });
+        }
     }
 
     /// Sample one raw animation clip at `cycle` in `[0, 1]` into local
@@ -854,6 +861,20 @@ impl StudioModel {
         pose_params: &[f32],
         out: &mut Vec<BoneTransform>,
     ) -> bool {
+        let mut scratch = Vec::new();
+        self.sample_sequence_with_scratch(seq_idx, cycle, pose_params, out, &mut scratch)
+    }
+
+    /// Sample a sequence into `out` reusing both `out` and `scratch` buffers
+    /// (no per-frame Vec allocation once warmed up; used by `AnimInstance`).
+    pub fn sample_sequence_with_scratch(
+        &self,
+        seq_idx: usize,
+        cycle: f32,
+        pose_params: &[f32],
+        out: &mut Vec<BoneTransform>,
+        scratch: &mut Vec<BoneTransform>,
+    ) -> bool {
         let num_bones = self.tables.bones.len();
         out.clear();
         out.resize(num_bones, BoneTransform::IDENTITY);
@@ -870,7 +891,6 @@ impl StudioModel {
         };
         let (s0, i0) = self.local_pose_param(seq, pose_params, 0);
         let (s1, i1) = self.local_pose_param(seq, pose_params, 1);
-        let mut scratch: Vec<BoneTransform> = Vec::new();
         let mut accumulated = false;
         let mut total_weight = 0.0f32;
         for dy in 0..2 {
@@ -885,7 +905,7 @@ impl StudioModel {
                 if anim_idx < 0 || anim_idx as usize >= self.animations.len() {
                     continue;
                 }
-                if !self.sample_animation(anim_idx as usize, cycle, &mut scratch) {
+                if !self.sample_animation(anim_idx as usize, cycle, scratch) {
                     continue;
                 }
                 // Weight-list mask: bones with weight <= 0 keep bind pose.
@@ -902,13 +922,19 @@ impl StudioModel {
                     }
                 }
                 if !accumulated {
-                    *out = scratch.clone();
+                    if out.len() != scratch.len() {
+                        out.resize(scratch.len(), BoneTransform::IDENTITY);
+                    }
+                    for (dst, src) in out.iter_mut().zip(scratch.iter()) {
+                        dst.pos = src.pos;
+                        dst.rot = src.rot;
+                    }
                     total_weight = weight;
                     accumulated = true;
                 } else {
                     total_weight += weight;
                     let t = weight / total_weight;
-                    for (dst, src) in out.iter_mut().zip(&scratch) {
+                    for (dst, src) in out.iter_mut().zip(scratch.iter()) {
                         dst.pos = dst.pos.lerp(src.pos, t);
                         dst.rot = blend_quat(dst.rot, src.rot, t);
                     }

@@ -44,6 +44,7 @@
 | **Vehicle polish** | `wave-vehicle-polish` | Swept vehicle-vs-dynamic prop/NPC collisions with inelastic momentum exchange, prop pushing via existing Rapier bodies + breakable damage at speed, NPC hurt/knock + ragdoll event path, high-speed no-tunneling, impact damage/damping; deterministic suspension pitch/roll/heave + airboat hover bob/tilt in model transform; HUD vehicle health/boost meters; destruction radial explosion through shared physics/NPC/player blast path; safe exit dry-footing + ring bank search with open-water/air refusal and forced destruction ejection; synthetic + `d2_coast_01`/`d1_canals_07` probes (`docs/VEHICLES.md`). APC/crane classes, wheel animation and map-template airboat relocation remain. |
 | **Map templates** | `wave-template-spawn` | `point_template` runtime cloning (numbered keys/wildcards, relocated clone ids, parent/output relinking, `AddOutput`, `OnEntitySpawned`, latent template sources) + `env_entity_maker` `ForceSpawn`/`ForceSpawnAtEntity`/`ForceSpawnAtPosition`; app registers spawned NPCs, interactables, dynamic/brush renders, story states and template/relocated airboats (toxic-slime water, embedded-hull fallback relocation, source fallback replacement); content probes on `d1_canals_05`/`d1_canals_06`/`d1_canals_07`. See `docs/TEMPLATES.md`. |
 | **Docs cleanup** | `ca37da7` | Generic documentation without machine-specific paths or operational notes |
+| **Loading / perf / stuck** | `wave-loading-perf` | Async windowed map loading overlay (map name, phase, animated progress bar; startup/campaign/menu/changelevel/background paths; headless-safe), perf passes + `--benchmark-sim-frames` profile harness + release launch docs, `d1_trainstation_01` route/stair/door/AIN/prop probes + anti-stuck corner escapes + richer F2 line, and deterministic lifetime/look-away despawning of broken remains/debris/ragdolls with physics + skinned cleanup (persistent map entities untouched) |
 
 **Test/CI:** workspace tests green, `clippy -D warnings` clean, `fmt` clean at every commit.
 GPU tests are serialized by a global guard (parallel device creation livelocks).
@@ -55,11 +56,21 @@ $env:HL2_DIR = "<path to Half-Life 2>"
 cargo fmt --all -- --check
 cargo clippy -q --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run -q -p source-rs -- --width 1600 --height 900            # main menu
-cargo run -q -p source-rs -- --map d1_trainstation_01             # direct map
-cargo run -q -p source-rs -- --map d1_trainstation_01 --skip-intro
-cargo x golden run --poses poses --goldens goldens                # local goldens only
+cargo run-release -- --width 1600 --height 900            # main menu (optimized)
+cargo run-release -- --map d1_trainstation_01             # direct map
+cargo run-release -- --map d1_trainstation_01 --skip-intro
+cargo run-release -- --benchmark-frames 300 --map d1_trainstation_01  # render stats
+cargo run-release -- --benchmark-sim-frames 120 --map d1_trainstation_01  # CPU loop phases
+cargo x golden run --poses poses --goldens goldens        # local goldens only
 ```
+
+`--benchmark-frames N` reports render-frame statistics headlessly;
+`--benchmark-sim-frames N` runs the 60 Hz gameplay path without a window and
+prints milliseconds per frame for player movement, gameplay/physics,
+render-frame build, lighting/FX and UI. `--map ... --no-textures --no-audio`
+isolates loop cost from asset loading. The debug `cargo run -p source-rs` path
+remains for development but is much slower; playtests and perf runs should use
+`cargo run-release`.
 
 Walk-mode controls: `WASD` move, `Space` jump, `Shift` sprint, mouse look,
 `LMB` fire/use gravity gun, `RMB` alt-fire/launch, `R` reload, `1-5`
@@ -298,7 +309,117 @@ brake/handbrake, `Shift` jeep boost, mouse orbits the chase camera. Flags:
   decal VMTs and explosion scorch decals are not projected (no hit normal on
   radial explosion events).
 
-## 8. NPC scripted sequences and held weapon attachments
+## 8. Loading / perf / stuck / despawn evidence (wave-loading-perf, 2026-12-20)
+
+- **Windowed loading overlay**: `engine_ui::loading::LoadingState` owns a
+  renderer-independent eased progress bar (monotonic target, animated sheen,
+  map name + phase label) and `App` draws it over a clear scene while a worker
+  thread runs `load_map_with_entities_progress` (coarse `Read`/`Geometry`/
+  `Collision`/`StaticProps`/`MapDetails`/`Materials`/`Gameplay`/`Physics`/
+  `Lighting`/`Done` stages streamed over a channel). Startup game/menu,
+  campaign start, menu/console map switches, changelevels and non-blocking
+  periodic menu-background cycling all load asynchronously; input is latched
+  while the blocking overlay is up. Headless callers
+  (`--screenshot`/`--benchmark-frames`/`--benchmark-sim-frames`, tests with no
+  renderer, changelevel fade in a null-renderer app) keep the synchronous
+  deterministic loader/fade. Unit tests cover state easing/clamping/monotonic
+  progress/ignored stale samples, overlay draw output and sheen animation;
+  the `HL2_DIR`-gated orchestration test loads `d1_trainstation_02` through
+  the worker, asserts monotonic intermediate stages, then swaps a headless
+  `App` through `start_runtime_map_load` and checks title/map/scene
+  epoch/collision/error state.
+- **Anti-stuck (`d1_trainstation_01`)**: embedded-player recovery in
+  `engine-player` now runs even while `on_ground` (props/movers can embed a
+  grounded player) and tries combined lateral + step-up corner/ledge probes
+  after the pure lateral and upward sweeps. F2 status adds `map`, `mode`,
+  `eye`, `startsolid` and `dynamic_colliders` to the player line. The new
+  `HL2_DIR`-gated route test audits every human-hull AIN ground node and
+  ground-to-ground link for startsolid/blocked world geometry (flagging any
+  non-solid prop hits), walks from the real spawn forward, traverses the
+  turnstile corridor, walks real vertical ground AIN links (ramps/stairs)
+  through `PlayerController` + gameplay/physics, probes dynamic doorways for
+  clearance, checks extreme-quadrant plaza boundary nodes and walks into a
+  real station prop to verify push-out without ending startsolid; existing
+  train-exit/prop-hull and spinning-turnstile tests remain. Observed on
+  `d1_trainstation_01`: 142 ground nodes (8 legacy nodes intersect static
+  world brushes, 0 non-solid prop hits), spawn walk 251u progress in 418
+  ticks / 0 unstuck lifts, turnstile corridor 144u in 98 ticks / 0 lifts,
+  vertical links 64->65 (+55.8u), 72->101 (+47.8u) and 101->102 (-40.2u) all
+  traversed in <=106 ticks / 0 lifts, 4 doorway probes, 4 extreme-quadrant
+  plaza probes, and a real prop push moved 3.3u after 34.9u approach in 29
+  ticks.
+- **Deterministic despawn + view hysteresis**: `engine_interact::despawn`
+  defines `ViewCull` (perspective cone from eye/forward/FOV/aspect with
+  `1.15` latched-visible hysteresis margin) and `DespawnTracker` age/unseen
+  timers. `DespawnPolicy::REMAIN` and `RAGDOLL` use max 20 s / min 5 s /
+  unseen grace 1.5 s; `DEBRIS` uses min 2 s / grace 1.5 s plus its existing
+  hard `life` cap. `InteractWorld::step_with_view` drives remains + debris
+  (broken shells/chunks = temporary objects), while `PhysicsRuntime` drives
+  dead ragdoll bodies from the player camera, removes joints/bodies and
+  reports despawned NPC ids so `Gameplay` drops `ragdolled`, marks the NPC
+  despawned and deletes its skinned rig state (`NpcSkinnedRuntime::
+  despawn_npc` + hidden set; no render instance/skinned draw). Persistent map
+  entities (static/world geometry, stations, pickups, surviving props,
+  broken-brush state, live NPCs) never despawn; `view = None` keeps
+  timer-only cleanup for headless callers. Unit tests cover frustum/hysteresis,
+  minimum lifetime, grace reset, max lifetime and timer-only mode; synthetic
+  physics tests cover body/collider removal and id reporting; the
+  `HL2_DIR`-gated `d1_trainstation_01` probe kills a real NPC and verifies
+  visible persistence, graceful look-away reset, then despawn + skinned state
+  + body/collider cleanup, then breaks a wooden crate and verifies remains/
+  debris persist in view, despawn after look-away and leave persistent
+  stations/props intact.
+- **Perf pass**: reusable animation scratch buffers (`bind_pose_into`,
+  `sample_sequence_with_scratch`, `AnimInstance::scratch`); allocation-free
+  FNV structural hash for the dynamic model palette and no per-frame skinned
+  signature Vec; entity transform/trigger scratch Vecs and a stopped-tracktrain
+  fast path; dormant-prop fast paths, cached dormant AABBs, reusable physics
+  HashMap/HashSet/Vec scratch, skipped dormant writes/redundant NPC pose sets,
+  and an early-return `freeze_body`; gameplay NPC actor/story scratch Vecs and
+  NPC prop AABBs built from interact props; App caches applied UI settings.
+  The new headless `--benchmark-sim-frames N` harness mirrors the 60 Hz
+  window loop (two fixed 120 Hz steps per frame + render-frame build +
+  lighting/FX + UI) and prints ms/frame per phase with synthetic instances/
+  skinned draws and the physics summary line.
+  - **Before/after evidence** (optimized release binary, same
+    `d1_trainstation_01 --no-textures --no-entities --width 320 --height 180
+    --benchmark-frames 1` command): baseline `f41440b` log recorded load
+    complete `8201.2ms` (`load+trace 8026.3ms`), peak `148.5 MB`, benchmark
+    avg `0.82 ms` (one-frame sample), draws `236/2646` chunks
+    (`11490/878849` tris), cull `277/2646` chunks visible at `0.025 ms/frame`.
+    Post-change release run on the final binary recorded load complete
+    `846.5ms` (`load+trace 838.1ms`), peak `149.1 MB`, identical draw/cull
+    counts at `0.028 ms/frame`, one-frame benchmark avg `0.68 ms`
+    (`1465.4 fps`, warm-up `15.61 ms`); the same scene with
+    `--benchmark-frames 60` measured avg `0.29 ms` (`3418.8 fps`, p50
+    `0.26 ms`, p95 `0.41 ms`, warm-up `17.09 ms`, load complete `822.6ms`).
+    One-frame repeat timings varied from `0.68` to `6.02 ms` under shared
+    host load, and load-time deltas are likewise dominated by host contention
+    (the baseline log was captured while the machine was loaded), so the
+    reliable comparison is the identical scene/cull/draw counts plus the
+    steady-state 60-frame figure. New headless
+    `--benchmark-sim-frames 120 --no-textures --no-audio` on
+    `d1_trainstation_01` (full gameplay/physics, final release binary) measured
+    avg `1.947 ms/frame` (`513.7 fps`) with per-phase breakdown: player
+    `0.059 ms`, gameplay/physics `1.870 ms` (two fixed 120 Hz steps per 60 Hz
+    frame), render-build `0.009 ms`, lighting-fx `0.005 ms`, UI `0.003 ms`;
+    `211` model instances and `26` skinned draws; load complete `1184.3ms`
+    (peak `686.2 MB`), physics `205` bodies / `4` awake / `178` props /
+    `2277` static brushes / `384` triangles. No sim-breakdown harness existed
+    at baseline, so that table is absolute post-change evidence rather than a
+    before/after delta.
+- **Residual limitations**: loading progress is coarse-stage (not
+  byte/texture-level); the loading overlay is a 2D UI pass over a clear scene
+  (no animated 3D background); despawn visibility uses a single-FOV frustum
+  cone (90 deg, 16:9, no occlusion/PVS ray) with hysteresis, so walls do not
+  keep an object "visible" and off-aspect cameras may cull slightly
+  differently; FX particles/sprites keep their existing lifetime/visibility
+  rules and weapon projectiles are frame-synced from the combat simulation.
+  Sim benchmark numbers measure CPU loop cost without GPU presentation; GPU
+  frame times depend on driver/machine load. Debug launches (`cargo run -p
+  source-rs`) are far slower than the documented release launch
+  (`cargo run-release -- ...`).
+## 9. NPC scripted sequences and held weapon attachments
 
 - **Scripted sequences**: `engine-story` `scripted_sequence` now parses the
   Source keyvalues/flags (`m_iszEntity`, `m_iszIdle`, `m_iszPlay`,

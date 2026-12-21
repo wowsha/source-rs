@@ -1,2 +1,3 @@
 [alias]
 x = "run -p xtask --"
+run-release = "run --release -p source-rs"

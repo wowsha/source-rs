@@ -432,7 +432,6 @@ pub struct SkinnedRenderer {
     bone_capacity: usize,
     bone_bind_group: wgpu::BindGroup,
     models: Vec<Option<GpuModel>>,
-    model_signatures: Vec<u64>,
     draws: Vec<PreparedDraw>,
     bones_gpu: Vec<[f32; 16]>,
     uniform_bytes: Vec<u8>,
@@ -693,7 +692,6 @@ impl SkinnedRenderer {
             bone_capacity,
             bone_bind_group,
             models: Vec::new(),
-            model_signatures: Vec::new(),
             draws: Vec::new(),
             bones_gpu: Vec::new(),
             uniform_bytes: Vec::new(),
@@ -897,26 +895,20 @@ impl SkinnedRenderer {
             return;
         }
 
-        // Sync GPU models: rebuild when the structural signature changes.
-        let signatures: Vec<u64> = frame
-            .models
-            .iter()
-            .map(SkinnedModelData::signature)
-            .collect();
-        if self.model_signatures != signatures {
-            self.model_signatures = signatures.clone();
-        }
-        while self.models.len() < signatures.len() {
+        // Sync GPU models: rebuild only when a model's structural signature
+        // changes (no per-frame signature Vec allocation).
+        while self.models.len() < frame.models.len() {
             self.models.push(None);
         }
-        self.models.truncate(signatures.len());
+        self.models.truncate(frame.models.len());
         for (i, model) in frame.models.iter().enumerate() {
+            let signature = model.signature();
             let need_build = match &self.models[i] {
-                Some(gpu) => gpu.signature != signatures[i],
+                Some(gpu) => gpu.signature != signature,
                 None => true,
             };
             if need_build {
-                let gpu = self.build_model(device, queue, model, signatures[i]);
+                let gpu = self.build_model(device, queue, model, signature);
                 self.models[i] = Some(gpu);
             }
         }

@@ -140,13 +140,22 @@ and prop models share the dynamic-model palette (`DynamicModelFrame`).
   simplified (no respawn timer; ammo crates are infinite with cooldown).
 - Pickup proximity inflates item bounds by 10 units; items are consumed only
   when their effect changes combat state.
-- No audio, viewmodels, or true map-transition load screens; the fade is a
-  black UI overlay.
+- Destroyed breakable remains, break debris chunks and dead ragdoll bodies
+  have deterministic lifetimes plus look-away despawning (minimum age, unseen
+  grace with frustum hysteresis, hard max lifetime). Ragdoll despawn removes
+  its physics bodies/joints and skinned NPC state; persistent map entities
+  (world brushes, static props, stations, pickups, breakable-brush state) are
+  never despawned. Headless callers without a camera fall back to timer-only
+  cleanup (`InteractWorld::step` / `step_with_view(..., None)`).
+- Map transitions load the destination asynchronously behind a windowed
+  loading overlay (map name, phase, animated progress bar); paths without a
+  renderer use the synchronous loader and keep the deterministic fade.
+  Audio and viewmodels are wired separately.
 
 ## Public APIs / hooks
 
 - `engine_interact`:
-  - `InteractWorld::{new, step, drain_events, resolve_pickup, spawn_pickup,
+  - `InteractWorld::{new, step, step_with_view, drain_events, resolve_pickup, spawn_pickup,
     wake_all_props, apply_impulse, push_prop_in_front, raycast_target,
     apply_target_damage, target_center, targets_in_radius, summary,
     dump_lines, broken_brush_models, broken_brush_model_indices,

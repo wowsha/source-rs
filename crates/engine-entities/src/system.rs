@@ -69,6 +69,13 @@ pub struct EntitySystem {
     initialized: bool,
     in_pump: bool,
     outputs_fired: u64,
+    /// Reusable transform/trigger scratch buffers (avoid per-tick Vec
+    /// allocations in the fixed 120 Hz entity simulation).
+    scratch_own: Vec<Mat4>,
+    scratch_parents: Vec<Option<EntityId>>,
+    scratch_bases: Vec<Mat4>,
+    scratch_final: Vec<Option<Mat4>>,
+    scratch_visiting: Vec<bool>,
     /// Entities referenced by any `point_template` slot; latent until spawned.
     template_sources: HashSet<EntityId>,
     /// Template source entities that have produced at least one clone.
@@ -100,6 +107,11 @@ impl EntitySystem {
             initialized: false,
             in_pump: false,
             outputs_fired: 0,
+            scratch_own: Vec::new(),
+            scratch_parents: Vec::new(),
+            scratch_bases: Vec::new(),
+            scratch_final: Vec::new(),
+            scratch_visiting: Vec::new(),
             template_sources,
             spawned_template_sources: HashSet::new(),
             template_spawn_sources: HashMap::new(),
@@ -135,6 +147,11 @@ impl EntitySystem {
             initialized: false,
             in_pump: false,
             outputs_fired: 0,
+            scratch_own: Vec::new(),
+            scratch_parents: Vec::new(),
+            scratch_bases: Vec::new(),
+            scratch_final: Vec::new(),
+            scratch_visiting: Vec::new(),
             template_sources,
             spawned_template_sources: HashSet::new(),
             template_spawn_sources: HashMap::new(),
@@ -1116,6 +1133,18 @@ impl EntitySystem {
     }
 
     fn update_tracktrains(&mut self, dt: f32) {
+        // Fast path: once every track train is initialized and stopped there
+        // is no need to rebuild the path_track string lookup maps each tick.
+        let needs_update = self.entities.iter().any(|entity| {
+            matches!(
+                &entity.state,
+                crate::types::EntityState::TrackTrain(train)
+                    if !train.initialized || train.speed.abs() > 1e-6
+            )
+        });
+        if !needs_update {
+            return;
+        }
         // Snapshot path_track origins/targets and targetname lookup once.
         let mut path_info: HashMap<EntityId, (Vec3, Option<EntityId>, String)> = HashMap::new();
         let mut path_by_name: HashMap<String, EntityId> = HashMap::new();
@@ -1257,7 +1286,9 @@ impl EntitySystem {
     /// `parent_delta = parent_final * parent_base^-1`.
     fn recompute_transforms(&mut self) {
         let count = self.entities.len();
-        let mut own: Vec<Mat4> = Vec::with_capacity(count);
+        let mut own = std::mem::take(&mut self.scratch_own);
+        own.clear();
+        own.reserve(count);
         for entity in &self.entities {
             let transform = match &entity.state {
                 crate::types::EntityState::Door(door) => {
@@ -1303,10 +1334,18 @@ impl EntitySystem {
             };
             own.push(transform);
         }
-        let parents: Vec<Option<EntityId>> = self.entities.iter().map(|e| e.parent).collect();
-        let bases: Vec<Mat4> = self.entities.iter().map(|e| e.base_transform).collect();
-        let mut final_transforms: Vec<Option<Mat4>> = vec![None; count];
-        let mut visiting = vec![false; count];
+        let mut parents = std::mem::take(&mut self.scratch_parents);
+        parents.clear();
+        parents.extend(self.entities.iter().map(|e| e.parent));
+        let mut bases = std::mem::take(&mut self.scratch_bases);
+        bases.clear();
+        bases.extend(self.entities.iter().map(|e| e.base_transform));
+        let mut final_transforms = std::mem::take(&mut self.scratch_final);
+        final_transforms.clear();
+        final_transforms.resize(count, None);
+        let mut visiting = std::mem::take(&mut self.scratch_visiting);
+        visiting.clear();
+        visiting.resize(count, false);
         for index in 0..count {
             let transform = resolve_entity_transform(
                 index,
@@ -1328,6 +1367,11 @@ impl EntitySystem {
                 }
             }
         }
+        self.scratch_own = own;
+        self.scratch_parents = parents;
+        self.scratch_bases = bases;
+        self.scratch_final = final_transforms;
+        self.scratch_visiting = visiting;
     }
 
     fn update_triggers(&mut self, ctx: &TickContext<'_>) {
@@ -1361,6 +1405,9 @@ impl EntitySystem {
 
         let mut fires: Vec<(EntityId, &'static str, EntityId)> = Vec::new();
         let mut events: Vec<EntityEvent> = Vec::new();
+        let mut entered: Vec<EntityId> = Vec::new();
+        let mut inside_ids: Vec<EntityId> = Vec::new();
+        let mut left: Vec<EntityId> = Vec::new();
 
         for entity in &mut self.entities {
             let trigger_entity_id = entity.id;
@@ -1383,8 +1430,8 @@ impl EntitySystem {
             let allow_player = spawn_flags == 0 || spawn_flags & (0x01 | 0x40) != 0;
             let allow_npcs = spawn_flags == 0 || spawn_flags & (0x02 | 0x40) != 0;
 
-            let mut entered: Vec<EntityId> = Vec::new();
-            let mut inside_ids: Vec<EntityId> = Vec::new();
+            entered.clear();
+            inside_ids.clear();
             for actor in &actors {
                 let allowed = if is_player(actor.id) {
                     allow_player
@@ -1400,7 +1447,7 @@ impl EntitySystem {
                 }
             }
             // Leaving actors: preserve deterministic order by actor order.
-            let mut left: Vec<EntityId> = Vec::new();
+            left.clear();
             for actor in &actors {
                 if !inside_ids.contains(&actor.id) && trigger.touching.contains(&actor.id) {
                     left.push(actor.id);

@@ -1359,6 +1359,9 @@ pub struct NpcSkinnedRuntime {
     /// Per-model ragdoll bone mapping (`None` when the model cannot map).
     ragdoll_mappings: Vec<Option<RagdollBoneMapping>>,
     states: HashMap<EntityId, NpcSkinState>,
+    /// NPCs whose corpse/ragdoll was despawned; never recreate skin state or
+    /// emit skinned draws for them again.
+    hidden: HashSet<EntityId>,
     cycler_states: HashMap<EntityId, MapActorSkinState>,
     /// Per-entity rigid bindings for active ragdolls (cleaned up when the
     /// physics ragdoll record is removed).
@@ -1386,6 +1389,16 @@ impl NpcSkinnedRuntime {
 
     pub fn has_skinned_state(&self, id: EntityId) -> bool {
         self.states.contains_key(&id)
+    }
+
+    /// Drop the per-NPC skinned animation state/rig and suppress recreating it
+    /// when its ragdoll/corpse despawns.
+    pub fn despawn_npc(&mut self, id: EntityId) {
+        self.hidden.insert(id);
+        self.states.remove(&id);
+        self.ragdoll_rigs.remove(&id);
+        self.ragdoll_draws.retain(|draw| draw.id != id);
+        self.cycler_states.remove(&id);
     }
 
     /// Number of map `cycler_actor` entities with a skinned idle state.
@@ -1600,7 +1613,7 @@ impl NpcSkinnedRuntime {
         equipment: &HashMap<EntityId, String>,
     ) {
         for npc in npcs {
-            if self.states.contains_key(&npc.id) {
+            if self.hidden.contains(&npc.id) || self.states.contains_key(&npc.id) {
                 continue;
             }
             let key = npc_model_cache_key(&npc.model);
@@ -1775,7 +1788,7 @@ impl NpcSkinnedRuntime {
     /// ragdolled NPCs are drawn by [`Self::build_ragdoll_draws`] when a
     /// skinned ragdoll draw was prepared; otherwise proxies handle them.
     pub fn will_draw(&self, npc: &Npc, ragdolled: &HashSet<EntityId>) -> bool {
-        if !self.states.contains_key(&npc.id) {
+        if self.hidden.contains(&npc.id) || !self.states.contains_key(&npc.id) {
             return false;
         }
         if !npc.alive && ragdolled.contains(&npc.id) {
@@ -1817,11 +1830,12 @@ impl NpcSkinnedRuntime {
             ragdoll_mappings,
             ragdoll_rigs,
             ragdoll_draws,
+            hidden,
             ..
         } = self;
         let mut active = HashSet::new();
         for npc in npcs {
-            if npc.alive {
+            if npc.alive || hidden.contains(&npc.id) {
                 continue;
             }
             let Some(pose) = pose_index.get(&npc.id).copied() else {
@@ -2000,6 +2014,9 @@ impl NpcSkinnedRuntime {
             });
         }
         for npc in npcs {
+            if self.hidden.contains(&npc.id) {
+                continue;
+            }
             let Some(state) = self.states.get(&npc.id) else {
                 continue;
             };

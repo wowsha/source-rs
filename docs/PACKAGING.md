@@ -42,8 +42,13 @@ git clone https://github.com/wowsha/source-rs.git
 cd source-rs
 cargo test --workspace                 # no HL2_DIR needed; content tests skip
 cargo build --release -p source-rs     # the shipped binary
+cargo run-release -- --help            # optimized run (same as cargo run --release -p source-rs --)
 cargo run -p source-rs -- --help       # or run from target/release/, see below
 ```
+
+For play and performance checks use the release binary (`cargo run-release -- ...`
+or `.\target\release\source-rs.exe`). The debug launch (`cargo run -p source-rs`)
+is unoptimized and much slower at map loading and per-frame simulation.
 
 The binary is `source-rs` (`source-rs.exe` on Windows) in
 `target/release/`. From-source builds are unsigned (see macOS/Windows notes).

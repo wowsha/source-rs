@@ -489,6 +489,8 @@ pub struct Gameplay {
     last_player_eye: Vec3,
     animators: Vec<NpcAnimator>,
     ragdolled: HashSet<EntityId>,
+    /// Dead NPCs whose ragdoll/corpse was despawned (skip all rendering).
+    despawned_npcs: HashSet<EntityId>,
     npc_equipment: HashMap<EntityId, String>,
     /// Per-NPC skinned studio-model cache + animation instances (GPU world pass).
     npc_skinned: NpcSkinnedRuntime,
@@ -505,6 +507,10 @@ pub struct Gameplay {
     /// Externally owned dynamic instances (e.g. vehicles app bridge) drawn
     /// with the shared model palette after the built-in gameplay instances.
     external_instances: Vec<DynamicModelInstance>,
+    /// Reusable per-step NPC actor / story NPC / prop-AABB scratch buffers.
+    npc_actors_scratch: Vec<NpcActor>,
+    story_npcs_scratch: Vec<StoryNpc>,
+    npc_prop_boxes: Vec<(Vec3, Vec3)>,
 }
 
 #[allow(dead_code)]
@@ -900,6 +906,7 @@ impl Gameplay {
             last_player_eye: Vec3::new(0.0, 0.0, 64.0),
             animators,
             ragdolled: HashSet::new(),
+            despawned_npcs: HashSet::new(),
             npc_equipment,
             npc_skinned,
             npc_skins,
@@ -909,6 +916,9 @@ impl Gameplay {
             cube_model_index,
             physgun_viewmodel_index,
             external_instances: Vec::new(),
+            npc_actors_scratch: Vec::new(),
+            story_npcs_scratch: Vec::new(),
+            npc_prop_boxes: Vec::new(),
         };
         // Register map `cycler_actor` entities first so the dynamic world
         // asset pass knows which ones will be drawn through the skinned pass
@@ -1547,6 +1557,18 @@ impl Gameplay {
         self.interact.as_mut()
     }
 
+    /// Whether a dead NPC's ragdoll/corpse was despawned and its skinned
+    /// state/rendering cleaned up.
+    #[allow(dead_code)]
+    pub fn is_npc_despawned(&self, id: EntityId) -> bool {
+        self.despawned_npcs.contains(&id)
+    }
+
+    #[allow(dead_code)]
+    pub fn has_skinned_npc_state(&self, id: EntityId) -> bool {
+        self.npc_skinned.has_skinned_state(id)
+    }
+
     /// Brush model indices (`model "*N"`) with at least one broken breakable
     /// brush, used by the renderer paths to hide their static scene chunks.
     pub fn broken_brush_models(&self) -> Option<&HashSet<u32>> {
@@ -2019,18 +2041,18 @@ impl Gameplay {
             position: player.position,
             hull: player.hull,
         };
-        let npc_actors: Vec<NpcActor> = self
-            .npc_world
-            .npcs()
-            .iter()
-            .filter(|npc| npc.alive)
-            .map(|npc| NpcActor {
-                id: npc.id,
-                position: npc.position,
-                hull: npc.hull(),
-                alive: npc.alive,
-            })
-            .collect();
+        let mut npc_actors = std::mem::take(&mut self.npc_actors_scratch);
+        npc_actors.clear();
+        for npc in self.npc_world.npcs() {
+            if npc.alive {
+                npc_actors.push(NpcActor {
+                    id: npc.id,
+                    position: npc.position,
+                    hull: npc.hull(),
+                    alive: npc.alive,
+                });
+            }
+        }
         let ctx = TickContext {
             player: Some(player_actor),
             npcs: &npc_actors,
@@ -2051,15 +2073,16 @@ impl Gameplay {
             forward: self.story_player_forward,
             hull: actor.hull,
         });
-        let story_npcs: Vec<StoryNpc> = npc_actors
-            .iter()
-            .map(|npc| StoryNpc {
+        let mut story_npcs = std::mem::take(&mut self.story_npcs_scratch);
+        story_npcs.clear();
+        for npc in &npc_actors {
+            story_npcs.push(StoryNpc {
                 id: npc.id,
                 position: npc.position,
                 hull: npc.hull,
                 alive: npc.alive,
-            })
-            .collect();
+            });
+        }
         let story_ctx = StoryTickContext {
             player: story_player,
             npcs: &story_npcs,
@@ -2067,28 +2090,45 @@ impl Gameplay {
         self.story.tick(dt, &self.entities, &story_ctx);
         self.flush_story();
         self.pump_events(collision);
+        self.npc_actors_scratch = npc_actors;
+        self.story_npcs_scratch = story_npcs;
 
         // NPC movement is blocked by tall dynamic props via the prop-aware
-        // collision query layered over the static world.
-        let prop_boxes = self
-            .physics
-            .as_ref()
-            .map(|physics| physics.prop_boxes())
-            .unwrap_or_default();
-        let npc_collision = PropAwareCollision {
-            world: collision,
-            boxes: &prop_boxes,
-        };
-        let input = AiTickInput {
-            player: Some(PlayerTarget {
-                position: player.position,
-                eye: player.eye,
-                velocity: player.velocity,
-                alive: self.player_health > 0.0,
-            }),
-            collision: &npc_collision,
-        };
-        self.npc_world.tick(dt, &input);
+        // collision query layered over the static world. Rebuild the prop
+        // AABB slice from the interact props (no Rapier queries/allocations
+        // beyond the reused scratch Vec).
+        self.npc_prop_boxes.clear();
+        let has_alive_npcs = self.npc_world.npcs().iter().any(|npc| npc.alive);
+        if has_alive_npcs && let Some(runtime) = &self.interact {
+            for prop in &runtime.world().props {
+                if prop.alive {
+                    let (mins, maxs) = prop.world_aabb();
+                    self.npc_prop_boxes.push((mins, maxs));
+                }
+            }
+        }
+        {
+            let Gameplay {
+                npc_world,
+                npc_prop_boxes,
+                player_health,
+                ..
+            } = self;
+            let npc_collision = PropAwareCollision {
+                world: collision,
+                boxes: npc_prop_boxes,
+            };
+            let input = AiTickInput {
+                player: Some(PlayerTarget {
+                    position: player.position,
+                    eye: player.eye,
+                    velocity: player.velocity,
+                    alive: *player_health > 0.0,
+                }),
+                collision: &npc_collision,
+            };
+            npc_world.tick(dt, &input);
+        }
         // Advance skinned NPC animations deterministically in the fixed step;
         // the procedural NpcAnimator bridge is only used for fallback NPCs
         // without a cached skinned model.
@@ -2121,6 +2161,7 @@ impl Gameplay {
         self.pump_events(collision);
         self.step_interact(dt, player, collision);
         self.step_physics(dt, player);
+        self.cleanup_despawned_ragdolls();
         self.push_physics_notices();
         // Physics impacts may have damaged NPCs / props: fan those events out.
         self.pump_events(collision);
@@ -2157,6 +2198,21 @@ impl Gameplay {
         self.pending_player_support = response.support;
     }
 
+    /// Drop skinned state / rendering for NPCs whose ragdoll physics bodies
+    /// were despawned (lifetime or look-away cleanup).
+    fn cleanup_despawned_ragdolls(&mut self) {
+        let ids = self
+            .physics
+            .as_mut()
+            .map(|physics| physics.take_despawned_ragdolls())
+            .unwrap_or_default();
+        for id in ids {
+            self.ragdolled.remove(&id);
+            self.despawned_npcs.insert(id);
+            self.npc_skinned.despawn_npc(id);
+        }
+    }
+
     /// Advance the interactable world (props/pickups/stations/debris) and
     /// dispatch its events into entity outputs / app queues.
     fn step_interact(&mut self, dt: f32, player: PlayerView, collision: &CollisionWorld) {
@@ -2173,11 +2229,21 @@ impl Gameplay {
             max_armor: engine_combat::PLAYER_MAX_ARMOR,
         };
         let mut push = Vec3::ZERO;
+        let view = engine_interact::despawn::ViewCull::from_eye_forward(
+            player.eye,
+            self.view_forward,
+            90.0,
+            16.0 / 9.0,
+        );
         if let Some(runtime) = self.interact.as_mut() {
-            push =
-                runtime
-                    .world_mut()
-                    .step(dt, Some(contact), collision, self.use_held, &mut vitals);
+            push = runtime.world_mut().step_with_view(
+                dt,
+                Some(contact),
+                collision,
+                self.use_held,
+                &mut vitals,
+                Some(&view),
+            );
         }
         if push.is_finite() {
             self.pending_player_push += push;
@@ -3282,6 +3348,10 @@ impl Gameplay {
     ) {
         self.model_instances.clear();
         for (index, npc) in self.npc_world.npcs().iter().enumerate() {
+            if self.despawned_npcs.contains(&npc.id) {
+                // Ragdoll/corpse was despawned; no visual instance remains.
+                continue;
+            }
             if !npc.alive && self.ragdolled.contains(&npc.id) {
                 // Rendered as a physics ragdoll below instead.
                 continue;
