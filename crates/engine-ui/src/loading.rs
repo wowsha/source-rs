@@ -8,9 +8,16 @@
 //! separate from the eased/displayed value so a stalled load still animates
 //! smoothly and the bar never moves backwards.
 
+use std::sync::OnceLock;
+
 use crate::draw::{Color, DrawList, Rect};
-use crate::theme;
 use crate::ui_scale;
+use crate::vgui::{HAlign, VAlign, VguiSkin};
+
+fn fallback_skin() -> &'static VguiSkin {
+    static SKIN: OnceLock<VguiSkin> = OnceLock::new();
+    SKIN.get_or_init(VguiSkin::fallback)
+}
 
 /// Saved progress fraction below which the overlay is still considered
 /// "loading" for UI purposes.
@@ -167,72 +174,118 @@ impl LoadingState {
         Rect::new(inner.x, inner.y, (inner.w * progress).max(0.0), inner.h)
     }
 
-    /// Draw the loading overlay onto `draw` for a `width` x `height` target.
-    /// A zero-sized target draws nothing.
+    /// Draw the loading overlay onto `draw` with the fallback VGUI skin.
     pub fn draw(&self, draw: &mut DrawList, width: u32, height: u32) {
+        self.draw_with_skin(fallback_skin(), draw, width, height);
+    }
+
+    /// Draw the loading overlay with a content-backed VGUI skin.
+    pub fn draw_with_skin(&self, skin: &VguiSkin, draw: &mut DrawList, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
         }
         let scale = ui_scale(height);
-        let s = scale as f32;
+        let s = (height as f32 / 480.0).max(0.5);
         let w = width as f32;
         let h = height as f32;
         let full = Rect::new(0.0, 0.0, w, h);
-        // Opaque dark backdrop hides the stale/frozen frame underneath.
-        draw.rect(full, Color::rgba8(6, 8, 12, 255));
+        // Opaque dark backdrop hides the stale/frozen frame underneath, with
+        // the shipped VGUI background art subtly visible through a dark wash.
+        draw.rect(full, Color::rgba8(4, 5, 8, 255));
+        if let Some(bg) = skin.texture("vgui/screens/vgui_bg") {
+            draw.draw_texture(bg, full, Color::rgba8(255, 255, 255, 42));
+        }
+        draw.rect_gradient(
+            full,
+            Color::rgba8(8, 10, 14, 212),
+            Color::rgba8(2, 3, 5, 236),
+        );
         // Subtle top/bottom accent rules keep the screen from looking dead.
         let rule_h = (2.0 * s).max(1.0);
         draw.rect(
             Rect::new(0.0, 0.0, w, rule_h),
-            theme::ACCENT.with_alpha(0.35),
+            skin.accent().with_alpha(0.55),
         );
         draw.rect(
             Rect::new(0.0, h - rule_h, w, rule_h),
-            theme::ACCENT.with_alpha(0.20),
+            skin.accent().with_alpha(0.25),
         );
+        // Vignette edges.
+        if let Some(fade) = skin.texture("ui/fade_left") {
+            draw.draw_texture(
+                fade,
+                Rect::new(0.0, 0.0, w * 0.24, h),
+                Color::rgba8(0, 0, 0, 190),
+            );
+            draw.draw_texture(
+                fade,
+                Rect::new(w, 0.0, -w * 0.24, h),
+                Color::rgba8(0, 0, 0, 190),
+            );
+        }
 
-        let shadow = theme::SHADOW;
-        let shadow_off = s.max(1.0);
-        let heading_y = (h * 0.36).round();
-        let heading_scale = scale * 2;
-        draw.text_centered_shadowed(
-            w * 0.5,
-            heading_y,
-            heading_scale,
+        let heading_y = (h * 0.30).round();
+        let title_h = 74.0 * s;
+        let title_rect = Rect::new(w * 0.5 - w * 0.24, heading_y - 34.0 * s, w * 0.48, title_h);
+        if !skin.draw_title_art_centered(draw, title_rect) {
+            skin.draw_text_shadowed(
+                draw,
+                "Title",
+                height,
+                title_rect,
+                "HALF-LIFE 2",
+                skin.text_bright(),
+                HAlign::Center,
+                VAlign::Middle,
+                false,
+            );
+        }
+        let loading_y = heading_y + title_h - 16.0 * s;
+        skin.draw_text_shadowed(
+            draw,
+            "UiBold",
+            height,
+            Rect::new(w * 0.5 - 160.0 * s, loading_y, 320.0 * s, 26.0 * s),
             "LOADING",
-            theme::ACCENT,
-            shadow_off,
-            shadow,
+            skin.accent(),
+            HAlign::Center,
+            VAlign::Middle,
+            false,
         );
-
         let map_text = if self.map_name.trim().is_empty() {
             "unknown map"
         } else {
             self.map_name.trim()
         };
-        let map_y = heading_y + DrawList::text_height(heading_scale) + 14.0 * s;
-        draw.text_centered_shadowed(
-            w * 0.5,
-            map_y,
-            scale,
+        let map_y = loading_y + 30.0 * s;
+        skin.draw_text(
+            draw,
+            "Default",
+            height,
+            Rect::new(w * 0.5 - w * 0.42, map_y, w * 0.84, 24.0 * s),
             map_text,
-            theme::TEXT,
-            shadow_off,
-            shadow,
+            skin.text_bright(),
+            HAlign::Center,
+            VAlign::Middle,
+            false,
         );
+        let _ = scale;
 
         let bar = Self::bar_rect(width, height);
-        let bar_bg = Color::rgba8(20, 24, 32, 255);
-        draw.rect(bar, bar_bg);
+        // VGUI-styled frame around the progress bar.
+        let frame = bar.inset_xy(-6.0 * s, -6.0 * s);
+        skin.draw_panel(draw, frame, 0.9);
+        draw.rect_outline(frame, s.max(1.0), skin.yellow().with_alpha(0.35));
+        draw.rect(bar, Color::rgba8(8, 10, 14, 255));
         let outline = (1.0 * s).max(1.0);
-        draw.rect_outline(bar, outline, theme::ACCENT_DIM.with_alpha(0.85));
+        draw.rect_outline(bar, outline, skin.accent().with_alpha(0.65));
 
         let inset = (2.0 * scale as f32).max(1.0);
         let inner = bar.inset(inset);
         if inner.w > 0.0 && inner.h > 0.0 {
             let fill = self.fill_rect(width, height);
             if fill.w > 0.0 {
-                draw.rect(fill, theme::ACCENT);
+                draw.rect_gradient(fill, Color::rgba8(255, 220, 140, 255), skin.yellow());
             }
             // Animated sheen moving across the bar track (ping-pong triangle
             // wave) so the overlay visibly animates even between progress
@@ -253,35 +306,55 @@ impl LoadingState {
                 if right > left {
                     draw.rect(
                         Rect::new(left, sheen.y, right - left, sheen.h),
-                        Color::rgba8(255, 232, 190, 105),
+                        Color::rgba8(255, 240, 200, 120),
                     );
                 }
             }
         }
 
         let percent = (self.displayed_progress.clamp(0.0, 1.0) * 100.0).round() as u32;
-        let status_y = bar.bottom() + 12.0 * s;
+        let status_y = bar.bottom() + 18.0 * s;
         let phase = self.phase.trim();
-        if phase.is_empty() {
-            draw.text_centered_shadowed(
-                w * 0.5,
-                status_y,
-                scale,
-                &format!("{percent}%"),
-                theme::TEXT_DIM,
-                shadow_off,
-                shadow,
-            );
+        let status = if phase.is_empty() {
+            format!("{percent}%")
         } else {
-            let status = format!("{phase}  -  {percent}%");
-            draw.text_centered_shadowed(
-                w * 0.5,
-                status_y,
-                scale,
-                &status,
-                theme::TEXT_DIM,
-                shadow_off,
-                shadow,
+            format!("{phase}  -  {percent}%")
+        };
+        skin.draw_text(
+            draw,
+            "DefaultSmall",
+            height,
+            Rect::new(w * 0.5 - w * 0.42, status_y, w * 0.84, 18.0 * s),
+            &status,
+            skin.text_dull(),
+            HAlign::Center,
+            VAlign::Middle,
+            false,
+        );
+        // Decorative corner brackets.
+        let bl = 26.0 * s;
+        let bt = 2.0 * s;
+        let inset = 18.0 * s;
+        let corners = [
+            (0.0, 0.0, bl, bt, bt, bl),
+            (1.0, 0.0, -bl, bt, -bt, bl),
+            (0.0, 1.0, bl, -bt, bt, -bl),
+            (1.0, 1.0, -bl, -bt, -bt, -bl),
+        ];
+        for (ax, ay, dxw, dyh, dxh, dyw) in corners {
+            let x = if ax == 0.0 { inset } else { w - inset };
+            let y = if ay == 0.0 { inset } else { h - inset };
+            let hx = if dxw < 0.0 { x + dxw } else { x };
+            let vy = if dyh < 0.0 { y + dyh } else { y };
+            draw.rect(
+                Rect::new(hx, vy, dxw.abs(), dyh.abs()),
+                skin.accent().with_alpha(0.5),
+            );
+            let vx = if dxh < 0.0 { x + dxh } else { x };
+            let hy = if dyw < 0.0 { y + dyw } else { y };
+            draw.rect(
+                Rect::new(vx, hy, dxh.abs(), dyw.abs()),
+                skin.accent().with_alpha(0.5),
             );
         }
     }

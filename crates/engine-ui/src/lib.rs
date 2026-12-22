@@ -10,9 +10,11 @@ pub mod font;
 pub mod hud;
 pub mod loading;
 pub mod menu;
+pub mod vgui;
 
-pub use draw::{Color, DrawList, Rect, UiRenderer, UiVertex};
+pub use draw::{Color, DrawList, Rect, TextureFilter, UiRenderer, UiTexture, UiVertex};
 pub use loading::{LoadingState, draw_loading_overlay};
+pub use vgui::VguiSkin;
 
 /// Integer bitmap-font pixel scale for a target height: 1x at 360p, 2x from
 /// 720p, 3x from 1080p. Integer scaling keeps the nearest-sampled glyph

@@ -62,6 +62,7 @@ mod postfx;
 mod prop_detail;
 mod story;
 mod ui_host;
+mod ui_skin;
 mod vehicle;
 mod viewmodel;
 mod world_fx;
@@ -277,6 +278,18 @@ struct Args {
     /// Write the `--census` report text to this output file.
     #[arg(long, value_name = "PATH")]
     census_out: Option<PathBuf>,
+
+    /// Headless menu/UI screenshot screen: `main`, `pause`, `options`,
+    /// `campaign`, `maps`, `hud`, `loading` or `all` (used with `--menu` and
+    /// `--screenshot`).
+    #[arg(long, value_name = "SCREEN", default_value = "main")]
+    ui_screen: String,
+
+    /// Render the deterministic headless VGUI screen gallery (`main.ppm`,
+    /// `options.ppm`, `campaign.ppm`, `maps.ppm`, `pause.ppm`, `hud.ppm`,
+    /// `loading.ppm`) over an empty scene into this directory and exit.
+    #[arg(long, value_name = "DIR")]
+    ui_gallery: Option<PathBuf>,
 }
 
 // ---------------------------------------------------------------------------
@@ -4116,7 +4129,8 @@ fn run_screenshot(
     let campaign_card = campaign_screenshot_card(args, &loaded.path);
     let ui_draw = campaign_card.as_ref().map(|card| {
         let mut draw = engine_ui::DrawList::new();
-        card.draw(&mut draw, args.width, args.height);
+        let (skin, _) = ui_skin::load_skin(content);
+        card.draw_with_skin(&skin, &mut draw, args.width, args.height);
         draw
     });
     let empty_models = engine_render::DynamicModelFrame::default();
@@ -4968,6 +4982,9 @@ impl App {
             self.audio.set_volume(settings.volume);
             self.audio.set_muted(settings.audio_muted);
             self.applied_settings = Some(settings);
+            if self.ui.persist_settings {
+                let _ = settings.save_to_path(&ui_host::Settings::default_path());
+            }
         }
         self.scene.tonemap = match (self.base_tonemap, settings.exposure_override) {
             (base, None) => base,
@@ -6113,7 +6130,7 @@ impl ApplicationHandler for App {
                         .filter(|load| load.show_overlay)
                         .map(|load| {
                             let mut draw = engine_ui::DrawList::new();
-                            load.state.draw(&mut draw, w, h);
+                            load.state.draw_with_skin(&self.ui.skin, &mut draw, w, h);
                             draw
                         });
                 if let Some(draw) = loading_draw {
@@ -6260,7 +6277,8 @@ impl ApplicationHandler for App {
                     && !self.in_main_menu
                     && !self.ui.blocks_gameplay()
                     && combat_snapshot.alive
-                    && !self.vehicles.is_driving();
+                    && !self.vehicles.is_driving()
+                    && self.ui.settings.viewmodel;
                 self.viewmodel.set_visible(viewmodel_visible);
                 let viewmodel_dt = if viewmodel_visible {
                     dt.clamp(0.0, MAX_ACCUMULATED_DT)
@@ -6327,6 +6345,7 @@ impl ApplicationHandler for App {
                         },
                     );
                 }
+                self.ui.hud.crosshair &= self.ui.settings.crosshair;
                 self.ui.hud.prompt = if self.in_main_menu
                     || self.ui.blocks_gameplay()
                     || self.mode != CameraMode::Walk
@@ -6382,9 +6401,11 @@ impl ApplicationHandler for App {
                 );
                 self.last_cull = cull_stats;
 
-                let mut ui_draw = self
-                    .ui
-                    .draw(w, h, !self.in_main_menu && !self.ui.menu.active);
+                let mut ui_draw = self.ui.draw(
+                    w,
+                    h,
+                    !self.in_main_menu && !self.ui.menu.active && self.ui.settings.hud,
+                );
                 self.draw_campaign_card(&mut ui_draw, w, h);
                 if let Some(alpha) = self.transition_alpha() {
                     interact::draw_transition_fade(&mut ui_draw, w, h, alpha);
@@ -6538,13 +6559,18 @@ fn run_windowed(
     let fly = FlyCamera::new(Vec3::new(0.0, 0.0, EYE_HEIGHT), 0.0, 0.0, args.fov, aspect);
     let player = PlayerController::new(Vec3::ZERO);
 
-    // UI settings seeded from the existing renderer CLI flags.
-    let mut settings = ui_host::Settings {
-        particles: !args.no_particles,
-        sprites: !args.no_sprites,
-        exposure_override: args.exposure,
-        ..Default::default()
-    };
+    // UI settings: persisted values first, then explicit renderer CLI flags.
+    let settings_path = ui_host::Settings::default_path();
+    let mut settings = ui_host::Settings::load_from_path(&settings_path).unwrap_or_default();
+    if args.no_particles {
+        settings.particles = false;
+    }
+    if args.no_sprites {
+        settings.sprites = false;
+    }
+    if let Some(exposure) = args.exposure {
+        settings.exposure_override = Some(exposure);
+    }
     if let Some(scale) = args.lightmap_scale {
         settings.lightmap_scale = scale;
     }
@@ -6564,6 +6590,9 @@ fn run_windowed(
     let combat = combat::AppCombat::new(weapon_catalog, args.give_all, args.god);
     let mut ui = ui_host::UiHost::new(settings);
     ui.god = args.god;
+    ui.persist_settings = true;
+    let skin_report = ui.load_content_skin(content.as_deref());
+    ui.log_info(skin_report.summary_line());
     ui.set_map_list(ui_host::discover_maps(content.as_deref()));
     let campaign_state =
         campaign::CampaignState::new(content.as_deref(), args.campaign_save.as_deref());
@@ -6725,6 +6754,97 @@ fn run_windowed(
 // Main-menu screenshot mode (headless menu evidence)
 // ---------------------------------------------------------------------------
 
+fn menu_gallery_path(base: &Path, screen: &str) -> PathBuf {
+    let stem = base
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "ui".to_string());
+    let ext = base
+        .extension()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "ppm".to_string());
+    let name = format!("{stem}-{screen}.{ext}");
+    base.with_file_name(name)
+}
+
+/// Prepare one UI screen's draw list over the menu background (shared by the
+/// single-screen and `--ui-screen all` headless gallery paths).
+fn menu_screenshot_draw(
+    ui: &mut ui_host::UiHost,
+    screen: &str,
+    width: u32,
+    height: u32,
+    background_name: &str,
+) -> engine_ui::DrawList {
+    ui.menu.close();
+    ui.in_main_menu = true;
+    ui.hud = engine_ui::hud::HudState::new();
+    ui.hud.visible = true;
+    match screen {
+        "hud" => {
+            ui.in_main_menu = false;
+            ui.hud.show_health = true;
+            ui.hud.health = 86;
+            ui.hud.has_suit = true;
+            ui.hud.armor = 64;
+            ui.hud.aux_power = 73.0;
+            ui.hud.flashlight_on = true;
+            ui.hud.weapon = "9MM PISTOL".to_string();
+            ui.hud.ammo = 12;
+            ui.hud.ammo_reserve = Some(60);
+            ui.hud.objective = Some("Get to the station".to_string());
+            ui.hud.subtitle = Some("Barney: About time you got here.".to_string());
+            ui.hud.prompt = Some("[E] enter vehicle".to_string());
+            ui.hud.notify("+ picked up 9mm pistol");
+            ui.hud
+                .set_vehicle_meters(Some("JEEP"), Some(0.72), Some(0.45));
+            ui.draw(width, height, true)
+        }
+        "pause" => {
+            ui.menu.open_pause();
+            ui.menu.set_map_name(Some("d1_trainstation_01".to_string()));
+            ui.draw(width, height, false)
+        }
+        "options" => {
+            ui.menu.open_main();
+            ui.menu.screen = engine_ui::menu::MenuScreen::Options;
+            ui.refresh_menu_options();
+            ui.menu.option_selected = 0;
+            ui.draw(width, height, false)
+        }
+        "campaign" => {
+            ui.menu.open_main();
+            ui.menu.screen = engine_ui::menu::MenuScreen::Campaign;
+            let entries = crate::campaign::menu_entries_for(
+                &engine_campaign::fallback_campaign(),
+                Some("CH 4 WATER HAZARD (d1_canals_06)"),
+            );
+            ui.menu.set_campaign_list(entries, true);
+            ui.menu.campaign_selected = 2;
+            ui.draw(width, height, false)
+        }
+        "maps" => {
+            ui.menu.open_main();
+            ui.menu.screen = engine_ui::menu::MenuScreen::Maps;
+            ui.draw(width, height, false)
+        }
+        "loading" => {
+            let mut draw = engine_ui::DrawList::new();
+            let mut state = engine_ui::LoadingState::new(background_name);
+            state.set_progress(0.62, "materials");
+            for _ in 0..120 {
+                state.tick(1.0 / 60.0);
+            }
+            state.draw_with_skin(&ui.skin, &mut draw, width, height);
+            draw
+        }
+        _ => {
+            ui.menu.open_main();
+            ui.draw(width, height, false)
+        }
+    }
+}
+
 fn run_menu_screenshot(
     args: &Args,
     loaded: &mut LoadedMap,
@@ -6770,42 +6890,121 @@ fn run_menu_screenshot(
     }
     loaded.lighting.apply_time(&mut scene, args.particle_time);
     let mut ui = ui_host::UiHost::default();
+    let skin_report = ui.load_content_skin(content);
     ui.set_map_list(ui_host::discover_maps(content));
     ui.menu.open_main();
     ui.in_main_menu = true;
+    ui.log_info(skin_report.summary_line());
     ui.log_info(format!("menu background: {background_name}"));
-    let draw_list = ui.draw(args.width, args.height, false);
+    let requested = args.ui_screen.trim().to_ascii_lowercase();
+    let screens: Vec<&str> = if requested == "all" || requested == "gallery" {
+        vec![
+            "main", "options", "campaign", "maps", "pause", "hud", "loading",
+        ]
+    } else {
+        vec![requested.as_str()]
+    };
     loaded.fx.advance_to(args.particle_time);
     let (materials, draws) = loaded.fx.frame(camera.eye);
     let particle_frame = engine_render::particles::ParticleFrame { materials, draws };
-    let rgba = renderer
-        .render_rgba_with_ui(
-            &scene,
-            &camera,
+    for screen in screens {
+        let draw_list =
+            menu_screenshot_draw(&mut ui, screen, args.width, args.height, background_name);
+        let rgba = renderer
+            .render_rgba_with_ui(
+                &scene,
+                &camera,
+                args.width,
+                args.height,
+                &particle_frame,
+                Some(&draw_list),
+            )
+            .map_err(|e| anyhow::anyhow!("headless render failed: {e}"))?;
+        let ppm = ppm_bytes(&rgba, args.width, args.height)
+            .map_err(|e| anyhow::anyhow!("screenshot encode failed: {e}"))?;
+        let path = if requested == "all" || requested == "gallery" {
+            menu_gallery_path(out, screen)
+        } else {
+            out.clone()
+        };
+        std::fs::write(&path, &ppm)
+            .with_context(|| format!("failed to write screenshot {}", path.display()))?;
+        println!(
+            "screenshot: {} {}x{} {} tris ({} textured chunks, {} textures, {} props) mode: menu/{} ({}) eye: ({:.1}, {:.1}, {:.1})",
+            path.display(),
             args.width,
             args.height,
-            &particle_frame,
-            Some(&draw_list),
-        )
-        .map_err(|e| anyhow::anyhow!("headless render failed: {e}"))?;
-    let ppm = ppm_bytes(&rgba, args.width, args.height)
-        .map_err(|e| anyhow::anyhow!("screenshot encode failed: {e}"))?;
-    std::fs::write(out, &ppm)
-        .with_context(|| format!("failed to write screenshot {}", out.display()))?;
-    println!(
-        "screenshot: {} {}x{} {} tris ({} textured chunks, {} textures, {} props) mode: menu ({}) eye: ({:.1}, {:.1}, {:.1})",
-        out.display(),
-        args.width,
-        args.height,
-        loaded.scene.triangle_count(),
-        loaded.material_stats.textured_chunks,
-        loaded.material_stats.textures,
-        loaded.prop_stats.spawned,
-        background_name,
-        camera.eye.x,
-        camera.eye.y,
-        camera.eye.z,
-    );
+            loaded.scene.triangle_count(),
+            loaded.material_stats.textured_chunks,
+            loaded.material_stats.textures,
+            loaded.prop_stats.spawned,
+            screen,
+            background_name,
+            camera.eye.x,
+            camera.eye.y,
+            camera.eye.z,
+        );
+    }
+    Ok(())
+}
+
+/// Deterministic headless VGUI screen gallery over a cleared scene (no map
+/// load required). Writes one PPM per screen into `dir`.
+fn run_ui_gallery(args: &Args, content: Option<&Path>, dir: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("failed to create UI gallery dir {}", dir.display()))?;
+    let mut renderer = Renderer::new_headless()
+        .map_err(|e| anyhow::anyhow!("headless renderer creation failed: {e}"))?;
+    let mut ui = ui_host::UiHost::default();
+    let skin_report = ui.load_content_skin(content);
+    ui.set_map_list(ui_host::discover_maps(content));
+    ui.log_info(skin_report.summary_line());
+    let camera = Camera {
+        eye: Vec3::ZERO,
+        forward: Vec3::X,
+        up: Vec3::Z,
+        fov_y_deg: args.fov,
+        aspect: args.width as f32 / args.height.max(1) as f32,
+        znear: 1.0,
+        zfar: 30000.0,
+    };
+    let scene = RenderScene::default();
+    let particle_frame = engine_render::particles::ParticleFrame {
+        materials: &[],
+        draws: &[],
+    };
+    let screens = [
+        "main", "options", "campaign", "maps", "pause", "hud", "loading",
+    ];
+    for screen in screens {
+        let draw_list = menu_screenshot_draw(
+            &mut ui,
+            screen,
+            args.width,
+            args.height,
+            "d1_trainstation_01",
+        );
+        let rgba = renderer
+            .render_rgba_with_ui(
+                &scene,
+                &camera,
+                args.width,
+                args.height,
+                &particle_frame,
+                Some(&draw_list),
+            )
+            .map_err(|e| anyhow::anyhow!("headless UI render failed: {e}"))?;
+        let ppm = ppm_bytes(&rgba, args.width, args.height)
+            .map_err(|e| anyhow::anyhow!("screenshot encode failed: {e}"))?;
+        let path = dir.join(format!("{screen}.ppm"));
+        std::fs::write(&path, &ppm)
+            .with_context(|| format!("failed to write UI screenshot {}", path.display()))?;
+        println!(
+            "ui-gallery: {} ({} vertices)",
+            path.display(),
+            draw_list.vertex_count()
+        );
+    }
     Ok(())
 }
 
@@ -6859,6 +7058,10 @@ fn run() -> anyhow::Result<()> {
 
     let weapon_catalog = combat::load_weapon_catalog(content.as_deref());
     eprintln!("{}", weapon_catalog.log_line());
+
+    if let Some(dir) = &args.ui_gallery {
+        return run_ui_gallery(&args, content.as_deref(), dir);
+    }
 
     // Headless all-map census mode (no window; writes/prints the report).
     if args.census {

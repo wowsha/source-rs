@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 wgpu.workspace = true
 bytemuck.workspace = true
+asset-kv.workspace = true
+ab_glyph = "0.2"
 
 [dev-dependencies]
 pollster.workspace = true
