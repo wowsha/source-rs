@@ -211,6 +211,16 @@ impl App {
                 );
             }
         }
+        // Point Insertion intro fades (black -> G-Man camera, G-Man speech
+        // fade-out, and train cut fade-in). Drawn over the world/UI so the
+        // opening black frames and black transition match Source's sequence.
+        let intro_alpha = gameplay.intro_fade();
+        if intro_alpha > 0.001 {
+            let a = (intro_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+            if a > 0 {
+                draw.rect(rect, Color::rgba8(0, 0, 0, a));
+            }
+        }
     }
 
     /// Apply story events drained from gameplay: player teleports, control
@@ -612,8 +622,9 @@ mod tests {
         assert!(subtitle.starts_with("Barney:"), "{subtitle}");
 
         // point_viewcontrol Enable locks the player control hook and gives a
-        // camera override; Disable releases both.
-        let vc = gameplay.entities().find_by_name("viewcontrol_left_eye")[0];
+        // camera override; Disable releases both. Use a viewcontrol other than
+        // the intro's currently-active G-Man camera so Enable switches shots.
+        let vc = gameplay.entities().find_by_name("viewcontrol_mouth")[0];
         gameplay
             .entities_mut()
             .accept_input(vc, "Enable", "", PLAYER_ENTITY, PLAYER_ENTITY);
@@ -781,13 +792,27 @@ mod tests {
         }
 
         // The cycler_actor G-Man is also registered as a positional sighting
-        // watcher in the audio map state.
+        // watcher in the audio map state (checked outside the active G-Man
+        // cinematic so the intro narration queue is not doubled).
+        let mut watcher_gameplay = Gameplay::new_with_options(
+            &bytes,
+            None,
+            "d1_trainstation_01",
+            crate::gameplay::GameplayOptions { skip_intro: true },
+        )
+        .expect("skip-intro gameplay for G-Man watcher");
+        let watcher_actor = watcher_gameplay
+            .map_actors()
+            .iter()
+            .find(|actor| actor.name.eq_ignore_ascii_case("gman"))
+            .expect("map G-Man actor")
+            .clone();
         let mut audio = AudioSystem::new(Some(&root), AudioOptions::offline());
         let mut combat = AppCombat::new(engine_combat::WeaponCatalog::builtin(), true, false);
-        audio.start_map(Some(&gameplay), actor.position);
+        audio.start_map(Some(&watcher_gameplay), watcher_actor.position);
         audio.clear_schedule_log();
-        let listener = Listener::from_eye(actor.position, Vec3::X);
-        audio.update(dt, listener, Some(&mut gameplay), &mut combat);
+        let listener = Listener::from_eye(watcher_actor.position, Vec3::X);
+        audio.update(dt, listener, Some(&mut watcher_gameplay), &mut combat);
         assert!(
             audio
                 .schedule_log()
@@ -796,6 +821,7 @@ mod tests {
             "cycler_actor G-Man sighting schedules a shipped voice line: {:?}",
             audio.schedule_log()
         );
+        let _ = actor;
     }
 
     #[test]

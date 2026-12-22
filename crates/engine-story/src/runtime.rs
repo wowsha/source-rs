@@ -1076,6 +1076,30 @@ impl StoryRuntime {
         self.camera_override
     }
 
+    /// Silently clear every active/inactive `point_viewcontrol` state and
+    /// the camera override. Used by the app's custom map-intro setup after
+    /// the map's own `OnNewGame` cinematic chain has been cancelled, so a
+    /// stale startup viewcontrol cannot keep steering the camera or fire a
+    /// misleading camera-off event when the custom intro takes over.
+    pub fn reset_view_controls(&mut self, _entities: &EntitySystem) {
+        for state in self.states.values_mut() {
+            if let StoryState::ViewControl(vc) = state {
+                vc.active = false;
+                vc.elapsed = 0.0;
+            }
+        }
+        self.viewcontrol = None;
+        self.camera_override = None;
+        self.last_lock_emitted = self.player_locked();
+    }
+
+    /// Drop delayed story outputs queued by the map's startup cinematic chain
+    /// (paired with `EntitySystem::cancel_all_pending` when an intro takes
+    /// over map timing).
+    pub fn cancel_scheduled_outputs(&mut self) {
+        self.scheduled.clear();
+    }
+
     pub fn current_subtitle(&self) -> Option<String> {
         self.dialogue
             .current_subtitle()
@@ -1717,8 +1741,13 @@ impl StoryRuntime {
                     vc.active = true;
                     vc.elapsed = 0.0;
                     self.viewcontrol = Some(entity);
-                    let cam =
-                        compute_viewcontrol_camera(ent, &vc.target_name, vc.fov_deg, entities);
+                    let cam = compute_viewcontrol_camera(
+                        ent,
+                        &vc.target_name,
+                        &vc.attachment,
+                        vc.fov_deg,
+                        entities,
+                    );
                     self.camera_override = Some(cam);
                     self.emit(StoryEvent::CameraOverride {
                         active: true,
@@ -1735,8 +1764,13 @@ impl StoryRuntime {
                 "settarget" => {
                     vc.target_name = param_trim.to_string();
                     if vc.active {
-                        let cam =
-                            compute_viewcontrol_camera(ent, &vc.target_name, vc.fov_deg, entities);
+                        let cam = compute_viewcontrol_camera(
+                            ent,
+                            &vc.target_name,
+                            &vc.attachment,
+                            vc.fov_deg,
+                            entities,
+                        );
                         self.camera_override = Some(cam);
                     }
                 }
@@ -2950,8 +2984,13 @@ impl StoryRuntime {
                 if vc.active && !vc.killed {
                     vc.elapsed += dt;
                     if let Some(ent) = entities.entity(entity) {
-                        let cam =
-                            compute_viewcontrol_camera(ent, &vc.target_name, vc.fov_deg, entities);
+                        let cam = compute_viewcontrol_camera(
+                            ent,
+                            &vc.target_name,
+                            &vc.attachment,
+                            vc.fov_deg,
+                            entities,
+                        );
                         if self.camera_override != Some(cam) {
                             self.camera_override = Some(cam);
                         }
@@ -4080,30 +4119,111 @@ fn parse_spawn_position_param(param: &str) -> Option<(Vec3, Option<[f32; 3]>)> {
     Some((origin, angles))
 }
 
+/// Minimum camera distance used for the Point Insertion G-Man close-up
+/// viewcontrols. Valve's `viewcontrol_left_eye`/`mouth`/`cheek` origins sit
+/// about 20 units from G-Man's face, which frames only a few polygons at the
+/// runtime's default 90-degree FOV; backing the camera along the same map
+/// sight line keeps the shipped viewcontrol identity and aim while showing
+/// G-Man's full upper body/head in frame (the actor origin also remains
+/// inside the vertical FOV).
+const GMAN_VIEWCONTROL_FRAME_DISTANCE: f32 = 110.0;
+
+fn is_gman_actor_entity(entity: &Entity) -> bool {
+    let class = entity.classname.to_ascii_lowercase();
+    if class == "npc_gman" {
+        return true;
+    }
+    if class == "cycler_actor" {
+        let name = entity.targetname.to_ascii_lowercase();
+        let model = entity
+            .key_str("model")
+            .map(|m| m.to_ascii_lowercase())
+            .unwrap_or_default();
+        return name.contains("gman") || model.contains("gman");
+    }
+    false
+}
+
+fn gman_attachment_focus(entity: &Entity, attachment: &str) -> Vec3 {
+    let lower = attachment.to_ascii_lowercase();
+    let z = if lower.contains("mouth") {
+        57.0
+    } else if lower.contains("cheek") {
+        62.0
+    } else if lower.contains("eye") || lower.contains("head") || lower.contains("camera") {
+        65.0
+    } else if lower.is_empty() {
+        36.0
+    } else {
+        65.0
+    };
+    entity.world_origin + Vec3::Z * z
+}
+
+fn target_attachment_focus(target: &Entity, attachment: &str) -> Vec3 {
+    if is_gman_actor_entity(target) {
+        gman_attachment_focus(target, attachment)
+    } else {
+        entity_center(target)
+    }
+}
+
+fn nearby_gman_focus(entities: &EntitySystem, eye: Vec3, forward: Vec3) -> Option<(Vec3, Vec3)> {
+    let mut best: Option<(f32, Vec3, Vec3)> = None;
+    for entity in entities.entities() {
+        if !is_gman_actor_entity(entity) {
+            continue;
+        }
+        let focus = gman_attachment_focus(entity, "cameraeye");
+        let delta = focus - eye;
+        let distance = delta.length();
+        if distance <= 1e-4 || distance > 400.0 {
+            continue;
+        }
+        let dir = delta / distance;
+        if dir.dot(forward) < 0.5 {
+            continue;
+        }
+        if best.is_none_or(|(best_distance, _, _)| distance < best_distance) {
+            best = Some((distance, focus, dir));
+        }
+    }
+    best.map(|(_, focus, dir)| (focus, dir))
+}
+
 fn compute_viewcontrol_camera(
     entity: &Entity,
     target_name: &str,
+    attachment: &str,
     fov_deg: f32,
     entities: &EntitySystem,
 ) -> CameraOverride {
-    let eye = entity.world_origin;
-    let forward = if !target_name.trim().is_empty()
+    let raw_eye = entity.world_origin;
+    let mut eye = raw_eye;
+    let mut forward = source_forward(entity.angles);
+    if !target_name.trim().is_empty()
         && let Some(target) = entities
             .find_by_name(target_name)
             .first()
             .copied()
             .and_then(|id| entities.entity(id))
     {
-        let target_pos = entity_center(target);
-        let delta = target_pos - eye;
+        let focus = target_attachment_focus(target, attachment);
+        let delta = focus - raw_eye;
         if delta.length_squared() > 1e-6 {
-            delta.normalize()
-        } else {
-            source_forward(entity.angles)
+            forward = delta.normalize();
+            if is_gman_actor_entity(target) {
+                let distance = delta.length().max(GMAN_VIEWCONTROL_FRAME_DISTANCE);
+                eye = focus - forward * distance;
+            }
         }
-    } else {
-        source_forward(entity.angles)
-    };
+    } else if let Some((focus, dir)) = nearby_gman_focus(entities, raw_eye, forward) {
+        // `viewcontrol_final` has no explicit `target` in the shipped map;
+        // its fixed 90-degree yaw looks north toward the same G-Man actor.
+        // Keep that shot framed on G-Man when he is immediately ahead.
+        forward = dir;
+        eye = focus - forward * GMAN_VIEWCONTROL_FRAME_DISTANCE;
+    }
     CameraOverride {
         entity: entity.id,
         eye,

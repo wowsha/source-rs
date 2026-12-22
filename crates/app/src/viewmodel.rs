@@ -1566,7 +1566,10 @@ mod tests {
         let map_path = crate::resolve_map(Some(&content), "d1_trainstation_01")
             .expect("resolve d1_trainstation_01");
         let weapon_catalog = crate::combat::load_weapon_catalog(Some(&content));
-        let mut loaded = crate::load_map(
+        // Load with --skip-intro semantics so this viewmodel A/B probe
+        // isolates the first-person weapon pass instead of the opening
+        // G-Man point_viewcontrol cinematic (where viewmodels are hidden).
+        let mut loaded = crate::load_map_with_entities(
             &map_path,
             Some(&content),
             true,
@@ -1576,6 +1579,8 @@ mod tests {
             true,
             false,
             false,
+            false,
+            true,
         )
         .expect("load trainstation for screenshot A/B");
         let width = 320u32;
@@ -1596,6 +1601,7 @@ mod tests {
                 "--height".to_string(),
                 height.to_string(),
                 "--no-textures".to_string(),
+                "--skip-intro".to_string(),
             ];
             if no_viewmodel {
                 argv.push("--no-viewmodel".to_string());

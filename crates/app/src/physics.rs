@@ -1463,6 +1463,14 @@ impl crate::App {
         if self.mode != crate::CameraMode::Walk {
             return;
         }
+        if !self
+            .combat
+            .state()
+            .has_weapon(engine_combat::WeaponId::GravityGun)
+        {
+            eprintln!("[gameplay] gravity gun not acquired yet (slot 6 unavailable)");
+            return;
+        }
         let Some(gameplay) = self.gameplay.as_mut() else {
             return;
         };

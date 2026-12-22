@@ -1,5 +1,5 @@
 use super::*;
-use crate::apply_pickup;
+use crate::{SUIT_AMOUNT, apply_pickup};
 use engine_combat::{CombatState, DamageEvent, DamageType, WeaponCatalog, WeaponId};
 use engine_core::collision::Hull;
 use engine_core::ids::EntityId;
@@ -1361,4 +1361,146 @@ fn explosive_impact_threshold_requires_speed_and_mass() {
     assert!(keyed_world.props[0].breakable.is_some());
     let _ = &mut keyed;
     let _ = bounds;
+}
+
+#[test]
+fn suit_weapon_and_ammo_map_pickups_are_obtainable_in_campaign_state() {
+    let entities = EntitySystem::from_entity_lump_text(
+        r#"
+        {
+            "classname" "item_suit"
+            "targetname" "hev_suit_pickup"
+            "origin" "0 0 0"
+        }
+        {
+            "classname" "weapon_pistol"
+            "origin" "200 0 0"
+        }
+        {
+            "classname" "item_ammo_pistol"
+            "origin" "400 0 0"
+        }
+        "#,
+    )
+    .expect("entities");
+    let models = required_models(&entities);
+    assert!(models.iter().any(|m| m.ends_with("hevsuit.mdl")));
+    assert!(models.iter().any(|m| m.ends_with("w_pistol.mdl")));
+    assert!(models.iter().any(|m| m.ends_with("boxmrounds.mdl")));
+    let bounds = lookup_for(&[]);
+    let mut interact = InteractWorld::new(&entities, &bounds);
+    assert_eq!(interact.pickups.len(), 3, "all three item classes spawn");
+    assert!(interact.pickups.iter().any(|p| p.kind == PickupKind::Suit));
+    assert!(
+        interact
+            .pickups
+            .iter()
+            .any(|p| p.kind == PickupKind::Weapon(WeaponId::Pistol))
+    );
+    assert!(
+        interact
+            .pickups
+            .iter()
+            .any(|p| matches!(p.kind, PickupKind::Ammo(engine_combat::AmmoType::Pistol, _)))
+    );
+
+    let world = CollisionWorld::empty();
+    let mut combat = CombatState::new(WeaponCatalog::builtin());
+    assert!(!combat.has_suit());
+    assert!(combat.snapshot().weapon.is_none());
+    let mut vitals = Vitals::default();
+    let dt = 1.0 / 60.0;
+
+    // Suit pickup on touch: grants suit, armor + aux.
+    let suit_pos = interact
+        .pickups
+        .iter()
+        .find(|p| p.kind == PickupKind::Suit)
+        .map(|p| p.origin)
+        .unwrap();
+    interact.step(
+        dt,
+        Some(player_at(suit_pos, Vec3::ZERO)),
+        &world,
+        false,
+        &mut vitals,
+    );
+    let (suit_id, suit_kind) = interact
+        .drain_events()
+        .into_iter()
+        .find_map(|e| match e {
+            InteractEvent::PickupRequest {
+                pickup_id, kind, ..
+            } if kind == PickupKind::Suit => Some((pickup_id, kind)),
+            _ => None,
+        })
+        .expect("suit pickup request");
+    let outcome = apply_pickup(suit_kind, &mut combat).expect("suit pickup accepted");
+    assert_eq!(outcome.text, "HEV SUIT");
+    interact.resolve_pickup(suit_id, true);
+    let snap = combat.snapshot();
+    assert!(snap.has_suit);
+    assert!((snap.armor - SUIT_AMOUNT).abs() < 1e-4);
+    assert!((snap.aux_power - 100.0).abs() < 1e-4);
+
+    // Weapon pickup grants/equips the pistol.
+    let weapon_pos = interact
+        .pickups
+        .iter()
+        .find(|p| p.kind == PickupKind::Weapon(WeaponId::Pistol))
+        .map(|p| p.origin)
+        .unwrap();
+    interact.step(
+        dt,
+        Some(player_at(weapon_pos, Vec3::ZERO)),
+        &world,
+        false,
+        &mut vitals,
+    );
+    let (weapon_id, weapon_kind) = interact
+        .drain_events()
+        .into_iter()
+        .find_map(|e| match e {
+            InteractEvent::PickupRequest {
+                pickup_id, kind, ..
+            } if kind == PickupKind::Weapon(WeaponId::Pistol) => Some((pickup_id, kind)),
+            _ => None,
+        })
+        .expect("weapon pickup request");
+    apply_pickup(weapon_kind, &mut combat).expect("weapon pickup accepted");
+    interact.resolve_pickup(weapon_id, true);
+    let snap = combat.snapshot();
+    assert_eq!(snap.weapon, Some(WeaponId::Pistol));
+    assert!(snap.clip > 0);
+
+    // Ammo pickup adds reserve ammo and is consumed only when accepted.
+    let ammo_pos = interact
+        .pickups
+        .iter()
+        .find(|p| matches!(p.kind, PickupKind::Ammo(_, _)))
+        .map(|p| p.origin)
+        .unwrap();
+    interact.step(
+        dt,
+        Some(player_at(ammo_pos, Vec3::ZERO)),
+        &world,
+        false,
+        &mut vitals,
+    );
+    let (ammo_id, ammo_kind) = interact
+        .drain_events()
+        .into_iter()
+        .find_map(|e| match e {
+            InteractEvent::PickupRequest {
+                pickup_id, kind, ..
+            } if matches!(kind, PickupKind::Ammo(_, _)) => Some((pickup_id, kind)),
+            _ => None,
+        })
+        .expect("ammo pickup request");
+    let before = combat.snapshot().reserve;
+    apply_pickup(ammo_kind, &mut combat).expect("ammo pickup accepted");
+    interact.resolve_pickup(ammo_id, true);
+    assert!(combat.snapshot().reserve > before);
+    assert_eq!(interact.summary().pickups_collected, 3);
+    assert_eq!(interact.summary().pickups_alive, 0);
 }

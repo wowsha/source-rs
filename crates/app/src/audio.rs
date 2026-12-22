@@ -948,7 +948,13 @@ impl AudioSystem {
             self.poll_movers(gameplay);
             self.update_soundscape(listener, gameplay);
             self.tick_soundscape_one_shots(dt.clamp(0.0, 0.25), listener);
-            self.update_gman(listener);
+            // During the Point Insertion G-Man viewcontrol cinematic the
+            // camera sits next to the map cycler_actor; the shipped intro
+            // dialogue queue already drives his voice, so the proximity
+            // sighting watcher must not overlap a second G-Man line.
+            if !gameplay.intro_gman_cinematic_active() {
+                self.update_gman(listener);
+            }
         }
     }
 

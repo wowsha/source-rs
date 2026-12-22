@@ -139,6 +139,20 @@ impl InteractRuntime {
         self.world.resolve_pickup(pickup_id, accepted);
     }
 
+    /// Resolve a pickup and, when accepted, return the map entity that
+    /// spawned it so the host can fire the shipped `OnPlayerTouch` outputs
+    /// (e.g. `item_suit`'s suit music/nag/counter logic).
+    pub fn resolve_pickup_event(&mut self, pickup_id: u32, accepted: bool) -> Option<EntityId> {
+        let entity = self
+            .world
+            .pickups
+            .iter()
+            .find(|pickup| pickup.id == pickup_id && pickup.alive)
+            .and_then(|pickup| pickup.entity);
+        self.resolve_pickup(pickup_id, accepted);
+        if accepted { entity } else { None }
+    }
+
     /// Register a runtime-spawned entity (template clone) into the
     /// interactable world using the model bounds preloaded at map load.
     /// Returns true when its class is an interactable this runtime handles.
@@ -685,6 +699,7 @@ impl App {
             .as_mut()
             .map(|gameplay| gameplay.drain_app_interact_events())
             .unwrap_or_default();
+        let mut changed_loadout = false;
         for event in events {
             match event {
                 InteractEvent::PickupRequest {
@@ -693,14 +708,22 @@ impl App {
                     let outcome = self.combat.apply_pickup(kind);
                     let accepted = outcome.is_some();
                     if let Some(outcome) = outcome {
+                        changed_loadout = true;
                         eprintln!("[gameplay] pickup: {}", outcome.text);
                         self.ui.hud.notify(outcome.text.clone());
                         self.ui.log_info(format!("pickup: {}", outcome.text));
                     }
-                    if let Some(gameplay) = self.gameplay.as_mut()
-                        && let Some(runtime) = gameplay.interact_mut()
+                    let picked_entity = self
+                        .gameplay
+                        .as_mut()
+                        .and_then(|gameplay| gameplay.interact_mut())
+                        .and_then(|runtime| runtime.resolve_pickup_event(pickup_id, accepted));
+                    if let Some(entity) = picked_entity
+                        && let Some(gameplay) = self.gameplay.as_mut()
                     {
-                        runtime.resolve_pickup(pickup_id, accepted);
+                        gameplay
+                            .entities_mut()
+                            .fire_output(entity, "OnPlayerTouch", PLAYER_ENTITY);
                     }
                 }
                 InteractEvent::StationPulse {
@@ -742,6 +765,12 @@ impl App {
                 | InteractEvent::ExplosiveBurning { .. }
                 | InteractEvent::Explosion { .. } => {}
             }
+        }
+        if changed_loadout {
+            let snapshot = self.combat.snapshot();
+            self.viewmodel.update(0.0, &snapshot);
+            self.sync_interact_vitals();
+            self.sync_combat_hud_fields();
         }
     }
 
@@ -860,6 +889,13 @@ impl App {
     ) {
         self.apply_loaded_map(loaded, map_label);
         self.combat.apply_carry(carry);
+        // Keep HUD/viewmodel/tool state in lockstep with the restored carry
+        // immediately (before the next render frame), so a destination map
+        // with no pickups cannot appear to drop the suit/loadout.
+        let carried_snapshot = self.combat.snapshot();
+        self.viewmodel.update(0.0, &carried_snapshot);
+        self.sync_interact_vitals();
+        self.sync_combat_hud_fields();
         self.ui.hud.set_objective(None);
         // Re-resolve landmark spawn against the freshly installed map.
         let spawn = self.gameplay.as_ref().and_then(|gameplay| {
@@ -1234,6 +1270,10 @@ mod tests {
         assert!(kinds.contains(&PickupKind::Battery));
         assert!(kinds.contains(&PickupKind::Ammo(engine_combat::AmmoType::Pistol, 30)));
         assert!(kinds.contains(&PickupKind::Weapon(WeaponId::Crowbar)));
+        assert!(
+            kinds.contains(&PickupKind::Suit),
+            "d1_canals_01 has item_suit"
+        );
 
         // Break an item_item_crate through the combat target adapter and
         // verify loot drops + OnCacheInteraction output + pickup option.
@@ -1987,6 +2027,296 @@ mod tests {
         assert!(!snap.has_suit);
         assert!(app.ui.hud.weapon.is_empty());
         assert!(!app.ui.hud.show_health);
+        let _ = std::fs::remove_file(&save);
+    }
+
+    #[test]
+    fn real_map_item_suit_weapon_and_ammo_pickups_update_campaign_hud_immediately() {
+        let Some(root) = std::env::var_os("HL2_DIR").map(std::path::PathBuf::from) else {
+            eprintln!("HL2_DIR unset: skipping real item_suit pickup test");
+            return;
+        };
+        if !root
+            .join("hl2")
+            .join("maps")
+            .join("d1_trainstation_05.bsp")
+            .is_file()
+        {
+            eprintln!("HL2_DIR missing d1_trainstation_05: skipping real item_suit pickup test");
+            return;
+        }
+        let mut app = make_test_app("d1_trainstation_05", Some(root.as_path()));
+        app.combat = crate::combat::AppCombat::campaign_start(WeaponCatalog::builtin(), false);
+        app.sync_combat_hud_fields();
+        assert!(!app.ui.hud.crosshair);
+        assert!(!app.ui.hud.show_health);
+        assert!(app.ui.hud.weapon.is_empty());
+
+        let suit = app
+            .gameplay
+            .as_ref()
+            .unwrap()
+            .interact()
+            .unwrap()
+            .world()
+            .pickups
+            .iter()
+            .find(|pickup| pickup.kind == PickupKind::Suit)
+            .cloned()
+            .expect("shipped d1_trainstation_05 item_suit pickup");
+        let view = player_view_at(suit.origin);
+        app.player.state.position = suit.origin;
+        app.gameplay
+            .as_mut()
+            .unwrap()
+            .step(1.0 / 60.0, view, &app.collision);
+        app.process_interact_events(1.0 / 60.0);
+        let snap = app.combat.snapshot();
+        assert!(snap.has_suit, "item_suit must equip the HEV suit");
+        assert!(
+            (snap.armor - 100.0).abs() < 1e-4,
+            "suit grants armor: {snap:?}"
+        );
+        assert!(
+            (snap.aux_power - 100.0).abs() < 1e-4,
+            "suit initializes aux"
+        );
+        assert!(
+            app.ui.hud.has_suit && app.ui.hud.show_health,
+            "HUD updates immediately after suit pickup"
+        );
+        assert_eq!(app.ui.hud.armor, 100);
+        assert!(
+            !app.ui.hud.crosshair,
+            "suit alone does not show a crosshair without a usable weapon"
+        );
+        let suit_alive = app
+            .gameplay
+            .as_ref()
+            .unwrap()
+            .interact()
+            .unwrap()
+            .world()
+            .pickups
+            .iter()
+            .any(|pickup| pickup.id == suit.id && pickup.alive);
+        assert!(!suit_alive, "collected item_suit is removed from the world");
+
+        // Weapon + ammo pickups spawned in-world flow through the same
+        // proximity pickup/combat/HUD path and restore crosshair/HUD.
+        {
+            let world = app
+                .gameplay
+                .as_mut()
+                .unwrap()
+                .interact_mut()
+                .unwrap()
+                .world_mut();
+            world.spawn_pickup(
+                PickupKind::Weapon(WeaponId::Pistol),
+                view.position,
+                [0.0; 3],
+            );
+        }
+        app.gameplay
+            .as_mut()
+            .unwrap()
+            .step(1.0 / 60.0, view, &app.collision);
+        app.process_interact_events(1.0 / 60.0);
+        let snap = app.combat.snapshot();
+        assert_eq!(snap.weapon, Some(WeaponId::Pistol));
+        assert!(snap.clip > 0);
+        assert!(app.ui.hud.crosshair, "weapon pickup restores crosshair");
+        assert_eq!(app.ui.hud.weapon, snap.weapon_name);
+        assert_eq!(app.ui.hud.ammo, snap.clip);
+
+        {
+            let world = app
+                .gameplay
+                .as_mut()
+                .unwrap()
+                .interact_mut()
+                .unwrap()
+                .world_mut();
+            world.spawn_pickup(
+                PickupKind::Ammo(AmmoType::Pistol, 30),
+                view.position,
+                [0.0; 3],
+            );
+        }
+        app.gameplay
+            .as_mut()
+            .unwrap()
+            .step(1.0 / 60.0, view, &app.collision);
+        app.process_interact_events(1.0 / 60.0);
+        let snap = app.combat.snapshot();
+        assert_eq!(snap.reserve, 30, "ammo pickup adds reserve ammo");
+        assert_eq!(app.ui.hud.ammo_reserve, Some(30));
+    }
+
+    #[test]
+    fn campaign_changelevel_preserves_suit_weapons_ammo_into_empty_pickup_map() {
+        let Some(root) = std::env::var_os("HL2_DIR").map(std::path::PathBuf::from) else {
+            eprintln!("HL2_DIR unset: skipping campaign changelevel carry test");
+            return;
+        };
+        if !root
+            .join("hl2")
+            .join("maps")
+            .join("d1_trainstation_01.bsp")
+            .is_file()
+            || !root
+                .join("hl2")
+                .join("maps")
+                .join("d1_trainstation_02.bsp")
+                .is_file()
+        {
+            eprintln!(
+                "HL2_DIR missing trainstation maps: skipping campaign changelevel carry test"
+            );
+            return;
+        }
+        let content = Some(root.as_path());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let save = std::env::temp_dir().join(format!(
+            "source-rs-changelevel-carry-{}-{nanos}.json",
+            std::process::id()
+        ));
+        let mut app = make_test_app("d1_trainstation_01", content);
+        let mut campaign = crate::campaign::CampaignState::new(Some(&root), Some(&save));
+        campaign.pending = Some(crate::campaign::PendingCampaignStart {
+            chapter_hint: Some(0),
+            show_card: false,
+            visited_seed: None,
+        });
+        campaign.on_map_installed("d1_trainstation_01", &engine_campaign::MapFlow::default());
+        app.campaign = campaign;
+        assert!(app.campaign.active);
+        assert_eq!(app.campaign.current_map, "d1_trainstation_01");
+        app.combat = crate::combat::AppCombat::campaign_start(WeaponCatalog::builtin(), false);
+        app.combat
+            .apply_pickup(PickupKind::Suit)
+            .expect("suit pickup");
+        app.combat
+            .apply_pickup(PickupKind::Weapon(WeaponId::Pistol))
+            .expect("pistol pickup");
+        app.combat
+            .apply_pickup(PickupKind::Ammo(AmmoType::Pistol, 30))
+            .expect("pistol ammo pickup");
+        app.combat.set_aux_power(57.0);
+        app.sync_combat_hud_fields();
+        let before = app.combat.snapshot();
+        assert!(before.has_suit);
+        assert_eq!(before.reserve, 30);
+        assert!(app.ui.hud.crosshair);
+
+        app.begin_changelevel("d1_trainstation_02", "trainstation_01_to_02");
+        for _ in 0..240 {
+            app.advance_transition(1.0 / 60.0);
+            if !app.transition_active() {
+                break;
+            }
+        }
+        assert!(!app.transition_active(), "changelevel transition completes");
+        assert_eq!(app.ui.menu.map_name.as_deref(), Some("d1_trainstation_02"));
+        // Destination map d1_trainstation_02 ships no pickups at all, so the
+        // carried loadout can only come from CombatCarry.
+        let dest_summary = interact_summary(app.gameplay.as_ref().unwrap()).expect("interact");
+        assert_eq!(
+            dest_summary.pickups_alive, 0,
+            "destination map must have an empty pickup inventory"
+        );
+        let snap = app.combat.snapshot();
+        assert!(
+            snap.has_suit,
+            "HEV suit persisted across changelevel: {snap:?}"
+        );
+        assert!((snap.armor - before.armor).abs() < 1e-4);
+        assert!((snap.aux_power - 57.0).abs() < 1e-4);
+        assert!(snap.owned[WeaponId::Pistol.index()]);
+        assert_eq!(snap.weapon, Some(WeaponId::Pistol));
+        assert_eq!(snap.reserve, 30);
+        assert!(app.ui.hud.has_suit && app.ui.hud.show_health);
+        assert_eq!(app.ui.hud.armor, before.armor.round() as i32);
+        assert!(app.ui.hud.crosshair);
+        assert!(!app.ui.hud.weapon.is_empty());
+        let _ = std::fs::remove_file(&save);
+    }
+
+    #[test]
+    fn async_changelevel_load_preserves_suit_weapons_ammo_carry() {
+        let Some(root) = std::env::var_os("HL2_DIR").map(std::path::PathBuf::from) else {
+            eprintln!("HL2_DIR unset: skipping async changelevel carry test");
+            return;
+        };
+        if !root
+            .join("hl2")
+            .join("maps")
+            .join("d1_trainstation_01.bsp")
+            .is_file()
+            || !root
+                .join("hl2")
+                .join("maps")
+                .join("d1_trainstation_02.bsp")
+                .is_file()
+        {
+            eprintln!("HL2_DIR missing trainstation maps: skipping async changelevel carry test");
+            return;
+        }
+        let mut app = make_test_app("d1_trainstation_01", Some(root.as_path()));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let save = std::env::temp_dir().join(format!(
+            "source-rs-async-changelevel-carry-{}-{nanos}.json",
+            std::process::id()
+        ));
+        let mut campaign = crate::campaign::CampaignState::new(Some(&root), Some(&save));
+        campaign.pending = Some(crate::campaign::PendingCampaignStart {
+            chapter_hint: Some(0),
+            show_card: false,
+            visited_seed: None,
+        });
+        campaign.on_map_installed("d1_trainstation_01", &engine_campaign::MapFlow::default());
+        app.campaign = campaign;
+        app.combat = crate::combat::AppCombat::campaign_start(WeaponCatalog::builtin(), false);
+        app.combat
+            .apply_pickup(PickupKind::Suit)
+            .expect("suit pickup");
+        app.combat
+            .apply_pickup(PickupKind::Weapon(WeaponId::Pistol))
+            .expect("pistol pickup");
+        app.combat
+            .apply_pickup(PickupKind::Ammo(AmmoType::Pistol, 30))
+            .expect("pistol ammo pickup");
+        app.combat.set_aux_power(44.0);
+        app.sync_combat_hud_fields();
+        let expected = app.combat.export_carry();
+
+        app.start_changelevel_load("d1_trainstation_02", "trainstation_01_to_02")
+            .expect("start async changelevel load");
+        let deadline = Instant::now() + std::time::Duration::from_secs(120);
+        while app.loading.is_some() && Instant::now() < deadline {
+            app.poll_map_load(1.0 / 60.0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(app.loading.is_none(), "async changelevel load timed out");
+        assert_eq!(app.ui.menu.map_name.as_deref(), Some("d1_trainstation_02"));
+        let snap = app.combat.snapshot();
+        assert!(snap.has_suit);
+        assert!((snap.armor - expected.armor).abs() < 1e-4);
+        assert!((snap.aux_power - expected.aux_power).abs() < 1e-4);
+        assert_eq!(snap.weapon, Some(WeaponId::Pistol));
+        assert_eq!(snap.owned, expected.owned);
+        assert_eq!(snap.clip, expected.clips[WeaponId::Pistol.index()]);
+        assert_eq!(snap.reserve, expected.ammo[AmmoType::Pistol.index()]);
+        assert!(app.ui.hud.has_suit && app.ui.hud.show_health);
+        assert_eq!(app.ui.hud.armor, expected.armor.round() as i32);
+        assert!(app.ui.hud.crosshair);
         let _ = std::fs::remove_file(&save);
     }
 
