@@ -81,3 +81,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Local playtest/benchmark profile: same release optimizations without the
+# slow thin-LTO / single-CGU compile. Shipping builds still use `release`.
+[profile.release-fast]
+inherits = "release"
+lto = "off"
+codegen-units = 16

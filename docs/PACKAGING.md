@@ -41,14 +41,20 @@ backend wgpu picks there (see per-OS notes below).
 git clone https://github.com/wowsha/source-rs.git
 cd source-rs
 cargo test --workspace                 # no HL2_DIR needed; content tests skip
-cargo build --release -p source-rs     # the shipped binary
+cargo build --release -p source-rs     # the shipped binary (thin LTO, 1 CGU)
 cargo run-release -- --help            # optimized run (same as cargo run --release -p source-rs --)
-cargo run -p source-rs -- --help       # or run from target/release/, see below
+cargo run-release-fast -- --help       # faster local compile: release opts, LTO off, 16 CGUs
+cargo run -p source-rs -- --help       # debug run (unoptimized)
 ```
 
-For play and performance checks use the release binary (`cargo run-release -- ...`
-or `.\target\release\source-rs.exe`). The debug launch (`cargo run -p source-rs`)
-is unoptimized and much slower at map loading and per-frame simulation.
+For play and performance checks use an optimized launch (`cargo run-release -- ...`
+or the quicker-to-compile local `cargo run-release-fast -- ...`, which writes to
+`target/release-fast/`). The debug launch (`cargo run -p source-rs`) is
+unoptimized and much slower at map loading and per-frame simulation; if a debug
+run is needed, expect lower frame rates and coarser timing. Local contributors
+can also override the shipped profile's slow LTO step directly, e.g.
+`CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo run-release -- ...`.
+Shipping/release archives still use `cargo build --release -p source-rs`.
 
 The binary is `source-rs` (`source-rs.exe` on Windows) in
 `target/release/`. From-source builds are unsigned (see macOS/Windows notes).

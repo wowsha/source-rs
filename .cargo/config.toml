@@ -1,3 +1,4 @@
 [alias]
 x = "run -p xtask --"
 run-release = "run --release -p source-rs"
+run-release-fast = "run --profile release-fast -p source-rs"

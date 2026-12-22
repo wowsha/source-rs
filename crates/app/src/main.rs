@@ -211,8 +211,9 @@ struct Args {
     god: bool,
 
     /// Maximum rendered frames per second while focused (0 = uncapped;
-    /// vsync/FIFO still applies). Unfocused, occluded or minimized
-    /// windows pause rendering entirely. Alias: `--max-fps`.
+    /// vsync/FIFO still applies). Occluded or minimized windows pause
+    /// rendering entirely; unfocused windows keep animating the loading
+    /// overlay while a map load is in flight. Alias: `--max-fps`.
     #[arg(
         long = "fps-cap",
         visible_alias = "max-fps",
@@ -2094,6 +2095,319 @@ fn texture2_texture_data(
     db.texture_data(base_texture2).ok().flatten()
 }
 
+/// Resolve one material name against the content database (base texture +
+/// VMT flags + optional second/envmap/phong/detail/bump/selfillum/refract/
+/// water stages). Pure with respect to `AssetDb` (which is Sync and caches
+/// decoded assets), so distinct materials can be resolved in parallel.
+fn resolve_material_resolution(db: &AssetDb, name: &str) -> MaterialResolution {
+    // Corrupt/missing assets are misses (flat colour), not fatal:
+    // one bad VMT/VTF must not abort the whole map. `AssetDb`
+    // caches parsed VMTs, so `material()` after `texture_data()`
+    // (which parses the same VMT) does not re-read/re-parse it;
+    // `wire_textures_with` additionally resolves each distinct
+    // material name exactly once, flags included.
+    // `is_translucent()` covers `$translucent`/`$additive` and
+    // the Water/Refract shader kinds.
+    let material = db.material(name).ok().flatten();
+    let is_water_shader = material
+        .as_ref()
+        .is_some_and(|m| m.shader_kind() == asset_vmt::ShaderKind::Water);
+    // Source Water VMTs carry no `$basetexture` (their look comes
+    // from the scene refraction copy + fog + reflections). Wire a
+    // 1x1 white fallback so water chunks take the textured water
+    // pipeline (water.wgsl) instead of the flat P18 fallback.
+    let texture = db.texture_data(name).ok().flatten().or_else(|| {
+        is_water_shader.then(|| TextureData {
+            name: "materials/__water_white.vtf".to_string(),
+            width: 1,
+            height: 1,
+            rgba8: vec![255, 255, 255, 255],
+            mips: Vec::new(),
+        })
+    });
+    // Blend target: the (cached) VMT's `$basetexture2`, resolved
+    // once per distinct material like everything else here.
+    let texture2 = material.as_ref().and_then(|material| {
+        if engine_assets::is_unlit_two_texture(material) {
+            let path = engine_assets::unlit_texture2(material)?;
+            return load_texture_data(db, &path);
+        }
+        let base_texture2 = material.base_texture2()?;
+        let texture_path = material.texture_path("$basetexture2");
+        texture2_texture_data(db, base_texture2, texture_path.as_deref())
+    });
+    let envmap = material.as_ref().and_then(|material| {
+        let settings = engine_assets::envmap_settings(material)?;
+        let mask = settings.mask_texture.as_deref().and_then(|path| {
+            let image = db.texture(path).ok().flatten()?;
+            Some((
+                texture_data_from_vtf_image(path, &image),
+                settings.mask_alpha,
+            ))
+        });
+        let cubemap = if settings.local_cubemap {
+            None
+        } else {
+            // Explicit envmap names must resolve to a cubemap VTF;
+            // spherical envmaps are ignored (noclip rule).
+            match db.cubemap(&settings.env_map) {
+                Ok(Some(cubemap)) => Some(cubemap),
+                _ => return None,
+            }
+        };
+        Some(EnvmapResolution {
+            local_cubemap: settings.local_cubemap,
+            cubemap,
+            mask,
+            tint: settings.tint,
+            contrast: settings.contrast,
+            saturation: settings.saturation,
+            fresnel_reflection: settings.fresnel_reflection,
+            light_scale: settings.light_scale,
+            base_alpha_mask: settings.base_alpha_mask,
+        })
+    });
+    let phong = material.as_ref().and_then(|material| {
+        let settings = engine_assets::phong_settings(material)?;
+        let exponent_texture = settings.exponent_texture.as_deref().and_then(|path| {
+            let image = db.texture(path).ok().flatten()?;
+            Some(texture_data_from_vtf_image(path, &image))
+        });
+        Some(PhongResolution {
+            exponent: settings.exponent,
+            exponent_factor: settings.exponent_factor,
+            exponent_texture,
+            tint: settings.tint,
+            boost: settings.boost,
+            fresnel_ranges: settings.fresnel_ranges,
+            albedo_tint: settings.albedo_tint,
+            albedo_boost: settings.albedo_boost,
+            base_alpha_mask: settings.base_alpha_mask,
+            invert_mask: settings.invert_mask,
+        })
+    });
+    let detail = material.as_ref().and_then(|material| {
+        let settings = engine_assets::detail_settings(material)?;
+        let texture = load_texture_data(db, &settings.texture)?;
+        Some(DetailResolution {
+            texture,
+            scale: settings.scale,
+            offset: settings.offset,
+            blend_factor: settings.blend_factor,
+            blend_mode: settings.blend_mode,
+            tint: settings.tint,
+        })
+    });
+    let bump = material.as_ref().and_then(|material| {
+        let settings = engine_assets::bump_settings(material)?;
+        let texture = load_texture_data(db, &settings.texture)?;
+        Some(BumpResolution {
+            texture,
+            scale: settings.scale,
+            ssbump: settings.ssbump,
+            diffuse_bump: settings.diffuse_bump,
+        })
+    });
+    let self_illum = material.as_ref().and_then(|material| {
+        let settings = engine_assets::self_illum_settings(material)?;
+        let mask = settings
+            .mask_texture
+            .as_deref()
+            .and_then(|path| load_texture_data(db, path));
+        let base_alpha_mask = mask.is_none() || settings.base_alpha_mask;
+        Some(SelfIllumResolution {
+            mask,
+            mask_alpha: settings.mask_alpha,
+            base_alpha_mask,
+            color: settings.color,
+            fresnel: settings.fresnel,
+            fresnel_minmaxexp: settings.fresnel_minmaxexp,
+        })
+    });
+    let refract = material.as_ref().and_then(|material| {
+        let settings = engine_assets::refract_settings(material)?;
+        let tint_texture = settings
+            .tint_texture
+            .as_deref()
+            .and_then(|path| load_texture_data(db, path));
+        let normal_map = settings
+            .normal_map
+            .as_deref()
+            .and_then(|path| load_texture_data(db, path));
+        let params = RefractParams {
+            amount: settings.amount,
+            tint: settings.tint,
+            blur: settings.blur,
+            tint_texture: None,
+            normal_map: None,
+            local_refract: settings.local_refract,
+        };
+        Some(RefractResolution {
+            params,
+            tint_texture,
+            normal_map,
+        })
+    });
+    let half_lambert = material
+        .as_ref()
+        .is_some_and(engine_assets::is_half_lambert);
+    let vertex_lit = material.as_ref().is_some_and(engine_assets::is_vertex_lit);
+    let unlit = material.as_ref().is_some_and(engine_assets::is_unlit);
+    let unlit_two_texture = material
+        .as_ref()
+        .is_some_and(engine_assets::is_unlit_two_texture);
+    let tree_sway = material.as_ref().is_some_and(engine_assets::is_tree_sway);
+    let modulate = material
+        .as_ref()
+        .is_some_and(|m| m.shader_kind() == asset_vmt::ShaderKind::Modulate);
+    let water = material
+        .as_ref()
+        .and_then(engine_assets::water_settings)
+        .map(|settings| {
+            let load = |path: Option<String>| {
+                path.and_then(|path| {
+                    let image = db.texture(&path).ok().flatten()?;
+                    Some(texture_data_from_vtf_image(&path, &image))
+                })
+            };
+            let params = WaterParams {
+                normal_map: None,
+                normal_map2: None,
+                flow_map: None,
+                refract_amount: settings.refract_amount,
+                refract_tint: settings.refract_tint,
+                reflect_amount: settings.reflect_amount,
+                reflect_tint: settings.reflect_tint,
+                fog_enabled: settings.fog_enabled,
+                fog_color: settings.fog_color,
+                fog_start: settings.fog_start,
+                fog_end: settings.fog_end,
+                scroll1: settings.scroll1.unwrap_or([0.015, 0.011]),
+                scroll2: settings.scroll2.unwrap_or([-0.012, 0.017]),
+                normal_scale: settings.normal_scale,
+                cheap_start: settings.cheap_start,
+                cheap_end: settings.cheap_end,
+                force_cheap: settings.force_cheap,
+                force_envmap: settings.force_envmap,
+                blur_refract: settings.blur_refract,
+                above_water: settings.above_water,
+                flow_bump_strength: settings.flow_bump_strength,
+                flow_time_interval: settings.flow_time_interval,
+                flow_scroll_distance: settings.flow_scroll_distance,
+            };
+            WaterResolution {
+                normal_map: load(settings.normal_map),
+                normal_map2: load(settings.normal_map2),
+                flow_map: load(settings.flow_map),
+                params,
+            }
+        });
+    MaterialResolution {
+        texture,
+        texture2,
+        alpha_test: material.as_ref().and_then(|material| {
+            alpha_test_from_flags(material.is_alpha_tested(), material.alpha_test_reference())
+        }),
+        translucent: material.as_ref().is_some_and(|m| m.is_translucent()),
+        no_fog: material.as_ref().is_some_and(|m| m.is_no_fog()),
+        additive: material.as_ref().is_some_and(|m| m.is_additive()),
+        material_present: material.is_some(),
+        envmap,
+        phong,
+        half_lambert,
+        vertex_lit,
+        water,
+        detail,
+        bump,
+        self_illum,
+        refract,
+        unlit,
+        unlit_two_texture,
+        tree_sway,
+        modulate,
+    }
+}
+
+/// Collect every distinct material referenced by the scene (after synthetic
+/// VRAD-material retargeting) and resolve them in parallel across worker
+/// threads. Calls are deterministic; the returned map is consumed by
+/// [`wire_textures_with`] in chunk order.
+fn preload_material_resolutions(
+    scene: &RenderScene,
+    db: &AssetDb,
+) -> HashMap<String, MaterialResolution> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut names: Vec<String> = Vec::new();
+    let chunks = scene.chunks.iter().chain(
+        scene
+            .sky
+            .as_ref()
+            .map(|sky| sky.chunks.iter())
+            .into_iter()
+            .flatten(),
+    );
+    for chunk in chunks {
+        let Some(raw) = chunk.material.as_deref() else {
+            continue;
+        };
+        let material = if is_synthetic_material_name(raw) {
+            match synthetic_base_material(raw) {
+                Some(base) => base.to_string(),
+                None => continue,
+            }
+        } else {
+            raw.to_string()
+        };
+        let key = normalize_name_key(&material);
+        if seen.insert(key) {
+            names.push(material);
+        }
+    }
+    let mut resolved: HashMap<String, MaterialResolution> = HashMap::with_capacity(names.len());
+    if names.is_empty() {
+        return resolved;
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(names.len());
+    if workers <= 1 {
+        for name in &names {
+            let resolution = resolve_material_resolution(db, name);
+            resolved.insert(normalize_name_key(name), resolution);
+        }
+        return resolved;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let batches: Vec<Vec<(String, MaterialResolution)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(name) = names.get(index) else {
+                            break;
+                        };
+                        let resolution = resolve_material_resolution(db, name);
+                        local.push((normalize_name_key(name), resolution));
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .collect()
+    });
+    for batch in batches {
+        resolved.extend(batch);
+    }
+    resolved
+}
+
 /// Wire textures from an opened content database, or force the M1 flat
 /// look with `no_textures` (all chunk textures `None`, no resolution at
 /// all). A missing database (no content root / open failure, handled by
@@ -2155,237 +2469,14 @@ fn wire_textures(
         };
     }
     match db {
-        Some(db) => wire_textures_with(scene, |name| {
-            // Corrupt/missing assets are misses (flat colour), not fatal:
-            // one bad VMT/VTF must not abort the whole map. `AssetDb`
-            // caches parsed VMTs, so `material()` after `texture_data()`
-            // (which parses the same VMT) does not re-read/re-parse it;
-            // `wire_textures_with` additionally resolves each distinct
-            // material name exactly once, flags included.
-            // `is_translucent()` covers `$translucent`/`$additive` and
-            // the Water/Refract shader kinds.
-            let material = db.material(name).ok().flatten();
-            let is_water_shader = material
-                .as_ref()
-                .is_some_and(|m| m.shader_kind() == asset_vmt::ShaderKind::Water);
-            // Source Water VMTs carry no `$basetexture` (their look comes
-            // from the scene refraction copy + fog + reflections). Wire a
-            // 1x1 white fallback so water chunks take the textured water
-            // pipeline (water.wgsl) instead of the flat P18 fallback.
-            let texture = db.texture_data(name).ok().flatten().or_else(|| {
-                is_water_shader.then(|| TextureData {
-                    name: "materials/__water_white.vtf".to_string(),
-                    width: 1,
-                    height: 1,
-                    rgba8: vec![255, 255, 255, 255],
-                    mips: Vec::new(),
-                })
-            });
-            // Blend target: the (cached) VMT's `$basetexture2`, resolved
-            // once per distinct material like everything else here.
-            let texture2 = material.as_ref().and_then(|material| {
-                if engine_assets::is_unlit_two_texture(material) {
-                    let path = engine_assets::unlit_texture2(material)?;
-                    return load_texture_data(db, &path);
-                }
-                let base_texture2 = material.base_texture2()?;
-                let texture_path = material.texture_path("$basetexture2");
-                texture2_texture_data(db, base_texture2, texture_path.as_deref())
-            });
-            let envmap = material.as_ref().and_then(|material| {
-                let settings = engine_assets::envmap_settings(material)?;
-                let mask = settings.mask_texture.as_deref().and_then(|path| {
-                    let image = db.texture(path).ok().flatten()?;
-                    Some((
-                        texture_data_from_vtf_image(path, &image),
-                        settings.mask_alpha,
-                    ))
-                });
-                let cubemap = if settings.local_cubemap {
-                    None
-                } else {
-                    // Explicit envmap names must resolve to a cubemap VTF;
-                    // spherical envmaps are ignored (noclip rule).
-                    match db.cubemap(&settings.env_map) {
-                        Ok(Some(cubemap)) => Some(cubemap),
-                        _ => return None,
-                    }
-                };
-                Some(EnvmapResolution {
-                    local_cubemap: settings.local_cubemap,
-                    cubemap,
-                    mask,
-                    tint: settings.tint,
-                    contrast: settings.contrast,
-                    saturation: settings.saturation,
-                    fresnel_reflection: settings.fresnel_reflection,
-                    light_scale: settings.light_scale,
-                    base_alpha_mask: settings.base_alpha_mask,
-                })
-            });
-            let phong = material.as_ref().and_then(|material| {
-                let settings = engine_assets::phong_settings(material)?;
-                let exponent_texture = settings.exponent_texture.as_deref().and_then(|path| {
-                    let image = db.texture(path).ok().flatten()?;
-                    Some(texture_data_from_vtf_image(path, &image))
-                });
-                Some(PhongResolution {
-                    exponent: settings.exponent,
-                    exponent_factor: settings.exponent_factor,
-                    exponent_texture,
-                    tint: settings.tint,
-                    boost: settings.boost,
-                    fresnel_ranges: settings.fresnel_ranges,
-                    albedo_tint: settings.albedo_tint,
-                    albedo_boost: settings.albedo_boost,
-                    base_alpha_mask: settings.base_alpha_mask,
-                    invert_mask: settings.invert_mask,
-                })
-            });
-            let detail = material.as_ref().and_then(|material| {
-                let settings = engine_assets::detail_settings(material)?;
-                let texture = load_texture_data(db, &settings.texture)?;
-                Some(DetailResolution {
-                    texture,
-                    scale: settings.scale,
-                    offset: settings.offset,
-                    blend_factor: settings.blend_factor,
-                    blend_mode: settings.blend_mode,
-                    tint: settings.tint,
-                })
-            });
-            let bump = material.as_ref().and_then(|material| {
-                let settings = engine_assets::bump_settings(material)?;
-                let texture = load_texture_data(db, &settings.texture)?;
-                Some(BumpResolution {
-                    texture,
-                    scale: settings.scale,
-                    ssbump: settings.ssbump,
-                    diffuse_bump: settings.diffuse_bump,
-                })
-            });
-            let self_illum = material.as_ref().and_then(|material| {
-                let settings = engine_assets::self_illum_settings(material)?;
-                let mask = settings
-                    .mask_texture
-                    .as_deref()
-                    .and_then(|path| load_texture_data(db, path));
-                let base_alpha_mask = mask.is_none() || settings.base_alpha_mask;
-                Some(SelfIllumResolution {
-                    mask,
-                    mask_alpha: settings.mask_alpha,
-                    base_alpha_mask,
-                    color: settings.color,
-                    fresnel: settings.fresnel,
-                    fresnel_minmaxexp: settings.fresnel_minmaxexp,
-                })
-            });
-            let refract = material.as_ref().and_then(|material| {
-                let settings = engine_assets::refract_settings(material)?;
-                let tint_texture = settings
-                    .tint_texture
-                    .as_deref()
-                    .and_then(|path| load_texture_data(db, path));
-                let normal_map = settings
-                    .normal_map
-                    .as_deref()
-                    .and_then(|path| load_texture_data(db, path));
-                let params = RefractParams {
-                    amount: settings.amount,
-                    tint: settings.tint,
-                    blur: settings.blur,
-                    tint_texture: None,
-                    normal_map: None,
-                    local_refract: settings.local_refract,
-                };
-                Some(RefractResolution {
-                    params,
-                    tint_texture,
-                    normal_map,
-                })
-            });
-            let half_lambert = material
-                .as_ref()
-                .is_some_and(engine_assets::is_half_lambert);
-            let vertex_lit = material.as_ref().is_some_and(engine_assets::is_vertex_lit);
-            let unlit = material.as_ref().is_some_and(engine_assets::is_unlit);
-            let unlit_two_texture = material
-                .as_ref()
-                .is_some_and(engine_assets::is_unlit_two_texture);
-            let tree_sway = material.as_ref().is_some_and(engine_assets::is_tree_sway);
-            let modulate = material
-                .as_ref()
-                .is_some_and(|m| m.shader_kind() == asset_vmt::ShaderKind::Modulate);
-            let water = material
-                .as_ref()
-                .and_then(engine_assets::water_settings)
-                .map(|settings| {
-                    let load = |path: Option<String>| {
-                        path.and_then(|path| {
-                            let image = db.texture(&path).ok().flatten()?;
-                            Some(texture_data_from_vtf_image(&path, &image))
-                        })
-                    };
-                    let params = WaterParams {
-                        normal_map: None,
-                        normal_map2: None,
-                        flow_map: None,
-                        refract_amount: settings.refract_amount,
-                        refract_tint: settings.refract_tint,
-                        reflect_amount: settings.reflect_amount,
-                        reflect_tint: settings.reflect_tint,
-                        fog_enabled: settings.fog_enabled,
-                        fog_color: settings.fog_color,
-                        fog_start: settings.fog_start,
-                        fog_end: settings.fog_end,
-                        scroll1: settings.scroll1.unwrap_or([0.015, 0.011]),
-                        scroll2: settings.scroll2.unwrap_or([-0.012, 0.017]),
-                        normal_scale: settings.normal_scale,
-                        cheap_start: settings.cheap_start,
-                        cheap_end: settings.cheap_end,
-                        force_cheap: settings.force_cheap,
-                        force_envmap: settings.force_envmap,
-                        blur_refract: settings.blur_refract,
-                        above_water: settings.above_water,
-                        flow_bump_strength: settings.flow_bump_strength,
-                        flow_time_interval: settings.flow_time_interval,
-                        flow_scroll_distance: settings.flow_scroll_distance,
-                    };
-                    WaterResolution {
-                        normal_map: load(settings.normal_map),
-                        normal_map2: load(settings.normal_map2),
-                        flow_map: load(settings.flow_map),
-                        params,
-                    }
-                });
-            MaterialResolution {
-                texture,
-                texture2,
-                alpha_test: material.as_ref().and_then(|material| {
-                    alpha_test_from_flags(
-                        material.is_alpha_tested(),
-                        material.alpha_test_reference(),
-                    )
-                }),
-                translucent: material.as_ref().is_some_and(|m| m.is_translucent()),
-                no_fog: material.as_ref().is_some_and(|m| m.is_no_fog()),
-                additive: material.as_ref().is_some_and(|m| m.is_additive()),
-                material_present: material.is_some(),
-                envmap,
-                phong,
-                half_lambert,
-                vertex_lit,
-                water,
-                detail,
-                bump,
-                self_illum,
-                refract,
-                unlit,
-                unlit_two_texture,
-                tree_sway,
-                modulate,
-            }
-        }),
+        Some(db) => {
+            let mut resolved = preload_material_resolutions(scene, db);
+            wire_textures_with(scene, |name| {
+                resolved
+                    .remove(&normalize_name_key(name))
+                    .unwrap_or_default()
+            })
+        }
         None => wire_textures_with(scene, |_| MaterialResolution::default()),
     }
 }
@@ -4675,16 +4766,37 @@ fn gameplay_player_from_fly(fly: &FlyCamera) -> gameplay::PlayerView {
     }
 }
 
+/// Pure render-pause gate (M8 focus pacing) factored for unit tests.
+/// Occluded/minimized windows pause rendering; an unfocused visible window
+/// still renders while the loading overlay is animating so download/worker
+/// progress stays live across Alt-Tab.
+fn render_allowed(
+    focused: bool,
+    occluded: bool,
+    minimized: bool,
+    window_minimized: bool,
+    has_renderer: bool,
+    loading_overlay: bool,
+) -> bool {
+    has_renderer && !occluded && !minimized && !window_minimized && (focused || loading_overlay)
+}
+
 impl App {
+    fn loading_overlay_active(&self) -> bool {
+        self.loading.as_ref().is_some_and(|load| load.show_overlay)
+    }
+
     fn should_render(&self) -> bool {
-        self.focused
-            && !self.occluded
-            && !self.minimized
-            && self
-                .window
+        render_allowed(
+            self.focused,
+            self.occluded,
+            self.minimized,
+            self.window
                 .as_ref()
-                .is_some_and(|window| !window.is_minimized().unwrap_or(false))
-            && self.renderer.is_some()
+                .is_some_and(|window| window.is_minimized().unwrap_or(false)),
+            self.renderer.is_some(),
+            self.loading_overlay_active(),
+        )
     }
 
     fn request_redraw(&mut self) {
@@ -4711,6 +4823,9 @@ impl App {
         self.last_frame = now;
         self.pacer.reset(now);
         self.reset_perf_window(now);
+        // A queued redraw may have been suppressed while minimized/occluded;
+        // clear the guard so restoring the window always produces a frame.
+        self.redraw_pending = false;
         self.request_redraw();
     }
 
@@ -5748,7 +5863,7 @@ impl ApplicationHandler for App {
                 self.renderer = Some(renderer);
                 self.window = Some(window);
                 eprintln!(
-                    "renderer: present mode {present}; fps cap {} ({}); rendering pauses when unfocused/occluded/minimized",
+                    "renderer: present mode {present}; fps cap {} ({}); rendering pauses when occluded/minimized (loading overlay keeps animating while unfocused, load polling continues while hidden)",
                     self.fps_cap,
                     if self.fps_cap == 0 {
                         "uncapped, vsync only"
@@ -6581,17 +6696,46 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if !self.should_render() || self.redraw_pending {
-            event_loop.set_control_flow(ControlFlow::Wait);
+        if self.should_render() {
+            if self.redraw_pending {
+                event_loop.set_control_flow(ControlFlow::Wait);
+                return;
+            }
+            let now = Instant::now();
+            if self.pacer.is_due(now) {
+                self.request_redraw();
+                event_loop.set_control_flow(ControlFlow::Wait);
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(self.pacer.deadline()));
+            }
             return;
         }
-        let now = Instant::now();
-        if self.pacer.is_due(now) {
-            self.request_redraw();
-            event_loop.set_control_flow(ControlFlow::Wait);
-        } else {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(self.pacer.deadline()));
+        // Rendering is paused (occluded/minimized, or an unfocused
+        // non-overlay background load), but a worker load must keep being
+        // polled and its UI state ticked so completion is installed promptly
+        // and progress is current when the window becomes visible again.
+        // Poll even if a redraw request is stale/suppressed while hidden.
+        if self.loading.is_some() {
+            let now = Instant::now();
+            let dt = now
+                .duration_since(self.last_frame)
+                .as_secs_f32()
+                .clamp(0.0, MAX_ACCUMULATED_DT);
+            self.last_frame = now;
+            self.poll_map_load(dt);
+            if self.loading.is_some() {
+                event_loop
+                    .set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(33)));
+            } else {
+                event_loop.set_control_flow(ControlFlow::Wait);
+                if self.should_render() {
+                    self.redraw_pending = false;
+                    self.request_redraw();
+                }
+            }
+            return;
         }
+        event_loop.set_control_flow(ControlFlow::Wait);
     }
 
     fn device_event(
@@ -11139,6 +11283,25 @@ mod tests {
         thirty.frame_rendered(t0);
         let ms = thirty.deadline().duration_since(t0).as_secs_f64() * 1000.0;
         assert!((ms - 33.333).abs() < 0.01, "interval {ms} ms");
+    }
+
+    /// Loading overlay keeps rendering across Alt-Tab while the window is
+    /// still visible; occluded/minimized windows pause rendering but worker
+    /// polling keeps running (covered by `ActiveLoad::poll` tests in
+    /// `loading.rs`). No renderer means no frames are ever scheduled.
+    #[test]
+    fn render_gate_keeps_unfocused_loading_overlay_alive_and_pauses_hidden() {
+        // Focused gameplay or menu.
+        assert!(render_allowed(true, false, false, false, true, false));
+        // Unfocused but visible: only the loading overlay may render.
+        assert!(!render_allowed(false, false, false, false, true, false));
+        assert!(render_allowed(false, false, false, false, true, true));
+        // Occluded / minimized pause even with the overlay.
+        assert!(!render_allowed(true, true, false, false, true, true));
+        assert!(!render_allowed(true, false, true, false, true, true));
+        assert!(!render_allowed(true, false, false, true, true, true));
+        // No renderer (headless / startup failure) never renders.
+        assert!(!render_allowed(true, false, false, false, false, true));
     }
 
     /// M8 P38 HL2 smoke test: lump-4 PVS + frustum culling on the three

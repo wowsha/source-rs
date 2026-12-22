@@ -1,7 +1,7 @@
 # STATUS - autonomous session summary
 
 **Status:** living document
-**Last updated:** 2026-12-21 (VGUI / UI overhaul, explosive props and shipped impact decal textures landed)
+**Last updated:** 2026-12-22 (dynamic collision, loading speed/latency, VGUI, G-Man intro and explosive props landed)
 **Purpose:** what changed, what it measures, what is still wrong.
 
 ---
@@ -47,6 +47,7 @@
 | **Docs cleanup** | `ca37da7` | Generic documentation without machine-specific paths or operational notes |
 | **VGUI / UI overhaul** | `wave-vgui` | `engine-ui::vgui` resource-driven `.res` layout parser (anchors/percent/fill/inset), ClientScheme colour/font resolution with platform conditionals, `ab_glyph` TTF atlases with embedded bitmap fallback, multi-texture/clip/gradient UI renderer, retained panel tree (hover/press/drag/wheel/focus/keyboard/z-order/clipping), HL2-styled main/chapter/map/options/pause/loading/console screens, VGUI HUD (health/armor/AUX/ammo/vehicle/objective/subtitle/toast), tabbed settings (video/effects/HUD/audio) persisted to disk, content-backed skin probes; deterministic headless UI gallery (`--ui-gallery <DIR>`, `--menu --ui-screen <screen> --screenshot`) |
 | **Loading / perf / stuck** | `wave-loading-perf` | Async windowed map loading overlay (map name, phase, animated progress bar; startup/campaign/menu/changelevel/background paths; headless-safe), perf passes + `--benchmark-sim-frames` profile harness + release launch docs, `d1_trainstation_01` route/stair/door/AIN/prop probes + anti-stuck corner escapes + richer F2 line, and deterministic lifetime/look-away despawning of broken remains/debris/ragdolls with physics + skinned cleanup (persistent map entities untouched) |
+| **Playtest collision / loading fixes** | `wave-playtest-fixes` | Dynamic OBB collision/render for `func_door*`, `prop_door_rotating`, `func_brush` (contents-aware, runtime Enable/Disable) synced to Rapier so props/ragdolls cannot tunnel through walls/closed doors; loading overlay renders across Alt-Tab while hidden windows keep polling the worker; parallel model/material/interactable/NPC loading; low-latency cpal buffer + G-Man voice predecode + decode fast path; fast local release profile (`run-release-fast`) and content-gated room/door/brush/route probes |
 
 **Test/CI:** workspace tests green, `clippy -D warnings` clean, `fmt` clean at every commit.
 GPU tests are serialized by a global guard (parallel device creation livelocks).
@@ -576,3 +577,110 @@ brake/handbrake, `Shift` jeep boost, mouse orbits the chase camera. Flags:
   system Verdana/Tahoma families); chapter preview thumbnails are drawn as
   shipped without aspect cropping; VGUI screens are drawn immediately each
   frame from pure state rather than running a separate retained GUI thread.
+
+## 12. Playtest fixes: dynamic collision, loading visibility/speed, audio latency (wave-playtest-fixes, 2026-12-22)
+
+- **Dynamic collision + door/brush semantics**:
+  - `engine-world::dynamic_brush_model_indices` now excludes all
+    `func_door`/`func_door_rotating` models and all `func_brush` models (plus
+    tracktrain/hinged-physbox descendants) from static scene/collision; the
+    gameplay pass renders brush meshes, prop_door models and dynamic-parented
+    child props at live entity transforms (disabled `func_brush` hidden).
+  - `engine-entities` parses `prop_door_rotating` as `EntityState::Door` with
+    `spawnpos`/`returndelay`/`distance`/axis semantics and keeps
+    `DoorStateData::player_solid` (func_door Non-solid-to-Player/Passable flags
+    clear player collision; prop doors remain solid).
+  - `Gameplay::dynamic_colliders` carries OBBs (`DynamicBox` center/half
+    extents/rotation/owner) for live solid doors, enabled `func_brush` boxes
+    and the six train-interior slabs; `engine-world::sweep_oriented_box`
+    implements hull sweeps with the static OBB plane clipper. Player movement,
+    prop push-out clipping, support-snap validation and route probes use
+    `GameplayCollision`; `PhysicsRuntime::sync_dynamic_colliders` recreates
+    Rapier static colliders for moved/removed boxes so props and ragdolls
+    collide with closed doors/train walls and cannot tunnel through static
+    walls (CCD + player-push squeeze test).
+  - Brush model leaf contents are classified with
+    `engine_world::brush_model_is_player_solid` so MONSTERCLIP-only
+    `func_brush` volumes (`*155/*156/*162`, NPC/turnstile clips) are never
+    promoted to invisible player blockers; playerclip/grate boxes and the
+    toggleable blockers still collide.
+  - Evidence (`HL2_DIR`-gated): new
+    `real_map_trainstation_01_dynamic_doors_brushes_and_room_routes` reports
+    15 solid doors (9 `prop_door_rotating` colliders), 10 passable/non-solid
+    doors (razor gate, `*93..*95`, six player-non-solid locker doors); all four
+    named prop doors block closed, refuse locked Open, unlock/open to a
+    passable sweep, and block again after Close; `route_walk` crosses the
+    introom and Barney doorways (28 and 53 ticks, 0 unstuck lifts); authored
+    `StartDisabled` states and runtime Enable/Disable collision toggles pass
+    for blocker/blocker_2/cage clips while the monsterclip hallway clip adds no
+    player collider. Synthetic tests cover rotated OBB sweeps and fast/squeezed
+    props against static walls and a synced dynamic door. Existing
+    `d1_trainstation_01` route/AIN probe still passes (spawn 251u/418 ticks,
+    turnstile 144u/98 ticks, vertical links +55.8/+47.8/-40.2u, 4 doorway +
+    4 plaza probes, prop push 3.3u moved in 29 ticks); train-intro exit and
+    turnstile gameplay tests pass with the dynamic collider set.
+- **Loading visibility / focus**: `render_allowed` keeps drawing the loading
+  overlay when the window is visible but unfocused (Alt-Tab), pauses rendering
+  when occluded/minimized, and `about_to_wait` continues polling/ticking the
+  worker load every 33 ms while rendering is paused (clearing a stale redraw
+  pending guard on resume) so progress and completion are current when the
+  window reappears. Unit test covers the focus/occlusion/minimize gates.
+- **Loading speed**: independent model parsing/texture resolution now runs in
+  worker threads while preserving palette insertion order/determinism:
+  `spawn_prop_dynamics` model cache, `spawn_static_props_enhanced` distinct
+  model/skin LOD preload, `spawn_detail_models` model cache,
+  `Gameplay` static NPC/dynamic world/NPC skinned + held-weapon model batches,
+  `InteractRuntime` real prop model batch, and `wire_textures` distinct
+  material resolutions. Per-instance map lighting is cached by
+  `(instance slot, origin)` so stationary props/doors/NPCs do not re-walk the
+  BSP leaf tree/world-light list every render frame. (See section 8 for the
+  prior phase baseline.)
+- **Benchmark evidence**: same `release-fast`-equivalent build (release opts,
+  LTO off, 16 CGUs) for baseline `b055689` and this branch, headless
+  `d1_trainstation_01` (`HL2_DIR` set), sequential runs on an idle host:
+  - `--benchmark-sim-frames 1 --no-audio` (full textures): baseline load
+    complete `3118.1/3308.9 ms`, peak memory `2002.7/2001.7 MB`, one-frame sim
+    avg `5.579/5.383 ms` (`gameplay 2.886/2.679 ms`, `render-build
+    2.620/2.632 ms`, `instances 211`). Branch: load complete
+    `1892.6/1893.7 ms`, peak memory `2027.6/2027.8 MB`, one-frame sim avg
+    `2.769/2.746 ms` (`gameplay 2.641/2.620 ms`, `render-build 0.050 ms`,
+    `instances 240`, `dynamic_world=64` with 17 brush meshes / 16 prop models
+    vs baseline `dynamic_world=32` with 5/9). Static props `139.5/152.9 ms ->
+    103.1/96.8 ms`; material/texture `load+trace 2534.5/2678.9 ms ->
+    1513.0/1503.4 ms`.
+  - `--benchmark-sim-frames 120 --no-textures --no-audio`: baseline load
+    complete `1854.1 ms`, peak `816.2 MB`, avg `5.520 ms` (`181.2 fps`;
+    `gameplay 2.717 ms`, `render-build 2.685 ms`). Branch: load complete
+    `1519.2 ms`, peak `888.4 MB`, avg `2.917 ms` (`342.9 fps`; `gameplay
+    2.699 ms`, `render-build 0.074 ms`).
+  - Full-texture load peak memory is comparable (`+~26 MB` for the added live
+    door/brush/prop instances); `--no-textures` peak rises `+72 MB` for the
+    additional dynamic models/children. Absolute timings vary with shared host
+    load; the simulation-phase delta comes from caching static map lighting.
+- **Audio latency / delayed G-Man lines**: cpal output requests a short fixed
+  buffer (~5 ms, bounded 128..1024 frames) with default-config fallback;
+  stereo WAVs at the output rate take a direct copy fast path; and
+  `AudioSystem::new` warms the decoded cache for the four G-Man opening WAV
+  aliases on a background thread so the first story line does not stall on
+  WAV decode. Intro camera/timing remains unchanged. Unit test covers the
+  decode fast path; existing content-gated audio tests still resolve/decode
+  the shipped G-Man/soundscript assets offline.
+- **Release launch**: `.cargo/config.toml` adds `run-release-fast` backed by a
+  `release-fast` profile (release optimizations, LTO off, 16 CGUs) for quick
+  local playtests/benchmarks; shipped release remains `cargo build --release`.
+  `README.md`/`docs/PACKAGING.md` document release vs fast-release vs debug
+  launches and the per-profile env override equivalent;
+  `cargo run-release-fast -- --help` verified with the local target directory.
+- **Validation**: `cargo fmt --all -- --check` clean; `cargo clippy -q
+  --workspace --all-targets -- -D warnings` clean; `cargo test --workspace
+  --exclude source-rs` passed with `HL2_DIR` set; `cargo test -p source-rs --
+  --test-threads=1` passed all 213 tests in 636.80s with `HL2_DIR` set.
+- **Residual limitations**: dynamic `func_brush`/door collision uses one OBB
+  around the brush/model AABB (fine for rectangular doors/clips, approximate
+  for unusual non-box brush shapes); NPC movement collision still uses the
+  static `PropAwareCollision` path (dynamic door/brush boxes are enforced for
+  the player and Rapier props/ragdolls, not yet for AI pathing); ajar
+  `spawnpos 3` prop doors start closed; real audio-device latency/underrun
+  behavior and visual animation smoothness under a minimized/occluded desktop
+  cannot be measured headlessly—the loading gates/worker polling and decode
+  paths are covered by tests and code inspection.

@@ -72,7 +72,31 @@ impl InteractRuntime {
         let mut bounds: HashMap<String, (Vec3, Vec3)> = HashMap::new();
         let mut real_models_loaded = 0usize;
         let mut placeholder_models_used = 0usize;
-        for path in &required {
+        // Parse/load all real interactable models in parallel first; insertion
+        // into the shared palette below stays in `required` order so indices
+        // remain deterministic.
+        let mut loaded_models: Vec<Option<DynamicModel>> = match db {
+            Some(db) => {
+                let jobs: Vec<(usize, String)> = required
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, path)| path.as_str() != DEBRIS_MODEL)
+                    .map(|(index, path)| (index, path.clone()))
+                    .collect();
+                let paths: Vec<String> = jobs.iter().map(|(_, path)| path.clone()).collect();
+                let loaded = gameplay::build_real_models_parallel(db, &paths);
+                let mut out: Vec<Option<DynamicModel>> =
+                    (0..required.len()).map(|_| None).collect();
+                for ((index, _), model) in jobs.into_iter().zip(loaded) {
+                    if let Some(slot) = out.get_mut(index) {
+                        *slot = model;
+                    }
+                }
+                out
+            }
+            None => (0..required.len()).map(|_| None).collect(),
+        };
+        for (path_index, path) in required.iter().enumerate() {
             let index = model_assets.len() as u32;
             if path == DEBRIS_MODEL {
                 let mins = Vec3::splat(-0.5);
@@ -82,7 +106,7 @@ impl InteractRuntime {
                 bounds.insert(path.clone(), (mins, maxs));
                 continue;
             }
-            let real = db.and_then(|db| gameplay::build_real_model(db, path));
+            let real = loaded_models.get_mut(path_index).and_then(Option::take);
             let (model, model_bounds) = match real {
                 Some(model) => {
                     let b = model_bounds_from_meshes(&model)

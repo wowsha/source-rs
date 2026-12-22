@@ -15,8 +15,9 @@ Requires a stable Rust toolchain (1.85+) and a GPU with a working Vulkan, DX12
 or Metal driver.
 
 ```sh
-cargo run-release -- --map d1_trainstation_01   # optimized play/benchmark launch
-cargo run -p source-rs                          # debug build (much slower; dev only)
+cargo run-release -- --map d1_trainstation_01        # optimized play/benchmark launch
+cargo run-release-fast -- --map d1_trainstation_01   # release opts, faster local compile (LTO off)
+cargo run -p source-rs                               # debug build (much slower; dev only)
 cargo x bsp-info <map.bsp>             # dump a map's lump table and census
 cargo x vpk-list <pack>_dir.vpk        # list archive contents
 cargo test --workspace                 # content-gated tests skip cleanly

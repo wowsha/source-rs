@@ -26,6 +26,7 @@ pub enum WorldError {
 
 pub use collision::{
     CollisionStats, CollisionWorld, PhysicsBrushExport, PhysicsCollisionExport, PhysicsObbExport,
+    brush_model_is_player_solid, brush_model_is_player_solid_from_bytes, sweep_oriented_box,
 };
 pub use dynamic::{dynamic_brush_model_indices, dynamic_brush_model_indices_from_bytes};
 pub use geometry::{
