@@ -405,6 +405,10 @@ pub struct PhysicsWorld {
     /// (`PhysicsBrushExport::model_index`) so runtime-disabled brush models
     /// (destroyed breakable brushes) can be removed without rebuilding.
     static_brush_colliders: HashMap<u32, Vec<ColliderHandle>>,
+    /// Runtime-synced solid boxes (closed doors, func_brush blockers, train
+    /// interior slabs) keyed by a stable caller slot so moving doors push
+    /// props/ragdolls as their collider pose updates.
+    dynamic_boxes: HashMap<u32, (ColliderHandle, Vec3, Vec3, Mat3)>,
 }
 
 // Alias so the public struct name `PhysicsWorld` does not clash with the
@@ -448,6 +452,7 @@ impl PhysicsWorld {
             solver_iterations: 8,
             body_user_data: HashMap::new(),
             static_brush_colliders: HashMap::new(),
+            dynamic_boxes: HashMap::new(),
         }
     }
 
@@ -623,6 +628,56 @@ impl PhysicsWorld {
             }
         }
         removed
+    }
+
+    /// Sync the current set of dynamic solid boxes `(slot, center,
+    /// half_extents, rotation)`. Unchanged boxes keep their existing Rapier
+    /// collider; moved boxes are recreated in place; removed slots drop their
+    /// collider. Returns the number of live dynamic boxes.
+    pub fn sync_dynamic_boxes(&mut self, boxes: &[(u32, Vec3, Vec3, Mat3)]) -> usize {
+        let mut seen = HashSet::with_capacity(boxes.len());
+        for &(slot, center, half, rotation) in boxes {
+            if !center.is_finite()
+                || !half.is_finite()
+                || !rotation.is_finite()
+                || half.min_element() <= 0.0
+            {
+                continue;
+            }
+            seen.insert(slot);
+            let unchanged = self.dynamic_boxes.get(&slot).is_some_and(
+                |(_, old_center, old_half, old_rotation)| {
+                    *old_center == center && *old_half == half && *old_rotation == rotation
+                },
+            );
+            if unchanged {
+                continue;
+            }
+            if let Some((old, _, _, _)) = self.dynamic_boxes.remove(&slot) {
+                self.inner.remove_collider(old);
+            }
+            let quat = Quat::from_mat3(&rotation);
+            let handle = self.add_static_box(center, half, quat, 0.8, 0.05);
+            self.dynamic_boxes
+                .insert(slot, (handle, center, half, rotation));
+        }
+        let stale: Vec<u32> = self
+            .dynamic_boxes
+            .keys()
+            .copied()
+            .filter(|slot| !seen.contains(slot))
+            .collect();
+        for slot in stale {
+            if let Some((old, _, _, _)) = self.dynamic_boxes.remove(&slot) {
+                self.inner.remove_collider(old);
+            }
+        }
+        self.dynamic_boxes.len()
+    }
+
+    /// Number of currently synced dynamic static-box colliders.
+    pub fn dynamic_box_count(&self) -> usize {
+        self.dynamic_boxes.len()
     }
 
     // -----------------------------------------------------------------

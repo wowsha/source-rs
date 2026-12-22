@@ -16,7 +16,7 @@
 //! the app/headless paths so LOD/fade selection never needs a renderer
 //! cache change.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use asset_bsp::BspFile;
 use asset_mdl::MeshLoadOptions;
@@ -264,18 +264,23 @@ struct CachedModel {
 /// Load one model's LOD chain with the requested skin/bodygroups and resolve
 /// materials against `$cdmaterials`. `all_submodels` mirrors the legacy
 /// static-prop loading (merge all submodels) for collision compatibility.
+/// Like [`load_model_lods`] but without shared report/cache borrows so
+/// distinct model keys can be loaded in parallel worker threads. Returns
+/// `(model, local material cache, cdmaterial fallback count)`.
 #[allow(clippy::too_many_arguments)]
-fn load_model_lods(
+fn load_model_lods_local(
     db: &AssetDb,
     model: &str,
     skin: usize,
     bodygroups: Vec<u8>,
     all_submodels: bool,
     max_lods: usize,
-    report: &mut PropDetailReport,
-    material_cache: &mut HashMap<String, (String, bool)>,
-) -> Option<CachedModel> {
-    let source = load_model_source(db, model)?;
+) -> (Option<CachedModel>, HashMap<String, (String, bool)>, usize) {
+    let mut material_cache: HashMap<String, (String, bool)> = HashMap::new();
+    let mut fallbacks = 0usize;
+    let Some(source) = load_model_source(db, model) else {
+        return (None, material_cache, fallbacks);
+    };
     let meta = engine_props::parse_mdl_metadata_with_vtx(&source.mdl, &source.vtx).ok();
     let mut lods: Vec<LoadedLod> = Vec::new();
     let options0 = MeshLoadOptions {
@@ -284,17 +289,19 @@ fn load_model_lods(
         bodygroups: bodygroups.clone(),
         all_submodels,
     };
-    let mut meshes =
+    let Ok(mut meshes) =
         asset_mdl::load_meshes_with_options(&source.mdl, &source.vvd, &source.vtx, &options0)
-            .ok()?;
+    else {
+        return (None, material_cache, fallbacks);
+    };
     if meshes.is_empty() {
-        return None;
+        return (None, material_cache, fallbacks);
     }
     for mesh in &mut meshes {
         let (resolved, fallback) =
-            resolve_material_name(db, meta.as_ref(), &mesh.material, material_cache);
+            resolve_material_name(db, meta.as_ref(), &mesh.material, &mut material_cache);
         if fallback {
-            report.cdmaterial_fallbacks += 1;
+            fallbacks += 1;
         }
         mesh.material = resolved;
     }
@@ -332,16 +339,113 @@ fn load_model_lods(
             }
             for mesh in &mut lod_meshes {
                 let (resolved, fallback) =
-                    resolve_material_name(db, meta.as_ref(), &mesh.material, material_cache);
+                    resolve_material_name(db, meta.as_ref(), &mesh.material, &mut material_cache);
                 if fallback {
-                    report.cdmaterial_fallbacks += 1;
+                    fallbacks += 1;
                 }
                 mesh.material = resolved;
             }
             lods.push(LoadedLod { meshes: lod_meshes });
         }
     }
-    Some(CachedModel { meta, lods })
+    (Some(CachedModel { meta, lods }), material_cache, fallbacks)
+}
+
+/// Load independent model requests across worker threads while preserving
+/// request order for deterministic report counters.
+fn load_models_parallel(
+    db: &AssetDb,
+    requests: &[(String, usize, Vec<u8>, bool, usize)],
+) -> Vec<(Option<CachedModel>, usize)> {
+    if requests.is_empty() {
+        return Vec::new();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(requests.len());
+    if workers <= 1 {
+        return requests
+            .iter()
+            .map(|(model, skin, bodygroups, all_submodels, max_lods)| {
+                let (loaded, _cache, fallbacks) = load_model_lods_local(
+                    db,
+                    model,
+                    *skin,
+                    bodygroups.clone(),
+                    *all_submodels,
+                    *max_lods,
+                );
+                (loaded, fallbacks)
+            })
+            .collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let requests_ref = requests;
+    let next_ref = &next;
+    let loaded: Vec<(usize, Option<CachedModel>, usize)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let index = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((model, skin, bodygroups, all_submodels, max_lods)) =
+                            requests_ref.get(index)
+                        else {
+                            break;
+                        };
+                        let (loaded, _cache, fallbacks) = load_model_lods_local(
+                            db,
+                            model,
+                            *skin,
+                            bodygroups.clone(),
+                            *all_submodels,
+                            *max_lods,
+                        );
+                        local.push((index, loaded, fallbacks));
+                    }
+                    local
+                })
+            })
+            .collect();
+        let mut all = Vec::with_capacity(requests_ref.len());
+        for handle in handles {
+            if let Ok(mut local) = handle.join() {
+                all.append(&mut local);
+            }
+        }
+        all
+    });
+    let mut ordered: Vec<(Option<CachedModel>, usize)> =
+        (0..requests.len()).map(|_| (None, 0)).collect();
+    for (index, loaded, fallbacks) in loaded {
+        if let Some(slot) = ordered.get_mut(index) {
+            *slot = (loaded, fallbacks);
+        }
+    }
+    ordered
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_model_lods(
+    db: &AssetDb,
+    model: &str,
+    skin: usize,
+    bodygroups: Vec<u8>,
+    all_submodels: bool,
+    max_lods: usize,
+    report: &mut PropDetailReport,
+    material_cache: &mut HashMap<String, (String, bool)>,
+) -> Option<CachedModel> {
+    let (model, local_cache, fallbacks) =
+        load_model_lods_local(db, model, skin, bodygroups, all_submodels, max_lods);
+    for (key, value) in local_cache {
+        material_cache.entry(key).or_insert(value);
+    }
+    report.cdmaterial_fallbacks += fallbacks;
+    model
 }
 
 /// Collision OBB bounds for one static prop model:
@@ -668,7 +772,40 @@ pub fn spawn_static_props_enhanced(
     let mut material_cache: HashMap<String, (String, bool)> = HashMap::new();
     let mut bounds_cache: HashMap<String, Option<(Vec3, Vec3)>> = HashMap::new();
     let mut phy_cache: HashMap<String, Option<asset_mdl::PhyCollision>> = HashMap::new();
-    let mut distinct_ok: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut distinct_ok: HashSet<String> = HashSet::new();
+
+    // Preload every distinct (model, skin) with its up-to-8 LODs in parallel;
+    // static props are the largest model batch on HL2 maps.
+    {
+        let mut keys: Vec<(String, usize)> = Vec::new();
+        let mut requests: Vec<(String, usize, Vec<u8>, bool, usize)> = Vec::new();
+        let mut seen: HashSet<(String, usize)> = HashSet::new();
+        for prop in &prps.props {
+            let Some(model_name) = prps
+                .dict
+                .get(usize::from(prop.prop_type))
+                .map(String::as_str)
+                .filter(|name| !name.trim().is_empty())
+            else {
+                continue;
+            };
+            let key = crate::normalize_name_key(model_name);
+            if key.is_empty() {
+                continue;
+            }
+            let skin = if prop.skin > 0 { prop.skin as usize } else { 0 };
+            let cache_key = (key, skin);
+            if seen.insert(cache_key.clone()) {
+                keys.push(cache_key);
+                requests.push((model_name.to_string(), skin, Vec::new(), true, 8));
+            }
+        }
+        let loaded = load_models_parallel(db, &requests);
+        for (cache_key, (loaded, fallbacks)) in keys.into_iter().zip(loaded) {
+            report.cdmaterial_fallbacks += fallbacks;
+            model_cache.insert(cache_key, loaded);
+        }
+    }
 
     for (prop_index, prop) in prps.props.iter().enumerate() {
         if prop.flags != 0 || prop.fade_min_dist != 0.0 || prop.fade_max_dist != 0.0 {
@@ -951,11 +1088,12 @@ fn parse_fade_rule(entry: &asset_bsp::EntityEntry) -> (f32, f32) {
 }
 
 /// True when a `prop_dynamic` entity is parented (directly or through a
-/// parent chain) to a `func_tracktrain` car. Those props are rendered
-/// dynamically from their live parent transform by the gameplay runtime, so
-/// spawning a static copy at the map-authored pose would leave an idle train
-/// duplicate at the station (and the moving train would overlap it on arrival).
-fn parented_to_tracktrain(
+/// parent chain) to a runtime-moved entity (`func_tracktrain`, a door or a
+/// hinged physbox). Those props are rendered dynamically from their live
+/// parent transform by the gameplay runtime, so spawning a static copy at the
+/// map-authored pose would leave an idle duplicate behind when the parent
+/// moves.
+fn parented_to_dynamic_entity(
     entries: &[asset_bsp::EntityEntry],
     entry: &asset_bsp::EntityEntry,
 ) -> bool {
@@ -981,7 +1119,10 @@ fn parented_to_tracktrain(
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        if class == "func_tracktrain" {
+        if matches!(
+            class.as_str(),
+            "func_tracktrain" | "func_door" | "func_door_rotating" | "prop_door_rotating"
+        ) {
             return true;
         }
         parent = parent_entry
@@ -1007,6 +1148,116 @@ pub fn spawn_prop_dynamics(
     let mut model_cache: HashMap<(String, usize, Vec<u8>), Option<CachedModel>> = HashMap::new();
     let mut material_cache: HashMap<String, (String, bool)> = HashMap::new();
     let mut seen_models: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Preload all distinct prop_dynamic model/skin/bodygroup combos in
+    // parallel (model MDL/VVD/VTX parsing + material resolution are CPU/IO
+    // heavy, and the map has dozens of entities sharing a handful of models).
+    if let Some(db) = db {
+        type ModelKey = (String, usize, Vec<u8>);
+        let mut unique: Vec<(ModelKey, String, usize, Vec<u8>)> = Vec::new();
+        let mut unique_seen: std::collections::HashSet<ModelKey> = std::collections::HashSet::new();
+        for entry in entries {
+            let Some(class) = entry.classname() else {
+                continue;
+            };
+            let lower = class.trim().to_ascii_lowercase();
+            if !matches!(
+                lower.as_str(),
+                "prop_dynamic" | "prop_dynamic_override" | "prop_dynamic_ornament"
+            ) {
+                continue;
+            }
+            if parented_to_dynamic_entity(entries, entry) {
+                continue;
+            }
+            let Some(model_name) = entry
+                .get_str("model")
+                .map(|m| m.trim().replace('\\', "/"))
+                .filter(|m| !m.is_empty())
+            else {
+                continue;
+            };
+            let skin = parse_i64_key(entry, "skin")
+                .filter(|s| *s >= 0)
+                .unwrap_or(0) as usize;
+            let body = parse_i64_key(entry, "SetBodyGroup")
+                .or_else(|| parse_i64_key(entry, "body"))
+                .unwrap_or(0);
+            let bodygroups = if body >= 0 {
+                vec![body as u8]
+            } else {
+                Vec::new()
+            };
+            let key = crate::normalize_name_key(&model_name);
+            let cache_key = (key, skin, bodygroups.clone());
+            if unique_seen.insert(cache_key.clone()) {
+                unique.push((cache_key, model_name, skin, bodygroups));
+            }
+        }
+        if !unique.is_empty() {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 8)
+                .min(unique.len());
+            let loads: Vec<Vec<(ModelKey, Option<CachedModel>, usize)>> = if workers <= 1 {
+                vec![
+                    unique
+                        .iter()
+                        .map(|(key, model, skin, bodygroups)| {
+                            let (loaded, _cache, fallbacks) = load_model_lods_local(
+                                db,
+                                model,
+                                *skin,
+                                bodygroups.clone(),
+                                false,
+                                1,
+                            );
+                            (key.clone(), loaded, fallbacks)
+                        })
+                        .collect(),
+                ]
+            } else {
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..workers)
+                        .map(|_| {
+                            scope.spawn(|| {
+                                let mut local = Vec::new();
+                                loop {
+                                    let index =
+                                        next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let Some((key, model, skin, bodygroups)) = unique.get(index)
+                                    else {
+                                        break;
+                                    };
+                                    let (loaded, _cache, fallbacks) = load_model_lods_local(
+                                        db,
+                                        model,
+                                        *skin,
+                                        bodygroups.clone(),
+                                        false,
+                                        1,
+                                    );
+                                    local.push((key.clone(), loaded, fallbacks));
+                                }
+                                local
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .filter_map(|handle| handle.join().ok())
+                        .collect()
+                })
+            };
+            for batch in loads {
+                for (key, loaded, fallbacks) in batch {
+                    report.cdmaterial_fallbacks += fallbacks;
+                    model_cache.insert(key, loaded);
+                }
+            }
+        }
+    }
     for entry in entries {
         let Some(class) = entry.classname() else {
             continue;
@@ -1019,9 +1270,10 @@ pub fn spawn_prop_dynamics(
             continue;
         }
         report.prop_dynamic_entities += 1;
-        // Train-parented shell/interior props are drawn by the gameplay
-        // dynamic render pass at their live parent transform.
-        if parented_to_tracktrain(entries, entry) {
+        // Props parented to runtime-moved entities (train shells/interiors,
+        // door slot children) are drawn by the gameplay dynamic render pass
+        // at their live parent transform.
+        if parented_to_dynamic_entity(entries, entry) {
             continue;
         }
         let Some(model_name) = entry
@@ -1191,6 +1443,24 @@ pub fn spawn_detail_models(
         .sky
         .as_ref()
         .and_then(|_| engine_world::sky_region(bsp));
+    // Preload distinct detail-prop models in parallel (bodygroup 0).
+    {
+        let mut keys: Vec<String> = Vec::new();
+        let mut requests: Vec<(String, usize, Vec<u8>, bool, usize)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for placement in &placements {
+            let key = crate::normalize_name_key(&placement.model);
+            if seen.insert(key.clone()) {
+                keys.push(key);
+                requests.push((placement.model.clone(), 0, vec![0], false, 1));
+            }
+        }
+        let loaded = load_models_parallel(db, &requests);
+        for (key, (loaded, fallbacks)) in keys.into_iter().zip(loaded) {
+            report.cdmaterial_fallbacks += fallbacks;
+            model_cache.insert(key, loaded);
+        }
+    }
     for placement in placements {
         let key = crate::normalize_name_key(&placement.model);
         if !model_cache.contains_key(&key) {
@@ -1821,13 +2091,19 @@ mod tests {
                 entry
                     .classname()
                     .is_some_and(|class| class.eq_ignore_ascii_case("prop_dynamic"))
-                    && parented_to_tracktrain(&entries, entry)
+                    && parented_to_dynamic_entity(&entries, entry)
             })
             .collect();
         assert!(
             train_parented.len() >= 20,
-            "expected train interior/shell props, got {}",
+            "expected train interior/shell plus door-child props, got {}",
             train_parented.len()
+        );
+        assert!(
+            train_parented.iter().any(|entry| entry
+                .get_str("parentname")
+                .is_some_and(|parent| parent.to_ascii_lowercase().starts_with("intro_train_"))),
+            "expected train-parented dynamic props"
         );
         for entry in &train_parented {
             let parent = entry
@@ -1835,15 +2111,20 @@ mod tests {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             assert!(
-                parent.starts_with("intro_train_"),
-                "unexpected train-parented prop parent {parent:?}"
+                parent.starts_with("intro_train_")
+                    || parent.starts_with("barney_door")
+                    || parent.starts_with("introom_door")
+                    || parent.starts_with("storage_room_door")
+                    || parent.starts_with("lockers_")
+                    || parent == "razor_train_gate_2",
+                "unexpected dynamic-parented prop parent {parent:?}"
             );
         }
         let report = &loaded.detail_report;
         assert_eq!(
             report.prop_dynamic_spawned + train_parented.len(),
             report.prop_dynamic_entities - report.prop_dynamic_missing,
-            "train-parented props must be the only prop_dynamic skipped from the static scene"
+            "dynamic-parented props must be the only prop_dynamic skipped from the static scene"
         );
     }
 

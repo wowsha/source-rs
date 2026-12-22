@@ -267,7 +267,7 @@ pub struct AudioSystem {
     /// Whether `restart_device` may open a real output device (false in
     /// offline tests even when `--no-audio` is not set).
     use_device: bool,
-    library: Option<AudioLibrary>,
+    library: Option<Arc<AudioLibrary>>,
     mixer: Arc<Mutex<Mixer>>,
     output: Option<AudioOutput>,
     backend: BackendStatus,
@@ -333,7 +333,7 @@ impl AudioSystem {
         }
         let library = match content {
             Some(root) => match AudioLibrary::open(root) {
-                Ok(lib) => Some(lib),
+                Ok(lib) => Some(Arc::new(lib)),
                 Err(err) => {
                     eprintln!("[audio] warning: failed to open content libraries: {err}");
                     None
@@ -390,7 +390,35 @@ impl AudioSystem {
         };
         audio.apply_gain();
         audio.log_summary();
+        audio.spawn_voice_preload();
         audio
+    }
+
+    /// Warm the decoded-sound cache for the G-Man opening lines in the
+    /// background while the map/UI starts. The first audible line then plays
+    /// immediately on the frame its story dialogue event arrives instead of
+    /// stalling that frame on WAV decode.
+    fn spawn_voice_preload(&self) {
+        let Some(library) = self.library.clone() else {
+            return;
+        };
+        if self.output.is_none() {
+            return;
+        }
+        let rate = self
+            .mixer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .sample_rate();
+        let _ = std::thread::Builder::new()
+            .name("source-rs-audio-preload".to_string())
+            .spawn(move || {
+                for alias in ["GMan_RiseShine", "GMan_02", "GMan_03", "GMan_04"] {
+                    if let Some(wave) = gman_alias_wave(alias) {
+                        let _ = library.load_wave(wave, rate);
+                    }
+                }
+            });
     }
 
     #[allow(dead_code)] // public audio API hook for tests/tools

@@ -1344,6 +1344,86 @@ struct RagdollDrawState {
     weapon: Option<RagdollWeaponDraw>,
 }
 
+/// Fully parsed/built NPC studio model ready to insert into the runtime.
+struct PreparedNpcModel {
+    gpu: SkinnedModelData,
+    model: Arc<StudioModel>,
+    ragdoll_mapping: Option<RagdollBoneMapping>,
+    log_line: String,
+}
+
+/// Fully parsed/built held-weapon skinned model ready to insert.
+struct PreparedWeaponModel {
+    gpu: SkinnedModelData,
+    bind: Vec<Mat4>,
+    log_line: String,
+}
+
+enum LoadedModel {
+    Npc(Result<Option<PreparedNpcModel>, String>),
+    Weapon(Result<Option<PreparedWeaponModel>, String>),
+}
+
+fn load_prepared_npc_model(db: &AssetDb, key: &str) -> Result<Option<PreparedNpcModel>, String> {
+    let model = load_studio_model(db, key).map_err(|error| error.to_string())?;
+    let mut missing_textures = 0usize;
+    let mut gpu = build_skinned_model_logged(&model, Some(db), |_name| {
+        missing_textures += 1;
+    });
+    if gpu.meshes.is_empty() {
+        return Ok(None);
+    }
+    // Include the normalized path in the renderer cache signature so two
+    // paths with identical internal MDL names still cache independently.
+    gpu.name = format!("npc:{key}:{}", gpu.name);
+    let stats = model.stats.clone();
+    let materials = gpu.materials.len();
+    let meshes = gpu.meshes.len();
+    let ragdoll_mapping = RagdollBoneMapping::from_studio(&model);
+    let mapped_bones = ragdoll_mapping
+        .as_ref()
+        .map(|mapping| mapping.bone_parts.len())
+        .unwrap_or(0);
+    let log_line = format!(
+        "[npc-skinned] loaded {key}: bones={} seqs={} anims={} meshes={meshes} materials={materials} missing_tex={missing_textures} bad_tracks={} ragdoll_bones={mapped_bones}",
+        stats.num_bones, stats.num_sequences, stats.num_animations, stats.bad_tracks
+    );
+    Ok(Some(PreparedNpcModel {
+        gpu,
+        model: Arc::new(model),
+        ragdoll_mapping,
+        log_line,
+    }))
+}
+
+fn load_prepared_weapon_model(
+    db: &AssetDb,
+    key: &str,
+) -> Result<Option<PreparedWeaponModel>, String> {
+    let model = load_studio_model(db, key).map_err(|error| error.to_string())?;
+    let mut missing_textures = 0usize;
+    let mut gpu = build_skinned_model_logged(&model, Some(db), |_name| {
+        missing_textures += 1;
+    });
+    if gpu.meshes.is_empty() {
+        return Ok(None);
+    }
+    gpu.name = format!("weapon:{key}:{}", gpu.name);
+    let bind = AnimInstance::new(Arc::new(model))
+        .skinning_matrices()
+        .to_vec();
+    let meshes = gpu.meshes.len();
+    let bones = bind.len();
+    let log_line = format!(
+        "[npc-skinned] loaded held weapon {key}: bones={bones} meshes={meshes} missing_tex={missing_textures}"
+    );
+    Ok(Some(PreparedWeaponModel {
+        gpu,
+        bind,
+        log_line,
+    }))
+}
+
 /// Cached skinned NPC models + per-NPC animation state for one gameplay map.
 #[derive(Default)]
 pub struct NpcSkinnedRuntime {
@@ -1474,6 +1554,144 @@ impl NpcSkinnedRuntime {
         }
     }
 
+    /// Preload every distinct NPC and held-weapon studio model in parallel
+    /// (MDL/VVD/VTX parsing + material texture decode are CPU/IO heavy and
+    /// independent per model). Results are inserted in first-seen order so
+    /// palette indices and logs stay deterministic.
+    pub fn preload_models_from_db(
+        &mut self,
+        db: &AssetDb,
+        model_paths: &[String],
+        weapon_kinds: &[HeldWeaponKind],
+    ) {
+        enum Job {
+            Npc(String),
+            Weapon(String),
+        }
+        let mut jobs: Vec<Job> = Vec::new();
+        let mut seen_npc = HashSet::new();
+        for path in model_paths {
+            let key = npc_model_cache_key(path);
+            if self.model_indices.contains_key(&key) || !seen_npc.insert(key.clone()) {
+                continue;
+            }
+            jobs.push(Job::Npc(key));
+        }
+        let mut seen_weapon = HashSet::new();
+        for kind in weapon_kinds {
+            let key = npc_model_cache_key(kind.model_path());
+            if self.weapon_model_indices.contains_key(&key) || !seen_weapon.insert(key.clone()) {
+                continue;
+            }
+            jobs.push(Job::Weapon(key));
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(jobs.len());
+        let load_one = |job: &Job| match job {
+            Job::Npc(key) => LoadedModel::Npc(load_prepared_npc_model(db, key)),
+            Job::Weapon(key) => LoadedModel::Weapon(load_prepared_weapon_model(db, key)),
+        };
+        let mut loaded: Vec<(usize, LoadedModel)> = if workers <= 1 {
+            jobs.iter()
+                .enumerate()
+                .map(|(index, job)| (index, load_one(job)))
+                .collect()
+        } else {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let jobs_ref = &jobs;
+            let next_ref = &next;
+            let mut all = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        scope.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                let index =
+                                    next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(job) = jobs_ref.get(index) else {
+                                    break;
+                                };
+                                local.push((index, load_one(job)));
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                let mut all = Vec::with_capacity(jobs_ref.len());
+                for handle in handles {
+                    if let Ok(mut local) = handle.join() {
+                        all.append(&mut local);
+                    }
+                }
+                all
+            });
+            all.sort_by_key(|(index, _)| *index);
+            all
+        };
+        loaded.sort_by_key(|(index, _)| *index);
+        for (index, loaded) in loaded {
+            match (&jobs[index], loaded) {
+                (Job::Npc(key), LoadedModel::Npc(result)) => match result {
+                    Ok(Some(prepared)) => self.insert_prepared_npc_model(key.clone(), prepared),
+                    Ok(None) => {
+                        eprintln!(
+                            "[npc-skinned] model {key} produced no skinned meshes; keeping static/placeholder fallback"
+                        );
+                        self.model_indices.insert(key.clone(), None);
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "[npc-skinned] model {key} unavailable ({error}); keeping static/placeholder fallback"
+                        );
+                        self.model_indices.insert(key.clone(), None);
+                    }
+                },
+                (Job::Weapon(key), LoadedModel::Weapon(result)) => match result {
+                    Ok(Some(prepared)) => self.insert_prepared_weapon_model(key.clone(), prepared),
+                    Ok(None) => {
+                        eprintln!(
+                            "[npc-skinned] held weapon model {key} produced no skinned meshes; skipping attachment"
+                        );
+                        self.weapon_model_indices.insert(key.clone(), None);
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "[npc-skinned] held weapon model {key} unavailable ({error}); skipping attachment"
+                        );
+                        self.weapon_model_indices.insert(key.clone(), None);
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+
+    fn insert_prepared_npc_model(&mut self, key: String, prepared: PreparedNpcModel) {
+        let index = self.models.len();
+        self.models.push(prepared.gpu);
+        self.studio_models.push(Some(prepared.model));
+        self.model_bind_skinning.push(None);
+        self.ragdoll_mappings.push(prepared.ragdoll_mapping);
+        self.model_indices.insert(key, Some(index));
+        eprintln!("{}", prepared.log_line);
+    }
+
+    fn insert_prepared_weapon_model(&mut self, key: String, prepared: PreparedWeaponModel) {
+        let index = self.models.len();
+        self.models.push(prepared.gpu);
+        self.studio_models.push(None);
+        self.model_bind_skinning.push(Some(prepared.bind));
+        self.ragdoll_mappings.push(None);
+        self.weapon_model_indices.insert(key, Some(index));
+        eprintln!("{}", prepared.log_line);
+    }
+
     /// Load/cache an NPC model path from the content database. Returns
     /// `true` when the path has a cached GPU skinned model after the call.
     /// Failures are cached so repeated NPCs of a missing model only log once.
@@ -1482,55 +1700,32 @@ impl NpcSkinnedRuntime {
         if let Some(cached) = self.model_indices.get(&key) {
             return cached.is_some();
         }
-        let model = match load_studio_model(db, &key) {
-            Ok(model) => model,
+        match load_prepared_npc_model(db, &key) {
+            Ok(Some(prepared)) => {
+                self.insert_prepared_npc_model(key, prepared);
+                true
+            }
+            Ok(None) => {
+                eprintln!(
+                    "[npc-skinned] model {key} produced no skinned meshes; keeping static/placeholder fallback"
+                );
+                self.model_indices.insert(key, None);
+                false
+            }
             Err(error) => {
                 eprintln!(
                     "[npc-skinned] model {key} unavailable ({error}); keeping static/placeholder fallback"
                 );
                 self.model_indices.insert(key, None);
-                return false;
+                false
             }
-        };
-        let mut missing_textures = 0usize;
-        let mut gpu = build_skinned_model_logged(&model, Some(db), |_name| {
-            missing_textures += 1;
-        });
-        if gpu.meshes.is_empty() {
-            eprintln!(
-                "[npc-skinned] model {key} produced no skinned meshes; keeping static/placeholder fallback"
-            );
-            self.model_indices.insert(key, None);
-            return false;
         }
-        // Include the normalized path in the renderer cache signature so two
-        // paths with identical internal MDL names still cache independently.
-        gpu.name = format!("npc:{key}:{}", gpu.name);
-        let stats = model.stats.clone();
-        let materials = gpu.materials.len();
-        let meshes = gpu.meshes.len();
-        let ragdoll_mapping = RagdollBoneMapping::from_studio(&model);
-        let mapped_bones = ragdoll_mapping
-            .as_ref()
-            .map(|mapping| mapping.bone_parts.len())
-            .unwrap_or(0);
-        let model = Arc::new(model);
-        let index = self.models.len();
-        self.models.push(gpu);
-        self.studio_models.push(Some(model));
-        self.model_bind_skinning.push(None);
-        self.ragdoll_mappings.push(ragdoll_mapping);
-        self.model_indices.insert(key.clone(), Some(index));
-        eprintln!(
-            "[npc-skinned] loaded {key}: bones={} seqs={} anims={} meshes={meshes} materials={materials} missing_tex={missing_textures} bad_tracks={} ragdoll_bones={mapped_bones}",
-            stats.num_bones, stats.num_sequences, stats.num_animations, stats.bad_tracks
-        );
-        true
     }
 
     /// Load/cache a shipped weapon world model used by NPC hand attachments.
     /// Failures are cached so repeated carriers only log once and fall back to
     /// drawing the NPC without a held weapon.
+    #[allow(dead_code)]
     pub(crate) fn ensure_weapon_model_from_db(
         &mut self,
         db: &AssetDb,
@@ -1540,43 +1735,26 @@ impl NpcSkinnedRuntime {
         if let Some(cached) = self.weapon_model_indices.get(&key) {
             return cached.is_some();
         }
-        let model = match load_studio_model(db, &key) {
-            Ok(model) => model,
+        match load_prepared_weapon_model(db, &key) {
+            Ok(Some(prepared)) => {
+                self.insert_prepared_weapon_model(key, prepared);
+                true
+            }
+            Ok(None) => {
+                eprintln!(
+                    "[npc-skinned] held weapon model {key} produced no skinned meshes; skipping attachment"
+                );
+                self.weapon_model_indices.insert(key, None);
+                false
+            }
             Err(error) => {
                 eprintln!(
                     "[npc-skinned] held weapon model {key} unavailable ({error}); skipping attachment"
                 );
                 self.weapon_model_indices.insert(key, None);
-                return false;
+                false
             }
-        };
-        let mut missing_textures = 0usize;
-        let mut gpu = build_skinned_model_logged(&model, Some(db), |_name| {
-            missing_textures += 1;
-        });
-        if gpu.meshes.is_empty() {
-            eprintln!(
-                "[npc-skinned] held weapon model {key} produced no skinned meshes; skipping attachment"
-            );
-            self.weapon_model_indices.insert(key, None);
-            return false;
         }
-        gpu.name = format!("weapon:{key}:{}", gpu.name);
-        let bind = AnimInstance::new(Arc::new(model))
-            .skinning_matrices()
-            .to_vec();
-        let index = self.models.len();
-        let meshes = gpu.meshes.len();
-        self.models.push(gpu);
-        self.studio_models.push(None);
-        self.model_bind_skinning.push(Some(bind));
-        self.ragdoll_mappings.push(None);
-        self.weapon_model_indices.insert(key.clone(), Some(index));
-        eprintln!(
-            "[npc-skinned] loaded held weapon {key}: bones={} meshes={meshes} missing_tex={missing_textures}",
-            self.model_bind_skinning[index].as_ref().map_or(0, Vec::len)
-        );
-        true
     }
 
     /// Held weapon kind assigned to `id`, if any (debug/tests).

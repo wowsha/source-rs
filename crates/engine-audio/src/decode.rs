@@ -164,6 +164,11 @@ pub fn to_stereo_at_rate(
     if frames == 0 {
         return Err(DecodeError::Empty);
     }
+    // Fast path: shipped stereo waves at the mixer rate need no per-frame
+    // reformat or resample.
+    if channels == 2 && decoded.sample_rate == target_rate {
+        return Ok(decoded.samples[..frames * 2].to_vec());
+    }
     let mut stereo = Vec::with_capacity(frames * 2);
     for frame in 0..frames {
         let base = frame * channels;
@@ -321,6 +326,17 @@ mod tests {
             4,
             "4 source frames -> 2 stereo frames at half rate"
         );
+    }
+
+    #[test]
+    fn stereo_same_rate_fast_path_preserves_samples() {
+        let decoded = DecodedAudio {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: vec![0.125, -0.25, 0.5, -0.75, 1.0, -1.0],
+        };
+        let out = to_stereo_at_rate(&decoded, 48_000).expect("fast path");
+        assert_eq!(out, decoded.samples);
     }
 
     #[test]

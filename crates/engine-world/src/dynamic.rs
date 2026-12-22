@@ -2,12 +2,14 @@
 //!
 //! The gameplay runtime simulates a small set of brush entities as movable
 //! world objects: `func_tracktrain` cars and any brush descendants (train
-//! doors), plus `func_physbox` props hinged by a `phys_hinge`. Their brush
-//! geometry must not be baked into the static scene/collision at the spawn
-//! pose (it is rendered/collided dynamically instead). This module reports
-//! the brush model indices belonging to those entities so callers can pass
-//! them to the `*_excluding` scene/collision builders and to
-//! [`crate::geometry::build_brush_model_meshes`].
+//! doors), `func_door`/`func_door_rotating` doors (including their
+//! parentname descendants), `func_physbox` props hinged by a `phys_hinge`,
+//! and `func_brush` entities (whose visibility/solidity can toggle at
+//! runtime). Their brush geometry must not be baked into the static
+//! scene/collision at the spawn pose (it is rendered/collided dynamically
+//! instead). This module reports the brush model indices belonging to those
+//! entities so callers can pass them to the `*_excluding` scene/collision
+//! builders and to [`crate::geometry::build_brush_model_meshes`].
 
 use std::collections::HashSet;
 
@@ -26,8 +28,13 @@ fn parse_brush_model(model: &str) -> Option<usize> {
 ///
 /// * every `func_tracktrain` and all of its descendants through
 ///   `parentname` (e.g. train door brush models);
+/// * every `func_door` / `func_door_rotating` brush model (doors are moved
+///   and collided dynamically from their live entity transforms);
 /// * every `func_physbox` referenced by a `phys_hinge` `attach1` (the
-///   hinged turnstile), plus descendants.
+///   hinged turnstile), plus descendants;
+/// * every `func_brush`, whose render/solid state follows its runtime
+///   enable/disable/solidity state (StartDisabled brushes start hidden and
+///   non-solid).
 pub fn dynamic_brush_model_indices(bsp: &BspFile) -> HashSet<usize> {
     let Ok(entities) = bsp.entities() else {
         return HashSet::new();
@@ -69,7 +76,10 @@ pub fn dynamic_brush_model_indices(bsp: &BspFile) -> HashSet<usize> {
     let mut dynamic_entities: Vec<bool> = (0..entities.len())
         .map(|index| {
             let class = classname(index);
-            if class == "func_tracktrain" {
+            if matches!(
+                class.as_str(),
+                "func_tracktrain" | "func_door" | "func_door_rotating"
+            ) {
                 return true;
             }
             if class == "func_physbox" {
@@ -77,6 +87,9 @@ pub fn dynamic_brush_model_indices(bsp: &BspFile) -> HashSet<usize> {
                 if !name.is_empty() && hinged_physboxes.contains(&name) {
                     return true;
                 }
+            }
+            if class == "func_brush" {
+                return true;
             }
             false
         })
@@ -150,8 +163,13 @@ mod tests {
         };
         let skip = dynamic_brush_model_indices_from_bytes(&bytes).expect("classify");
         // Turnstile physbox (*61), train cars (*28/*69/*70), train door
-        // panels/marker (*71/*72/*73), and remaining intro tracktrains.
-        for model in [61usize, 28, 69, 70, 71, 72, 73] {
+        // panels/marker (*71/*72/*73), other tracktrains, functional doors
+        // (*15 lockers, *51 gate, *93..*95 passable threshold doors) and all
+        // func_brush models (*33 slate, *47 stairs, *77/*92/*162 blockers).
+        for model in [
+            61usize, 28, 69, 70, 71, 72, 73, 15, 16, 17, 18, 19, 20, 21, 22, 23, 51, 33, 47, 77,
+            92, 93, 94, 95, 162,
+        ] {
             assert!(
                 skip.contains(&model),
                 "dynamic model *{model} missing from {skip:?}"

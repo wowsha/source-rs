@@ -437,7 +437,11 @@ pub(crate) fn build_state(
             spawn_flags,
             model_bounds,
             classname == "func_door_rotating",
+            false,
         )),
+        "prop_door_rotating" => {
+            EntityState::Door(build_door(fields, spawn_flags, model_bounds, true, true))
+        }
         "func_button" => EntityState::Button(build_button(fields, spawn_flags, model_bounds)),
         "func_tracktrain" => {
             let target_name = fields
@@ -579,27 +583,47 @@ fn build_door(
     spawn_flags: u32,
     model_bounds: Option<(Vec3, Vec3)>,
     rotating: bool,
+    prop_door: bool,
 ) -> DoorStateData {
     let speed = fields
         .get_f32("speed")
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(100.0);
-    let wait = fields
-        .get_f32("wait")
-        .filter(|v| v.is_finite())
-        .unwrap_or(4.0);
+    let wait = if prop_door {
+        fields
+            .get_f32("returndelay")
+            .filter(|v| v.is_finite())
+            .unwrap_or(-1.0)
+    } else {
+        fields
+            .get_f32("wait")
+            .filter(|v| v.is_finite())
+            .unwrap_or(4.0)
+    };
     let lip = fields
         .get_f32("lip")
         .filter(|v| v.is_finite())
         .unwrap_or(0.0);
-    let start_open = spawn_flags & 0x001 != 0;
+    let spawn_pos = fields.get_i64("spawnpos").unwrap_or(0);
+    let start_open = spawn_flags & 0x001 != 0 || (prop_door && matches!(spawn_pos, 1 | 2));
     let locked = spawn_flags & 2048 != 0;
-    let no_auto_return = spawn_flags & 32 != 0;
+    let no_auto_return = if prop_door {
+        wait < 0.0
+    } else {
+        spawn_flags & 32 != 0
+    };
+    // `func_door` spawnflags 4 (Non-solid to Player) and 8 (Passable) are
+    // non-blocking for the player (`CBaseDoor` collision groups).
+    let player_solid = if prop_door {
+        true
+    } else {
+        spawn_flags & 0x0c == 0
+    };
 
     if rotating {
-        let axis = if spawn_flags & 64 != 0 {
+        let axis = if !prop_door && spawn_flags & 64 != 0 {
             Vec3::X
-        } else if spawn_flags & 128 != 0 {
+        } else if !prop_door && spawn_flags & 128 != 0 {
             Vec3::Y
         } else {
             Vec3::Z
@@ -609,7 +633,7 @@ fn build_door(
             .filter(|v| v.is_finite() && v.abs() > 1e-3)
             .unwrap_or(90.0)
             .abs();
-        if spawn_flags & 2 != 0 {
+        if !prop_door && spawn_flags & 2 != 0 {
             distance = -distance;
         }
         DoorStateData {
@@ -623,6 +647,7 @@ fn build_door(
             wait_elapsed: 0.0,
             locked,
             no_auto_return,
+            player_solid,
             open_amount: if start_open { 1.0 } else { 0.0 },
             state: if start_open {
                 DoorState::Open
@@ -644,6 +669,7 @@ fn build_door(
             wait_elapsed: 0.0,
             locked,
             no_auto_return,
+            player_solid,
             open_amount: if start_open { 1.0 } else { 0.0 },
             state: if start_open {
                 DoorState::Open

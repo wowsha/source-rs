@@ -157,6 +157,55 @@ pub struct CollisionStats {
 /// (`0=Toggle, 1=Never, 2=Always`) and `StartDisabled`; areaportals and
 /// occluders are non-solid. Missing `Solidity` means Toggle (solid unless
 /// disabled).
+/// Whether a brush model's leaf brushes intersect the player-solid contents
+/// mask (`MASK_PLAYERSOLID_BRUSHONLY`). Used by the dynamic `func_brush` /
+/// brush-door pass so NPC/monster clips (MONSTERCLIP-only) are not promoted
+/// to invisible player blockers.
+pub fn brush_model_is_player_solid(bsp: &BspFile, model_index: usize) -> bool {
+    let Ok(models) = bsp.models() else {
+        return false;
+    };
+    let Some(model) = models.get(model_index) else {
+        return false;
+    };
+    let (Ok(nodes), Ok(leaves), Ok(leaf_brushes), Ok(brushes)) =
+        (bsp.nodes(), bsp.leaves(), bsp.leaf_brushes(), bsp.brushes())
+    else {
+        return false;
+    };
+    for leaf_index in collect_model_leaves(model.headnode, nodes, leaves.len()) {
+        let Some(leaf) = leaves.get(leaf_index) else {
+            continue;
+        };
+        let first = usize::from(leaf.first_leafbrush);
+        let count = usize::from(leaf.num_leafbrushes);
+        let Some(ids) = first
+            .checked_add(count)
+            .and_then(|end| leaf_brushes.get(first..end))
+        else {
+            continue;
+        };
+        for &brush_index in ids {
+            let Some(brush) = brushes.get(usize::from(brush_index)) else {
+                continue;
+            };
+            if brush.contents & MASK_PLAYERSOLID_BRUSHONLY != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Parse `data` and classify brush model `model_index` for player-solid
+/// contents (see [`brush_model_is_player_solid`]). Malformed maps return
+/// `false` rather than manufacturing collision.
+pub fn brush_model_is_player_solid_from_bytes(data: &[u8], model_index: usize) -> bool {
+    BspFile::parse(data)
+        .map(|bsp| brush_model_is_player_solid(&bsp, model_index))
+        .unwrap_or(false)
+}
+
 fn non_solid_entity(entity: &EntityEntry) -> Option<&'static str> {
     let class = entity.classname()?.trim().to_ascii_lowercase();
     if class.starts_with("trigger_") {
@@ -766,6 +815,73 @@ fn sweep_planes(
         }
     } else {
         BrushOutcome::None
+    }
+}
+
+/// Sweep an axis-aligned `hull` against one dynamic oriented box
+/// `(center, half_extents, rotation)` (rotation orthonormal, columns are the
+/// box's local axes in world space). Returns `(fraction, normal, startsolid)`
+/// or `None` when the sweep does not touch the box. Uses the same convex
+/// plane clipper as static OBB prop collision so dynamic doors / movers
+/// behave like static geometry.
+pub fn sweep_oriented_box(
+    hull: Hull,
+    start: Vec3,
+    end: Vec3,
+    center: Vec3,
+    half_extents: Vec3,
+    rotation: Mat3,
+) -> Option<(f32, Vec3, bool)> {
+    if !start.is_finite()
+        || !end.is_finite()
+        || !center.is_finite()
+        || !half_extents.is_finite()
+        || !rotation.is_finite()
+        || half_extents.min_element() <= 0.0
+    {
+        return None;
+    }
+    let hull_mins = hull.mins.min(hull.maxs);
+    let hull_maxs = hull.mins.max(hull.maxs);
+    if !hull_mins.is_finite() || !hull_maxs.is_finite() {
+        return None;
+    }
+    let mut planes = [BrushPlane {
+        normal: Vec3::Z,
+        dist: 0.0,
+        bevel: false,
+    }; 6];
+    for (slot, (axis, half)) in [
+        (Vec3::X, half_extents.x),
+        (Vec3::Y, half_extents.y),
+        (Vec3::Z, half_extents.z),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let normal = rotation * axis;
+        let len = normal.length();
+        if !normal.is_finite() || len < 1e-6 {
+            return None;
+        }
+        let normal = normal / len;
+        let dist = normal.dot(center);
+        planes[slot * 2] = BrushPlane {
+            normal,
+            dist: dist + half,
+            bevel: false,
+        };
+        planes[slot * 2 + 1] = BrushPlane {
+            normal: -normal,
+            dist: -dist + half,
+            bevel: false,
+        };
+    }
+    let point_hull = hull_mins == Vec3::ZERO && hull_maxs == Vec3::ZERO;
+    match sweep_planes(&planes, hull_mins, hull_maxs, point_hull, start, end) {
+        BrushOutcome::None => None,
+        BrushOutcome::Hit { fraction, normal } => Some((fraction, normal, false)),
+        BrushOutcome::StartSolid { .. } => Some((0.0, Vec3::ZERO, true)),
     }
 }
 
@@ -3936,6 +4052,77 @@ mod tests {
                 "stuck position must not be embedded when sliding {dx},{dy}: {t:?}"
             );
         }
+    }
+
+    #[test]
+    fn sweep_oriented_box_handles_rotation_start_solid_and_clear_paths() {
+        let point = Hull::POINT;
+        // Axis-aligned thin slab: x[-30,30], y[-2,2], z[-50,50].
+        let center = Vec3::ZERO;
+        let half = Vec3::new(30.0, 2.0, 50.0);
+        let hit = sweep_oriented_box(
+            point,
+            Vec3::new(0.0, -20.0, 0.0),
+            Vec3::new(0.0, 20.0, 0.0),
+            center,
+            half,
+            Mat3::IDENTITY,
+        )
+        .expect("sweep hits the slab");
+        assert!(!hit.2, "outside start is not startsolid");
+        assert!((hit.0 - 18.0 / 40.0).abs() < 0.05, "hit fraction {}", hit.0);
+        assert!(
+            hit.1.y < -0.9,
+            "hit normal points back at start: {:?}",
+            hit.1
+        );
+
+        // Starting inside the box reports startsolid.
+        let inside = sweep_oriented_box(
+            point,
+            Vec3::ZERO,
+            Vec3::new(20.0, 0.0, 0.0),
+            center,
+            half,
+            Mat3::IDENTITY,
+        )
+        .expect("inside start");
+        assert!(inside.2, "inside start must report startsolid");
+
+        // Rotating 90 degrees around Z swaps the thin axis to world X; the
+        // same local box now blocks a sweep along X and leaves Y=10 clear.
+        let rotation = Mat3::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let rotated_hit = sweep_oriented_box(
+            point,
+            Vec3::new(-20.0, 0.0, 0.0),
+            Vec3::new(20.0, 0.0, 0.0),
+            center,
+            half,
+            rotation,
+        )
+        .expect("rotated sweep hits the thin face");
+        assert!(
+            (rotated_hit.0 - 18.0 / 40.0).abs() < 0.05,
+            "rotated hit fraction {}",
+            rotated_hit.0
+        );
+        assert!(
+            rotated_hit.1.x < -0.9,
+            "rotated normal points back at start: {:?}",
+            rotated_hit.1
+        );
+        assert!(
+            sweep_oriented_box(
+                point,
+                Vec3::new(10.0, 50.0, 0.0),
+                Vec3::new(10.0, -50.0, 0.0),
+                center,
+                half,
+                rotation,
+            )
+            .is_none(),
+            "sweep beside the rotated slab is clear"
+        );
     }
 
     /// Diagnostic for the four F2 positions where the user could not walk

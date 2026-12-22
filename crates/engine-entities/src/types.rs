@@ -195,6 +195,10 @@ pub struct DoorStateData {
     pub wait_elapsed: f32,
     pub locked: bool,
     pub no_auto_return: bool,
+    /// Whether the door blocks player movement (`func_door` spawnflags
+    /// `Non-solid to Player` / `Passable` clear this; `prop_door_rotating`
+    /// always collides).
+    pub player_solid: bool,
     /// 0..=1 open fraction.
     pub open_amount: f32,
     pub state: DoorState,

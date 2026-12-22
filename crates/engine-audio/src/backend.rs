@@ -134,23 +134,44 @@ pub fn start_output(mixer: Arc<Mutex<Mixer>>) -> Result<AudioOutput, String> {
         .default_output_config()
         .map_err(|e| format!("querying default output config failed: {e}"))?;
     let sample_format = supported.sample_format();
-    let config: StreamConfig = supported.into();
+    let default_config: StreamConfig = supported.into();
     if let Ok(mut guard) = mixer.lock() {
-        guard.set_sample_rate(config.sample_rate.0);
+        guard.set_sample_rate(default_config.sample_rate.0);
     }
-    let stream = match sample_format {
-        SampleFormat::F32 => build_stream::<f32>(&device, &config, Arc::clone(&mixer)),
-        SampleFormat::F64 => build_stream::<f64>(&device, &config, Arc::clone(&mixer)),
-        SampleFormat::I16 => build_stream::<i16>(&device, &config, Arc::clone(&mixer)),
-        SampleFormat::U16 => build_stream::<u16>(&device, &config, Arc::clone(&mixer)),
-        SampleFormat::I8 => build_stream::<i8>(&device, &config, Arc::clone(&mixer)),
-        SampleFormat::U8 => build_stream::<u8>(&device, &config, Arc::clone(&mixer)),
-        SampleFormat::I32 => build_stream::<i32>(&device, &config, Arc::clone(&mixer)),
-        SampleFormat::U32 => build_stream::<u32>(&device, &config, Arc::clone(&mixer)),
-        SampleFormat::I64 => build_stream::<i64>(&device, &config, Arc::clone(&mixer)),
-        SampleFormat::U64 => build_stream::<u64>(&device, &config, Arc::clone(&mixer)),
+    // Request a short fixed callback buffer (~5 ms, bounded) so gameplay
+    // event -> audible sound latency stays low; not every host/device
+    // accepts a fixed size (e.g. WASAPI shared-mode minimum period), so fall
+    // back to the device default config on failure.
+    let mut config = default_config.clone();
+    let low_latency_frames = (config.sample_rate.0 / 200).clamp(128, 1024);
+    config.buffer_size = cpal::BufferSize::Fixed(low_latency_frames);
+    let build = |cfg: &StreamConfig| match sample_format {
+        SampleFormat::F32 => build_stream::<f32>(&device, cfg, Arc::clone(&mixer)),
+        SampleFormat::F64 => build_stream::<f64>(&device, cfg, Arc::clone(&mixer)),
+        SampleFormat::I16 => build_stream::<i16>(&device, cfg, Arc::clone(&mixer)),
+        SampleFormat::U16 => build_stream::<u16>(&device, cfg, Arc::clone(&mixer)),
+        SampleFormat::I8 => build_stream::<i8>(&device, cfg, Arc::clone(&mixer)),
+        SampleFormat::U8 => build_stream::<u8>(&device, cfg, Arc::clone(&mixer)),
+        SampleFormat::I32 => build_stream::<i32>(&device, cfg, Arc::clone(&mixer)),
+        SampleFormat::U32 => build_stream::<u32>(&device, cfg, Arc::clone(&mixer)),
+        SampleFormat::I64 => build_stream::<i64>(&device, cfg, Arc::clone(&mixer)),
+        SampleFormat::U64 => build_stream::<u64>(&device, cfg, Arc::clone(&mixer)),
         other => Err(format!("unsupported output sample format {other}")),
-    }?;
+    };
+    let stream = match build(&config) {
+        Ok(stream) => stream,
+        Err(low_latency_error) => {
+            config = default_config;
+            match build(&config) {
+                Ok(stream) => stream,
+                Err(default_error) => {
+                    return Err(format!(
+                        "low-latency output ({low_latency_error}); default output ({default_error})"
+                    ));
+                }
+            }
+        }
+    };
     let status = BackendStatus {
         kind: BackendKind::Device,
         device_name,

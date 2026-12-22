@@ -288,6 +288,23 @@ impl PhysicsRuntime {
         self.static_report
     }
 
+    /// Keep Rapier's static colliders in sync with gameplay's dynamic solid
+    /// boxes (live doors, func_brush blockers, train interior slabs) so props
+    /// and ragdolls cannot pass through closed doors or resolver overlaps
+    /// while those boxes move.
+    pub fn sync_dynamic_colliders(&mut self, boxes: &[crate::gameplay::DynamicBox]) {
+        let mut specs = Vec::with_capacity(boxes.len());
+        for (slot, dynamic_box) in boxes.iter().enumerate() {
+            specs.push((
+                slot as u32,
+                dynamic_box.center,
+                dynamic_box.half_extents,
+                dynamic_box.rotation,
+            ));
+        }
+        let _ = self.world.sync_dynamic_boxes(&specs);
+    }
+
     /// Remove static Rapier colliders belonging to a disabled brush model
     /// (`model "*N"`) after the brush is destroyed at runtime.
     pub fn remove_static_brush_model(&mut self, model_index: u32) -> usize {
@@ -1262,7 +1279,12 @@ pub(crate) fn damage_prop_from_physics(
 /// Clip a dynamic-prop push-out against static world geometry. Returns the
 /// displacement that can actually be applied without embedding the player in
 /// walls/brushes (0 when the push is fully blocked).
-pub fn clip_player_push(collision: &CollisionWorld, hull: Hull, feet: Vec3, push: Vec3) -> Vec3 {
+pub fn clip_player_push(
+    collision: &dyn CollisionQuery,
+    hull: Hull,
+    feet: Vec3,
+    push: Vec3,
+) -> Vec3 {
     if !push.is_finite() || push.length_squared() < 1e-8 || !feet.is_finite() {
         return Vec3::ZERO;
     }
@@ -1306,7 +1328,7 @@ pub fn clip_player_push(collision: &CollisionWorld, hull: Hull, feet: Vec3, push
 
 /// If the player hull is embedded in static geometry (`startsolid`), try
 /// small upward nudges and return the first clear feet position.
-pub fn unstuck_player(collision: &CollisionWorld, hull: Hull, feet: Vec3) -> Option<Vec3> {
+pub fn unstuck_player(collision: &dyn CollisionQuery, hull: Hull, feet: Vec3) -> Option<Vec3> {
     if !feet.is_finite() || !collision.sweep(hull, feet, feet).startsolid {
         return None;
     }
@@ -1322,7 +1344,7 @@ pub fn unstuck_player(collision: &CollisionWorld, hull: Hull, feet: Vec3) -> Opt
 /// Validate a "stand on dynamic prop" snap against static geometry (no
 /// embedding in floors/walls and no clipping through low ceilings).
 pub fn validate_support_snap(
-    collision: &CollisionWorld,
+    collision: &dyn CollisionQuery,
     hull: Hull,
     feet: Vec3,
     top: f32,
@@ -1355,26 +1377,39 @@ impl crate::App {
         }
     }
 
-    /// Apply a physics prop push-out to the player, clipped against static
-    /// geometry, and unstick the player if a prop wedged them into a brush.
+    /// Apply a physics prop push-out to the player, clipped against static +
+    /// dynamic (doors/brushes) geometry, and unstick the player if a prop
+    /// wedged them into a brush.
     pub fn apply_player_push(&mut self, push: Vec3) {
         let hull = self.player_step_hull();
         let feet = self.player.state.position;
-        if let Some(lifted) = unstuck_player(&self.collision, hull, feet) {
+        let boxes = self
+            .gameplay
+            .as_ref()
+            .map(|gameplay| gameplay.dynamic_colliders())
+            .unwrap_or(&[]);
+        let world = crate::gameplay::GameplayCollision::new(&self.collision, boxes);
+        if let Some(lifted) = unstuck_player(&world, hull, feet) {
             self.player.state.position = lifted;
         }
-        let clipped = clip_player_push(&self.collision, hull, self.player.state.position, push);
+        let clipped = clip_player_push(&world, hull, self.player.state.position, push);
         if clipped.is_finite() && clipped.length_squared() > 1e-10 {
             self.player.state.position += clipped;
         }
     }
 
     /// Snap the player's feet onto a dynamic prop top after validating the
-    /// move against static geometry.
+    /// move against static + dynamic geometry.
     pub fn apply_player_support(&mut self, top: f32) {
         let hull = self.player_step_hull();
         let feet = self.player.state.position;
-        if let Some(target) = validate_support_snap(&self.collision, hull, feet, top) {
+        let boxes = self
+            .gameplay
+            .as_ref()
+            .map(|gameplay| gameplay.dynamic_colliders())
+            .unwrap_or(&[]);
+        let world = crate::gameplay::GameplayCollision::new(&self.collision, boxes);
+        if let Some(target) = validate_support_snap(&world, hull, feet, top) {
             self.player.state.position = target;
             if self.player.state.velocity.z < 0.0 {
                 self.player.state.velocity.z = 0.0;
@@ -1556,6 +1591,7 @@ mod tests {
         let mut strafe_sign = 1.0f32;
         let mut best_remaining = (start - target).length();
         let mut unstuck_lifts = 0usize;
+        let mut boxes = gameplay.dynamic_colliders().to_vec();
         for tick in 0..max_ticks {
             let feet = player.state.position;
             let dx = target.x - feet.x;
@@ -1575,7 +1611,10 @@ mod tests {
                 side: if stalled >= 1 { strafe_sign } else { 0.0 },
                 ..MoveInput::default()
             };
-            player.step(&input, dt, collision);
+            {
+                let world = crate::gameplay::GameplayCollision::new(collision, &boxes);
+                player.step(&input, dt, &world);
+            }
             let view = crate::gameplay::PlayerView {
                 position: player.state.position,
                 velocity: player.state.velocity,
@@ -1584,9 +1623,12 @@ mod tests {
             };
             gameplay.set_view_forward(Vec3::new(dx, dy, 0.0).normalize_or_zero());
             gameplay.step(dt, view, collision);
+            boxes.clear();
+            boxes.extend_from_slice(gameplay.dynamic_colliders());
+            let world = crate::gameplay::GameplayCollision::new(collision, &boxes);
             let push = gameplay.take_player_push();
             if push.is_finite() && push.length_squared() > 1e-10 {
-                let clipped = clip_player_push(collision, FEET_HULL, player.state.position, push);
+                let clipped = clip_player_push(&world, FEET_HULL, player.state.position, push);
                 if clipped.length_squared() > 1e-10 {
                     player.state.position += clipped;
                 }
@@ -1594,7 +1636,7 @@ mod tests {
             if let Some(sup) = gameplay.take_player_support()
                 && player.state.velocity.z <= 20.0
                 && let Some(p) =
-                    validate_support_snap(collision, FEET_HULL, player.state.position, sup.top)
+                    validate_support_snap(&world, FEET_HULL, player.state.position, sup.top)
             {
                 player.state.position = p;
                 if player.state.velocity.z < 0.0 {
@@ -1602,7 +1644,7 @@ mod tests {
                 }
                 player.state.on_ground = true;
             }
-            if let Some(lifted) = unstuck_player(collision, FEET_HULL, player.state.position) {
+            if let Some(lifted) = unstuck_player(&world, FEET_HULL, player.state.position) {
                 player.state.position = lifted;
                 player.state.velocity = Vec3::ZERO;
                 unstuck_lifts += 1;
@@ -2428,6 +2470,420 @@ mod tests {
         );
     }
 
+    /// HL2_DIR-gated: real map doorways/rooms and runtime `func_brush`
+    /// blockers on `d1_trainstation_01` with the full dynamic collider set.
+    /// Covers prop_door_rotating colliders (closed locks, starts-open, open
+    /// passability, route-walk through rooms), passable func_door thresholds,
+    /// and Enable/Disable/Toggle-style func_brush collision state changes.
+    #[test]
+    fn real_map_trainstation_01_dynamic_doors_brushes_and_room_routes() {
+        use crate::gameplay::{DynamicBox, Gameplay, GameplayCollision, GameplayOptions};
+        use engine_core::collision::CollisionQuery;
+        use engine_entities::{DoorState, EntityState, PLAYER_ENTITY};
+
+        let Some(root) = std::env::var_os("HL2_DIR").map(std::path::PathBuf::from) else {
+            eprintln!("HL2_DIR unset: skipping dynamic doors/brushes probe test");
+            return;
+        };
+        let path = root.join("hl2").join("maps").join("d1_trainstation_01.bsp");
+        let Ok(bytes) = std::fs::read(&path) else {
+            eprintln!("d1_trainstation_01 missing: skipping dynamic doors/brushes probe test");
+            return;
+        };
+        let Some(db) = engine_assets::AssetDb::open(&root).ok() else {
+            eprintln!("content DB unavailable: skipping dynamic doors/brushes probe test");
+            return;
+        };
+        let skip = engine_world::dynamic_brush_model_indices_from_bytes(&bytes).unwrap_or_default();
+        let collision = CollisionWorld::from_bytes_excluding(&bytes, &skip).expect("collision");
+        let mut gameplay = Gameplay::new_with_options(
+            &bytes,
+            Some(&db),
+            "d1_trainstation_01",
+            GameplayOptions { skip_intro: true },
+        )
+        .expect("gameplay");
+        gameplay.init_physics(&collision);
+        let h = FEET_HULL;
+        let far_player = crate::gameplay::PlayerView {
+            position: Vec3::new(0.0, 0.0, 1000.0),
+            velocity: Vec3::ZERO,
+            eye: Vec3::new(0.0, 0.0, 1064.0),
+            hull: h,
+        };
+
+        // ---- Dynamic collider inventory: every player-solid door has a live
+        // collider (9 prop doors included), while passable func_door
+        // thresholds/gate are excluded from collision entirely.
+        let mut solid_doors = 0usize;
+        let mut passable_doors = 0usize;
+        let mut prop_door_colliders = 0usize;
+        let owners: HashSet<EntityId> = gameplay
+            .dynamic_colliders()
+            .iter()
+            .filter_map(|b| b.owner)
+            .collect();
+        for entity in gameplay.entities().entities() {
+            let EntityState::Door(door) = &entity.state else {
+                continue;
+            };
+            if door.player_solid {
+                solid_doors += 1;
+                assert!(
+                    owners.contains(&entity.id),
+                    "solid door {}#{} missing dynamic collider",
+                    entity.classname,
+                    entity.id.0
+                );
+                if entity.classname == "prop_door_rotating" {
+                    prop_door_colliders += 1;
+                }
+            } else {
+                passable_doors += 1;
+                assert!(
+                    !owners.contains(&entity.id),
+                    "passable door {}#{} must not collide",
+                    entity.classname,
+                    entity.id.0
+                );
+            }
+        }
+        eprintln!(
+            "trainstation_01 dynamic doors: solid={solid_doors}, passable={passable_doors}, prop_door_with_collider={prop_door_colliders}"
+        );
+        assert_eq!(
+            prop_door_colliders, 9,
+            "all prop_door_rotating doors collide"
+        );
+        assert_eq!(
+            passable_doors, 10,
+            "razor gate + *93..*95 thresholds (4) and six player-non-solid locker doors"
+        );
+        assert!(solid_doors >= 15, "solid door count {solid_doors}");
+
+        let door_state = |g: &Gameplay, id: EntityId| -> Option<(DoorState, f32, bool)> {
+            match &g.entities().entity(id)?.state {
+                EntityState::Door(door) => Some((door.state, door.open_amount, door.locked)),
+                _ => None,
+            }
+        };
+        let accept_input = |g: &mut Gameplay, id: EntityId, input: &str| {
+            g.entities_mut()
+                .accept_input(id, input, "", PLAYER_ENTITY, PLAYER_ENTITY);
+        };
+        let step_gameplay = |g: &mut Gameplay, ticks: usize| {
+            for _ in 0..ticks {
+                g.step(1.0 / 30.0, far_player, &collision);
+            }
+        };
+        let wait_door = |g: &mut Gameplay, id: EntityId, want_open: bool| -> bool {
+            for _ in 0..180 {
+                let Some((state, amount, _)) = door_state(g, id) else {
+                    return false;
+                };
+                if want_open && state == DoorState::Open && amount >= 0.99 {
+                    return true;
+                }
+                if !want_open && state == DoorState::Closed && amount <= 0.01 {
+                    return true;
+                }
+                g.step(1.0 / 30.0, far_player, &collision);
+            }
+            false
+        };
+        let door_crossing = |g: &Gameplay, id: EntityId| -> Option<(Vec3, Vec3, Vec3)> {
+            let entity = g.entities().entity(id)?;
+            let boxed = g.dynamic_colliders().iter().find(|b| b.owner == Some(id))?;
+            // Derive doorway orientation from the closed/base transform (a
+            // door that starts open has its panel rotated 90 degrees). Local
+            // box axes follow the current rotation, so recover the closed
+            // center by rotating the local hinge offset back with base yaw.
+            let base_rotation = Mat3::from_mat4(entity.base_transform);
+            let thin_local = if boxed.half_extents.x <= boxed.half_extents.y {
+                Vec3::X
+            } else {
+                Vec3::Y
+            };
+            let thin_axis = base_rotation * thin_local;
+            let normal = Vec3::new(thin_axis.x, thin_axis.y, 0.0);
+            if normal.length_squared() < 0.25 {
+                return None;
+            }
+            let normal = normal.normalize();
+            let hinge = entity.world_origin;
+            let local_center = boxed.rotation.transpose() * (boxed.center - hinge);
+            let closed_center = hinge + base_rotation * local_center;
+            // Drop a point hull from just above the door origin to find the
+            // floor; a standing hull started higher can clip the door lintel.
+            let probe_z = entity.world_origin.z.max(boxed.mins.z) + 8.0;
+            let probe = Vec3::new(closed_center.x, closed_center.y, probe_z);
+            let floor_trace = collision.sweep(Hull::POINT, probe, probe - Vec3::Z * 160.0);
+            if floor_trace.startsolid || floor_trace.fraction >= 0.999 {
+                eprintln!(
+                    "door crossing {id:?}: floor probe {probe:?} startsolid={} frac={}",
+                    floor_trace.startsolid, floor_trace.fraction
+                );
+                return None;
+            }
+            let feet = floor_trace.end;
+            // Pick a clear standing-hull approach on both sides; narrow
+            // corridors can put a wall within 80u of the door center.
+            for distance in [64.0f32, 56.0, 48.0, 40.0, 32.0, 24.0] {
+                let a = feet - normal * distance;
+                let b = feet + normal * distance;
+                if !collision.sweep(h, a, a).startsolid && !collision.sweep(h, b, b).startsolid {
+                    return Some((feet, a, b));
+                }
+            }
+            eprintln!(
+                "door crossing {id:?}: feet={feet:?} normal={normal:?} no clear approach within 64u"
+            );
+            None
+        };
+
+        // Authored StartDisabled state before any gameplay movement triggers
+        // fire: two clips start disabled, the cage player clip starts enabled.
+        for (name, expected_present) in [
+            ("barney_room_blocker", false),
+            ("barney_room_blocker_2", false),
+            ("barney_hallway_clip", false),
+            ("cage_playerclip", true),
+        ] {
+            let id = gameplay
+                .entities()
+                .find_by_name(name)
+                .into_iter()
+                .find(|id| {
+                    gameplay
+                        .entities()
+                        .entity(*id)
+                        .is_some_and(|e| e.classname == "func_brush")
+                })
+                .unwrap_or_else(|| panic!("func_brush {name} exists"));
+            assert_eq!(
+                owners.contains(&id),
+                expected_present,
+                "{name} authored initial collider presence"
+            );
+        }
+
+        // ---- Room/corridor prop_door_rotating probes.
+        for name in [
+            "barney_door_1",
+            "introom_door_1",
+            "barney_door_2",
+            "storage_room_door",
+        ] {
+            let id = gameplay
+                .entities()
+                .find_by_name(name)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("door {name} exists"));
+            let entity = gameplay.entities().entity(id).expect("door entity");
+            assert_eq!(entity.classname, "prop_door_rotating");
+            let (initial_state, initial_amount, _) = door_state(&gameplay, id).expect("door state");
+            if name == "barney_door_1" {
+                assert_eq!(initial_state, DoorState::Open, "barney_door_1 starts open");
+                assert!(initial_amount >= 0.99);
+                let (_, a, b) =
+                    door_crossing(&gameplay, id).unwrap_or_else(|| panic!("{name} crossing"));
+                let world = GameplayCollision::new(&collision, gameplay.dynamic_colliders());
+                let start_open = world.sweep(h, a, b);
+                assert!(
+                    !start_open.startsolid && start_open.fraction >= 0.99,
+                    "start-open {name} doorway should already be passable: {start_open:?}"
+                );
+                accept_input(&mut gameplay, id, "Close");
+                assert!(
+                    wait_door(&mut gameplay, id, false),
+                    "{name} should close after Close input"
+                );
+            } else {
+                assert_eq!(initial_state, DoorState::Closed, "{name} starts closed");
+            }
+            let (_, a, b) =
+                door_crossing(&gameplay, id).unwrap_or_else(|| panic!("{name} closed crossing"));
+            let closed = {
+                let world = GameplayCollision::new(&collision, gameplay.dynamic_colliders());
+                world.sweep(h, a, b)
+            };
+            assert!(
+                closed.startsolid || closed.fraction < 0.99,
+                "closed {name} must block its doorway: {closed:?}"
+            );
+            let (_, _, locked_before) = door_state(&gameplay, id).expect("door state");
+            if locked_before {
+                accept_input(&mut gameplay, id, "Open");
+                step_gameplay(&mut gameplay, 45);
+                let (state, amount, _) = door_state(&gameplay, id).expect("door state");
+                assert_eq!(state, DoorState::Closed, "locked {name} must not open");
+                assert!(amount <= 0.01, "locked {name} open_amount={amount}");
+            }
+            accept_input(&mut gameplay, id, "Unlock");
+            accept_input(&mut gameplay, id, "Open");
+            assert!(
+                wait_door(&mut gameplay, id, true),
+                "{name} should open after Unlock+Open"
+            );
+            let (_, open_a, open_b) =
+                door_crossing(&gameplay, id).unwrap_or_else(|| panic!("{name} open crossing"));
+            let opened = {
+                let world = GameplayCollision::new(&collision, gameplay.dynamic_colliders());
+                world.sweep(h, open_a, open_b)
+            };
+            assert!(
+                !opened.startsolid && opened.fraction >= 0.99,
+                "open {name} doorway should be passable: {opened:?}"
+            );
+            if matches!(name, "introom_door_1" | "barney_door_2") {
+                let (ok, end, ticks, lifts) =
+                    route_walk(&collision, &mut gameplay, open_a, open_b, 360, 48.0, false);
+                eprintln!(
+                    "trainstation_01 room doorway {name}: route_ok={ok} a={open_a:?} b={open_b:?} end={end:?} ticks={ticks} lifts={lifts}"
+                );
+                assert!(ok, "{name} room doorway should be walkable when open");
+                let world = GameplayCollision::new(&collision, gameplay.dynamic_colliders());
+                assert!(
+                    !world.sweep(h, end, end).startsolid,
+                    "{name} route end must not be startsolid"
+                );
+            }
+            accept_input(&mut gameplay, id, "Close");
+            assert!(
+                wait_door(&mut gameplay, id, false),
+                "{name} should close after Close input"
+            );
+            let (_, close_a, close_b) =
+                door_crossing(&gameplay, id).unwrap_or_else(|| panic!("{name} re-closed crossing"));
+            let reclosed = {
+                let world = GameplayCollision::new(&collision, gameplay.dynamic_colliders());
+                world.sweep(h, close_a, close_b)
+            };
+            assert!(
+                reclosed.startsolid || reclosed.fraction < 0.99,
+                "re-closed {name} must block again: {reclosed:?}"
+            );
+        }
+
+        // ---- func_brush runtime collision toggles (invisible blockers/clips
+        // start disabled or enabled via StartDisabled; Enable/Disable inputs
+        // flow through the story runtime and update dynamic colliders).
+        let point_solid = |g: &Gameplay, point: Vec3| {
+            let world = GameplayCollision::new(&collision, g.dynamic_colliders());
+            world.sweep(Hull::POINT, point, point).startsolid
+        };
+        for name in [
+            "barney_room_blocker",
+            "barney_room_blocker_2",
+            "cage_playerclip",
+        ] {
+            let id = gameplay
+                .entities()
+                .find_by_name(name)
+                .into_iter()
+                .find(|id| {
+                    gameplay
+                        .entities()
+                        .entity(*id)
+                        .is_some_and(|e| e.classname == "func_brush")
+                })
+                .unwrap_or_else(|| panic!("func_brush {name} exists"));
+            let entity = gameplay.entities().entity(id).expect("brush entity");
+            let (local_mins, local_maxs) = entity.model_bounds.expect("brush bounds");
+            let boxed = DynamicBox::from_local_aabb(local_mins, local_maxs, entity.transform);
+            let anchor = [0.25f32, -0.25, 0.0, 0.45, -0.45]
+                .into_iter()
+                .map(|fraction| boxed.center + Vec3::Z * (boxed.half_extents.z * fraction))
+                .find(|point| !collision.sweep(Hull::POINT, *point, *point).startsolid)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{name} has no base-clear probe point inside {:?}..{:?} center {:?}",
+                        boxed.mins, boxed.maxs, boxed.center
+                    )
+                });
+            let owner_present =
+                |g: &Gameplay| g.dynamic_colliders().iter().any(|b| b.owner == Some(id));
+            // Map triggers fired during the doorway route walk may have
+            // toggled brushes already; verify the live state is consistent,
+            // then exercise both transitions through story Enable/Disable.
+            let live_enabled = owner_present(&gameplay);
+            assert_eq!(
+                point_solid(&gameplay, anchor),
+                live_enabled,
+                "{name} live collider/solidity probe"
+            );
+            if live_enabled {
+                accept_input(&mut gameplay, id, "Disable");
+                gameplay.step(1.0 / 30.0, far_player, &collision);
+                assert!(
+                    !owner_present(&gameplay),
+                    "{name} disabled collider removed"
+                );
+                assert!(
+                    !point_solid(&gameplay, anchor),
+                    "{name} disabled probe free"
+                );
+                accept_input(&mut gameplay, id, "Enable");
+                gameplay.step(1.0 / 30.0, far_player, &collision);
+                assert!(owner_present(&gameplay), "{name} re-enabled collider");
+                assert!(
+                    point_solid(&gameplay, anchor),
+                    "{name} re-enabled probe solid"
+                );
+            } else {
+                accept_input(&mut gameplay, id, "Enable");
+                gameplay.step(1.0 / 30.0, far_player, &collision);
+                assert!(owner_present(&gameplay), "{name} enabled collider added");
+                assert!(point_solid(&gameplay, anchor), "{name} enabled probe solid");
+                accept_input(&mut gameplay, id, "Disable");
+                gameplay.step(1.0 / 30.0, far_player, &collision);
+                assert!(
+                    !owner_present(&gameplay),
+                    "{name} disabled collider removed"
+                );
+                assert!(
+                    !point_solid(&gameplay, anchor),
+                    "{name} disabled probe free"
+                );
+            }
+        }
+
+        // `barney_hallway_clip` is a MONSTERCLIP-only brush: enabling it must
+        // not create an invisible player collider.
+        let hallway_id = gameplay
+            .entities()
+            .find_by_name("barney_hallway_clip")
+            .into_iter()
+            .find(|id| {
+                gameplay
+                    .entities()
+                    .entity(*id)
+                    .is_some_and(|e| e.classname == "func_brush")
+            })
+            .expect("barney_hallway_clip exists");
+        let hallway_entity = gameplay
+            .entities()
+            .entity(hallway_id)
+            .expect("hallway clip entity");
+        let (hmin, hmax) = hallway_entity.model_bounds.expect("hallway clip bounds");
+        let hallway_box = DynamicBox::from_local_aabb(hmin, hmax, hallway_entity.transform);
+        let hallway_anchor = hallway_box.center;
+        accept_input(&mut gameplay, hallway_id, "Enable");
+        gameplay.step(1.0 / 30.0, far_player, &collision);
+        assert!(
+            !gameplay
+                .dynamic_colliders()
+                .iter()
+                .any(|b| b.owner == Some(hallway_id)),
+            "monsterclip-only func_brush must not add a player collider"
+        );
+        assert!(
+            !point_solid(&gameplay, hallway_anchor),
+            "monsterclip-only func_brush must not block player probes"
+        );
+    }
+
     #[test]
     fn gravity_gun_bridge_picks_holds_launches_and_ragdoll_spawns() {
         let collision = synthetic_floor_world();
@@ -3220,6 +3676,100 @@ mod tests {
             clear.fraction >= 1.0,
             "props below step height should not block NPCs, fraction={}",
             clear.fraction
+        );
+    }
+
+    /// Props (including high-speed launches and player pushes) must stay on
+    /// the near side of static walls and synced dynamic door/train colliders;
+    /// opening a dynamic collider restores passage without rebuilding Rapier.
+    #[test]
+    fn props_cannot_be_pushed_through_walls_or_closed_dynamic_doors() {
+        use engine_world::collision::CollisionSource;
+        let mut collision = synthetic_floor_world();
+        // Wall occupying x in [90, 110], z in [0, 200].
+        collision.add_collision_obb(
+            Vec3::new(100.0, 0.0, 100.0),
+            Vec3::new(10.0, 300.0, 100.0),
+            Mat3::IDENTITY,
+            CollisionSource::Terrain,
+        );
+        collision.finalize();
+        let mut interact = InteractWorld::default();
+        interact
+            .props
+            .push(test_prop(1, Vec3::new(40.0, 0.0, 8.0), 8.0, 25.0));
+        let mut runtime = PhysicsRuntime::new(&collision, &mut interact);
+        let mut npcs = NpcWorld::new();
+        let player = player_at(Vec3::new(0.0, -220.0, 0.0), Vec3::X);
+
+        // High-speed CCD launch at the static wall (would tunnel in ~3 ticks
+        // without continuous collision detection).
+        interact.props[0].velocity = Vec3::new(3000.0, 0.0, 0.0);
+        for _ in 0..90 {
+            runtime.step(DT, player, &mut npcs, &mut interact);
+        }
+        let stopped = interact.props[0].center;
+        assert!(
+            stopped.x <= 90.0 - 8.0 + 2.0,
+            "fast prop tunneled through static wall: {stopped:?}"
+        );
+        assert!(
+            stopped.x < 90.0,
+            "prop center must remain on the near side of the wall: {stopped:?}"
+        );
+
+        // Player shoving the same prop toward the wall must not squeeze it
+        // through either: stop the player at the wall face and keep pushing.
+        let mut pusher = player_at(Vec3::new(20.0, -80.0, 0.0), Vec3::X);
+        interact.props[0].center = Vec3::new(50.0, -80.0, 8.0);
+        interact.props[0].velocity = Vec3::ZERO;
+        interact.props[0].angular_velocity = Vec3::ZERO;
+        for _ in 0..180 {
+            pusher.feet.x = (pusher.feet.x + 3.0).min(74.0);
+            pusher.velocity = Vec3::new(360.0, 0.0, 0.0);
+            runtime.step(DT, pusher, &mut npcs, &mut interact);
+        }
+        let squeezed = interact.props[0].center;
+        assert!(
+            squeezed.x <= 90.0 - 8.0 + 3.0,
+            "player-pushed prop embedded/tunneled into wall: {squeezed:?}"
+        );
+
+        // Closed dynamic door (gameplay -> Rapier sync) blocks the prop; when
+        // the door opens (collider removed) the prop can pass the plane.
+        let door_collision = synthetic_floor_world();
+        let mut interact = InteractWorld::default();
+        interact
+            .props
+            .push(test_prop(1, Vec3::new(40.0, 0.0, 8.0), 8.0, 25.0));
+        let mut runtime = PhysicsRuntime::new(&door_collision, &mut interact);
+        let door_id = EntityId(77);
+        let door = crate::gameplay::DynamicBox::from_aabb(
+            Vec3::new(88.0, -60.0, 0.0),
+            Vec3::new(92.0, 60.0, 100.0),
+        )
+        .with_owner(door_id);
+        runtime.sync_dynamic_colliders(std::slice::from_ref(&door));
+        interact.props[0].velocity = Vec3::new(3000.0, 0.0, 0.0);
+        for _ in 0..90 {
+            runtime.step(DT, player, &mut npcs, &mut interact);
+        }
+        let blocked = interact.props[0].center;
+        assert!(
+            blocked.x <= 88.0 - 8.0 + 2.0,
+            "prop tunneled through closed dynamic door: {blocked:?}"
+        );
+        // Open the door: slot removed, prop receives a fresh shove and passes.
+        runtime.sync_dynamic_colliders(&[]);
+        assert_eq!(runtime.world.dynamic_box_count(), 0);
+        interact.props[0].velocity = Vec3::new(1600.0, 0.0, 0.0);
+        for _ in 0..90 {
+            runtime.step(DT, player, &mut npcs, &mut interact);
+        }
+        let passed = interact.props[0].center;
+        assert!(
+            passed.x > 95.0,
+            "prop should move through once dynamic door collider is gone: {passed:?}"
         );
     }
 }

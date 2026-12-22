@@ -32,7 +32,7 @@ use engine_story::{
     ScenePhase, SequencePhase, StoryEvent, StoryNpc, StoryPlayer, StoryRuntime, StoryTickContext,
 };
 use engine_world::CollisionWorld;
-use glam::{Mat4, Vec3};
+use glam::{Mat3, Mat4, Vec3};
 
 use crate::interact;
 use crate::npc_skinned::{
@@ -137,17 +137,104 @@ impl IntroPhase {
     }
 }
 
-/// One axis-aligned dynamic collision box (world space), used for the
-/// stationary train car interior after the intro unlocks player control and
-/// other runtime movers.
+/// One dynamic collision box (world space), used for runtime doors,
+/// func_brush blockers and the stationary train car interior once the intro
+/// unlocks player control. `mins`/`maxs` stay the world-space AABB; the
+/// oriented fields make rotating doors/OBBs exact.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DynamicBox {
     pub mins: Vec3,
     pub maxs: Vec3,
+    pub center: Vec3,
+    pub half_extents: Vec3,
+    pub rotation: Mat3,
+    /// Owning map entity (`func_door*`, `prop_door_rotating`, `func_brush`)
+    /// or `None` for synthetic/interior-slab boxes. Used by probes/debug.
+    pub owner: Option<EntityId>,
 }
 
-/// Collision query combining the static `CollisionWorld` with a small list
-/// of dynamic axis-aligned boxes (train car floor/walls while exiting).
+impl DynamicBox {
+    pub fn with_owner(mut self, owner: EntityId) -> Self {
+        self.owner = Some(owner);
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn from_aabb(mins: Vec3, maxs: Vec3) -> Self {
+        let lo = mins.min(maxs);
+        let hi = mins.max(maxs);
+        Self {
+            mins: lo,
+            maxs: hi,
+            center: (lo + hi) * 0.5,
+            half_extents: ((hi - lo) * 0.5).max(Vec3::splat(0.05)),
+            rotation: Mat3::IDENTITY,
+            owner: None,
+        }
+    }
+
+    pub fn from_local_aabb(local_mins: Vec3, local_maxs: Vec3, transform: Mat4) -> Self {
+        let lo = local_mins.min(local_maxs);
+        let hi = local_mins.max(local_maxs);
+        let local_center = (lo + hi) * 0.5;
+        let half_extents = ((hi - lo) * 0.5).max(Vec3::splat(0.05));
+        let raw = Mat3::from_mat4(transform);
+        // Orthonormalize the basis (entity transforms are rigid rotations,
+        // but guard against malformed/scale-contaminated matrices).
+        let x = raw.x_axis;
+        let y = raw.y_axis;
+        let x_len = x.length();
+        let y_len = y.length();
+        let rotation = if x_len > 1e-4 && y_len > 1e-4 {
+            let x = x / x_len;
+            let y = (y - x * x.dot(y)).normalize_or_zero();
+            let z = x.cross(y);
+            if y.length_squared() > 0.5 && z.length_squared() > 0.5 {
+                Mat3::from_cols(x, y, z)
+            } else {
+                Mat3::IDENTITY
+            }
+        } else {
+            Mat3::IDENTITY
+        };
+        let center = transform.transform_point3(local_center);
+        let mut mins = Vec3::splat(f32::INFINITY);
+        let mut maxs = Vec3::splat(f32::NEG_INFINITY);
+        for sx in [-1.0f32, 1.0] {
+            for sy in [-1.0f32, 1.0] {
+                for sz in [-1.0f32, 1.0] {
+                    let corner = center
+                        + rotation
+                            * Vec3::new(
+                                sx * half_extents.x,
+                                sy * half_extents.y,
+                                sz * half_extents.z,
+                            );
+                    mins = mins.min(corner);
+                    maxs = maxs.max(corner);
+                }
+            }
+        }
+        Self {
+            mins,
+            maxs,
+            center,
+            half_extents,
+            rotation,
+            owner: None,
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        self.center.is_finite()
+            && self.half_extents.is_finite()
+            && self.half_extents.min_element() > 0.0
+            && self.rotation.is_finite()
+    }
+}
+
+/// Collision query combining the static `CollisionWorld` with dynamic
+/// oriented boxes (train car floor/walls, doors, func_brush blockers).
 pub struct GameplayCollision<'a> {
     base: &'a CollisionWorld,
     boxes: &'a [DynamicBox],
@@ -166,9 +253,17 @@ impl CollisionQuery for GameplayCollision<'_> {
             return best;
         }
         for dynamic_box in self.boxes {
-            if let Some((fraction, normal, startsolid)) =
-                sweep_box(hull, start, end, dynamic_box.mins, dynamic_box.maxs)
-            {
+            if !dynamic_box.is_valid() {
+                continue;
+            }
+            if let Some((fraction, normal, startsolid)) = engine_world::sweep_oriented_box(
+                hull,
+                start,
+                end,
+                dynamic_box.center,
+                dynamic_box.half_extents,
+                dynamic_box.rotation,
+            ) {
                 if startsolid {
                     return Trace {
                         fraction: 0.0,
@@ -195,80 +290,6 @@ impl CollisionQuery for GameplayCollision<'_> {
     fn terrain_height(&self, x: f32, y: f32) -> Option<f32> {
         self.base.terrain_height_at(x, y)
     }
-}
-
-/// Swept hull (hull offsets relative to the sweep reference point, matching
-/// `CollisionQuery`) against an axis-aligned box. Returns
-/// `(fraction, normal, startsolid)`. Touching faces are contact, not
-/// startsolid.
-fn sweep_box(
-    hull: Hull,
-    start: Vec3,
-    end: Vec3,
-    mins: Vec3,
-    maxs: Vec3,
-) -> Option<(f32, Vec3, bool)> {
-    let hull_mins = hull.mins.min(hull.maxs);
-    let hull_maxs = hull.mins.max(hull.maxs);
-    // Reference-point range for which the hull overlaps the box.
-    let emin = mins - hull_maxs;
-    let emax = maxs - hull_mins;
-    let eps = 1e-4;
-    let inside_eps = 1e-3;
-    let strictly_inside = (0..3)
-        .all(|axis| start[axis] > emin[axis] + inside_eps && start[axis] < emax[axis] - inside_eps);
-    if strictly_inside {
-        return Some((0.0, Vec3::ZERO, true));
-    }
-    let d = end - start;
-    let mut t_enter = 0.0f32;
-    let mut t_exit = 1.0f32;
-    let mut hit_axis: Option<usize> = None;
-    let mut hit_sign = 0.0f32;
-    for axis in 0..3 {
-        let s = start[axis];
-        let delta = d[axis];
-        let lo = emin[axis];
-        let hi = emax[axis];
-        if delta.abs() < 1e-8 {
-            if s < lo - eps || s > hi + eps {
-                return None;
-            }
-            continue;
-        }
-        let (t_near, t_far, near_sign) = if delta > 0.0 {
-            ((lo - s) / delta, (hi - s) / delta, -1.0)
-        } else {
-            ((hi - s) / delta, (lo - s) / delta, 1.0)
-        };
-        if t_near > t_enter + eps {
-            t_enter = t_near;
-            hit_axis = Some(axis);
-            hit_sign = near_sign;
-        } else if hit_axis.is_none()
-            && t_near >= -eps
-            && t_near <= t_enter + eps
-            && t_far > t_enter + eps
-        {
-            // Entering exactly at the start boundary (resting/touching).
-            hit_axis = Some(axis);
-            hit_sign = near_sign;
-        }
-        if t_far < t_exit {
-            t_exit = t_far;
-        }
-        if t_enter > t_exit + eps {
-            return None;
-        }
-    }
-    if t_exit < -eps || t_enter > 1.0 + eps {
-        return None;
-    }
-    let axis = hit_axis?;
-    let fraction = t_enter.clamp(0.0, 1.0);
-    let mut normal = Vec3::ZERO;
-    normal[axis] = hit_sign;
-    Some((fraction, normal, false))
 }
 
 struct DynamicRenderEntity {
@@ -446,6 +467,10 @@ pub struct Gameplay {
     /// Per-instance map lighting parallel to `model_instances` (leaf
     /// ambient cube + top-4 P6 world lights + occlusion-folded sun scale).
     model_lightings: Vec<DynamicModelLighting>,
+    /// Previous-frame `(origin, lighting)` per instance slot; map lighting is
+    /// static so stationary props/doors/NPCs reuse it instead of re-walking
+    /// the BSP leaf tree/world-light list every frame.
+    model_lighting_cache: Vec<(Vec3, DynamicModelLighting)>,
     /// Owned BSP lighting sampler (ambient cubes + world-lights lump).
     map_lighting: Option<engine_world::lighting::MapLighting>,
     loaded_real_models: usize,
@@ -463,6 +488,15 @@ pub struct Gameplay {
     dynamic_prop_models: usize,
     intro: Option<TrainIntro>,
     dynamic_colliders: Vec<DynamicBox>,
+    /// Local-space bounds for dynamic model doors (`prop_door_rotating`),
+    /// resolved from the loaded `.mdl` meshes.
+    dynamic_model_bounds: HashMap<EntityId, (Vec3, Vec3)>,
+    /// Live `func_brush` enabled state (map-authored StartDisabled + story
+    /// Enable/Disable/Toggle events).
+    func_brush_enabled: HashMap<EntityId, bool>,
+    /// Per-entity player-solid classification for brush-model entities
+    /// (`*N` leaf brush contents; e.g. MONSTERCLIP-only clips are excluded).
+    brush_model_player_solid: HashMap<EntityId, bool>,
     pending_player_teleport: Option<IntroPose>,
     // Story / sequence / environment runtime + app event queue.
     story: StoryRuntime,
@@ -663,38 +697,36 @@ impl Gameplay {
             model_assets.push(placeholder_model(class));
             placeholder_indices[class.index()] = index;
         }
-        let mut npc_model_indices: Vec<u32> = Vec::with_capacity(npc_count);
-        let mut loaded_real_models = 0usize;
-        let mut placeholder_models_used = 0usize;
-
         // Resolve the model for each spawned NPC (real MDL when content is
-        // available, else its class placeholder).
-        let mut npc_model_by_path: HashMap<String, u32> = HashMap::new();
-        for npc in npc_world.npcs() {
-            let key = normalize_model_key(&npc.model);
-            if let Some(&index) = npc_model_by_path.get(&key) {
-                npc_model_indices.push(index);
-                continue;
-            }
-            let real = db.and_then(|db| build_real_model(db, &npc.model));
-            match real {
-                Some(model) => {
-                    let index = model_assets.len() as u32;
-                    model_assets.push(model);
-                    npc_model_by_path.insert(key, index);
-                    loaded_real_models += 1;
-                    npc_model_indices.push(index);
-                }
-                None => {
-                    let placeholder = placeholder_indices[class_slot(npc.class)];
-                    npc_model_by_path.insert(key, placeholder);
-                    placeholder_models_used += 1;
-                    npc_model_indices.push(placeholder);
-                }
-            }
+        // available, else its class placeholder), plus latent template-source
+        // NPC models so runtime clones can spawn immediately. Distinct model
+        // paths are parsed/decoded in parallel; insertion stays in first-seen
+        // order so palette indices remain deterministic.
+        struct NpcModelRequest {
+            key: String,
+            model: String,
+            fallback_class: NpcClass,
         }
-        // Preload models for latent template-source NPCs so runtime clones
-        // can spawn with their real MDL (or class placeholder) immediately.
+        let mut requests: Vec<NpcModelRequest> = Vec::new();
+        let mut request_index: HashMap<String, usize> = HashMap::new();
+        let mut push_request = |key: String, model: String, fallback_class: NpcClass| {
+            if request_index.contains_key(&key) {
+                return;
+            }
+            request_index.insert(key.clone(), requests.len());
+            requests.push(NpcModelRequest {
+                key,
+                model,
+                fallback_class,
+            });
+        };
+        for npc in npc_world.npcs() {
+            push_request(
+                normalize_model_key(&npc.model),
+                npc.model.clone(),
+                npc.class,
+            );
+        }
         for entity in entities.entities() {
             let Some(class) = NpcClass::from_classname(&entity.classname) else {
                 continue;
@@ -708,24 +740,88 @@ impl Gameplay {
                 .filter(|m| !m.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| config_for(class).default_model.to_string());
-            let key = normalize_model_key(&model);
-            if npc_model_by_path.contains_key(&key) {
-                continue;
+            push_request(normalize_model_key(&model), model, class);
+        }
+        let loaded_models: Vec<Option<DynamicModel>> = match db {
+            Some(db) if !requests.is_empty() => {
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .clamp(1, 8)
+                    .min(requests.len());
+                if workers <= 1 {
+                    requests
+                        .iter()
+                        .map(|request| build_real_model(db, &request.model))
+                        .collect()
+                } else {
+                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    let requests_ref = &requests;
+                    let next_ref = &next;
+                    let mut all: Vec<(usize, Option<DynamicModel>)> = std::thread::scope(|scope| {
+                        let handles: Vec<_> = (0..workers)
+                            .map(|_| {
+                                scope.spawn(move || {
+                                    let mut local = Vec::new();
+                                    loop {
+                                        let index = next_ref
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        let Some(request) = requests_ref.get(index) else {
+                                            break;
+                                        };
+                                        local.push((index, build_real_model(db, &request.model)));
+                                    }
+                                    local
+                                })
+                            })
+                            .collect();
+                        let mut all = Vec::new();
+                        for handle in handles {
+                            if let Ok(mut local) = handle.join() {
+                                all.append(&mut local);
+                            }
+                        }
+                        all
+                    });
+                    all.sort_by_key(|(index, _)| *index);
+                    let mut ordered: Vec<Option<DynamicModel>> =
+                        (0..requests.len()).map(|_| None).collect();
+                    for (index, loaded) in all {
+                        ordered[index] = loaded;
+                    }
+                    ordered
+                }
             }
-            match db.and_then(|db| build_real_model(db, &model)) {
-                Some(real) => {
+            _ => (0..requests.len()).map(|_| None).collect(),
+        };
+        let mut npc_model_by_path: HashMap<String, u32> = HashMap::new();
+        let mut loaded_real_models = 0usize;
+        let mut placeholder_models_used = 0usize;
+        for (request, loaded) in requests.into_iter().zip(loaded_models) {
+            let index = match loaded {
+                Some(model) => {
                     let index = model_assets.len() as u32;
-                    model_assets.push(real);
-                    npc_model_by_path.insert(key, index);
+                    model_assets.push(model);
                     loaded_real_models += 1;
+                    index
                 }
                 None => {
-                    let placeholder = placeholder_indices[class_slot(class)];
-                    npc_model_by_path.insert(key, placeholder);
                     placeholder_models_used += 1;
+                    placeholder_indices[class_slot(request.fallback_class)]
                 }
-            }
+            };
+            npc_model_by_path.insert(request.key, index);
         }
+        let npc_model_indices: Vec<u32> = npc_world
+            .npcs()
+            .iter()
+            .map(|npc| {
+                npc_model_by_path
+                    .get(&normalize_model_key(&npc.model))
+                    .copied()
+                    .unwrap_or(placeholder_indices[class_slot(npc.class)])
+            })
+            .collect();
         if npc_count > 0 {
             eprintln!(
                 "[gameplay] npc models: {} real MDL model(s) loaded, {} placeholder fallback(s) for {} NPC(s)",
@@ -739,16 +835,31 @@ impl Gameplay {
         // static dynamic-model + procedural NpcAnimator fallback path.
         let mut npc_skinned = NpcSkinnedRuntime::new();
         if let Some(db) = db {
-            for npc in npc_world.npcs() {
-                npc_skinned.ensure_model_from_db(db, &npc.model);
-            }
-            for npc in npc_world.npcs() {
-                if let Some(kind) =
-                    npc_held_weapon(npc.class, npc_equipment.get(&npc.id).map(String::as_str))
+            let mut model_paths: Vec<String> = npc_world
+                .npcs()
+                .iter()
+                .map(|npc| npc.model.clone())
+                .collect();
+            // Map `cycler_actor` models (e.g. G-Man) load in the same batch
+            // so `setup_map_actors` gets a warm skinned cache.
+            for entity in entities.entities() {
+                if entity.classname.eq_ignore_ascii_case("cycler_actor")
+                    && let Some(model) = entity
+                        .key_str("model")
+                        .map(str::trim)
+                        .filter(|model| !model.is_empty())
                 {
-                    npc_skinned.ensure_weapon_model_from_db(db, kind);
+                    model_paths.push(model.to_string());
                 }
             }
+            let weapon_kinds: Vec<_> = npc_world
+                .npcs()
+                .iter()
+                .filter_map(|npc| {
+                    npc_held_weapon(npc.class, npc_equipment.get(&npc.id).map(String::as_str))
+                })
+                .collect();
+            npc_skinned.preload_models_from_db(db, &model_paths, &weapon_kinds);
         }
         npc_skinned.sync_npcs(
             npc_world.npcs(),
@@ -873,6 +984,7 @@ impl Gameplay {
             dynamic_render_entities: Vec::new(),
             model_instances: Vec::new(),
             model_lightings: Vec::new(),
+            model_lighting_cache: Vec::new(),
             map_lighting,
             loaded_real_models,
             placeholder_models_used,
@@ -888,6 +1000,9 @@ impl Gameplay {
             dynamic_prop_models: 0,
             intro: None,
             dynamic_colliders: Vec::new(),
+            dynamic_model_bounds: HashMap::new(),
+            func_brush_enabled: HashMap::new(),
+            brush_model_player_solid: HashMap::new(),
             pending_player_teleport: None,
             story,
             app_story_events: Vec::new(),
@@ -920,6 +1035,8 @@ impl Gameplay {
             story_npcs_scratch: Vec::new(),
             npc_prop_boxes: Vec::new(),
         };
+        game.init_func_brush_state();
+        game.init_brush_model_player_solid(map_bytes);
         // Register map `cycler_actor` entities first so the dynamic world
         // asset pass knows which ones will be drawn through the skinned pass
         // (no dynamic-model duplicate for skinned G-Man).
@@ -1198,6 +1315,84 @@ impl Gameplay {
         );
     }
 
+    /// Classify every brush-model entity's `*N` leaf brushes against the
+    /// player-solid contents mask. `func_brush` clips authored as
+    /// MONSTERCLIP-only (e.g. NPC/turnstile clips) must not become invisible
+    /// player blockers just because they are tracked dynamically.
+    fn init_brush_model_player_solid(&mut self, map_bytes: &[u8]) {
+        let Ok(bsp) = asset_bsp::BspFile::parse(map_bytes) else {
+            return;
+        };
+        let mut cache: HashMap<usize, bool> = HashMap::new();
+        let mut values: Vec<(EntityId, bool)> = Vec::new();
+        for entity in self.entities.entities() {
+            let Some(model) = entity.model.as_deref() else {
+                continue;
+            };
+            let Some(index) = model
+                .trim()
+                .strip_prefix('*')
+                .and_then(|digits| digits.trim().parse::<usize>().ok())
+            else {
+                continue;
+            };
+            let solid = *cache
+                .entry(index)
+                .or_insert_with(|| engine_world::brush_model_is_player_solid(&bsp, index));
+            values.push((entity.id, solid));
+        }
+        for (id, solid) in values {
+            self.brush_model_player_solid.insert(id, solid);
+        }
+    }
+
+    fn init_func_brush_state(&mut self) {
+        let states: Vec<(EntityId, bool)> = self
+            .entities
+            .entities()
+            .iter()
+            .filter(|entity| entity.classname == "func_brush")
+            .map(|entity| {
+                let start_disabled = entity
+                    .key_i64("StartDisabled")
+                    .map(|v| v != 0)
+                    .unwrap_or_else(|| {
+                        entity.key_str("StartDisabled").is_some_and(|s| {
+                            matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                        })
+                    });
+                (entity.id, !start_disabled)
+            })
+            .collect();
+        for (id, enabled) in states {
+            self.func_brush_enabled.insert(id, enabled);
+        }
+    }
+
+    fn has_dynamic_ancestor(&self, id: EntityId) -> bool {
+        let mut cursor = self.entities.entity(id).and_then(|entity| entity.parent);
+        for _ in 0..16 {
+            let Some(parent_id) = cursor else {
+                return false;
+            };
+            let Some(parent) = self.entities.entity(parent_id) else {
+                return false;
+            };
+            if matches!(
+                parent.classname.as_str(),
+                "func_tracktrain"
+                    | "func_door"
+                    | "func_door_rotating"
+                    | "prop_door_rotating"
+                    | "func_physbox"
+            ) {
+                return true;
+            }
+            cursor = parent.parent;
+        }
+        false
+    }
+
     fn build_dynamic_world_assets(
         &mut self,
         map_bytes: &[u8],
@@ -1217,22 +1412,29 @@ impl Gameplay {
                 let is_template = self.entities.is_template_source(entity.id);
                 let is_train = matches!(entity.state, EntityState::TrackTrain(_));
                 let is_hinged = matches!(entity.state, EntityState::HingedBox(_));
-                let has_train_ancestor = self
-                    .entities
-                    .has_ancestor_with_class(entity.id, "func_tracktrain");
+                let is_door = matches!(entity.state, EntityState::Door(_));
+                let has_dynamic_ancestor = self.has_dynamic_ancestor(entity.id);
                 let is_model = entity
                     .model
                     .as_deref()
                     .is_some_and(|m| m.trim().starts_with('*'));
-                let is_dynamic_child_prop =
-                    entity.classname == "prop_dynamic" || entity.classname == "cycler_actor";
+                let is_prop_dynamic = matches!(
+                    entity.classname.as_str(),
+                    "prop_dynamic" | "prop_dynamic_override" | "prop_dynamic_ornament"
+                );
+                let is_func_brush = entity.classname == "func_brush";
                 let is_unskinned_cycler =
                     entity.classname == "cycler_actor" && !skinned_actor_ids.contains(&entity.id);
-                let active_render = is_train
-                    || is_hinged
-                    || (has_train_ancestor && is_model)
-                    || (is_dynamic_child_prop && has_train_ancestor)
-                    || is_unskinned_cycler;
+                let active_render = if is_model {
+                    is_train
+                        || is_hinged
+                        || is_door
+                        || is_func_brush
+                        || ((is_prop_dynamic || entity.classname == "cycler_actor" || is_door)
+                            && has_dynamic_ancestor)
+                } else {
+                    is_door || (is_prop_dynamic && has_dynamic_ancestor) || is_unskinned_cycler
+                };
                 let preload_template = is_template
                     && template_dynamic_renderable(&entity.classname, entity.model.as_deref());
                 if !active_render && !preload_template {
@@ -1249,6 +1451,76 @@ impl Gameplay {
             .collect();
         let mut brush_cache: HashMap<usize, Option<u32>> = HashMap::new();
         let mut prop_cache: HashMap<String, Option<u32>> = HashMap::new();
+        // Preload distinct dynamic `.mdl` assets in parallel; brush meshes
+        // stay sequential because they are cheap BSP geometry extraction.
+        let mut preloaded_props: HashMap<String, Option<DynamicModel>> = HashMap::new();
+        if let Some(db) = db {
+            let mut unique: Vec<(String, String)> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            for (_, _, model, active_render, preload_template) in &candidates {
+                if !(*active_render || *preload_template) {
+                    continue;
+                }
+                let Some(model) = model.as_deref() else {
+                    continue;
+                };
+                let model = model.trim();
+                if model.is_empty() || model.starts_with('*') {
+                    continue;
+                }
+                let key = normalize_model_key(model);
+                if seen.insert(key.clone()) {
+                    unique.push((key, model.to_string()));
+                }
+            }
+            if !unique.is_empty() {
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .clamp(1, 8)
+                    .min(unique.len());
+                let loaded: Vec<(String, Option<DynamicModel>)> = if workers <= 1 {
+                    unique
+                        .iter()
+                        .map(|(key, model)| (key.clone(), build_real_model(db, model)))
+                        .collect()
+                } else {
+                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    let unique_ref = &unique;
+                    let next_ref = &next;
+                    let mut all = std::thread::scope(|scope| {
+                        let handles: Vec<_> = (0..workers)
+                            .map(|_| {
+                                scope.spawn(move || {
+                                    let mut local = Vec::new();
+                                    loop {
+                                        let index = next_ref
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        let Some((key, model)) = unique_ref.get(index) else {
+                                            break;
+                                        };
+                                        local.push((key.clone(), build_real_model(db, model)));
+                                    }
+                                    local
+                                })
+                            })
+                            .collect();
+                        let mut all = Vec::with_capacity(unique_ref.len());
+                        for handle in handles {
+                            if let Ok(mut local) = handle.join() {
+                                all.append(&mut local);
+                            }
+                        }
+                        all
+                    });
+                    all.sort_by(|a, b| a.0.cmp(&b.0));
+                    all
+                };
+                for (key, model) in loaded {
+                    preloaded_props.insert(key, model);
+                }
+            }
+        }
         for (entity_id, _classname, model, active_render, preload_template) in candidates {
             let Some(model) = model else {
                 continue;
@@ -1341,31 +1613,40 @@ impl Gameplay {
                         });
                     }
                 }
-            } else if self
-                .entities
-                .entity(entity_id)
-                .is_some_and(|e| e.classname == "prop_dynamic" || e.classname == "cycler_actor")
-                || preload_template
-            {
+            } else if active_render || preload_template {
                 let key = normalize_model_key(model);
-                let asset = *prop_cache.entry(key).or_insert_with(|| {
-                    let built = db.and_then(|db| build_real_model(db, model));
-                    match built {
-                        Some(model) => {
-                            let index = self.model_assets.len() as u32;
-                            self.model_assets.push(model);
-                            self.dynamic_prop_models += 1;
-                            Some(index)
-                        }
-                        None => {
-                            eprintln!(
-                                "[gameplay] warning: dynamic prop model '{model}' unavailable; skipping child render"
-                            );
-                            None
-                        }
+                let asset = match prop_cache.get(&key) {
+                    Some(asset) => *asset,
+                    None => {
+                        let built = if let Some(built) = preloaded_props.remove(&key) {
+                            built
+                        } else {
+                            db.and_then(|db| build_real_model(db, model))
+                        };
+                        let asset = match built {
+                            Some(model) => {
+                                let index = self.model_assets.len() as u32;
+                                self.model_assets.push(model);
+                                self.dynamic_prop_models += 1;
+                                Some(index)
+                            }
+                            None => {
+                                eprintln!(
+                                    "[gameplay] warning: dynamic prop model '{model}' unavailable; skipping child render"
+                                );
+                                None
+                            }
+                        };
+                        prop_cache.insert(key, asset);
+                        asset
                     }
-                });
+                };
                 if let Some(model_asset) = asset {
+                    if let Some(bounds) =
+                        dynamic_model_local_bounds(&self.model_assets[model_asset as usize])
+                    {
+                        self.dynamic_model_bounds.insert(entity_id, bounds);
+                    }
                     if preload_template {
                         self.template_render_models.insert(entity_id, model_asset);
                     }
@@ -1777,6 +2058,7 @@ impl Gameplay {
             report.triangle_colliders,
         );
         self.physics = Some(runtime);
+        self.sync_physics_dynamic_colliders();
     }
 
     pub fn physics(&self) -> Option<&PhysicsRuntime> {
@@ -2012,10 +2294,19 @@ impl Gameplay {
         })
     }
 
-    /// World-space dynamic collision boxes (stationary train car interior
-    /// after the intro doors open).
+    /// World-space dynamic collision boxes (live doors and func_brush
+    /// blockers, plus the stationary train car interior once the intro doors
+    /// open).
     pub fn dynamic_colliders(&self) -> &[DynamicBox] {
         &self.dynamic_colliders
+    }
+
+    /// True once the intro has completed and the six train-interior slabs are
+    /// part of [`Self::dynamic_colliders`].
+    pub fn intro_colliders_active(&self) -> bool {
+        self.intro
+            .as_ref()
+            .is_some_and(|intro| intro.phase == IntroPhase::Done)
     }
 
     /// A pending `point_teleport` request that should move the player
@@ -2159,6 +2450,10 @@ impl Gameplay {
             npc_skinned.step_cycler_actors(dt);
         }
         self.pump_events(collision);
+        // Story brush events (Enable/Disable/Toggle/Solidity) may have changed
+        // blockers after the first rebuild; sync before physics/movement.
+        self.rebuild_dynamic_colliders();
+        self.sync_physics_dynamic_colliders();
         self.step_interact(dt, player, collision);
         self.step_physics(dt, player);
         self.cleanup_despawned_ragdolls();
@@ -2505,60 +2800,128 @@ impl Gameplay {
     }
 
     fn rebuild_dynamic_colliders(&mut self) {
-        self.dynamic_colliders.clear();
-        let Some(intro) = self.intro.as_ref() else {
-            return;
-        };
-        if intro.phase != IntroPhase::Done {
-            return;
+        let mut boxes: Vec<DynamicBox> = Vec::new();
+        // Live doors (brush doors use model_bounds; prop_door_rotating uses
+        // the `.mdl` bounds resolved at map load). Passable / non-solid
+        // func_door brushes are skipped via `player_solid`.
+        for entity in self.entities.entities() {
+            if let EntityState::Door(door) = &entity.state {
+                if !door.player_solid {
+                    continue;
+                }
+                let is_brush = entity
+                    .model
+                    .as_deref()
+                    .is_some_and(|m| m.trim().starts_with('*'));
+                if is_brush
+                    && !self
+                        .brush_model_player_solid
+                        .get(&entity.id)
+                        .copied()
+                        .unwrap_or(true)
+                {
+                    continue;
+                }
+                let bounds = if is_brush {
+                    entity.model_bounds
+                } else {
+                    self.dynamic_model_bounds.get(&entity.id).copied()
+                };
+                if let Some((local_mins, local_maxs)) = bounds {
+                    let boxed =
+                        DynamicBox::from_local_aabb(local_mins, local_maxs, entity.transform)
+                            .with_owner(entity.id);
+                    if boxed.is_valid() {
+                        boxes.push(boxed);
+                    }
+                }
+            }
+            if entity.classname == "func_brush" {
+                let solidity = entity.key_i64("Solidity").unwrap_or(0);
+                let enabled = self
+                    .func_brush_enabled
+                    .get(&entity.id)
+                    .copied()
+                    .unwrap_or(true);
+                // Solidity 0 = Toggle (solid while enabled), 1 = Never,
+                // 2 = Always (solid even while hidden/disabled). Brush
+                // contents must also intersect the player-solid mask.
+                let player_solid_contents = self
+                    .brush_model_player_solid
+                    .get(&entity.id)
+                    .copied()
+                    .unwrap_or(true);
+                let solid = player_solid_contents && solidity != 1 && (enabled || solidity == 2);
+                if solid && let Some((local_mins, local_maxs)) = entity.model_bounds {
+                    let boxed =
+                        DynamicBox::from_local_aabb(local_mins, local_maxs, entity.transform)
+                            .with_owner(entity.id);
+                    if boxed.is_valid() {
+                        boxes.push(boxed);
+                    }
+                }
+            }
         }
-        let Some(train) = self.entities.entity(intro.train_id) else {
-            return;
-        };
-        let Some((local_mins, local_maxs)) = train.model_bounds else {
-            return;
-        };
-        let transform = train.transform;
-        let floor_top = intro.local_offset.z;
-        let wall_top = floor_top + 100.0;
-        let door_half = 56.0f32;
-        let wall = 4.0f32;
-        let slabs: [(Vec3, Vec3); 6] = [
-            // Floor slab (top at the Valve spawn feet height).
-            (
-                Vec3::new(local_mins.x, local_mins.y, floor_top - 8.0),
-                Vec3::new(local_maxs.x, local_maxs.y, floor_top),
-            ),
-            // North wall (solid side).
-            (
-                Vec3::new(local_mins.x, local_maxs.y - wall, floor_top),
-                Vec3::new(local_maxs.x, local_maxs.y, wall_top),
-            ),
-            // South wall left/right of the door opening.
-            (
-                Vec3::new(local_mins.x, local_mins.y, floor_top),
-                Vec3::new(-door_half, local_mins.y + wall, wall_top),
-            ),
-            (
-                Vec3::new(door_half, local_mins.y, floor_top),
-                Vec3::new(local_maxs.x, local_mins.y + wall, wall_top),
-            ),
-            // End walls.
-            (
-                Vec3::new(local_mins.x, local_mins.y, floor_top),
-                Vec3::new(local_mins.x + wall, local_maxs.y, wall_top),
-            ),
-            (
-                Vec3::new(local_maxs.x - wall, local_mins.y, floor_top),
-                Vec3::new(local_maxs.x, local_maxs.y, wall_top),
-            ),
-        ];
-        for (mins, maxs) in slabs {
-            let (world_mins, world_maxs) = transform_aabb(transform, mins, maxs);
-            self.dynamic_colliders.push(DynamicBox {
-                mins: world_mins,
-                maxs: world_maxs,
-            });
+        // Stationary train-car interior slabs after the intro unlocks player
+        // control (floor + walls with the south doorway opening).
+        if let Some(intro) = self.intro.as_ref()
+            && intro.phase == IntroPhase::Done
+            && let Some(train) = self.entities.entity(intro.train_id)
+            && let Some((local_mins, local_maxs)) = train.model_bounds
+        {
+            let transform = train.transform;
+            let floor_top = intro.local_offset.z;
+            let wall_top = floor_top + 100.0;
+            let door_half = 56.0f32;
+            let wall = 4.0f32;
+            let slabs: [(Vec3, Vec3); 6] = [
+                // Floor slab (top at the Valve spawn feet height).
+                (
+                    Vec3::new(local_mins.x, local_mins.y, floor_top - 8.0),
+                    Vec3::new(local_maxs.x, local_maxs.y, floor_top),
+                ),
+                // North wall (solid side).
+                (
+                    Vec3::new(local_mins.x, local_maxs.y - wall, floor_top),
+                    Vec3::new(local_maxs.x, local_maxs.y, wall_top),
+                ),
+                // South wall left/right of the door opening.
+                (
+                    Vec3::new(local_mins.x, local_mins.y, floor_top),
+                    Vec3::new(-door_half, local_mins.y + wall, wall_top),
+                ),
+                (
+                    Vec3::new(door_half, local_mins.y, floor_top),
+                    Vec3::new(local_maxs.x, local_mins.y + wall, wall_top),
+                ),
+                // End walls.
+                (
+                    Vec3::new(local_mins.x, local_mins.y, floor_top),
+                    Vec3::new(local_mins.x + wall, local_maxs.y, wall_top),
+                ),
+                (
+                    Vec3::new(local_maxs.x - wall, local_mins.y, floor_top),
+                    Vec3::new(local_maxs.x, local_maxs.y, wall_top),
+                ),
+            ];
+            for (mins, maxs) in slabs {
+                let boxed = DynamicBox::from_local_aabb(mins, maxs, transform).with_owner(train.id);
+                if boxed.is_valid() {
+                    boxes.push(boxed);
+                }
+            }
+        }
+        self.dynamic_colliders = boxes;
+    }
+
+    fn sync_physics_dynamic_colliders(&mut self) {
+        let Self {
+            physics,
+            dynamic_colliders,
+            ..
+        } = self;
+        if let Some(physics) = physics.as_mut() {
+            physics.sync_dynamic_colliders(dynamic_colliders);
         }
     }
 
@@ -2793,6 +3156,11 @@ impl Gameplay {
                 }
                 ScenePhase::Paused => {}
             },
+            StoryEvent::BrushState {
+                entity, enabled, ..
+            } => {
+                self.func_brush_enabled.insert(*entity, *enabled);
+            }
             _ => {}
         }
     }
@@ -3406,6 +3774,15 @@ impl Gameplay {
         let entities = &self.entities;
         for dynamic_entity in dynamic_entities {
             if let Some(entity) = entities.entity(dynamic_entity.entity) {
+                if entity.classname == "func_brush"
+                    && !self
+                        .func_brush_enabled
+                        .get(&entity.id)
+                        .copied()
+                        .unwrap_or(true)
+                {
+                    continue;
+                }
                 self.model_instances.push(DynamicModelInstance {
                     model: dynamic_entity.model,
                     transform: entity.transform,
@@ -3501,22 +3878,53 @@ impl Gameplay {
     /// ambient-cube/world-light data. Projectile placeholders/effect props
     /// stay emissive so they remain visible in dark interiors.
     fn rebuild_model_lightings(&mut self) {
-        self.model_lightings.clear();
-        let Some(map) = &self.map_lighting else {
+        let Gameplay {
+            model_instances,
+            model_lightings,
+            model_lighting_cache,
+            map_lighting,
+            projectile_model_indices,
+            ..
+        } = self;
+        model_lightings.clear();
+        let Some(map) = map_lighting else {
+            model_lighting_cache.clear();
             return;
         };
-        self.model_lightings.reserve(self.model_instances.len());
-        for instance in &self.model_instances {
-            if self.projectile_model_indices.contains(&instance.model) {
-                self.model_lightings
-                    .push(DynamicModelLighting::emissive(1.0));
+        model_lightings.reserve(model_instances.len());
+        model_lighting_cache.resize(
+            model_instances.len(),
+            (Vec3::splat(f32::NAN), DynamicModelLighting::default()),
+        );
+        for (index, instance) in model_instances.iter().enumerate() {
+            if projectile_model_indices.contains(&instance.model) {
+                model_lightings.push(DynamicModelLighting::emissive(1.0));
                 continue;
             }
-            let origin = instance.transform.w_axis.truncate().to_array();
-            let sample = map.sample(origin);
-            let fallback = map.prop_tint_at(origin);
-            self.model_lightings
-                .push(dynamic_lighting_from_prop_lighting(sample, fallback));
+            let origin = instance.transform.w_axis.truncate();
+            let cached = model_lighting_cache
+                .get(index)
+                .copied()
+                .filter(|(cached_origin, _)| *cached_origin == origin);
+            let lighting = match cached {
+                Some((_, lighting)) => lighting,
+                None => {
+                    let sample = map.sample(origin.to_array());
+                    let fallback = if sample.ambient.is_some() {
+                        // The fallback tint is unused when a leaf ambient
+                        // cube exists; skip the second BSP leaf lookup.
+                        [0.0; 3]
+                    } else {
+                        map.prop_tint_at(origin.to_array())
+                    };
+                    let lighting = dynamic_lighting_from_prop_lighting(sample, fallback);
+                    if let Some(slot) = model_lighting_cache.get_mut(index) {
+                        *slot = (origin, lighting);
+                    }
+                    lighting
+                }
+            };
+            model_lightings.push(lighting);
         }
     }
 
@@ -3991,11 +4399,31 @@ fn count_entities(system: &EntitySystem) -> EntityCounts {
 // Dynamic NPC model assets
 // ---------------------------------------------------------------------------
 
+fn dynamic_model_local_bounds(model: &DynamicModel) -> Option<(Vec3, Vec3)> {
+    let mut mins = Vec3::splat(f32::INFINITY);
+    let mut maxs = Vec3::splat(f32::NEG_INFINITY);
+    let mut seen = false;
+    for mesh in &model.meshes {
+        for pos in &mesh.positions {
+            let p = Vec3::from_array(*pos);
+            if p.is_finite() {
+                mins = mins.min(p);
+                maxs = maxs.max(p);
+                seen = true;
+            }
+        }
+    }
+    seen.then_some((mins, maxs))
+}
+
 fn template_dynamic_renderable(classname: &str, model: Option<&str>) -> bool {
     let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
         return false;
     };
-    if classname == "prop_dynamic" {
+    if matches!(
+        classname,
+        "prop_dynamic" | "prop_dynamic_override" | "prop_dynamic_ornament" | "prop_door_rotating"
+    ) {
         return true;
     }
     if model.starts_with('*') {
@@ -4108,6 +4536,63 @@ pub(crate) fn build_real_model(db: &engine_assets::AssetDb, model: &str) -> Opti
         revision: 1,
         meshes: dynamic_meshes,
     })
+}
+
+/// Build independent dynamic `.mdl` assets across worker threads, returning
+/// results in input order (failed/missing models are `None`).
+pub(crate) fn build_real_models_parallel(
+    db: &engine_assets::AssetDb,
+    models: &[String],
+) -> Vec<Option<DynamicModel>> {
+    if models.is_empty() {
+        return Vec::new();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(models.len());
+    if workers <= 1 {
+        return models
+            .iter()
+            .map(|model| build_real_model(db, model))
+            .collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let models_ref = models;
+    let next_ref = &next;
+    let mut all: Vec<(usize, Option<DynamicModel>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let index = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(model) = models_ref.get(index) else {
+                            break;
+                        };
+                        local.push((index, build_real_model(db, model)));
+                    }
+                    local
+                })
+            })
+            .collect();
+        let mut all = Vec::with_capacity(models_ref.len());
+        for handle in handles {
+            if let Ok(mut local) = handle.join() {
+                all.append(&mut local);
+            }
+        }
+        all
+    });
+    all.sort_by_key(|(index, _)| *index);
+    let mut ordered: Vec<Option<DynamicModel>> = (0..models.len()).map(|_| None).collect();
+    for (index, model) in all {
+        if let Some(slot) = ordered.get_mut(index) {
+            *slot = model;
+        }
+    }
+    ordered
 }
 
 fn physics_cube_model() -> DynamicModel {
@@ -4466,7 +4951,8 @@ mod tests {
         assert_eq!(gameplay.intro_phase(), IntroPhase::Done);
         assert!(!gameplay.intro_locks_controls());
         assert_eq!(gameplay.intro_fade(), 0.0);
-        assert_eq!(gameplay.dynamic_colliders().len(), 6);
+        assert!(gameplay.intro_colliders_active());
+        assert!(gameplay.dynamic_colliders().len() >= 6);
         let done_pose = gameplay.intro_player_pose().expect("final pose");
         assert!(
             (done_pose.feet - Vec3::new(-5518.63, -1852.97, 22.0)).length() < 1.5,
@@ -4570,7 +5056,8 @@ mod tests {
         assert_eq!(skipped.intro_fade(), 0.0);
         assert!(skipped.intro_spawn_pose().is_none());
         assert!(skipped.intro_player_pose().is_none());
-        assert!(skipped.dynamic_colliders().is_empty());
+        assert!(!skipped.intro_colliders_active());
+        assert!(!skipped.dynamic_colliders().is_empty());
         let train_id = id_by_name(skipped.entities(), "intro_train_2");
         let far = player_view_at(Vec3::new(100000.0, 100000.0, 100000.0));
         for _ in 0..(120 * 26) {
@@ -4871,7 +5358,7 @@ mod tests {
             let pose = gameplay.intro_player_pose().expect("pose");
             if gameplay.intro_locks_controls() {
                 locked_frames += 1;
-                assert!(gameplay.dynamic_colliders().is_empty());
+                assert!(!gameplay.intro_colliders_active());
                 player.state.position = pose.feet;
                 player.state.velocity = Vec3::ZERO;
             }
@@ -4882,7 +5369,8 @@ mod tests {
         }
         assert!(locked_frames > 120 * 30);
         assert_eq!(gameplay.intro_phase(), IntroPhase::Done);
-        assert_eq!(gameplay.dynamic_colliders().len(), 6);
+        assert!(gameplay.intro_colliders_active());
+        assert!(gameplay.dynamic_colliders().len() >= 6);
         let spawn_pose = gameplay.intro_player_pose().expect("final pose");
         assert!(
             spawn_pose.feet.y > -1920.0 && spawn_pose.feet.y < -1792.0,
@@ -5164,13 +5652,32 @@ mod tests {
         );
         assert!(rest_hinged.angle >= spin_hinged.angle - 1e-4);
 
-        // Dynamic render frame uses the live rotated transform.
+        // Dynamic render frame uses the live rotated transform. Disabled
+        // func_brush entities stay in the render table for runtime toggles
+        // but are skipped when instances are built.
         let expected_transform = rest_snapshot.transform;
-        let dynamic_entity_count = gameplay.dynamic_render_entities.len();
-        let index = gameplay
+        let visible_dynamic: Vec<EntityId> = gameplay
             .dynamic_render_entities
             .iter()
-            .position(|entry| entry.entity == turnstile)
+            .filter(|entry| {
+                gameplay
+                    .entities()
+                    .entity(entry.entity)
+                    .is_some_and(|entity| {
+                        entity.classname != "func_brush"
+                            || gameplay
+                                .func_brush_enabled
+                                .get(&entity.id)
+                                .copied()
+                                .unwrap_or(true)
+                    })
+            })
+            .map(|entry| entry.entity)
+            .collect();
+        let dynamic_entity_count = visible_dynamic.len();
+        let index = visible_dynamic
+            .iter()
+            .position(|id| *id == turnstile)
             .unwrap();
         let npc_count = gameplay.npc_world().npcs().len();
         let frame = gameplay.dynamic_frame();
@@ -5433,9 +5940,26 @@ mod tests {
                 "expected at least one real NPC MDL (zombie/headcrab) to load"
             );
         }
+        let dynamic_world_count = gameplay
+            .dynamic_render_entities
+            .iter()
+            .filter(|entry| {
+                gameplay
+                    .entities()
+                    .entity(entry.entity)
+                    .is_some_and(|entity| {
+                        entity.classname != "func_brush"
+                            || gameplay
+                                .func_brush_enabled
+                                .get(&entity.id)
+                                .copied()
+                                .unwrap_or(true)
+                    })
+            })
+            .count();
         let frame = gameplay.dynamic_frame();
         assert!(!frame.models.is_empty());
-        assert_eq!(frame.instances.len(), npc_total);
+        assert_eq!(frame.instances.len(), npc_total + dynamic_world_count);
         assert!(
             frame
                 .instances
@@ -5488,7 +6012,7 @@ mod tests {
         assert!(!gameplay.npc_world().npc(victim).expect("victim").alive);
         // Dead NPCs still produce a (darkened) render instance.
         let frame = gameplay.dynamic_frame();
-        assert_eq!(frame.instances.len(), npc_total);
+        assert_eq!(frame.instances.len(), npc_total + dynamic_world_count);
     }
 
     #[test]
