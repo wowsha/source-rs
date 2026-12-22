@@ -1,10 +1,13 @@
-//! In-game HUD state and drawing: crosshair, health, ammo, weapon name,
-//! objective/story message, pickup/console toast (`+ ...`) and optional FPS.
+//! In-game VGUI-style HUD state and drawing: crosshair, health, armor/battery,
+//! AUX power, ammo/clip/reserve, weapon name, objective/subtitle/prompt/toast,
+//! vehicle meters and optional FPS.
+
+use std::sync::OnceLock;
 
 use crate::draw::{Color, DrawList, Rect};
-use crate::{theme, ui_scale};
+use crate::vgui::skin::{HAlign, VAlign, VguiSkin};
 
-/// Armor/battery bar colour (distinct from the AUX accent).
+/// Armor/battery colour (distinct from the AUX accent).
 const ARMOR_COLOR: Color = Color::rgba8(150, 205, 255, 240);
 /// Flashlight indicator colour.
 const LIGHT_COLOR: Color = Color::rgba8(255, 232, 140, 245);
@@ -191,69 +194,211 @@ impl HudState {
     }
 }
 
-/// Draw the gameplay HUD into `draw` for a `width`x`height` viewport.
+fn fallback_skin() -> &'static VguiSkin {
+    static SKIN: OnceLock<VguiSkin> = OnceLock::new();
+    SKIN.get_or_init(VguiSkin::fallback)
+}
+
+/// Draw the gameplay HUD with the fallback skin.
 pub fn draw_hud(hud: &HudState, draw: &mut DrawList, width: u32, height: u32) {
-    if !hud.visible {
+    draw_hud_with_skin(hud, fallback_skin(), draw, width, height);
+}
+
+/// Draw an HL2-style VGUI crosshair.
+fn draw_crosshair(draw: &mut DrawList, cx: f32, cy: f32, s: f32, color: Color) {
+    let gap = 4.0 * s;
+    let len = 7.0 * s;
+    let thick = 2.0 * s;
+    let arms = [
+        Rect::new(cx - thick * 0.5, cy - gap - len, thick, len),
+        Rect::new(cx - thick * 0.5, cy + gap, thick, len),
+        Rect::new(cx - gap - len, cy - thick * 0.5, len, thick),
+        Rect::new(cx + gap, cy - thick * 0.5, len, thick),
+    ];
+    let off = s.max(1.0) * 0.75;
+    let shadow = Color::rgba8(0, 0, 0, 170);
+    for arm in arms {
+        draw.rect(Rect::new(arm.x + off, arm.y + off, arm.w, arm.h), shadow);
+    }
+    for arm in arms {
+        draw.rect(arm, color);
+    }
+    // Centre dot.
+    let dot = (1.5 * s).max(1.0);
+    draw.rect(Rect::new(cx - dot * 0.5, cy - dot * 0.5, dot, dot), color);
+    draw.rect(
+        Rect::new(cx - dot * 0.5 + off, cy - dot * 0.5 + off, dot, dot),
+        shadow,
+    );
+}
+
+/// Small health cross icon.
+fn draw_health_icon(draw: &mut DrawList, rect: Rect, color: Color) {
+    let arm = rect.w * 0.32;
+    let len = rect.w * 0.82;
+    draw.rect(
+        Rect::new(
+            rect.center_x() - len * 0.5,
+            rect.center_y() - arm * 0.5,
+            len,
+            arm,
+        ),
+        color,
+    );
+    draw.rect(
+        Rect::new(
+            rect.center_x() - arm * 0.5,
+            rect.center_y() - len * 0.5,
+            arm,
+            len,
+        ),
+        color,
+    );
+}
+
+/// Battery/armor icon.
+fn draw_armor_icon(draw: &mut DrawList, rect: Rect, color: Color) {
+    let body = rect.inset(rect.w * 0.14);
+    draw.rect_outline(body, (rect.w * 0.10).max(1.0), color);
+    let cap_w = body.w * 0.34;
+    draw.rect(
+        Rect::new(
+            body.center_x() - cap_w * 0.5,
+            rect.y + rect.h * 0.04,
+            cap_w,
+            rect.h * 0.12,
+        ),
+        color,
+    );
+    let fill = Rect::new(
+        body.x + body.w * 0.18,
+        body.y + body.h * 0.22,
+        body.w * 0.64,
+        body.h * 0.56,
+    );
+    draw.rect(fill, color.with_alpha(0.85));
+}
+
+/// Numeric value formatting helper (clamped non-negative).
+fn clamp_pct(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Draw the gameplay HUD into `draw` using a content-backed VGUI skin.
+pub fn draw_hud_with_skin(
+    hud: &HudState,
+    skin: &VguiSkin,
+    draw: &mut DrawList,
+    width: u32,
+    height: u32,
+) {
+    if !hud.visible || width == 0 || height == 0 {
         return;
     }
-    let scale = ui_scale(height);
-    let s = scale as f32;
+    let s = (height as f32 / 480.0).max(0.5);
     let w = width as f32;
     let h = height as f32;
-    let text_h = DrawList::text_height(scale);
-    let shadow_off = s;
-    let shadow = theme::SHADOW;
+    let margin = 18.0 * s;
+    let hud_yellow = skin.hud_normal();
+    let hud_dim = skin.text_dull();
 
     // Underwater cue: translucent blue bands framing the view (behind HUD
     // text so readouts stay legible).
     if hud.underwater {
         let top_h = (h * 0.10).max(18.0 * s);
         let bottom_h = (h * 0.12).max(22.0 * s);
-        draw.rect(Rect::new(0.0, 0.0, w, top_h), Color::rgba8(18, 92, 150, 76));
-        draw.rect(
+        draw.rect_gradient(
+            Rect::new(0.0, 0.0, w, top_h),
+            Color::rgba8(18, 92, 150, 120),
+            Color::rgba8(18, 92, 150, 20),
+        );
+        draw.rect_gradient(
             Rect::new(0.0, h - bottom_h, w, bottom_h),
-            Color::rgba8(8, 52, 104, 112),
+            Color::rgba8(8, 52, 104, 20),
+            Color::rgba8(8, 52, 104, 150),
         );
     }
 
-    // Crosshair: four arms around the exact centre with a gap.
+    // Crosshair: VGUI cross with centre dot.
     if hud.crosshair {
         let cx = (w * 0.5).round();
         let cy = (h * 0.5).round();
-        let gap = 3.0 * s;
-        let len = 7.0 * s;
-        let thick = 2.0 * s;
-        let arms = [
-            Rect::new(cx - thick * 0.5, cy - gap - len, thick, len),
-            Rect::new(cx - thick * 0.5, cy + gap, thick, len),
-            Rect::new(cx - gap - len, cy - thick * 0.5, len, thick),
-            Rect::new(cx + gap, cy - thick * 0.5, len, thick),
-        ];
-        let off = s.max(1.0);
-        for arm in arms {
-            draw.rect(
-                Rect::new(arm.x + off, arm.y + off, arm.w, arm.h),
-                Color::rgba8(0, 0, 0, 150),
-            );
-        }
-        for arm in arms {
-            draw.rect(arm, Color::rgba8(245, 245, 245, 235));
-        }
+        draw_crosshair(draw, cx, cy, s, Color::rgba8(245, 245, 245, 238));
     }
 
-    let margin = 16.0 * s;
+    let has_weapon_readout = !hud.weapon.is_empty() || hud.ammo_reserve.is_some();
 
-    // Health bottom-left (hidden without the HEV suit in campaign Chapter 1).
+    // Bottom-left health / suit block.
+    let panel_w = 176.0 * s;
+    let panel_h = 42.0 * s;
+    let base_y = h - margin - panel_h;
     if hud.show_health {
-        let health_label = format!("HEALTH {}", hud.health.max(0));
-        draw.text_shadowed(
-            margin,
-            h - margin - text_h,
-            scale,
-            &health_label,
-            theme::HEALTH,
-            shadow_off,
-            shadow,
+        let panel = Rect::new(margin, base_y, panel_w, panel_h);
+        skin.draw_panel(draw, panel, 0.96);
+        draw.rect_gradient(
+            panel,
+            Color::rgba8(255, 196, 70, 26),
+            Color::rgba8(0, 0, 0, 0),
+        );
+        draw.rect(
+            Rect::new(panel.x, panel.y, 3.0 * s, panel.h),
+            hud_yellow.with_alpha(0.9),
+        );
+        let icon = Rect::new(panel.x + 10.0 * s, panel.y + 12.0 * s, 18.0 * s, 18.0 * s);
+        draw_health_icon(draw, icon, hud_yellow);
+        skin.draw_text(
+            draw,
+            "DefaultSmall",
+            height,
+            Rect::new(
+                icon.right() + 7.0 * s,
+                panel.y + 4.0 * s,
+                60.0 * s,
+                14.0 * s,
+            ),
+            "HEALTH",
+            hud_dim,
+            HAlign::Left,
+            VAlign::Middle,
+            false,
+        );
+        skin.draw_text_shadowed(
+            draw,
+            "HudNumbers",
+            height,
+            Rect::new(
+                icon.right() + 7.0 * s,
+                panel.y + 13.0 * s,
+                panel.w - (icon.right() - panel.x) - 20.0 * s,
+                24.0 * s,
+            ),
+            &format!("{}", hud.health.max(0)),
+            skin.text_bright(),
+            HAlign::Left,
+            VAlign::Middle,
+            false,
+        );
+        // Health bar along the panel bottom.
+        let bar = Rect::new(
+            panel.x + 10.0 * s,
+            panel.bottom() - 7.0 * s,
+            panel.w - 20.0 * s,
+            3.0 * s,
+        );
+        let frac = clamp_pct(hud.health as f32 / 100.0);
+        let health_fill = if hud.health <= 25 {
+            skin.caution()
+        } else {
+            hud_yellow
+        };
+        draw.rect(bar, Color::rgba8(20, 22, 26, 200));
+        draw.rect(
+            Rect::new(bar.x, bar.y, bar.w * frac, bar.h),
+            health_fill.with_alpha(0.95),
         );
     }
 
@@ -261,37 +406,57 @@ pub fn draw_hud(hud: &HudState, draw: &mut DrawList, width: u32, height: u32) {
     // clearly separate AUX power row (amber bar + flashlight/sprint/breather
     // tags). Without the suit only health (and any unsuited armor) is shown;
     // AUX/flashlight state is never displayed.
-    let bar_h = (6.0 * s).max(2.0);
-    let mut row = 1.0f32;
+    let mut row_y = base_y;
     if hud.has_suit || hud.armor > 0 {
         let armor_value = hud.armor.clamp(0, 100);
-        let armor_label = format!("ARMOR {armor_value}");
-        let armor_y = h - margin - text_h * (row + 1.0) - 4.0 * s * row;
-        draw.text_shadowed(
-            margin,
-            armor_y,
-            scale,
-            &armor_label,
+        row_y -= 24.0 * s;
+        let panel = Rect::new(margin, row_y, panel_w, 20.0 * s);
+        skin.draw_panel(draw, panel, 0.88);
+        draw.rect(
+            Rect::new(panel.x, panel.y, 3.0 * s, panel.h),
+            ARMOR_COLOR.with_alpha(0.85),
+        );
+        let icon = Rect::new(panel.x + 9.0 * s, panel.y + 4.0 * s, 12.0 * s, 12.0 * s);
+        draw_armor_icon(draw, icon, ARMOR_COLOR);
+        skin.draw_text(
+            draw,
+            "DefaultSmall",
+            height,
+            Rect::new(icon.right() + 6.0 * s, panel.y, 46.0 * s, panel.h),
+            "ARMOR",
             ARMOR_COLOR,
-            shadow_off,
-            shadow,
+            HAlign::Left,
+            VAlign::Middle,
+            false,
         );
-        let bar_x = margin + DrawList::text_width(&armor_label, scale) + 8.0 * s;
-        let bar_w = 84.0 * s;
-        let bar_y = armor_y + (text_h - bar_h) * 0.5;
+        skin.draw_text_shadowed(
+            draw,
+            "Default",
+            height,
+            Rect::new(panel.x + 66.0 * s, panel.y, 36.0 * s, panel.h),
+            &format!("{armor_value}"),
+            skin.text_bright(),
+            HAlign::Left,
+            VAlign::Middle,
+            false,
+        );
+        let bar = Rect::new(
+            panel.x + 104.0 * s,
+            panel.y + panel.h * 0.5 - 2.0 * s,
+            panel.w - 112.0 * s,
+            4.0 * s,
+        );
+        draw.rect(bar, Color::rgba8(18, 28, 40, 210));
         draw.rect(
-            Rect::new(bar_x + s, bar_y + s, bar_w, bar_h),
-            Color::rgba8(0, 0, 0, 160),
+            Rect::new(
+                bar.x,
+                bar.y,
+                bar.w * clamp_pct(armor_value as f32 / 100.0),
+                bar.h,
+            ),
+            ARMOR_COLOR,
         );
-        draw.rect(
-            Rect::new(bar_x, bar_y, bar_w, bar_h),
-            Color::rgba8(34, 52, 72, 190),
-        );
-        let frac = (armor_value as f32 / 100.0).clamp(0.0, 1.0);
-        if frac > 0.0 {
-            draw.rect(Rect::new(bar_x, bar_y, bar_w * frac, bar_h), ARMOR_COLOR);
-        }
-        row += 1.0;
+        draw.rect_outline(bar, 1.0, ARMOR_COLOR.with_alpha(0.35));
     }
     if hud.has_suit {
         let aux = if hud.aux_power.is_finite() {
@@ -299,109 +464,150 @@ pub fn draw_hud(hud: &HudState, draw: &mut DrawList, width: u32, height: u32) {
         } else {
             0.0
         };
-        let aux_label = format!("AUX {aux:.0}%");
-        let aux_y = h - margin - text_h * (row + 1.0) - 4.0 * s * row;
-        draw.text_shadowed(
-            margin,
-            aux_y,
-            scale,
-            &aux_label,
-            theme::ACCENT,
-            shadow_off,
-            shadow,
-        );
-        let bar_x = margin + DrawList::text_width(&aux_label, scale) + 8.0 * s;
-        let bar_w = 110.0 * s;
-        let bar_y = aux_y + (text_h - bar_h) * 0.5;
+        row_y -= 24.0 * s;
+        let panel = Rect::new(margin, row_y, panel_w, 20.0 * s);
+        skin.draw_panel(draw, panel, 0.88);
         draw.rect(
-            Rect::new(bar_x + s, bar_y + s, bar_w, bar_h),
-            Color::rgba8(0, 0, 0, 160),
+            Rect::new(panel.x, panel.y, 3.0 * s, panel.h),
+            skin.accent().with_alpha(0.9),
         );
-        draw.rect(
-            Rect::new(bar_x, bar_y, bar_w, bar_h),
-            Color::rgba8(64, 46, 18, 190),
+        skin.draw_text(
+            draw,
+            "DefaultSmall",
+            height,
+            Rect::new(panel.x + 9.0 * s, panel.y, 52.0 * s, panel.h),
+            &format!("AUX {aux:.0}%"),
+            skin.accent(),
+            HAlign::Left,
+            VAlign::Middle,
+            false,
         );
-        let frac = (aux / 100.0).clamp(0.0, 1.0);
-        if frac > 0.0 {
-            let fill = if aux <= 0.01 {
-                theme::ERROR
-            } else {
-                theme::ACCENT
-            };
-            draw.rect(Rect::new(bar_x, bar_y, bar_w * frac, bar_h), fill);
+        let bar = Rect::new(
+            panel.x + 64.0 * s,
+            panel.y + panel.h * 0.5 - 2.0 * s,
+            panel.w - 72.0 * s,
+            4.0 * s,
+        );
+        draw.rect(bar, Color::rgba8(40, 30, 14, 210));
+        let aux_frac = clamp_pct(aux / 100.0);
+        let fill = if aux <= 0.01 {
+            skin.caution()
+        } else {
+            skin.accent()
+        };
+        if aux_frac > 0.0 {
+            draw.rect(Rect::new(bar.x, bar.y, bar.w * aux_frac, bar.h), fill);
         }
-        let mut tag_x = bar_x + bar_w + 8.0 * s;
+        draw.rect_outline(bar, 1.0, skin.accent().with_alpha(0.35));
+        // Status tags under the AUX row (only with suit).
+        let mut tag_x = panel.x;
+        let tag_y = panel.y - 15.0 * s;
+        let mut tags: Vec<(&str, Color)> = Vec::new();
         if hud.flashlight_on {
-            draw.text_shadowed(
-                tag_x,
-                aux_y,
-                scale,
-                "FLASHLIGHT",
-                LIGHT_COLOR,
-                shadow_off,
-                shadow,
-            );
-            tag_x += DrawList::text_width("FLASHLIGHT", scale) + 8.0 * s;
+            tags.push(("FLASHLIGHT", LIGHT_COLOR));
         }
         if hud.sprinting {
-            draw.text_shadowed(
-                tag_x,
-                aux_y,
-                scale,
-                "SPRINT",
-                BREATHER_COLOR,
-                shadow_off,
-                shadow,
-            );
-            tag_x += DrawList::text_width("SPRINT", scale) + 8.0 * s;
+            tags.push(("SPRINT", BREATHER_COLOR));
         }
         if hud.underwater {
-            let (label, color) = if aux <= 0.01 {
-                ("NO AUX", theme::ERROR)
+            if aux <= 0.01 {
+                tags.push(("NO AUX", skin.caution()));
             } else {
-                ("BREATHER", BREATHER_COLOR)
-            };
-            draw.text_shadowed(tag_x, aux_y, scale, label, color, shadow_off, shadow);
+                tags.push(("BREATHER", BREATHER_COLOR));
+            }
+        }
+        for (label, color) in tags {
+            let tw = skin.text_width("DefaultSmall", height, label);
+            draw.rect(
+                Rect::new(tag_x, tag_y, tw + 8.0 * s, 13.0 * s),
+                Color::rgba8(8, 10, 14, 165),
+            );
+            draw.rect(
+                Rect::new(tag_x, tag_y, 2.0 * s, 13.0 * s),
+                color.with_alpha(0.9),
+            );
+            skin.draw_text(
+                draw,
+                "DefaultSmall",
+                height,
+                Rect::new(tag_x + 5.0 * s, tag_y, tw + 2.0 * s, 13.0 * s),
+                label,
+                color,
+                HAlign::Left,
+                VAlign::Middle,
+                false,
+            );
+            tag_x += tw + 12.0 * s;
         }
     }
 
     // Weapon + ammo bottom-right (hidden when no weapon is selected, e.g.
     // HL2 Chapter 1 campaign start).
-    let has_weapon_readout = !hud.weapon.is_empty() || hud.ammo_reserve.is_some();
     if has_weapon_readout {
+        let wp = Rect::new(w - margin - panel_w, h - margin - panel_h, panel_w, panel_h);
+        skin.draw_panel(draw, wp, 0.96);
+        draw.rect_gradient(wp, Color::rgba8(255, 196, 70, 22), Color::rgba8(0, 0, 0, 0));
+        draw.rect(
+            Rect::new(wp.right() - 3.0 * s, wp.y, 3.0 * s, wp.h),
+            hud_yellow.with_alpha(0.9),
+        );
+        if !hud.weapon.is_empty() {
+            skin.draw_text(
+                draw,
+                "DefaultSmall",
+                height,
+                Rect::new(wp.x + 10.0 * s, wp.y + 4.0 * s, wp.w - 20.0 * s, 14.0 * s),
+                &hud.weapon,
+                hud_yellow,
+                HAlign::Right,
+                VAlign::Middle,
+                false,
+            );
+        }
         let ammo_text = match hud.ammo_reserve {
             Some(reserve) => format!("{} / {}", hud.ammo.max(0), reserve.max(0)),
             None => format!("{}", hud.ammo.max(0)),
         };
-        let right_x = w - margin;
-        draw.text_right_shadowed(
-            right_x,
-            h - margin - text_h,
-            scale,
+        skin.draw_text_shadowed(
+            draw,
+            "HudNumbers",
+            height,
+            Rect::new(wp.x + 10.0 * s, wp.y + 13.0 * s, wp.w - 20.0 * s, 24.0 * s),
             &ammo_text,
-            theme::HEALTH,
-            shadow_off,
-            shadow,
+            skin.text_bright(),
+            HAlign::Right,
+            VAlign::Middle,
+            false,
         );
-        if !hud.weapon.is_empty() {
-            draw.text_right_shadowed(
-                right_x,
-                h - margin - text_h * 2.0 - 4.0 * s,
-                scale,
-                &hud.weapon,
-                theme::ACCENT,
-                shadow_off,
-                shadow,
-            );
-        }
+        let bar = Rect::new(
+            wp.x + 10.0 * s,
+            wp.bottom() - 7.0 * s,
+            wp.w - 20.0 * s,
+            3.0 * s,
+        );
+        draw.rect(bar, Color::rgba8(20, 22, 26, 200));
+        let frac = if let Some(reserve) = hud.ammo_reserve {
+            let total = hud.ammo.max(0) + reserve.max(0);
+            if total > 0 {
+                hud.ammo.max(0) as f32 / total as f32
+            } else {
+                0.0
+            }
+        } else {
+            clamp_pct(hud.ammo as f32 / 100.0)
+        };
+        draw.rect(
+            Rect::new(bar.x, bar.y, bar.w * frac, bar.h),
+            hud_yellow.with_alpha(0.95),
+        );
     }
 
     // Vehicle health/boost meters above the bottom-centre while driving.
     if hud.vehicle_health.is_some() || hud.vehicle_boost.is_some() {
-        let bar_w = 210.0 * s;
-        let bar_h = 10.0 * s;
-        let row_h = text_h + 2.0 * s + bar_h;
-        let row_gap = 6.0 * s;
+        let bar_w = 230.0 * s;
+        let bar_h = 9.0 * s;
+        let row_h = 34.0 * s;
+        let gap = 6.0 * s;
         let x = (w - bar_w) * 0.5;
         let label = if hud.vehicle_label.is_empty() {
             "VEHICLE"
@@ -410,78 +616,96 @@ pub fn draw_hud(hud: &HudState, draw: &mut DrawList, width: u32, height: u32) {
         };
         let mut y = h - margin - row_h;
         if let Some(health) = hud.vehicle_health {
-            let fraction = if health.is_finite() {
-                health.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let caption = format!("{label} HEALTH {:.0}%", fraction * 100.0);
-            draw.text_centered_shadowed(
-                w * 0.5,
-                y,
-                scale,
-                &caption,
-                theme::TEXT_DIM,
-                shadow_off,
-                shadow,
+            let fraction = clamp_pct(health);
+            let panel = Rect::new(x - 10.0 * s, y - 4.0 * s, bar_w + 20.0 * s, row_h);
+            skin.draw_panel(draw, panel, 0.9);
+            skin.draw_text(
+                draw,
+                "UiBold",
+                height,
+                Rect::new(x, y, bar_w, 14.0 * s),
+                &format!("{label} HEALTH {:.0}%", fraction * 100.0),
+                hud_dim,
+                HAlign::Center,
+                VAlign::Middle,
+                false,
             );
-            let bar = Rect::new(x, y + text_h + 2.0 * s, bar_w, bar_h);
-            draw.rect(bar, theme::PANEL_SOFT);
-            draw.rect(
-                Rect::new(bar.x, bar.y, bar.w * fraction, bar.h),
-                theme::HEALTH,
+            let bar = Rect::new(x, y + 16.0 * s, bar_w, bar_h);
+            skin.draw_progress(
+                draw,
+                bar,
+                fraction,
+                if fraction <= 0.25 {
+                    skin.caution()
+                } else {
+                    hud_yellow
+                },
+                height,
             );
-            draw.rect_outline(bar, s.max(1.0), theme::TEXT_FAINT);
-            y -= row_h + row_gap;
+            y -= row_h + gap;
         }
         if let Some(boost) = hud.vehicle_boost {
-            let fraction = if boost.is_finite() {
-                boost.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let caption = format!("{label} BOOST {:.0}%", fraction * 100.0);
-            draw.text_centered_shadowed(
-                w * 0.5,
-                y,
-                scale,
-                &caption,
-                theme::TEXT_DIM,
-                shadow_off,
-                shadow,
+            let fraction = clamp_pct(boost);
+            let panel = Rect::new(x - 10.0 * s, y - 4.0 * s, bar_w + 20.0 * s, row_h);
+            skin.draw_panel(draw, panel, 0.9);
+            skin.draw_text(
+                draw,
+                "UiBold",
+                height,
+                Rect::new(x, y, bar_w, 14.0 * s),
+                &format!("{label} BOOST {:.0}%", fraction * 100.0),
+                hud_dim,
+                HAlign::Center,
+                VAlign::Middle,
+                false,
             );
-            let bar = Rect::new(x, y + text_h + 2.0 * s, bar_w, bar_h);
-            draw.rect(bar, theme::PANEL_SOFT);
-            draw.rect(
-                Rect::new(bar.x, bar.y, bar.w * fraction, bar.h),
-                theme::ACCENT,
-            );
-            draw.rect_outline(bar, s.max(1.0), theme::ACCENT_DIM);
+            let bar = Rect::new(x, y + 16.0 * s, bar_w, bar_h);
+            skin.draw_progress(draw, bar, fraction, skin.accent(), height);
         }
     }
 
-    // Objective / story message at the top-left over a soft panel.
+    // Objective / story message at the top-left over a soft VGUI panel.
     if let Some(objective) = &hud.objective {
         if !objective.is_empty() {
-            let pad = 6.0 * s;
-            let text_w = DrawList::text_width(objective, scale);
+            let pad = 9.0 * s;
+            let icon_space = 18.0 * s;
+            let max_w = (w * 0.48).max(140.0 * s);
+            let font = skin.font("UiBold", height);
+            let text_w = font.measure(objective).min(max_w);
             let panel = Rect::new(
                 margin,
                 margin,
-                (text_w + pad * 2.0 + 3.0 * s).min(w - margin * 2.0),
-                text_h + pad * 2.0,
+                text_w + pad * 2.0 + icon_space,
+                font.line_height + pad * 1.6,
             );
-            draw.rect(panel, theme::PANEL_SOFT);
-            draw.rect(Rect::new(panel.x, panel.y, 3.0 * s, panel.h), theme::ACCENT);
-            draw.text_shadowed_clipped(
+            skin.draw_panel(draw, panel, 0.92);
+            draw.rect(Rect::new(panel.x, panel.y, 3.0 * s, panel.h), hud_yellow);
+            let icon_rect = Rect::new(
                 panel.x + pad + 2.0 * s,
-                panel.y + pad,
-                scale,
+                panel.y + (panel.h - 14.0 * s) * 0.5,
+                14.0 * s,
+                14.0 * s,
+            );
+            if let Some(tex) = skin.texture("vgui/hud/icon_commentary_small") {
+                draw.draw_texture(tex, icon_rect, Color::rgb8(255, 255, 255));
+            } else {
+                draw.rect_outline(icon_rect, 1.0 * s.max(1.0), hud_yellow.with_alpha(0.85));
+            }
+            skin.draw_text(
+                draw,
+                "UiBold",
+                height,
+                Rect::new(
+                    panel.x + pad + icon_space,
+                    panel.y,
+                    panel.w - pad * 2.0 - icon_space,
+                    panel.h,
+                ),
                 objective,
-                theme::TEXT,
-                shadow_off,
-                shadow,
-                panel.w - pad * 2.0,
+                skin.text_bright(),
+                HAlign::Left,
+                VAlign::Middle,
+                false,
             );
         }
     }
@@ -489,26 +713,30 @@ pub fn draw_hud(hud: &HudState, draw: &mut DrawList, width: u32, height: u32) {
     // Dialogue subtitle centered near the bottom over a soft panel.
     if let Some(subtitle) = &hud.subtitle {
         if !subtitle.is_empty() {
-            let pad = 6.0 * s;
-            let text_w = DrawList::text_width(subtitle, scale);
-            let max_w = (w - margin * 4.0).max(80.0);
-            let panel_w = (text_w + pad * 2.0 + 3.0 * s).min(max_w);
-            let panel = Rect::new(
-                (w - panel_w) * 0.5,
-                h * 0.78 - text_h - pad,
-                panel_w,
-                text_h + pad * 2.0,
+            let pad = 9.0 * s;
+            let max_w = (w - margin * 4.0).max(120.0);
+            let font = skin.font("Default", height);
+            let lines = font.wrap(subtitle, max_w);
+            let line_w = lines.iter().map(|l| font.measure(l)).fold(0.0f32, f32::max);
+            let panel_w = (line_w + pad * 2.0).min(max_w + pad * 2.0);
+            let panel_h = lines.len() as f32 * font.line_height + pad * 1.4;
+            let panel = Rect::new((w - panel_w) * 0.5, h * 0.80 - panel_h, panel_w, panel_h);
+            skin.draw_panel(draw, panel, 0.86);
+            draw.rect_gradient(
+                Rect::new(panel.x, panel.y, panel.w, 2.0 * s),
+                skin.accent().with_alpha(0.7),
+                skin.accent().with_alpha(0.0),
             );
-            draw.rect(panel, theme::PANEL_SOFT);
-            draw.text_shadowed_clipped(
-                panel.x + pad + 2.0 * s,
-                panel.y + pad,
-                scale,
+            skin.draw_text(
+                draw,
+                "Default",
+                height,
+                panel.inset_xy(pad, pad * 0.6),
                 subtitle,
-                theme::TEXT,
-                shadow_off,
-                shadow,
-                panel.w - pad * 2.0,
+                skin.text_bright(),
+                HAlign::Center,
+                VAlign::Middle,
+                true,
             );
         }
     }
@@ -516,14 +744,18 @@ pub fn draw_hud(hud: &HudState, draw: &mut DrawList, width: u32, height: u32) {
     // Optional FPS readout top-right.
     if hud.show_fps {
         let label = format!("FPS {:.0}", hud.fps.max(0.0));
-        draw.text_right_shadowed(
-            w - margin,
-            margin,
-            scale,
+        let box_rect = Rect::new(w - margin - 82.0 * s, margin, 82.0 * s, 20.0 * s);
+        skin.draw_panel(draw, box_rect, 0.8);
+        skin.draw_text(
+            draw,
+            "DefaultSmall",
+            height,
+            box_rect.inset_xy(6.0 * s, 2.0 * s),
             &label,
-            theme::TEXT_DIM,
-            shadow_off,
-            shadow,
+            hud_dim,
+            HAlign::Right,
+            VAlign::Middle,
+            false,
         );
     }
 
@@ -531,26 +763,28 @@ pub fn draw_hud(hud: &HudState, draw: &mut DrawList, width: u32, height: u32) {
     // the transient toast line.
     if let Some(prompt) = &hud.prompt {
         if !prompt.is_empty() {
-            let text_w = DrawList::text_width(prompt, scale);
-            let pad = 6.0 * s;
-            let max_w = (w - margin * 4.0).max(80.0);
-            let panel_w = (text_w + pad * 2.0 + 3.0 * s).min(max_w);
-            let panel = Rect::new(
-                (w - panel_w) * 0.5,
-                h * 0.58 - text_h - pad,
-                panel_w,
-                text_h + pad * 2.0,
+            let pad = 9.0 * s;
+            let font = skin.font("UiBold", height);
+            let max_w = (w - margin * 4.0).max(120.0);
+            let tw = font.measure(prompt).min(max_w);
+            let panel_w = tw + pad * 2.0 + 4.0 * s;
+            let panel_h = font.line_height + pad * 1.4;
+            let panel = Rect::new((w - panel_w) * 0.5, h * 0.58 - panel_h, panel_w, panel_h);
+            skin.draw_panel(draw, panel, 0.88);
+            draw.rect(
+                Rect::new(panel.x, panel.y, panel.w, 2.0 * s),
+                skin.accent().with_alpha(0.8),
             );
-            draw.rect(panel, theme::PANEL_SOFT);
-            draw.text_shadowed_clipped(
-                panel.x + pad + 1.5 * s,
-                panel.y + pad,
-                scale,
+            skin.draw_text(
+                draw,
+                "UiBold",
+                height,
+                panel.inset_xy(pad, pad * 0.55),
                 prompt,
-                theme::ACCENT,
-                shadow_off,
-                shadow,
-                panel.w - pad * 2.0,
+                skin.accent(),
+                HAlign::Center,
+                VAlign::Middle,
+                false,
             );
         }
     }
@@ -559,16 +793,26 @@ pub fn draw_hud(hud: &HudState, draw: &mut DrawList, width: u32, height: u32) {
     if let Some(toast) = &hud.toast {
         let alpha = toast.alpha();
         if alpha > 0.0 {
-            let color = theme::ACCENT.fade(alpha);
-            let shadow_alpha = shadow.fade(alpha);
-            draw.text_centered_shadowed(
-                w * 0.5,
-                h * 0.64,
-                scale,
+            let font = skin.font("UiBold", height);
+            let pad = 8.0 * s;
+            let tw = font.measure(&toast.text);
+            let panel = Rect::new(
+                w * 0.5 - tw * 0.5 - pad,
+                h * 0.64 - pad * 0.5,
+                tw + pad * 2.0,
+                font.line_height + pad,
+            );
+            skin.draw_panel(draw, panel, 0.85 * alpha);
+            skin.draw_text(
+                draw,
+                "UiBold",
+                height,
+                panel,
                 &toast.text,
-                color,
-                shadow_off,
-                shadow_alpha,
+                skin.accent().fade(alpha),
+                HAlign::Center,
+                VAlign::Middle,
+                false,
             );
         }
     }
@@ -728,5 +972,27 @@ mod tests {
         let mut acquired = DrawList::new();
         draw_hud(&hud, &mut acquired, 1280, 720);
         assert!(acquired.vertex_count() > 0);
+    }
+
+    #[test]
+    fn hud_with_skin_uses_textures_for_panels_and_readouts() {
+        let skin = VguiSkin::fallback();
+        let mut hud = HudState::new();
+        hud.has_suit = true;
+        hud.armor = 60;
+        hud.aux_power = 55.0;
+        hud.flashlight_on = true;
+        hud.objective = Some("Reach the station".into());
+        hud.subtitle = Some("Barney: About time you got here.".into());
+        hud.prompt = Some("[E] enter vehicle".into());
+        hud.notify("+ 9mm pistol");
+        hud.set_vehicle_meters(Some("JEEP"), Some(0.65), Some(0.4));
+        let mut draw = DrawList::new();
+        draw_hud_with_skin(&hud, &skin, &mut draw, 1280, 720);
+        assert!(draw.vertex_count() > 300);
+        assert!(
+            draw.textures.iter().any(|t| t.id != 0),
+            "VGUI panels/textures should be referenced"
+        );
     }
 }

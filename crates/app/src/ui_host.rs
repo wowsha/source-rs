@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use asset_bsp::BspFile;
@@ -15,8 +15,9 @@ use engine_render::{DEFAULT_LIGHTMAP_SCALE, LightingMode};
 use engine_ui::console::{
     CommandRegistry, Console, ConsoleEvent, ConsoleKey, LogKind, parse_command_line,
 };
-use engine_ui::hud::{HudState, draw_hud};
-use engine_ui::menu::{MenuAction, MenuKey, MenuOption, MenuState, draw_menu};
+use engine_ui::hud::{HudState, draw_hud_with_skin};
+use engine_ui::menu::{MenuAction, MenuKey, MenuOption, MenuState, draw_menu_skin};
+use engine_ui::vgui::VguiSkin;
 use engine_ui::{DrawList, console as ui_console};
 use glam::Vec3;
 use winit::keyboard::KeyCode;
@@ -64,6 +65,12 @@ pub struct Settings {
     pub volume: f32,
     /// Master audio mute (`snd_mute`).
     pub audio_muted: bool,
+    /// First-person viewmodel enabled.
+    pub viewmodel: bool,
+    /// Crosshair enabled (in addition to gameplay visibility rules).
+    pub crosshair: bool,
+    /// In-game HUD/crosshair layer enabled.
+    pub hud: bool,
 }
 
 impl Default for Settings {
@@ -76,6 +83,9 @@ impl Default for Settings {
             sprites: true,
             volume: 0.8,
             audio_muted: false,
+            viewmodel: true,
+            crosshair: true,
+            hud: true,
         }
     }
 }
@@ -83,6 +93,171 @@ impl Default for Settings {
 impl Settings {
     pub fn lighting_mode(&self) -> LightingMode {
         LightingMode::from_code(u32::from(self.lighting_mode)).unwrap_or(LightingMode::Linear)
+    }
+
+    /// Serialize settings as a small key=value text config.
+    pub fn to_text(self) -> String {
+        let exposure = match self.exposure_override {
+            Some(v) => format!("{v}"),
+            None => "none".to_string(),
+        };
+        let bool_text = |v: bool| if v { "1" } else { "0" };
+        format!(
+            "exposure_override={exposure}\nlightmap_scale={}\nlighting_mode={}\nparticles={}\nsprites={}\nvolume={}\naudio_muted={}\nviewmodel={}\ncrosshair={}\nhud={}\n",
+            self.lightmap_scale,
+            self.lighting_mode,
+            bool_text(self.particles),
+            bool_text(self.sprites),
+            self.volume,
+            bool_text(self.audio_muted),
+            bool_text(self.viewmodel),
+            bool_text(self.crosshair),
+            bool_text(self.hud),
+        )
+    }
+
+    /// Parse settings produced by [`Settings::to_text`]; unknown or invalid
+    /// entries keep their defaults.
+    pub fn from_text(text: &str) -> Self {
+        let mut settings = Settings::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim().to_ascii_lowercase();
+            let value = value.trim();
+            let parse_bool = |v: &str| match v.to_ascii_lowercase().as_str() {
+                "1" | "true" | "on" | "yes" => Some(true),
+                "0" | "false" | "off" | "no" => Some(false),
+                _ => None,
+            };
+            match key.as_str() {
+                "exposure_override" => {
+                    if value.eq_ignore_ascii_case("none") || value.is_empty() {
+                        settings.exposure_override = None;
+                    } else if let Ok(v) = value.parse::<f32>()
+                        && v.is_finite()
+                        && v > 0.0
+                    {
+                        settings.exposure_override = Some(v);
+                    }
+                }
+                "lightmap_scale" => {
+                    if let Ok(v) = value.parse::<f32>()
+                        && v.is_finite()
+                    {
+                        settings.lightmap_scale = v.clamp(0.0, 16.0);
+                    }
+                }
+                "lighting_mode" => {
+                    if let Ok(v) = value.parse::<u8>() {
+                        settings.lighting_mode = v.min(2);
+                    }
+                }
+                "particles" => {
+                    if let Some(v) = parse_bool(value) {
+                        settings.particles = v;
+                    }
+                }
+                "sprites" => {
+                    if let Some(v) = parse_bool(value) {
+                        settings.sprites = v;
+                    }
+                }
+                "volume" => {
+                    if let Ok(v) = value.parse::<f32>()
+                        && v.is_finite()
+                    {
+                        settings.volume = v.clamp(0.0, 1.0);
+                    }
+                }
+                "audio_muted" => {
+                    if let Some(v) = parse_bool(value) {
+                        settings.audio_muted = v;
+                    }
+                }
+                "viewmodel" => {
+                    if let Some(v) = parse_bool(value) {
+                        settings.viewmodel = v;
+                    }
+                }
+                "crosshair" => {
+                    if let Some(v) = parse_bool(value) {
+                        settings.crosshair = v;
+                    }
+                }
+                "hud" => {
+                    if let Some(v) = parse_bool(value) {
+                        settings.hud = v;
+                    }
+                }
+                _ => {}
+            }
+        }
+        settings
+    }
+
+    /// Default on-disk settings path (`SOURCE_RS_SETTINGS` override, else a
+    /// per-user config location).
+    pub fn default_path() -> PathBuf {
+        if let Some(value) = std::env::var_os("SOURCE_RS_SETTINGS")
+            && !value.is_empty()
+        {
+            return PathBuf::from(value);
+        }
+        #[cfg(windows)]
+        {
+            if let Some(appdata) = std::env::var_os("APPDATA")
+                && !appdata.is_empty()
+            {
+                return PathBuf::from(appdata)
+                    .join("source-rs")
+                    .join("settings.cfg");
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("source-rs")
+                .join("settings.cfg");
+        }
+        PathBuf::from("source-rs-settings.cfg")
+    }
+
+    pub fn load_from_path(path: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(path).ok()?;
+        Some(Self::from_text(&text))
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create settings directory: {e}"))?;
+        }
+        std::fs::write(path, self.to_text())
+            .map_err(|e| format!("failed to write settings {}: {e}", path.display()))
+    }
+}
+
+fn exposure_preset_index(current: Option<f32>) -> usize {
+    match current {
+        None => 0,
+        Some(v) => EXPOSURE_PRESETS
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(i, p)| p.map(|p| (i, (p - v).abs())))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+            .unwrap_or(0),
     }
 }
 
@@ -309,6 +484,7 @@ pub fn menu_key_for(code: KeyCode) -> Option<MenuKey> {
         KeyCode::PageDown => Some(MenuKey::PageDown),
         KeyCode::Home => Some(MenuKey::Home),
         KeyCode::End => Some(MenuKey::End),
+        KeyCode::Tab => Some(MenuKey::Tab),
         _ => None,
     }
 }
@@ -542,6 +718,10 @@ pub struct UiHost {
     pub status: RuntimeInfo,
     /// Persistent map-load error banner shown over menu/gameplay/HUD.
     pub error_banner: Option<String>,
+    /// Content-backed VGUI skin (fallback theme when content is absent).
+    pub skin: VguiSkin,
+    /// Persist settings changes to [`Settings::default_path`] when true.
+    pub persist_settings: bool,
 }
 
 impl Default for UiHost {
@@ -563,12 +743,22 @@ impl UiHost {
             actions: Vec::new(),
             status: RuntimeInfo::default(),
             error_banner: None,
+            skin: VguiSkin::fallback(),
+            persist_settings: false,
         };
         let fallback = engine_campaign::fallback_campaign();
         let campaign_entries = crate::campaign::menu_entries_for(&fallback, None);
         host.menu.set_campaign_list(campaign_entries, false);
         host.refresh_menu_options();
         host
+    }
+
+    /// Load the shipped VGUI scheme/resources/fonts/textures from `content`
+    /// into the host skin (falls back silently when content is absent).
+    pub fn load_content_skin(&mut self, content: Option<&Path>) -> crate::ui_skin::SkinLoadReport {
+        let (skin, report) = crate::ui_skin::load_skin(content);
+        self.skin = skin;
+        report
     }
 
     pub fn set_campaign_list(&mut self, entries: Vec<String>, has_save: bool) {
@@ -601,36 +791,85 @@ impl UiHost {
             Some(v) => format!("{v:.2}"),
             None => "map".to_string(),
         };
+        let exposure_frac = exposure_preset_index(self.settings.exposure_override) as f32
+            / (EXPOSURE_PRESETS.len() - 1) as f32;
         let options = vec![
             MenuOption {
                 id: "exposure",
                 label: "EXPOSURE",
                 value: exposure,
+                page: "VIDEO",
+                fraction: Some(exposure_frac),
             },
             MenuOption {
                 id: "lightmap_scale",
                 label: "LIGHTMAP SCALE",
                 value: format!("{:.2}", self.settings.lightmap_scale),
+                page: "VIDEO",
+                fraction: Some((self.settings.lightmap_scale / 16.0).clamp(0.0, 1.0)),
             },
             MenuOption {
                 id: "lighting_mode",
                 label: "LIGHTING MODE",
                 value: lighting_mode_name(self.settings.lighting_mode).to_string(),
+                page: "VIDEO",
+                fraction: None,
             },
             MenuOption {
                 id: "particles",
                 label: "PARTICLES",
                 value: on_off(self.settings.particles).to_string(),
+                page: "EFFECTS",
+                fraction: None,
             },
             MenuOption {
                 id: "sprites",
                 label: "SPRITES",
                 value: on_off(self.settings.sprites).to_string(),
+                page: "EFFECTS",
+                fraction: None,
             },
             MenuOption {
                 id: "fps_counter",
                 label: "FPS COUNTER",
                 value: on_off(self.hud.show_fps).to_string(),
+                page: "HUD",
+                fraction: None,
+            },
+            MenuOption {
+                id: "hud",
+                label: "HUD",
+                value: on_off(self.settings.hud).to_string(),
+                page: "HUD",
+                fraction: None,
+            },
+            MenuOption {
+                id: "crosshair",
+                label: "CROSSHAIR",
+                value: on_off(self.settings.crosshair).to_string(),
+                page: "HUD",
+                fraction: None,
+            },
+            MenuOption {
+                id: "viewmodel",
+                label: "VIEWMODEL",
+                value: on_off(self.settings.viewmodel).to_string(),
+                page: "HUD",
+                fraction: None,
+            },
+            MenuOption {
+                id: "volume",
+                label: "VOLUME",
+                value: format!("{:.2}", self.settings.volume),
+                page: "AUDIO",
+                fraction: Some(self.settings.volume.clamp(0.0, 1.0)),
+            },
+            MenuOption {
+                id: "snd_mute",
+                label: "MUTE AUDIO",
+                value: on_off(self.settings.audio_muted).to_string(),
+                page: "AUDIO",
+                fraction: None,
             },
         ];
         self.menu.set_options(options);
@@ -702,6 +941,9 @@ impl UiHost {
             MenuAction::QuitToMenu => self.actions.push(UiAction::QuitToMenu),
             MenuAction::Quit => self.actions.push(UiAction::Quit),
             MenuAction::AdjustOption { id, delta } => self.adjust_option(id, delta),
+            MenuAction::SetOptionFraction { id, fraction } => {
+                self.set_option_fraction(id, fraction)
+            }
         }
     }
 
@@ -768,7 +1010,60 @@ impl UiHost {
             "fps_counter" => {
                 self.hud.show_fps = if delta < 0 { false } else { !self.hud.show_fps };
             }
+            "hud" => {
+                self.settings.hud = if delta < 0 { false } else { !self.settings.hud };
+            }
+            "crosshair" => {
+                self.settings.crosshair = if delta < 0 {
+                    false
+                } else {
+                    !self.settings.crosshair
+                };
+            }
+            "viewmodel" => {
+                self.settings.viewmodel = if delta < 0 {
+                    false
+                } else {
+                    !self.settings.viewmodel
+                };
+            }
+            "volume" => {
+                let v = (self.settings.volume + 0.05 * delta as f32).clamp(0.0, 1.0);
+                self.settings.volume = (v * 100.0).round() / 100.0;
+            }
+            "snd_mute" => {
+                self.settings.audio_muted = if delta < 0 {
+                    false
+                } else {
+                    !self.settings.audio_muted
+                };
+            }
             _ => {}
+        }
+        self.refresh_menu_options();
+    }
+
+    /// Set a slider option from a normalized `0..=1` pointer fraction.
+    pub fn set_option_fraction(&mut self, id: &'static str, fraction: f32) {
+        let fraction = if fraction.is_finite() {
+            fraction.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        match id {
+            "exposure" => {
+                let idx = (fraction * (EXPOSURE_PRESETS.len() - 1) as f32).round() as usize;
+                self.settings.exposure_override =
+                    EXPOSURE_PRESETS[idx.min(EXPOSURE_PRESETS.len() - 1)];
+            }
+            "lightmap_scale" => {
+                let v = (fraction * 16.0 * 4.0).round() / 4.0;
+                self.settings.lightmap_scale = v.clamp(0.0, 16.0);
+            }
+            "volume" => {
+                self.settings.volume = (fraction * 100.0).round() / 100.0;
+            }
+            other => self.adjust_option(other, if fraction >= 0.5 { 1 } else { -1 }),
         }
         self.refresh_menu_options();
     }
@@ -1091,22 +1386,37 @@ impl UiHost {
     pub fn draw(&self, width: u32, height: u32, hud_visible: bool) -> DrawList {
         let mut draw = DrawList::new();
         if self.menu.active {
-            draw_menu(&self.menu, &mut draw, width, height);
-        } else if hud_visible {
-            draw_hud(&self.hud, &mut draw, width, height);
+            draw_menu_skin(&self.menu, &self.skin, &mut draw, width, height);
+        } else if hud_visible && self.settings.hud {
+            draw_hud_with_skin(&self.hud, &self.skin, &mut draw, width, height);
         }
         if self.console.open {
-            ui_console::draw_console(&self.console, &mut draw, width, height);
+            ui_console::draw_console_skin(&self.console, &self.skin, &mut draw, width, height);
         }
         if let Some(error) = &self.error_banner {
-            draw_error_banner(&mut draw, width, height, error);
+            draw_error_banner_skin(&mut draw, &self.skin, width, height, error);
         }
         draw
     }
 }
 
-/// Draw the persistent map-load error banner near the top of the viewport.
+/// Draw the persistent map-load error banner near the top of the viewport
+/// with the fallback skin.
+#[allow(dead_code)]
 pub fn draw_error_banner(draw: &mut DrawList, width: u32, height: u32, error: &str) {
+    static SKIN: std::sync::OnceLock<VguiSkin> = std::sync::OnceLock::new();
+    let skin = SKIN.get_or_init(VguiSkin::fallback);
+    draw_error_banner_skin(draw, skin, width, height, error);
+}
+
+/// Draw the persistent map-load error banner with a VGUI skin.
+pub fn draw_error_banner_skin(
+    draw: &mut DrawList,
+    skin: &VguiSkin,
+    width: u32,
+    height: u32,
+    error: &str,
+) {
     if width == 0 || height == 0 || error.trim().is_empty() {
         return;
     }
@@ -1117,18 +1427,20 @@ pub fn draw_error_banner(draw: &mut DrawList, width: u32, height: u32, error: &s
     let panel = engine_ui::Rect::new(w * 0.10, h * 0.055, w * 0.80, 26.0 * s);
     draw.rect(panel, engine_ui::Color::rgba8(86, 14, 14, 235));
     draw.rect_outline(panel, (s * 0.5).max(1.0), engine_ui::theme::ERROR);
+    draw.rect(
+        engine_ui::Rect::new(panel.x, panel.y, 4.0 * s, panel.h),
+        skin.accent(),
+    );
     let text = format!("MAP LOAD ERROR - {}", error.replace('\n', " "));
-    let x = panel.x + 8.0 * s;
-    let y = panel.y + (panel.h - DrawList::text_height(scale)) * 0.5;
-    draw.text_shadowed_clipped(
-        x,
-        y,
-        scale,
+    let font = skin.font("UiBold", height);
+    let text_y = panel.y + (panel.h - font.line_height) * 0.5;
+    skin.font("UiBold", height).draw_clipped(
+        draw,
+        panel.x + 10.0 * s,
+        text_y,
         &text,
         engine_ui::theme::TEXT,
-        s.max(1.0),
-        engine_ui::theme::SHADOW,
-        panel.w - 16.0 * s,
+        panel.w - 20.0 * s,
     );
 }
 
@@ -1560,5 +1872,129 @@ mod tests {
             "pitch {}",
             cam.pitch_down_deg
         );
+    }
+
+    #[test]
+    fn settings_roundtrip_and_slider_options_apply_live() {
+        let settings = Settings {
+            exposure_override: Some(1.25),
+            lightmap_scale: 2.5,
+            lighting_mode: 2,
+            particles: false,
+            sprites: false,
+            volume: 0.35,
+            audio_muted: true,
+            viewmodel: false,
+            crosshair: false,
+            hud: false,
+        };
+        let text = settings.to_text();
+        assert_eq!(Settings::from_text(&text), settings);
+        let parsed = Settings::from_text(
+            "exposure_override=none\nunknown=x\nvolume=5\nlightmap_scale=nan\ncrosshair=0\n",
+        );
+        assert_eq!(parsed.exposure_override, None);
+        assert_eq!(parsed.volume, 1.0);
+        assert_eq!(parsed.lightmap_scale, Settings::default().lightmap_scale);
+        assert!(!parsed.crosshair);
+        assert!(parsed.hud);
+
+        // Temp file persistence roundtrip.
+        let path = std::env::temp_dir().join(format!(
+            "source-rs-settings-test-{}-{}.cfg",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        settings.save_to_path(&path).unwrap();
+        assert_eq!(Settings::load_from_path(&path), Some(settings));
+        let _ = std::fs::remove_file(&path);
+
+        let mut host = UiHost::default();
+        host.refresh_menu_options();
+        // Pages and fractions are exposed for the VGUI tabs/sliders.
+        let ids: Vec<&str> = host.menu.options.iter().map(|o| o.id).collect();
+        assert_eq!(
+            &ids[..6],
+            &[
+                "exposure",
+                "lightmap_scale",
+                "lighting_mode",
+                "particles",
+                "sprites",
+                "fps_counter"
+            ]
+        );
+        for expected in ["hud", "crosshair", "viewmodel", "volume", "snd_mute"] {
+            assert!(ids.contains(&expected), "missing option {expected}");
+        }
+        assert!(
+            host.menu
+                .options
+                .iter()
+                .any(|o| o.id == "volume" && o.page == "AUDIO" && o.fraction.is_some())
+        );
+        assert!(
+            host.menu
+                .options
+                .iter()
+                .any(|o| o.id == "exposure" && o.page == "VIDEO" && o.fraction.is_some())
+        );
+        // Slider fraction actions update settings.
+        host.set_option_fraction("volume", 0.25);
+        assert!((host.settings.volume - 0.25).abs() < 1e-4);
+        host.set_option_fraction("exposure", 0.5);
+        assert_eq!(host.settings.exposure_override, Some(1.0));
+        host.set_option_fraction("lightmap_scale", 0.25);
+        assert!((host.settings.lightmap_scale - 4.0).abs() < 1e-4);
+        // New toggle options work through AdjustOption and menu actions.
+        let menu = &mut host.menu;
+        menu.open_main();
+        menu.screen = MenuScreen::Options;
+        let idx = menu.options.iter().position(|o| o.id == "hud").unwrap();
+        menu.option_selected = idx;
+        let action = menu.on_key(MenuKey::Enter).unwrap();
+        host.handle_menu_action(action);
+        assert!(!host.settings.hud);
+        assert_eq!(
+            host.menu
+                .options
+                .iter()
+                .find(|o| o.id == "hud")
+                .unwrap()
+                .value,
+            "OFF"
+        );
+        host.adjust_option("viewmodel", 1);
+        assert!(!host.settings.viewmodel);
+        host.adjust_option("crosshair", 1);
+        assert!(!host.settings.crosshair);
+        host.adjust_option("snd_mute", 1);
+        assert!(host.settings.audio_muted);
+        host.adjust_option("volume", -1);
+        assert!((host.settings.volume - 0.20).abs() < 1e-4);
+        // Setting HUD off hides the gameplay HUD when no menu is open.
+        host.menu.close();
+        let draw_off = host.draw(1280, 720, true);
+        host.settings.hud = true;
+        host.menu.active = false;
+        host.hud.crosshair = false;
+        let draw_on = host.draw(1280, 720, true);
+        assert!(draw_on.vertex_count() > draw_off.vertex_count() || draw_off.vertex_count() == 0);
+    }
+
+    #[test]
+    fn content_skin_falls_back_without_content() {
+        let mut host = UiHost::default();
+        let report = host.load_content_skin(None);
+        assert!(!report.content_opened);
+        assert!(!host.skin.has_texture("vgui/screens/vgui_bg"));
+        assert!(host.skin.has_texture("ui/panel"));
+        host.menu.open_main();
+        let draw = host.draw(1280, 720, false);
+        assert!(draw.vertex_count() > 100);
+        assert!(draw.textures.iter().any(|t| t.id != 0));
     }
 }

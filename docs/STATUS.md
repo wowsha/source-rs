@@ -1,7 +1,7 @@
 # STATUS - autonomous session summary
 
 **Status:** living document
-**Last updated:** 2026-12-21 (explosive props + shipped impact decal textures landed)
+**Last updated:** 2026-12-21 (VGUI / UI overhaul, explosive props and shipped impact decal textures landed)
 **Purpose:** what changed, what it measures, what is still wrong.
 
 ---
@@ -12,7 +12,7 @@
 |---|---|
 | Phase 1 viewer (M0-M7) | done, committed, CI green on Win/Linux/macOS |
 | M7b fidelity | W1 lighting, sun/tonemap, overlays, collision, **W2** HDR lightmaps/fog, **W3** envmaps/phong, **W3b** 3D skybox, **W4** particles/sprites done |
-| UI / shell | main menu over live `background01..07` maps, map select, options, pause, HUD, developer console, M8 frame pacing/vsync/focus pause |
+| UI / shell | VGUI layer (`engine-ui::vgui`): `.res` layout expressions + scheme/font resolution, TTF/bitmap font atlases, content `materials/vgui/...` textures (fallback theme), retained panel tree with input/focus/drag/wheel, HL2-style main menu over live `background01..07` maps, chapter/map select, tabbed options with sliders/checkboxes/dropdowns, pause, VGUI HUD, console, loading overlay, settings persistence, M8 frame pacing/vsync/focus pause |
 | Interactables | physics props, auto-collect pickups, hold-E stations, loot crates, breakables with shipped chunk debris, runtime breakable-brush collision disabling + static chunk hiding, `trigger_changelevel` transitions with landmark landing |
 | Physics / NPCs | `engine-physics` (Rapier 3D, Hammer units): static brush/terrain/prop collision, `.phy` hull world, dynamic props, ragdolls, gravity gun (slot 6); 13-class `engine-ai` roster with allies, turrets, flying manhacks and `NpcAnimator` |
 | Vehicles | `engine-vehicle`: deterministic jeep/airboat simulation (land/slope/water, boost, health, seats, swept dynamic prop/NPC collisions with momentum exchange, visual suspension/hover tilt); `app/vehicle.rs` spawns map entities, loads shipped buggy/airboat MDLs, enter/exit with safe dry-ground/ring exit + chase camera/HUD health-boost meters/F2/F4 + soundscript events, routes prop impulses/breakable damage/NPC hurt/knock/ragdoll and destruction blasts through existing physics/interact/NPC paths, content probes on `d2_coast_01` and `d1_canals_07` (`docs/VEHICLES.md`) |
@@ -45,6 +45,7 @@
 | **Vehicle polish** | `wave-vehicle-polish` | Swept vehicle-vs-dynamic prop/NPC collisions with inelastic momentum exchange, prop pushing via existing Rapier bodies + breakable damage at speed, NPC hurt/knock + ragdoll event path, high-speed no-tunneling, impact damage/damping; deterministic suspension pitch/roll/heave + airboat hover bob/tilt in model transform; HUD vehicle health/boost meters; destruction radial explosion through shared physics/NPC/player blast path; safe exit dry-footing + ring bank search with open-water/air refusal and forced destruction ejection; synthetic + `d2_coast_01`/`d1_canals_07` probes (`docs/VEHICLES.md`). APC/crane classes, wheel animation and map-template airboat relocation remain. |
 | **Map templates** | `wave-template-spawn` | `point_template` runtime cloning (numbered keys/wildcards, relocated clone ids, parent/output relinking, `AddOutput`, `OnEntitySpawned`, latent template sources) + `env_entity_maker` `ForceSpawn`/`ForceSpawnAtEntity`/`ForceSpawnAtPosition`; app registers spawned NPCs, interactables, dynamic/brush renders, story states and template/relocated airboats (toxic-slime water, embedded-hull fallback relocation, source fallback replacement); content probes on `d1_canals_05`/`d1_canals_06`/`d1_canals_07`. See `docs/TEMPLATES.md`. |
 | **Docs cleanup** | `ca37da7` | Generic documentation without machine-specific paths or operational notes |
+| **VGUI / UI overhaul** | `wave-vgui` | `engine-ui::vgui` resource-driven `.res` layout parser (anchors/percent/fill/inset), ClientScheme colour/font resolution with platform conditionals, `ab_glyph` TTF atlases with embedded bitmap fallback, multi-texture/clip/gradient UI renderer, retained panel tree (hover/press/drag/wheel/focus/keyboard/z-order/clipping), HL2-styled main/chapter/map/options/pause/loading/console screens, VGUI HUD (health/armor/AUX/ammo/vehicle/objective/subtitle/toast), tabbed settings (video/effects/HUD/audio) persisted to disk, content-backed skin probes; deterministic headless UI gallery (`--ui-gallery <DIR>`, `--menu --ui-screen <screen> --screenshot`) |
 | **Loading / perf / stuck** | `wave-loading-perf` | Async windowed map loading overlay (map name, phase, animated progress bar; startup/campaign/menu/changelevel/background paths; headless-safe), perf passes + `--benchmark-sim-frames` profile harness + release launch docs, `d1_trainstation_01` route/stair/door/AIN/prop probes + anti-stuck corner escapes + richer F2 line, and deterministic lifetime/look-away despawning of broken remains/debris/ragdolls with physics + skinned cleanup (persistent map entities untouched) |
 
 **Test/CI:** workspace tests green, `clippy -D warnings` clean, `fmt` clean at every commit.
@@ -515,3 +516,63 @@ brake/handbrake, `Shift` jeep boost, mouse orbits the chase camera. Flags:
   `ExplodeDamage` amounts, have no line-of-sight occlusion for blast damage,
   chain-detonate immediately without a fuse delay, and burning visuals are
   emitted-only (the prop model itself does not char/swap to a burned texture).
+
+## 11. VGUI / UI overhaul evidence (wave-vgui, 2026-12-21)
+
+- **VGUI core (`engine-ui::vgui`)**: original Rust implementation of Source
+  `.res` layout parsing (`xpos`/`ypos`/`wide`/`tall` with start/`c`/`r`
+  anchors, `%`, `fill`/`fill-parent`, optional `inset`, nested `controls`,
+  control classification) and `ClientScheme.res` parsing (platform
+  `[$WIN32]`/`[$X360]`/`[$DECK]` conditionals stripped, colour references,
+  base settings, `yres`-ranged font variants resolved for the viewport
+  height). `ab_glyph` rasterises shipped `resource/halflife2.ttf` and the
+  shipped DejaVu face into per-size white-alpha atlases; the embedded 5x7
+  bitmap font remains the deterministic fallback when content is absent.
+- **Rendering**: `DrawList` now supports per-vertex gradient colours,
+  arbitrary quad corners (rotated/scaled quads, lines), clip-rectangle
+  stacking (polygon-clipped quads), and RGBA8 `UiTexture`s uploaded/cached by
+  pixel hash in `UiRenderer` with one bind group per contiguous texture batch.
+  Shipped `materials/vgui/...` VMT/VTF textures (title art, `vgui_bg`, HUD
+  icons, chapter thumbnails) are loaded through `engine-assets` and fall back
+  to procedural panel/button/glow textures.
+- **Retained panels and input**: `PanelTree` provides panel/container,
+  button, label, image, checkbox, slider, text entry, dropdown, list, frame,
+  tabs, progress bar and scrollbar kinds with hover/pressed/click/drag/
+  wheel/focus/Tab/keyboard navigation, z-order, ancestor clipping, opacity
+  fades and event emission; unit tests cover hit-testing, clipping, sliders,
+  lists, dropdowns, tabs, text entry, z-order and animation.
+- **Screens**: main menu over the live background map (shipped title art or
+  text fallback, VGUI buttons/focus/selection chevron, background gradient),
+  chapter select (shipped `NewGameChapterPanel.res` preview layout + chapter
+  thumbnails), map select with scrollbar/range, tabbed options
+  (VIDEO/EFFECTS/HUD/AUDIO pages with sliders/checkboxes/dropdown, mouse
+  slider fraction setting + keyboard adjust), pause menu, VGUI loading
+  overlay (title art, map/phase, animated bar/sheen), VGUI console and error
+  banner, and a VGUI chapter card. HUD keeps the existing `HudState` contract
+  (crosshair, health, armor/battery, separate AUX power, ammo/clip/reserve,
+  weapon, vehicle health/boost, objective, subtitle, prompt, toast, FPS,
+  underwater/suit/flashlight/breather gating) with HL2-style panels/icons and
+  `HudNumbers` TTF digits.
+- **Settings**: options are grouped into pages with normalized slider
+  fractions; added `hud`, `crosshair`, `viewmodel`, `volume` and `snd_mute`
+  options wired live into the HUD/crosshair/viewmodel/audio paths. Settings
+  serialise to a small key=value config persisted to the per-user config path
+  (override with `SOURCE_RS_SETTINGS`), seeded with persisted values before
+  CLI overrides.
+- **Headless evidence**: `--ui-gallery <DIR>` renders deterministic
+  `main/options/campaign/maps/pause/hud/loading.ppm` screens over a cleared
+  scene without loading a map; `--menu --ui-screen <screen|all> --screenshot`
+  renders the same screens over the live background map. Unit/GPU tests cover
+  layout/scheme parsing, font atlases, panel tree input/focus/drag/wheel,
+  menu/HUD/loading draw output, texture-clipped GPU quads, settings roundtrip
+  and application, and `HL2_DIR`-gated probes for `ClientScheme.res`, shipped
+  `.res` layouts, custom fonts and VGUI/HUD/chapter textures.
+- **Limitations**: only the platform-neutral subset of Source VGUI control
+  properties is interpreted (no sibling pinning constraints, animated
+  materials, HTML/Menu controls, or full localization tables; `#GameUI_*`
+  labels use a small built-in mapping); shipped `halflife2.ttf` is a symbol/
+  numeric HUD face and is used only for `HudNumbers`/HUD digits while titles
+  and labels use the shipped DejaVu face (closest practical substitute for the
+  system Verdana/Tahoma families); chapter preview thumbnails are drawn as
+  shipped without aspect cropping; VGUI screens are drawn immediately each
+  frame from pure state rather than running a separate retained GUI thread.

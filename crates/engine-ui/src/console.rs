@@ -3,9 +3,11 @@
 //! and feeds app log lines into [`Console::push_log`].
 
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 
 use crate::draw::{Color, DrawList, Rect};
-use crate::{theme, ui_scale};
+use crate::ui_scale;
+use crate::vgui::VguiSkin;
 
 /// Maximum number of log lines retained (oldest dropped first).
 pub const MAX_LOG_LINES: usize = 1000;
@@ -586,15 +588,6 @@ fn longest_common_prefix(items: &[String]) -> String {
     prefix.into_iter().collect()
 }
 
-fn log_color(kind: LogKind) -> Color {
-    match kind {
-        LogKind::Info => theme::TEXT_DIM,
-        LogKind::Output => theme::OUTPUT,
-        LogKind::Error => theme::ERROR,
-        LogKind::Command => theme::ACCENT,
-    }
-}
-
 /// Layout summary for the console overlay (useful for tests and input).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ConsoleLayout {
@@ -635,9 +628,34 @@ pub fn console_layout(width: u32, height: u32) -> ConsoleLayout {
     }
 }
 
-/// Render the console overlay (translucent bottom panel, scrolling log,
-/// input line with caret) into `draw`.
+fn fallback_skin() -> &'static VguiSkin {
+    static SKIN: OnceLock<VguiSkin> = OnceLock::new();
+    SKIN.get_or_init(VguiSkin::fallback)
+}
+
+fn log_color_skin(kind: LogKind, skin: &VguiSkin) -> Color {
+    match kind {
+        LogKind::Info => skin.text_dull(),
+        LogKind::Output => skin.text_bright(),
+        LogKind::Error => skin.caution(),
+        LogKind::Command => skin.accent(),
+    }
+}
+
+/// Render the console overlay with the fallback skin.
 pub fn draw_console(console: &Console, draw: &mut DrawList, width: u32, height: u32) {
+    draw_console_skin(console, fallback_skin(), draw, width, height);
+}
+
+/// Render the console overlay (VGUI panel, scrolling log, input line with
+/// caret) using a content-backed VGUI skin.
+pub fn draw_console_skin(
+    console: &Console,
+    skin: &VguiSkin,
+    draw: &mut DrawList,
+    width: u32,
+    height: u32,
+) {
     let layout = console_layout(width, height);
     let s = layout.font_scale;
     let font_px = DrawList::text_height(s);
@@ -645,19 +663,25 @@ pub fn draw_console(console: &Console, draw: &mut DrawList, width: u32, height: 
     let shadow = s as f32;
     let pad = 12.0 * s as f32;
 
-    draw.rect(layout.panel, theme::CONSOLE_BG);
+    // VGUI panel backdrop with a subtle gradient and accent rule.
+    skin.draw_panel(draw, layout.panel, 0.94);
+    draw.rect_gradient(
+        Rect::new(0.0, layout.panel.y, w, layout.panel.h),
+        Color::rgba8(8, 10, 14, 120),
+        Color::rgba8(2, 3, 5, 200),
+    );
     draw.rect(
         Rect::new(0.0, layout.panel.y, w, 2.0 * s as f32),
-        theme::ACCENT_DIM,
+        skin.accent().with_alpha(0.75),
     );
     draw.text_shadowed(
         pad,
         layout.panel.y + 4.0 * s as f32,
         s,
         "CONSOLE  -  ESC close",
-        theme::TEXT_FAINT,
+        skin.text_dull(),
         shadow,
-        theme::SHADOW,
+        skin.shade(0.72),
     );
 
     // Log lines: newest at the bottom, scrolled up by `scroll`.
@@ -671,9 +695,9 @@ pub fn draw_console(console: &Console, draw: &mut DrawList, width: u32, height: 
             hint_y,
             s,
             "type 'help' for commands, Tab completes",
-            theme::TEXT_FAINT,
+            skin.text_faint(),
             shadow,
-            theme::SHADOW,
+            skin.shade(0.72),
         );
     } else {
         for (row, line) in console.log.iter().skip(start).take(end - start).enumerate() {
@@ -693,9 +717,9 @@ pub fn draw_console(console: &Console, draw: &mut DrawList, width: u32, height: 
                 y,
                 s,
                 &text,
-                log_color(line.kind),
+                log_color_skin(line.kind, skin),
                 shadow,
-                theme::SHADOW,
+                skin.shade(0.72),
                 max_width,
             );
         }
@@ -707,9 +731,9 @@ pub fn draw_console(console: &Console, draw: &mut DrawList, width: u32, height: 
             layout.panel.y + 4.0 * s as f32,
             s,
             &label,
-            theme::ACCENT,
+            skin.accent(),
             shadow,
-            theme::SHADOW,
+            skin.shade(0.72),
         );
     }
 
@@ -717,16 +741,16 @@ pub fn draw_console(console: &Console, draw: &mut DrawList, width: u32, height: 
     let sep_y = layout.input_y - 4.0 * s as f32;
     draw.rect(
         Rect::new(pad, sep_y, w - 2.0 * pad, (s as f32).max(1.0)),
-        theme::TEXT_FAINT.with_alpha(0.35),
+        skin.text_dull().with_alpha(0.35),
     );
     draw.text_shadowed(
         layout.prompt_x,
         layout.input_y,
         s,
         "]",
-        theme::ACCENT,
+        skin.accent(),
         shadow,
-        theme::SHADOW,
+        skin.shade(0.72),
     );
     let input_max = w - layout.text_x - pad;
     draw.text_shadowed_clipped(
@@ -734,16 +758,16 @@ pub fn draw_console(console: &Console, draw: &mut DrawList, width: u32, height: 
         layout.input_y,
         s,
         console.input(),
-        theme::TEXT,
+        skin.text_bright(),
         shadow,
-        theme::SHADOW,
+        skin.shade(0.72),
         input_max,
     );
     let prefix = &console.input()[..console.caret().min(console.input().len())];
     let caret_x = layout.text_x + DrawList::text_width(prefix, s);
     draw.rect(
         Rect::new(caret_x, layout.input_y, 2.0 * s as f32, font_px),
-        theme::ACCENT,
+        skin.accent(),
     );
 }
 

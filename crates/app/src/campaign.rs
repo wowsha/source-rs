@@ -8,7 +8,6 @@ use engine_campaign::{
     Campaign, CampaignProgress, MapFlow, fallback_campaign, menu_chapter_labels,
 };
 use engine_ui::draw::{Color, DrawList, Rect};
-use engine_ui::{theme, ui_scale};
 
 /// Seconds a chapter title card stays on screen (fade in + hold + fade out).
 pub const CAMPAIGN_CARD_SECS: f32 = 3.6;
@@ -66,67 +65,90 @@ impl ChapterCard {
         self.elapsed >= self.duration
     }
 
-    /// Draw the card centred in the viewport: a dark horizontal band,
-    /// accent rule, chapter heading, big title and subtle map subtitle.
+    /// Draw the card with the fallback VGUI skin.
+    #[allow(dead_code)]
     pub fn draw(&self, draw: &mut DrawList, width: u32, height: u32) {
+        static SKIN: std::sync::OnceLock<engine_ui::vgui::VguiSkin> = std::sync::OnceLock::new();
+        let skin = SKIN.get_or_init(engine_ui::vgui::VguiSkin::fallback);
+        self.draw_with_skin(skin, draw, width, height);
+    }
+
+    /// Draw the card centred in the viewport as an HL2-style VGUI chapter
+    /// card: dark horizontal band, amber rules, chapter heading, big title
+    /// and subtitle.
+    pub fn draw_with_skin(
+        &self,
+        skin: &engine_ui::vgui::VguiSkin,
+        draw: &mut DrawList,
+        width: u32,
+        height: u32,
+    ) {
         let alpha = self.alpha();
         if alpha <= 0.004 || width == 0 || height == 0 {
             return;
         }
-        let scale = ui_scale(height);
-        let s = scale as f32;
+        let s = (height as f32 / 480.0).max(0.5);
         let w = width as f32;
         let h = height as f32;
-        let band_h = 122.0 * s;
+        let band_h = 128.0 * s;
         let band_y = h * 0.30;
-        let band_a = (alpha * 132.0).round().clamp(0.0, 255.0) as u8;
-        draw.rect(
+        let band_a = (alpha * 168.0).round().clamp(0.0, 255.0) as u8;
+        draw.rect_gradient(
             Rect::new(0.0, band_y, w, band_h),
-            Color::rgba8(0, 0, 0, band_a),
+            Color::rgba8(6, 8, 12, band_a),
+            Color::rgba8(2, 3, 5, (band_a as f32 * 0.72) as u8),
         );
         let line_h = (2.0 * s).max(1.0);
+        let accent = skin.accent();
         draw.rect(
-            Rect::new(w * 0.16, band_y, w * 0.68, line_h),
-            theme::ACCENT.with_alpha(alpha * 0.9),
+            Rect::new(w * 0.14, band_y, w * 0.72, line_h),
+            accent.with_alpha(alpha * 0.9),
         );
         draw.rect(
-            Rect::new(w * 0.16, band_y + band_h - line_h, w * 0.68, line_h),
-            theme::ACCENT.with_alpha(alpha * 0.55),
+            Rect::new(w * 0.14, band_y + band_h - line_h, w * 0.72, line_h),
+            accent.with_alpha(alpha * 0.5),
         );
-        let shadow = Color::rgba8(0, 0, 0, (alpha * 205.0) as u8);
+        let glow = Rect::new(w * 0.14, band_y, w * 0.72, band_h);
+        if let Some(tex) = skin.texture("ui/glow") {
+            draw.draw_texture(tex, glow, Color::rgba8(255, 255, 255, (alpha * 26.0) as u8));
+        }
         let text_alpha = |c: Color, a: f32| c.with_alpha((a * alpha).clamp(0.0, 1.0));
-        let shadow_off = s.max(1.0);
         let heading_y = band_y + 18.0 * s;
-        draw.text_centered_shadowed(
-            w * 0.5,
-            heading_y,
-            scale,
+        skin.draw_text_shadowed(
+            draw,
+            "UiBold",
+            height,
+            Rect::new(w * 0.18, heading_y, w * 0.64, 22.0 * s),
             &self.heading,
-            text_alpha(theme::ACCENT, 0.95),
-            shadow_off,
-            shadow,
+            text_alpha(accent, 0.96),
+            engine_ui::vgui::HAlign::Center,
+            engine_ui::vgui::VAlign::Middle,
+            false,
         );
-        let title_scale = scale * 2;
-        let title_y = heading_y + DrawList::text_height(scale) + 12.0 * s;
-        draw.text_centered_shadowed(
-            w * 0.5,
-            title_y,
-            title_scale,
+        let title_y = heading_y + 26.0 * s;
+        skin.draw_text_shadowed(
+            draw,
+            "Title",
+            height,
+            Rect::new(w * 0.14, title_y, w * 0.72, 46.0 * s),
             &self.title,
-            text_alpha(theme::TEXT, 1.0),
-            shadow_off * 2.0,
-            shadow,
+            text_alpha(skin.text_bright(), 1.0),
+            engine_ui::vgui::HAlign::Center,
+            engine_ui::vgui::VAlign::Middle,
+            false,
         );
-        let sub_y = title_y + DrawList::text_height(title_scale) + 12.0 * s;
         if !self.subtitle.is_empty() {
-            draw.text_centered_shadowed(
-                w * 0.5,
-                sub_y,
-                scale,
+            let sub_y = title_y + 50.0 * s;
+            skin.draw_text(
+                draw,
+                "DefaultSmall",
+                height,
+                Rect::new(w * 0.18, sub_y, w * 0.64, 18.0 * s),
                 &self.subtitle,
-                text_alpha(theme::TEXT_DIM, 0.95),
-                shadow_off,
-                shadow,
+                text_alpha(skin.text_dull(), 0.95),
+                engine_ui::vgui::HAlign::Center,
+                engine_ui::vgui::VAlign::Middle,
+                false,
             );
         }
     }
@@ -630,7 +652,7 @@ impl crate::App {
             return;
         }
         if let Some(card) = &self.campaign.card {
-            card.draw(draw, width, height);
+            card.draw_with_skin(&self.ui.skin, draw, width, height);
         }
     }
 }

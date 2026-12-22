@@ -2,7 +2,7 @@
 //! bitmap text drawn over a cleared target must change the covered pixels
 //! and leave uncovered pixels untouched. Skips when no GPU adapter exists.
 
-use engine_ui::{Color, DrawList, Rect, UiRenderer};
+use engine_ui::{Color, DrawList, Rect, UiRenderer, UiTexture};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 180;
@@ -200,4 +200,40 @@ fn ui_panel_and_text_draw_over_scene_target() {
     };
     assert_eq!(pixel(&image_empty, 50, 50), [0, 0, 255, 255]);
     assert_eq!(pixel(&image_empty, 100, 41), [0, 0, 255, 255]);
+}
+
+#[test]
+fn ui_texture_quad_and_clip_render_over_scene_target() {
+    let mut list = DrawList::new();
+    // Opaque red 2x2 texture drawn in the left half, clipped to 40x40 px.
+    let texture = UiTexture::new(42, 2, 2, [255u8, 0, 0, 255].repeat(4));
+    list.push_clip(Rect::new(20.0, 20.0, 40.0, 40.0));
+    list.draw_texture(
+        &texture,
+        Rect::new(0.0, 0.0, 160.0, 160.0),
+        Color::rgb8(255, 255, 255),
+    );
+    list.pop_clip();
+    assert!(list.vertex_count() > 0);
+    let Some(image) = render(&list) else {
+        println!("SKIP: no GPU adapter available");
+        return;
+    };
+    // Inside the clip the red texture replaced the blue clear colour.
+    let inside = pixel(&image, 30, 30);
+    assert!(
+        inside[0] > 200 && inside[2] < 40,
+        "texture quad inside clip: {inside:?}"
+    );
+    // Outside the clip rectangle stays pure blue.
+    assert_eq!(
+        pixel(&image, 100, 100),
+        [0, 0, 255, 255],
+        "clipped region untouched"
+    );
+    assert_eq!(
+        pixel(&image, 200, 100),
+        [0, 0, 255, 255],
+        "outside quad untouched"
+    );
 }
