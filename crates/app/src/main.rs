@@ -3841,7 +3841,7 @@ fn resolve_view_camera(args: &Args, loaded: &mut LoadedMap) -> (CameraMode, Came
             }
         }
     }
-    let camera = match mode {
+    let mut camera = match mode {
         CameraMode::Fly => initial_fly_camera(
             &loaded.scene,
             &loaded.bytes,
@@ -3877,6 +3877,26 @@ fn resolve_view_camera(args: &Args, loaded: &mut LoadedMap) -> (CameraMode, Came
             player_camera(&player_from_spawn(&spawn), args.fov, aspect)
         }
     };
+    // Match the windowed camera exactly: active story/point_viewcontrol
+    // camera override (e.g. the Point Insertion G-Man viewcontrols) plus
+    // env_shake offset take precedence over the walk/fly camera.
+    if let Some(gameplay) = loaded.gameplay.as_ref() {
+        if let Some(over) = gameplay.story().camera_override() {
+            camera = Camera {
+                eye: over.eye,
+                forward: over.forward,
+                up: Vec3::Z,
+                fov_y_deg: over.fov_deg.clamp(10.0, 150.0),
+                aspect: aspect.max(0.0001),
+                znear: 1.0,
+                zfar: 30000.0,
+            };
+        }
+        let shake = gameplay.story().shake_offset();
+        if shake.length_squared() > 0.0 {
+            camera.eye += shake;
+        }
+    }
     (mode, camera)
 }
 
@@ -4057,9 +4077,14 @@ fn run_screenshot(
     let (materials, draws) = loaded.fx.frame(camera.eye);
     let particle_frame = engine_render::particles::ParticleFrame { materials, draws };
     // First-person viewmodel: shown in walk-mode screenshots unless
-    // `--no-viewmodel` (or `--fly`), using the same sandbox loadout as the
-    // windowed game and advancing 0.1s for a deterministic idle pose.
-    let mut viewmodel = if args.no_viewmodel || mode != CameraMode::Walk {
+    // `--no-viewmodel` (or `--fly` or an active viewcontrol/cinematic
+    // camera), using the same sandbox loadout as the windowed game and
+    // advancing 0.1s for a deterministic idle pose.
+    let story_camera_active = loaded
+        .gameplay
+        .as_ref()
+        .is_some_and(|gameplay| gameplay.story().camera_override().is_some());
+    let mut viewmodel = if args.no_viewmodel || mode != CameraMode::Walk || story_camera_active {
         viewmodel::ViewmodelController::disabled()
     } else {
         let mut controller =
@@ -4081,6 +4106,8 @@ fn run_screenshot(
             "--no-viewmodel"
         } else if mode != CameraMode::Walk {
             "fly mode"
+        } else if story_camera_active {
+            "viewcontrol/cinematic camera"
         } else if !viewmodel.has_active_model() {
             "no model/sequence available"
         } else {
@@ -4114,11 +4141,34 @@ fn run_screenshot(
         gameplay.set_external_instances(vehicle_instances);
     }
     let campaign_card = campaign_screenshot_card(args, &loaded.path);
-    let ui_draw = campaign_card.as_ref().map(|card| {
+    let story_fade = loaded
+        .gameplay
+        .as_ref()
+        .and_then(|gameplay| gameplay.story().fade_overlay())
+        .map(|(_, alpha)| alpha);
+    let intro_fade = loaded
+        .gameplay
+        .as_ref()
+        .map(|gameplay| gameplay.intro_fade())
+        .unwrap_or(0.0);
+    let ui_draw = if campaign_card.is_some()
+        || story_fade.is_some_and(|alpha| alpha > 0.001)
+        || intro_fade > 0.001
+    {
         let mut draw = engine_ui::DrawList::new();
-        card.draw(&mut draw, args.width, args.height);
-        draw
-    });
+        if let Some(card) = campaign_card.as_ref() {
+            card.draw(&mut draw, args.width, args.height);
+        }
+        if let Some(alpha) = story_fade.filter(|alpha| *alpha > 0.001) {
+            interact::draw_transition_fade(&mut draw, args.width, args.height, alpha);
+        }
+        if intro_fade > 0.001 {
+            interact::draw_transition_fade(&mut draw, args.width, args.height, intro_fade);
+        }
+        Some(draw)
+    } else {
+        None
+    };
     let empty_models = engine_render::DynamicModelFrame::default();
     let empty_skinned = engine_render::skinned::SkinnedFrame::default();
     let render_result = if let Some(gameplay) = loaded.gameplay.as_mut() {
@@ -6256,11 +6306,13 @@ impl ApplicationHandler for App {
                 let combat_snapshot = self.combat.snapshot();
                 // Viewmodel only while actively playing in walk mode; menu,
                 // pause/console, fly mode and death hide it.
+                let story_camera_active = self.story_camera_override().is_some();
                 let viewmodel_visible = self.mode == CameraMode::Walk
                     && !self.in_main_menu
                     && !self.ui.blocks_gameplay()
                     && combat_snapshot.alive
-                    && !self.vehicles.is_driving();
+                    && !self.vehicles.is_driving()
+                    && !story_camera_active;
                 self.viewmodel.set_visible(viewmodel_visible);
                 let viewmodel_dt = if viewmodel_visible {
                     dt.clamp(0.0, MAX_ACCUMULATED_DT)
@@ -6294,7 +6346,7 @@ impl ApplicationHandler for App {
                 {
                     self.ui.hud.weapon = "GRAVITY GUN".to_string();
                     self.ui.hud.ammo = 0;
-                    self.ui.hud.crosshair = combat_snapshot.alive;
+                    self.ui.hud.crosshair = combat::combat_crosshair_visible(&combat_snapshot);
                     let snap = gameplay.gravity_gun_snapshot();
                     self.ui.hud.ammo_reserve = snap.map(|s| {
                         if matches!(s.state, engine_physics::GravityGunState::Holding { .. }) {
@@ -6411,6 +6463,7 @@ impl ApplicationHandler for App {
                     && !self.ui.blocks_gameplay()
                     && combat_snapshot.alive
                     && !self.vehicles.is_driving()
+                    && !story_camera_active
                     && combat_snapshot.has_suit
                     && combat_snapshot.flashlight_on
                 {

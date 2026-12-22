@@ -74,6 +74,29 @@ pub const GMAN_INTRO_LINES: [(&str, &str, f32); 4] = [
     ),
 ];
 
+/// Total shipped G-Man opening speech duration (sum of [`GMAN_INTRO_LINES`]).
+pub const GMAN_SPEECH_DURATION: f32 = 41.4;
+/// Opening black-to-G-Man camera fade duration.
+const GMAN_OPENING_FADE_DURATION: f32 = 1.5;
+/// Final G-Man viewcontrol (`viewcontrol_final`) starts this long before the
+/// last speech line finishes.
+const GMAN_FINAL_CAMERA_LEAD: f32 = 2.0;
+/// Fade to black over the closing part of the last G-Man line.
+const GMAN_FADE_OUT_LEAD: f32 = 0.4;
+/// Hold the black viewcontrol after speech finishes before cutting to the
+/// train/player and starting the train ride.
+const GMAN_POST_SPEECH_BLACK: f32 = 0.8;
+/// Fade from black after cutting to the player inside the train.
+const INTRO_TRAIN_FADE_IN_DURATION: f32 = 1.5;
+/// G-Man close-up camera cuts (before the final camera lead-in). Every shot
+/// stays below `point_viewcontrol.wait` (10s) so the camera never drops out.
+const GMAN_CAMERA_CUTS: [(f32, &str); 4] = [
+    (8.0, "viewcontrol_left_cheek"),
+    (16.0, "viewcontrol_mouth"),
+    (24.0, "viewcontrol_left_eye"),
+    (32.0, "viewcontrol_left_cheek"),
+];
+
 /// Static/map `cycler_actor` entity (e.g. the Point Insertion G-Man) that
 /// should render with its shipped studio model and idle pose.
 #[derive(Debug, Clone, PartialEq)]
@@ -115,11 +138,15 @@ pub struct IntroPose {
     pub pitch: f32,
 }
 
-/// Phases of the train-arrival intro vertical slice.
+/// Phases of the Point Insertion / train-arrival intro.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntroPhase {
     Inactive,
+    /// Opening fade from black onto the G-Man viewcontrol camera.
     FadeIn,
+    /// G-Man speech plays on the shipped viewcontrol close-up cameras.
+    GMan,
+    /// Cut to the player in the train; the train ride begins only now.
     Riding,
     DoorsOpening,
     Done,
@@ -130,6 +157,7 @@ impl IntroPhase {
         match self {
             Self::Inactive => "inactive",
             Self::FadeIn => "fade_in",
+            Self::GMan => "gman",
             Self::Riding => "riding",
             Self::DoorsOpening => "doors_opening",
             Self::Done => "done",
@@ -285,12 +313,32 @@ struct VisualBolt {
     age: f32,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum IntroCueKind {
+    Camera(EntityId),
+    CutToTrain,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IntroCue {
+    at: f32,
+    kind: IntroCueKind,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum IntroAction {
+    DisableCamera(EntityId),
+    EnableCamera(EntityId),
+    TriggerStartTrain(EntityId),
+}
+
 struct TrainIntro {
     phase: IntroPhase,
     time: f32,
-    fade_duration: f32,
+    opening_fade_duration: f32,
     spawn_pose: IntroPose,
     train_id: EntityId,
+    start_train_id: EntityId,
     local_offset: Vec3,
     initial_train_yaw: f32,
     station_relay: EntityId,
@@ -298,6 +346,11 @@ struct TrainIntro {
     station_reached: bool,
     station_reached_time: Option<f32>,
     unlocked_time: Option<f32>,
+    speech_end_time: f32,
+    ride_start_time: Option<f32>,
+    cues: Vec<IntroCue>,
+    next_cue: usize,
+    active_camera: Option<EntityId>,
 }
 
 /// Console/UI-facing event log entries.
@@ -1104,11 +1157,52 @@ impl Gameplay {
         if !has_trains || door_ids.is_empty() {
             return;
         }
+        let viewcontrol = |name: &str| {
+            self.entities.find_by_name(name).into_iter().find(|id| {
+                self.entities
+                    .entity(*id)
+                    .is_some_and(|e| e.classname.eq_ignore_ascii_case("point_viewcontrol"))
+            })
+        };
+        let left_eye = viewcontrol("viewcontrol_left_eye");
+        let left_cheek = viewcontrol("viewcontrol_left_cheek");
+        let mouth = viewcontrol("viewcontrol_mouth");
+        let final_cam = viewcontrol("viewcontrol_final");
+        let black = viewcontrol("viewcontrol_black");
+        let gman = self.entities.find_by_name("gman").into_iter().find(|id| {
+            self.entities
+                .entity(*id)
+                .is_some_and(|entity| entity.classname.eq_ignore_ascii_case("cycler_actor"))
+        });
+        let gman_origin = gman
+            .and_then(|id| self.entities.entity(id))
+            .map(|entity| entity.world_origin)
+            .unwrap_or(Vec3::ZERO);
+
+        // Suppress the map's own OnNewGame/HL1 opening cinematic relay chain
+        // (and any stale startup viewcontrol/fade output): this intro takes
+        // over the timeline and drives the shipped Point Insertion
+        // point_viewcontrol entities directly. With --skip-intro the same
+        // cleanup ensures the train stays parked and no black camera override
+        // survives from the cancelled startup chain.
+        self.entities.cancel_all_pending();
+        self.story.cancel_scheduled_outputs();
+        self.story.reset_view_controls(&self.entities);
+        self.app_story_events.retain(|event| {
+            !matches!(
+                event,
+                StoryEvent::CameraOverride { .. } | StoryEvent::PlayerControlLock { .. }
+            )
+        });
+        self.event_log.retain(|event| {
+            !matches!(
+                event,
+                GameplayEvent::Story { text }
+                    if text.starts_with("camera override ")
+                        || text.starts_with("player control ")
+            )
+        });
         if skip_intro {
-            // Suppress the map's delayed opening cinematic chain too: with
-            // --skip-intro the player explores directly and the train should
-            // not start/teleport them when the 25s cinematic trigger lands.
-            self.entities.cancel_all_pending();
             eprintln!("[gameplay] intro: skipped (--skip-intro); spawning at info_player_start");
             return;
         }
@@ -1135,17 +1229,58 @@ impl Gameplay {
         let local_offset = initial_train_transform
             .inverse()
             .transform_point3(spawn_pose.feet);
-        // Suppress the G-man/HL1 opening cinematic relay chain (and any other
-        // delayed spawn-time outputs) that the map's OnNewGame logic queued:
-        // this vertical slice keeps the map-spawn immediate outputs but
-        // starts directly at the playable train-arrival sequence.
-        self.entities.cancel_all_pending();
-        let mut intro = TrainIntro {
+        let speech_sum: f32 = GMAN_INTRO_LINES.iter().map(|(_, _, d)| *d).sum();
+        let speech_end_time = if (speech_sum - GMAN_SPEECH_DURATION).abs() < 1e-3 {
+            GMAN_SPEECH_DURATION
+        } else {
+            speech_sum
+        };
+        let camera_named = |name: &str| match name {
+            "viewcontrol_left_eye" => left_eye,
+            "viewcontrol_left_cheek" => left_cheek,
+            "viewcontrol_mouth" => mouth,
+            "viewcontrol_final" => final_cam,
+            "viewcontrol_black" => black,
+            _ => None,
+        };
+        let initial_camera = left_eye.or(left_cheek).or(mouth).or(final_cam);
+        let final_at = (speech_end_time - GMAN_FINAL_CAMERA_LEAD).max(0.0);
+        let mut cues: Vec<IntroCue> = Vec::new();
+        for (at, name) in GMAN_CAMERA_CUTS {
+            if at + 1e-4 >= final_at {
+                continue;
+            }
+            if let Some(id) = camera_named(name) {
+                cues.push(IntroCue {
+                    at,
+                    kind: IntroCueKind::Camera(id),
+                });
+            }
+        }
+        if let Some(id) = final_cam {
+            cues.push(IntroCue {
+                at: final_at,
+                kind: IntroCueKind::Camera(id),
+            });
+        }
+        if let Some(id) = black {
+            cues.push(IntroCue {
+                at: speech_end_time,
+                kind: IntroCueKind::Camera(id),
+            });
+        }
+        cues.push(IntroCue {
+            at: speech_end_time + GMAN_POST_SPEECH_BLACK,
+            kind: IntroCueKind::CutToTrain,
+        });
+        cues.sort_by(|a, b| a.at.total_cmp(&b.at));
+        let intro = TrainIntro {
             phase: IntroPhase::FadeIn,
             time: 0.0,
-            fade_duration: 1.5,
+            opening_fade_duration: GMAN_OPENING_FADE_DURATION,
             spawn_pose,
             train_id,
+            start_train_id,
             local_offset,
             initial_train_yaw,
             station_relay,
@@ -1153,6 +1288,11 @@ impl Gameplay {
             station_reached: false,
             station_reached_time: None,
             unlocked_time: None,
+            speech_end_time,
+            ride_start_time: None,
+            cues,
+            next_cue: 0,
+            active_camera: initial_camera,
         };
         eprintln!(
             "[gameplay] intro: spawn at Valve point_teleport_destination ({:.2}, {:.2}, {:.2}) yaw {:.1} pitch {:.1} (inside intro_train_2, local offset {:.1},{:.1},{:.1})",
@@ -1165,36 +1305,31 @@ impl Gameplay {
             local_offset.y,
             local_offset.z,
         );
-        eprintln!("[gameplay] intro: phase fade_in (controls locked)");
-        // Start the map's own train-arrival logic: teleports the player to
-        // the Valve spawn point (0.1s), starts the train speed schedule
-        // (SetSpeed 0.01 now, 0.6 at +0.6s) and enables the movement hint
-        // timer. Path OnPass outputs drive the braking profile and station
-        // arrival door chain.
-        self.entities
-            .accept_input(start_train_id, "Trigger", "", PLAYER_ENTITY, PLAYER_ENTITY);
-        intro.time = 0.0;
+        eprintln!(
+            "[gameplay] intro: phase fade_in -> G-Man viewcontrol cinematic ({:.2}s shipped speech, train starts at t={:.2})",
+            speech_end_time,
+            speech_end_time + GMAN_POST_SPEECH_BLACK,
+        );
         self.intro = Some(intro);
-        // Queue the shipped G-Man opening lines through the story dialogue
-        // queue so subtitles + logs run during the intro window. The map's
-        // own delayed `scene1_start -> scene2_lcs_intro` relay chain was
-        // cancelled above, so this is the single trigger for these lines.
-        let gman = self.entities.find_by_name("gman").into_iter().find(|id| {
-            self.entities
-                .entity(*id)
-                .is_some_and(|entity| entity.classname.eq_ignore_ascii_case("cycler_actor"))
-        });
-        let gman_origin = gman
-            .and_then(|id| self.entities.entity(id))
-            .map(|entity| entity.world_origin)
-            .unwrap_or(Vec3::ZERO);
+        // Queue the shipped G-Man opening lines immediately. The first line
+        // starts on this very tick while the camera is already on G-Man;
+        // subsequent lines follow at their shipped wave durations.
         for (alias, caption, duration) in GMAN_INTRO_LINES {
             self.story
                 .speak_dialogue("G-Man", caption, Some(alias), duration, gman, gman_origin);
         }
+        if let Some(camera) = initial_camera {
+            self.entities
+                .accept_input(camera, "Enable", "", PLAYER_ENTITY, PLAYER_ENTITY);
+        }
+        // Deliver the initial viewcontrol Enable + dialogue events now so
+        // the camera override and first line are live before the first frame
+        // (headless screenshots/probes and the windowed first frame agree).
+        self.pump_events(&CollisionWorld::empty());
         eprintln!(
-            "[gameplay] intro: queued {} G-Man voice line(s) in the intro window",
-            GMAN_INTRO_LINES.len()
+            "[gameplay] intro: queued {} G-Man voice line(s) with viewcontrol camera {}",
+            GMAN_INTRO_LINES.len(),
+            initial_camera.map_or("none".to_string(), |id| self.entity_display_name(id)),
         );
     }
 
@@ -1957,12 +2092,28 @@ impl Gameplay {
             .map_or(IntroPhase::Inactive, |intro| intro.phase)
     }
 
-    /// Controls are locked during the fade-in, train ride and door opening;
-    /// they unlock when the train has stopped and its doors are fully open.
+    /// Controls are locked during the G-Man cinematic, train ride and door
+    /// opening; they unlock when the train has stopped and its doors open.
     pub fn intro_locks_controls(&self) -> bool {
         self.intro
             .as_ref()
             .is_some_and(|intro| intro.phase != IntroPhase::Done)
+    }
+
+    /// True while the opening G-Man viewcontrol cinematic owns the camera
+    /// (opening fade-in through the black cut transition). The audio watcher
+    /// must not queue a duplicate G-Man sighting line while this is active.
+    pub fn intro_gman_cinematic_active(&self) -> bool {
+        self.intro
+            .as_ref()
+            .is_some_and(|intro| matches!(intro.phase, IntroPhase::FadeIn | IntroPhase::GMan))
+    }
+
+    /// Total shipped G-Man speech duration before the train cut.
+    pub fn intro_gman_speech_duration(&self) -> f32 {
+        self.intro
+            .as_ref()
+            .map_or(0.0, |intro| intro.speech_end_time)
     }
 
     /// Current fade overlay alpha (1 = black, 0 = clear).
@@ -1970,10 +2121,33 @@ impl Gameplay {
         let Some(intro) = &self.intro else {
             return 0.0;
         };
-        if intro.phase == IntroPhase::FadeIn && intro.fade_duration > 0.0 {
-            (1.0 - intro.time / intro.fade_duration).clamp(0.0, 1.0)
-        } else {
-            0.0
+        let time = intro.time;
+        match intro.phase {
+            IntroPhase::FadeIn => {
+                if intro.opening_fade_duration > 0.0 {
+                    (1.0 - time / intro.opening_fade_duration).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            }
+            IntroPhase::GMan => {
+                let start = (intro.speech_end_time - GMAN_FADE_OUT_LEAD).max(0.0);
+                if time > start {
+                    let span = (intro.speech_end_time - start).max(1e-4);
+                    ((time - start) / span).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            }
+            IntroPhase::Riding => {
+                let start = intro.ride_start_time.unwrap_or(time);
+                if INTRO_TRAIN_FADE_IN_DURATION > 0.0 {
+                    (1.0 - (time - start) / INTRO_TRAIN_FADE_IN_DURATION).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            }
+            IntroPhase::DoorsOpening | IntroPhase::Done | IntroPhase::Inactive => 0.0,
         }
     }
 
@@ -2060,9 +2234,13 @@ impl Gameplay {
         self.last_player_feet = player.position;
         self.last_player_eye = player.eye;
         self.ensure_physics(collision);
+        // Advance the intro timeline before the entity/story tick so camera
+        // cues and the delayed train trigger are delivered in the same fixed
+        // step (the shipped speech/ride timing matches across headless and
+        // windowed hosts).
+        self.advance_intro(dt);
         self.entities.tick(dt, &ctx);
         self.pump_events(collision);
-        self.advance_intro(dt);
         self.rebuild_dynamic_colliders();
 
         // Story runtime tick: scripted sequences/scenes, dialogue queue,
@@ -2463,16 +2641,49 @@ impl Gameplay {
 
     fn advance_intro(&mut self, dt: f32) {
         let mut logs: Vec<String> = Vec::new();
-        if let Some(intro) = self.intro.as_mut() {
+        let mut actions: Vec<IntroAction> = Vec::new();
+        {
+            let Some(intro) = self.intro.as_mut() else {
+                return;
+            };
             intro.time += dt;
             let time = intro.time;
-            if intro.phase == IntroPhase::FadeIn && time >= intro.fade_duration {
-                intro.phase = IntroPhase::Riding;
-                logs.push(format!("fade-in complete, riding train at t={time:.2}"));
+            if intro.phase == IntroPhase::FadeIn && time + 1e-6 >= intro.opening_fade_duration {
+                intro.phase = IntroPhase::GMan;
+                logs.push(format!(
+                    "opening fade complete: G-Man viewcontrol cinematic at t={time:.2}"
+                ));
             }
-            if intro.station_reached
-                && !matches!(intro.phase, IntroPhase::DoorsOpening | IntroPhase::Done)
-            {
+            if matches!(intro.phase, IntroPhase::FadeIn | IntroPhase::GMan) {
+                while intro.next_cue < intro.cues.len()
+                    && time + 1e-6 >= intro.cues[intro.next_cue].at
+                {
+                    let cue = intro.cues[intro.next_cue];
+                    intro.next_cue += 1;
+                    match cue.kind {
+                        IntroCueKind::Camera(camera) => {
+                            if intro.active_camera != Some(camera) {
+                                intro.active_camera = Some(camera);
+                                actions.push(IntroAction::EnableCamera(camera));
+                                logs.push(format!("camera -> entity#{} at t={time:.2}", camera.0));
+                            }
+                        }
+                        IntroCueKind::CutToTrain => {
+                            if let Some(previous) = intro.active_camera.take() {
+                                actions.push(IntroAction::DisableCamera(previous));
+                            }
+                            actions.push(IntroAction::TriggerStartTrain(intro.start_train_id));
+                            intro.phase = IntroPhase::Riding;
+                            intro.ride_start_time = Some(time);
+                            logs.push(format!(
+                                "phase riding: cut to train/player at t={time:.2} (G-Man speech {:.2}s complete); starting train ride",
+                                intro.speech_end_time
+                            ));
+                        }
+                    }
+                }
+            }
+            if intro.phase == IntroPhase::Riding && intro.station_reached {
                 intro.phase = IntroPhase::DoorsOpening;
                 intro.station_reached_time = Some(time);
                 logs.push(format!(
@@ -2496,6 +2707,22 @@ impl Gameplay {
                     logs.push(format!(
                         "phase done: train doors open, control unlocked at t={time:.2}"
                     ));
+                }
+            }
+        }
+        for action in actions {
+            match action {
+                IntroAction::DisableCamera(camera) => {
+                    self.entities
+                        .accept_input(camera, "Disable", "", PLAYER_ENTITY, PLAYER_ENTITY);
+                }
+                IntroAction::EnableCamera(camera) => {
+                    self.entities
+                        .accept_input(camera, "Enable", "", PLAYER_ENTITY, PLAYER_ENTITY);
+                }
+                IntroAction::TriggerStartTrain(relay) => {
+                    self.entities
+                        .accept_input(relay, "Trigger", "", PLAYER_ENTITY, PLAYER_ENTITY);
                 }
             }
         }
@@ -4385,13 +4612,14 @@ mod tests {
         let mut last_fade = 1.0f32;
         let mut fade_monotonic = true;
         let mut locked_before_done = true;
+        let mut gman_time = None;
         let mut riding_time = None;
         let mut ride_start = None;
         let mut moved_on_ride = false;
         let mut saw_doors_opening = false;
         let mut saw_door_partial = false;
         let mut done_time = None;
-        for step in 1..=(120 * 40) {
+        for step in 1..=(120 * 90) {
             let t = step as f32 * dt;
             let phase_before = gameplay.intro_phase();
             if phase_before != IntroPhase::Done && !gameplay.intro_locks_controls() {
@@ -4407,12 +4635,15 @@ mod tests {
             let pose = gameplay.intro_player_pose().expect("pose");
             gameplay.step(dt, intro_view(pose), &collision);
             let phase = gameplay.intro_phase();
+            if phase == IntroPhase::GMan && gman_time.is_none() {
+                gman_time = Some(t);
+            }
             if phase == IntroPhase::Riding && riding_time.is_none() {
                 riding_time = Some(t);
-                assert_eq!(
-                    gameplay.intro_fade(),
-                    0.0,
-                    "fade-in must complete on entering Riding"
+                assert!(
+                    gameplay.intro_fade() > 0.99,
+                    "train cut must begin from black (fade={})",
+                    gameplay.intro_fade()
                 );
                 ride_start = gameplay.intro_player_pose().map(|p| p.feet);
             }
@@ -4448,18 +4679,24 @@ mod tests {
             fade_monotonic,
             "fade-in alpha should decrease monotonically"
         );
+        let gman_time = gman_time.expect("intro should enter GMan phase");
+        assert!(
+            gman_time > 1.4 && gman_time < 1.6,
+            "opening G-Man camera fade expected ~1.5s, got {gman_time}"
+        );
         let riding_time = riding_time.expect("intro should reach Riding");
         assert!(
-            riding_time > 1.2 && riding_time < 1.8,
-            "fade-in duration expected ~1.5s, got {riding_time}"
+            riding_time > 41.8 && riding_time < 43.0,
+            "train cut should start after the {:.2}s G-Man speech, got {riding_time}",
+            gameplay.intro_gman_speech_duration()
         );
         assert!(moved_on_ride, "train must carry the player during Riding");
         assert!(saw_doors_opening, "intro should open the train doors");
         assert!(saw_door_partial, "doors should animate while opening");
-        let done_time = done_time.expect("intro should finish within 40s");
+        let done_time = done_time.expect("intro should finish within 90s");
         assert!(
-            done_time > 29.0 && done_time < 36.0,
-            "unlock time expected around 33.3s, got {done_time}"
+            done_time > 74.0 && done_time < 78.0,
+            "unlock time expected ~75.5s (G-Man speech + train ride), got {done_time}"
         );
         assert!(locked_before_done);
 
@@ -4571,6 +4808,27 @@ mod tests {
         assert!(skipped.intro_spawn_pose().is_none());
         assert!(skipped.intro_player_pose().is_none());
         assert!(skipped.dynamic_colliders().is_empty());
+        assert!(
+            skipped.story().camera_override().is_none(),
+            "--skip-intro must clear the startup viewcontrol_black camera override"
+        );
+        let skipped_events = skipped.drain_story_events();
+        assert!(
+            !skipped_events
+                .iter()
+                .any(|event| matches!(event, StoryEvent::CameraOverride { active: true, .. })),
+            "--skip-intro must not emit an active cinematic camera event"
+        );
+        assert!(
+            !skipped_events.iter().any(|event| matches!(
+                event,
+                StoryEvent::Dialogue {
+                    sound: Some(sound),
+                    ..
+                } if engine_audio::is_gman_voice(sound)
+            )),
+            "--skip-intro must not queue the G-Man opening speech"
+        );
         let train_id = id_by_name(skipped.entities(), "intro_train_2");
         let far = player_view_at(Vec3::new(100000.0, 100000.0, 100000.0));
         for _ in 0..(120 * 26) {
@@ -4586,6 +4844,7 @@ mod tests {
             "skip-intro train must stay parked at path_0: {:?}",
             train.current_origin
         );
+        assert!(skipped.story().camera_override().is_none());
     }
 
     #[test]
@@ -4851,6 +5110,239 @@ mod tests {
     }
 
     #[test]
+    fn real_map_trainstation_01_gman_cinematic_frames_gman_and_orders_speech_before_train() {
+        let Some((_path, bytes)) = load_map_bytes("d1_trainstation_01") else {
+            eprintln!("HL2_DIR unset: skipping G-Man cinematic framing/timing test");
+            return;
+        };
+        let mut gameplay = Gameplay::new(&bytes, None, "d1_trainstation_01").expect("gameplay");
+        let actor = gameplay
+            .map_actors()
+            .iter()
+            .find(|actor| actor.name.eq_ignore_ascii_case("gman"))
+            .expect("map G-Man actor")
+            .clone();
+        let speech_end = gameplay.intro_gman_speech_duration();
+        assert!(
+            (speech_end - GMAN_SPEECH_DURATION).abs() < 1e-4,
+            "speech duration {speech_end}"
+        );
+        let left_eye = id_by_name(gameplay.entities(), "viewcontrol_left_eye");
+        let camera = gameplay
+            .story()
+            .camera_override()
+            .expect("opening G-Man camera override active immediately");
+        assert_eq!(camera.entity, left_eye);
+        let in_fov = |cam: &engine_story::CameraOverride, point: Vec3| {
+            let delta = point - cam.eye;
+            let distance = delta.length();
+            if distance <= 1e-4 {
+                return false;
+            }
+            let half = (cam.fov_deg.to_radians() * 0.5).cos();
+            delta.normalize().dot(cam.forward) > half - 1e-3
+        };
+        for point in [
+            actor.position,
+            actor.position + Vec3::Z * 36.0,
+            actor.position + Vec3::Z * 65.0,
+        ] {
+            assert!(
+                in_fov(&camera, point),
+                "opening camera must frame G-Man point {point:?}; eye={:?} forward={:?}",
+                camera.eye,
+                camera.forward
+            );
+        }
+
+        let mut gman_lines: Vec<(f32, String, f32)> = Vec::new();
+        let collect_dialogue =
+            |events: Vec<StoryEvent>, at: f32, lines: &mut Vec<(f32, String, f32)>| {
+                for event in events {
+                    if let StoryEvent::Dialogue {
+                        speaker,
+                        sound: Some(sound),
+                        duration,
+                        ..
+                    } = event
+                        && speaker == "G-Man"
+                    {
+                        lines.push((at, sound, duration));
+                    }
+                }
+            };
+        // The first shipped line is emitted immediately with the opening
+        // camera setup (before the first simulated frame).
+        let initial_events = gameplay.drain_story_events();
+        assert!(
+            initial_events.iter().any(|event| matches!(
+                event,
+                StoryEvent::Dialogue {
+                    speaker,
+                    sound: Some(sound),
+                    ..
+                } if speaker == "G-Man" && sound == GMAN_INTRO_LINES[0].0
+            )),
+            "first G-Man line must start with the opening camera: {initial_events:?}"
+        );
+        collect_dialogue(initial_events, 0.0, &mut gman_lines);
+
+        let collision = CollisionWorld::empty();
+        let train_id = id_by_name(gameplay.entities(), "intro_train_2");
+        let initial_train = gameplay
+            .entities()
+            .track_train_snapshot(train_id)
+            .expect("train snapshot");
+        let initial_origin = initial_train.current_origin;
+        let mut seen_cameras: HashSet<String> = HashSet::new();
+        let mut ride_start = None;
+        let mut max_ride_speed = 0.0f32;
+        let dt = 0.05;
+        for _ in 0..((65.0 / dt) as usize) {
+            let pose = gameplay.intro_player_pose().expect("pose");
+            gameplay.step(dt, intro_view(pose), &collision);
+            let t = gameplay.intro_time();
+            let phase = gameplay.intro_phase();
+            let events = gameplay.drain_story_events();
+            collect_dialogue(events, t, &mut gman_lines);
+            if let Some(cam) = gameplay.story().camera_override() {
+                let name = gameplay
+                    .entities()
+                    .entity(cam.entity)
+                    .map(|entity| entity.targetname.clone())
+                    .unwrap_or_default();
+                seen_cameras.insert(name.clone());
+                if name == "viewcontrol_black" {
+                    assert!(
+                        t >= speech_end - 1e-3,
+                        "black viewcontrol must only come after the speech (t={t:.2}, speech={speech_end:.2})"
+                    );
+                } else {
+                    assert!(
+                        matches!(phase, IntroPhase::FadeIn | IntroPhase::GMan),
+                        "camera override {name} must clear when cutting to the train"
+                    );
+                    assert!(
+                        in_fov(&cam, actor.position),
+                        "G-Man must remain framed by {name} at t={t:.2}"
+                    );
+                }
+            } else {
+                assert_eq!(
+                    phase,
+                    IntroPhase::Riding,
+                    "camera override must stay active through the G-Man cinematic"
+                );
+            }
+            if matches!(phase, IntroPhase::FadeIn | IntroPhase::GMan) {
+                let train = gameplay
+                    .entities()
+                    .track_train_snapshot(train_id)
+                    .expect("train snapshot");
+                assert!(
+                    train.speed.abs() < 1e-6,
+                    "train must stay parked during the G-Man cinematic (t={t:.2}, speed={})",
+                    train.speed
+                );
+                assert!(
+                    (train.current_origin - initial_origin).length() < 1e-3,
+                    "train moved before the G-Man speech/cut at t={t:.2}"
+                );
+            }
+            if phase == IntroPhase::Riding {
+                if ride_start.is_none() {
+                    ride_start = Some(t);
+                    assert!(
+                        t >= speech_end + GMAN_POST_SPEECH_BLACK - 0.1,
+                        "cut to train at {t:.2} must follow {speech_end:.2}s speech"
+                    );
+                    assert_eq!(
+                        gman_lines.len(),
+                        GMAN_INTRO_LINES.len(),
+                        "all G-Man lines must have started before the train cut"
+                    );
+                    assert!(
+                        !gameplay
+                            .story()
+                            .current_subtitle()
+                            .is_some_and(|subtitle| subtitle.starts_with("G-Man:")),
+                        "G-Man speech must finish before the train cut"
+                    );
+                }
+                let train = gameplay
+                    .entities()
+                    .track_train_snapshot(train_id)
+                    .expect("train snapshot");
+                max_ride_speed = max_ride_speed.max(train.speed.abs());
+                if t >= ride_start.unwrap_or(t) + 12.0 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            gman_lines.len(),
+            GMAN_INTRO_LINES.len(),
+            "all shipped G-Man lines emitted once: {gman_lines:?}"
+        );
+        assert!(
+            gman_lines[0].0 <= 1e-4,
+            "first G-Man line must begin immediately: {gman_lines:?}"
+        );
+        let mut last_end = 0.0f32;
+        for (index, ((alias, _caption, duration), (at, sound, got_duration))) in
+            GMAN_INTRO_LINES.iter().zip(gman_lines.iter()).enumerate()
+        {
+            assert_eq!(sound.as_str(), *alias, "line {index} alias");
+            assert!(
+                (got_duration - duration).abs() < 1e-3,
+                "line {alias} duration {got_duration} vs {duration}"
+            );
+            if index > 0 {
+                assert!(
+                    *at >= gman_lines[index - 1].0,
+                    "G-Man line start times must be monotonic"
+                );
+            }
+            last_end = last_end.max(*at + *got_duration);
+        }
+        let ride_start = ride_start.expect("train cut/riding phase must occur");
+        assert!(
+            last_end <= ride_start + 1e-3,
+            "G-Man speech ends at {last_end:.2}s after train cut at {ride_start:.2}s"
+        );
+        for required in [
+            "viewcontrol_left_eye",
+            "viewcontrol_left_cheek",
+            "viewcontrol_mouth",
+            "viewcontrol_final",
+            "viewcontrol_black",
+        ] {
+            assert!(
+                seen_cameras.contains(required),
+                "viewcontrol sequence missing `{required}` (saw {seen_cameras:?})"
+            );
+        }
+        assert!(
+            max_ride_speed > 0.05,
+            "train ride should begin after the cut (max speed {max_ride_speed})"
+        );
+        assert!(
+            gameplay.intro_phase() == IntroPhase::Riding
+                || gameplay.intro_phase() == IntroPhase::DoorsOpening
+                || gameplay.intro_phase() == IntroPhase::Done,
+            "expected Riding after cut, got {:?}",
+            gameplay.intro_phase()
+        );
+        assert!(
+            gameplay
+                .entities()
+                .track_train_snapshot(train_id)
+                .is_some_and(|train| (train.current_origin - initial_origin).length() > 0.5),
+            "train must move after the G-Man speech finishes"
+        );
+    }
+
+    #[test]
     fn real_map_trainstation_01_intro_unlocks_and_player_exits_train_car() {
         use engine_player::{MoveInput, PlayerController};
 
@@ -4867,7 +5359,7 @@ mod tests {
         // Locked intro: the player is carried at Valve's pose attached to the
         // train; dynamic colliders are not active until the doors open.
         let mut locked_frames = 0usize;
-        for _ in 0..(120 * 36) {
+        for _ in 0..(120 * 90) {
             let pose = gameplay.intro_player_pose().expect("pose");
             if gameplay.intro_locks_controls() {
                 locked_frames += 1;

@@ -535,6 +535,7 @@ impl crate::App {
             // transitions keep the carried suit state via CombatCarry.
             self.combat
                 .reset_suit_for_campaign(self.campaign.chapter_index);
+            self.sync_combat_hud_fields();
         }
         self.refresh_campaign_menu_entries();
     }
@@ -562,6 +563,7 @@ impl crate::App {
     /// campaign start state (no weapons selectable, no reserve ammo, no
     /// HEV suit/health HUD). Internal health/alive bookkeeping stays full.
     pub(crate) fn reset_campaign_combat_start(&mut self) {
+        self.leave_gravity_gun();
         let god = self.combat.god() || self.ui.god;
         self.combat.reset_campaign_start(god);
         let snapshot = self.combat.snapshot();

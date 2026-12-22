@@ -419,6 +419,13 @@ impl AppCombat {
     }
 }
 
+/// Crosshair is only visible while the player is alive and has a usable
+/// selected weapon. Unarmed campaign-start/respawn/vehicle states keep it
+/// hidden; picking up a weapon restores it.
+pub(crate) fn combat_crosshair_visible(snapshot: &CombatSnapshot) -> bool {
+    snapshot.alive && snapshot.weapon.is_some()
+}
+
 impl crate::App {
     /// Sync HUD combat fields from the live combat snapshot: health readout
     /// visibility follows HEV suit ownership, weapon/ammo/crosshair are
@@ -442,13 +449,12 @@ impl crate::App {
             } else {
                 None
             };
-            self.ui.hud.crosshair = snapshot.alive;
         } else {
             self.ui.hud.weapon.clear();
             self.ui.hud.ammo = 0;
             self.ui.hud.ammo_reserve = None;
-            self.ui.hud.crosshair = false;
         }
+        self.ui.hud.crosshair = combat_crosshair_visible(&snapshot);
     }
 }
 
@@ -840,6 +846,72 @@ mod tests {
         assert_eq!(snap.reserve, 0);
         assert!(!snap.has_suit);
         assert_eq!(snap.aux_power, 0.0);
+    }
+
+    #[test]
+    fn crosshair_visibility_hides_unarmed_and_restores_with_usable_weapon() {
+        let catalog = WeaponCatalog::builtin();
+        let mut combat = AppCombat::campaign_start(catalog, false);
+        assert!(
+            !combat_crosshair_visible(&combat.snapshot()),
+            "campaign start (no suit/weapon) hides crosshair"
+        );
+
+        // Suit alone still has no usable weapon -> crosshair stays hidden.
+        combat
+            .apply_pickup(engine_interact::PickupKind::Suit)
+            .expect("suit pickup");
+        assert!(combat.snapshot().has_suit);
+        assert!(!combat_crosshair_visible(&combat.snapshot()));
+
+        // Weapon pickup restores crosshair while alive.
+        combat
+            .apply_pickup(engine_interact::PickupKind::Weapon(WeaponId::Pistol))
+            .expect("pistol pickup");
+        assert!(combat_crosshair_visible(&combat.snapshot()));
+
+        // Dead players never show a crosshair.
+        combat
+            .state_mut()
+            .apply_player_damage(500.0, engine_combat::DamageType::Bullet);
+        assert!(!combat_crosshair_visible(&combat.snapshot()));
+
+        // Respawn with carried weapon restores it; a fresh unarmed respawn
+        // keeps it hidden.
+        combat.state_mut().respawn();
+        assert!(combat_crosshair_visible(&combat.snapshot()));
+        let mut unarmed = AppCombat::campaign_start(WeaponCatalog::builtin(), false);
+        unarmed.state_mut().respawn();
+        assert!(!combat_crosshair_visible(&unarmed.snapshot()));
+
+        // Resetting to campaign start clears the weapon and crosshair.
+        combat.reset_campaign_start(false);
+        assert!(!combat_crosshair_visible(&combat.snapshot()));
+
+        // Carry round-trip into an empty-inventory destination state keeps
+        // suit, weapons, clips and ammo (no pickups needed on the next map).
+        let mut source = AppCombat::campaign_start(WeaponCatalog::builtin(), false);
+        source
+            .apply_pickup(engine_interact::PickupKind::Suit)
+            .expect("suit");
+        source
+            .apply_pickup(engine_interact::PickupKind::Weapon(WeaponId::Pistol))
+            .expect("pistol");
+        source
+            .apply_pickup(engine_interact::PickupKind::Ammo(AmmoType::Pistol, 30))
+            .expect("pistol ammo");
+        source.set_aux_power(63.0);
+        let carry = source.export_carry();
+        let mut dest = AppCombat::campaign_start(WeaponCatalog::builtin(), false);
+        dest.apply_carry(&carry);
+        let snap = dest.snapshot();
+        assert!(snap.has_suit);
+        assert!((snap.armor - 100.0).abs() < 1e-4);
+        assert!((snap.aux_power - 63.0).abs() < 1e-4);
+        assert_eq!(snap.weapon, Some(WeaponId::Pistol));
+        assert_eq!(snap.reserve, 30);
+        assert!(snap.owned[WeaponId::Pistol.index()]);
+        assert!(combat_crosshair_visible(&snap));
     }
 
     #[test]
