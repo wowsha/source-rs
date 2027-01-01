@@ -10,7 +10,7 @@ asset-kv.workspace = true
 engine-assets.workspace = true
 glam.workspace = true
 thiserror.workspace = true
-cpal = "0.15"
+cpal = "0.18"
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "wav", "pcm", "adpcm", "ogg", "vorbis"] }
 
 [dev-dependencies]
