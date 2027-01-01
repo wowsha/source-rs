@@ -744,7 +744,7 @@ dependencies = [
  "engine-core",
  "engine-entities",
  "engine-world",
- "glam 0.34.3",
+ "glam 0.34.4",
  "thiserror 2.0.21",
 ]
 
@@ -755,7 +755,7 @@ dependencies = [
  "asset-mdl",
  "asset-vpk",
  "engine-core",
- "glam 0.34.3",
+ "glam 0.34.4",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -780,7 +780,7 @@ dependencies = [
  "asset-vpk",
  "cpal",
  "engine-assets",
- "glam 0.34.3",
+ "glam 0.34.4",
  "symphonia",
  "thiserror 2.0.21",
 ]
@@ -806,7 +806,7 @@ dependencies = [
  "asset-vpk",
  "engine-core",
  "engine-world",
- "glam 0.34.3",
+ "glam 0.34.4",
  "thiserror 2.0.21",
 ]
 
@@ -814,7 +814,7 @@ dependencies = [
 name = "engine-core"
 version = "0.1.0"
 dependencies = [
- "glam 0.34.3",
+ "glam 0.34.4",
  "thiserror 2.0.21",
 ]
 
@@ -827,7 +827,7 @@ dependencies = [
  "asset-vpk",
  "engine-core",
  "engine-world",
- "glam 0.34.3",
+ "glam 0.34.4",
  "thiserror 2.0.21",
 ]
 
@@ -840,7 +840,7 @@ dependencies = [
  "engine-entities",
  "engine-props",
  "engine-world",
- "glam 0.34.3",
+ "glam 0.34.4",
 ]
 
 [[package]]
@@ -849,7 +849,7 @@ version = "0.1.0"
 dependencies = [
  "asset-kv",
  "engine-core",
- "glam 0.34.3",
+ "glam 0.34.4",
  "thiserror 2.0.21",
 ]
 
@@ -859,7 +859,7 @@ version = "0.1.0"
 dependencies = [
  "engine-core",
  "engine-world",
- "glam 0.34.3",
+ "glam 0.34.4",
  "rapier3d",
 ]
 
@@ -870,7 +870,7 @@ dependencies = [
  "asset-bsp",
  "engine-core",
  "engine-world",
- "glam 0.34.3",
+ "glam 0.34.4",
  "thiserror 2.0.21",
 ]
 
@@ -881,7 +881,7 @@ dependencies = [
  "asset-bsp",
  "asset-kv",
  "asset-mdl",
- "glam 0.34.3",
+ "glam 0.34.4",
  "testkit",
  "thiserror 2.0.21",
 ]
@@ -894,7 +894,7 @@ dependencies = [
  "engine-core",
  "engine-particles",
  "engine-ui",
- "glam 0.34.3",
+ "glam 0.34.4",
  "pollster",
  "thiserror 2.0.21",
  "wgpu",
@@ -909,7 +909,7 @@ dependencies = [
  "engine-core",
  "engine-entities",
  "engine-world",
- "glam 0.34.3",
+ "glam 0.34.4",
 ]
 
 [[package]]
@@ -931,7 +931,7 @@ dependencies = [
  "engine-core",
  "engine-entities",
  "engine-world",
- "glam 0.34.3",
+ "glam 0.34.4",
  "thiserror 2.0.21",
 ]
 
@@ -942,7 +942,7 @@ dependencies = [
  "asset-bsp",
  "asset-kv",
  "engine-core",
- "glam 0.34.3",
+ "glam 0.34.4",
  "thiserror 2.0.21",
 ]
 
@@ -1115,9 +1115,9 @@ dependencies = [
 
 [[package]]
 name = "glam"
-version = "0.34.3"
+version = "0.34.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "627003914c6057c9c8f0832ee4f870b5a4f599d0cfa83f4072675114860cd0ff"
+checksum = "b93da4f759d49f7398a60c73c09a2a417115ca8056950037a3a7a8fa236ae73c"
 dependencies = [
  "bytemuck",
 ]
@@ -2733,7 +2733,7 @@ dependencies = [
  "engine-ui",
  "engine-vehicle",
  "engine-world",
- "glam 0.34.3",
+ "glam 0.34.4",
  "pollster",
  "tracing",
  "tracing-subscriber",
